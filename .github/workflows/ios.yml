@@ -14,10 +14,14 @@ jobs:
         run: xcodebuild -version
       - name: Install XcodeGen
         run: brew install xcodegen
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
       - name: Convert models to CoreML
         run: |
-          python3 -m pip install --quiet --break-system-packages ultralytics coremltools || python3 -m pip install --quiet ultralytics coremltools
-          python3 ci/convert_models.py --out Models
+          python -m pip install ultralytics coremltools
+          python ci/convert_models.py --out Models
           ls -lh Models
       - name: Generate project
         run: xcodegen generate
