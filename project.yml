@@ -1,0 +1,55 @@
+# XcodeGen 專案定義 — CI 與本機都用 `xcodegen generate` 產生 Pedestrian.xcodeproj
+# 安裝：brew install xcodegen（CI workflow 已含）
+# 注意：Bundle ID / Team ID 為佔位，施工前換成 Howard p12 profile 對應值（見 CI.md §2）
+name: Pedestrian
+options:
+  bundleIdPrefix: com.howard
+  deploymentTarget:
+    iOS: "18.0"          # PiP/多工相機先不做（FEATURE_PIP 預設關）；前景定位
+  xcodeVersion: "16.0"
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1"        # iPhone only
+    ENABLE_PREVIEWS: NO
+
+targets:
+  Pedestrian:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+        excludes:
+          - Info.plist                 # 由 info.properties 生成，避免重複
+      - path: Sources
+      - path: Models                   # YOLO26n.mlpackage / YOLO26nDepth.mlpackage（CI 轉換產出）
+        optional: true                 # unsigned 驗編譯時可缺模型；簽名版 CI 會先轉換放入
+    info:
+      path: App/Generated-Info.plist
+      properties:
+        CFBundleDisplayName: 行人障礙警告
+        UILaunchStoryboardName: ""
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        # 相機授權（必填，缺了 crash）
+        NSCameraUsageDescription: 行走時用後鏡頭偵測前方障礙物並警告。影像只在本機處理，不上傳。
+        # PiP 先不做：不宣告 voip（避免 Guideline 2.5.4 風險），前景定位。
+        # 日後啟用 PiP：加回 voip + audio 背景模式，並開啟 FEATURE_PIP（見下）。
+        # audio 保留供警告音；若審核要求可一併移除。
+        UIBackgroundModes:
+          - audio
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.howard.pedestrian   # TODO: 換 Howard 的 Bundle ID
+        DEVELOPMENT_TEAM: ""                                # TODO: 簽名 job 由 workflow 注入
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGNING_ALLOWED: YES                           # unsigned job 以參數覆寫 NO
+        SWIFT_EMIT_LOC_STRINGS: YES
+        # PiP build flag：預設關。啟用時改為 "FEATURE_PIP" 並在上方加回 voip 背景模式。
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: ""

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  合併用片段：把下列鍵值併入 Xcode 生成的 Info.plist，不要整檔覆蓋。
+  - NSCameraUsageDescription：相機授權說明（必填，缺了直接 crash）
+  - UIBackgroundModes：PiP 先不做，不宣告 voip（前景定位）。
+      audio  → 警告音
+    日後啟用 PiP：加 voip + 開 FEATURE_PIP build flag。
+-->
+<plist version="1.0">
+<dict>
+	<key>NSCameraUsageDescription</key>
+	<string>行走時用後鏡頭偵測前方障礙物並警告。影像只在本機處理，不上傳。</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
+</dict>
+</plist>
