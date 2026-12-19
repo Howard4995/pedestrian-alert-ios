@@ -14,13 +14,24 @@ jobs:
         run: xcodebuild -version
       - name: Install XcodeGen
         run: brew install xcodegen
-      - name: Set up Python
+      - name: Check bundled CoreML models
+        id: models
+        run: |
+          if [ -f Models/YOLO26n.mlpackage/Manifest.json ] && [ -f Models/YOLO26nDepth.mlpackage/Manifest.json ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+          ls -lh Models
+      - name: Set up Python for model conversion
+        if: steps.models.outputs.present != 'true'
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
-      - name: Convert models to CoreML
+          python-version: "3.12"
+      - name: Convert models to CoreML (pinned versions)
+        if: steps.models.outputs.present != 'true'
         run: |
-          python -m pip install ultralytics coremltools
+          python -m pip install --quiet -r ci/requirements-coreml.txt
           python ci/convert_models.py --out Models
           ls -lh Models
       - name: Generate project
