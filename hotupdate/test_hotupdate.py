@@ -2,10 +2,16 @@
 """Self-test: Ed25519 vs OpenSSL vector, canonical bytes, pack/verify.
 Run: python3 test_hotupdate.py"""
 import base64
+import hashlib
 import json
+import os
+import shutil
+import stat as stat_mod
 import subprocess
 import sys
 import tempfile
+import warnings
+import zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -21,6 +27,41 @@ PUB = bytes.fromhex(
 SIG = bytes.fromhex(
     "ec05eebf32cdd8a05f7838ef489165238f52a7e1599ae0923716fc9c2d68aab7"
     "11184bef43f07d3216974c403884505d42f89fe29badc8ee0eadd0d4ba858706")
+OTHER_PUB = bytes.fromhex(
+    "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+
+# Dangerous-flag double gates (offline test-key work): the test
+# seed is a known TEST key and does not match the shell anchor,
+# so every test pack/verify must say so explicitly, twice.
+TK = ["--allow-test-key", "--i-understand-test-key",
+      "--skip-shell-anchor-check"]
+MODEL = ["--allow-model", "--i-understand-model-not-enabled"]
+CLEAN_ENV = {k: v for k, v in os.environ.items()
+             if not k.startswith("HOTUPDATE_")}
+
+
+def write_seed(dirpath, seed=SEED, pub=PUB):
+    """Seed file the way pack now demands: 0600 in a 0700 dir."""
+    dirpath = Path(dirpath)
+    dirpath.mkdir(parents=True, exist_ok=True)
+    os.chmod(dirpath, 0o700)
+    (dirpath / "seed.b64").write_text(base64.b64encode(seed).decode())
+    os.chmod(dirpath / "seed.b64", 0o600)
+    if pub is not None:
+        (dirpath / "public.b64").write_text(
+            base64.b64encode(pub).decode())
+    return dirpath / "seed.b64"
+
+
+def make_runner():
+    def run(*argv, expect=0, env=None):
+        r = subprocess.run([sys.executable, str(HERE / "hotupdate.py"),
+                            *argv], capture_output=True, text=True,
+                           env=env or CLEAN_ENV)
+        assert r.returncode == expect, (argv, r.stdout, r.stderr)
+        return r
+    return run
+
 
 assert ed25519.public_key(SEED) == PUB, "public key mismatch"
 assert ed25519.sign(SEED, b"hello hotupdate") == SIG, "signature mismatch"
@@ -55,39 +96,543 @@ with tempfile.TemporaryDirectory() as td:
     (td / "pack/ui/strings.json").write_text('{"danger":"danger"}')
     (td / "params.json").write_text(json.dumps(
         {"vehicleNightThreshold": 0.6, "dangerTtcSeconds": 1.8}))
-    (td / "seed.b64").write_text(base64.b64encode(SEED).decode())
-    (td / "pub.b64").write_text(base64.b64encode(PUB).decode())
+    write_seed(td)
+    run = make_runner()
 
-    def run(*argv, expect=0):
-        r = subprocess.run([sys.executable, str(HERE / "hotupdate.py"),
-                            *argv], capture_output=True, text=True)
-        assert r.returncode == expect, (argv, r.stdout, r.stderr)
-        return r
-
+    # Model pack needs the --allow-model DOUBLE flag (client
+    # rejects models this phase); single flag or none refuses.
     run("pack", "--src", str(td / "pack"), "--version", "2026.12.20-1",
-        "--min-shell", "1.0", "--params", str(td / "params.json"),
-        "--key", str(td / "seed.b64"), "--out", str(td / "dist"))
+        "--min-shell", "0.1.0", "--params", str(td / "params.json"),
+        "--key", str(td / "seed.b64"), "--out", str(td / "dist"),
+        *TK, expect=1)
+    run("pack", "--src", str(td / "pack"), "--version", "2026.12.20-1",
+        "--min-shell", "0.1.0", "--params", str(td / "params.json"),
+        "--allow-model",
+        "--key", str(td / "seed.b64"), "--out", str(td / "dist"),
+        *TK, expect=1)
+    # Placeholder (non-PK) zip also hard-fails without its flag.
+    run("pack", "--src", str(td / "pack"), "--version", "2026.12.20-1",
+        "--min-shell", "0.1.0", "--params", str(td / "params.json"),
+        *MODEL,
+        "--key", str(td / "seed.b64"), "--out", str(td / "dist"),
+        *TK, expect=1)
+    run("pack", "--src", str(td / "pack"), "--version", "2026.12.20-1",
+        "--min-shell", "0.1.0", "--params", str(td / "params.json"),
+        *MODEL, "--allow-placeholder-zip",
+        "--key", str(td / "seed.b64"), "--out", str(td / "dist"), *TK)
     mpath = td / "dist/2026.12.20-1/manifest.json"
-    run("verify", "--manifest", str(mpath), "--pubkey", str(td / "pub.b64"),
-        "--files-root", str(td / "dist/2026.12.20-1"))
+    run("verify", "--manifest", str(mpath),
+        "--pubkey", str(td / "public.b64"),
+        *MODEL, "--allow-placeholder-zip",
+        "--files-root", str(td / "dist/2026.12.20-1"), *TK)
 
     # Tamper: parameter change must break signature.
     m = json.loads(mpath.read_text())
     m["parameters"]["dangerTtcSeconds"] = 2.5
     (td / "tampered.json").write_text(json.dumps(m))
     run("verify", "--manifest", str(td / "tampered.json"),
-        "--pubkey", str(td / "pub.b64"), expect=1)
+        "--pubkey", str(td / "public.b64"),
+        "--signature-only", *TK, expect=1)
+    # verify without --files-root / --signature-only refuses:
+    # signature-only-by-omission must not look like a full pass.
+    run("verify", "--manifest", str(mpath),
+        "--pubkey", str(td / "public.b64"), *TK, expect=1)
 
     # Out-of-bounds parameter must be refused at pack time.
     (td / "bad.json").write_text(json.dumps({"dangerTtcSeconds": 9.9}))
     run("pack", "--src", str(td / "pack"), "--version", "2026.12.20-2",
-        "--min-shell", "1.0", "--params", str(td / "bad.json"),
-        "--key", str(td / "seed.b64"), "--out", str(td / "dist"), expect=1)
+        "--min-shell", "0.1.0", "--params", str(td / "bad.json"),
+        *MODEL, "--allow-placeholder-zip",
+        "--key", str(td / "seed.b64"), "--out", str(td / "dist"),
+        *TK, expect=1)
 
-    # Executable content must be refused.
-    (td / "pack/evil.js").write_text("alert(1)")
+    # Native executable content must be refused. (.js is allowed:
+    # it is the signed WebUI layer, see WebUI pack test below.)
+    (td / "pack/evil.sh").write_text("echo hi")
     run("pack", "--src", str(td / "pack"), "--version", "2026.12.20-3",
-        "--min-shell", "1.0", "--key", str(td / "seed.b64"),
-        "--out", str(td / "dist"), expect=1)
+        "--min-shell", "0.1.0", *MODEL, "--allow-placeholder-zip",
+        "--key", str(td / "seed.b64"),
+        "--out", str(td / "dist"), *TK, expect=1)
 print("pack/verify/tamper/bounds/extension ok")
+
+# Client-alignment guards: invalid date version, hidden dir, traversal
+# in verify manifest, and small-order / off-curve verify rejection.
+assert not hotupdate.valid_version("2026.99.99-1")
+assert not hotupdate.valid_version("2026.12.20-0")
+assert hotupdate.valid_version("2026.12.20-10")
+assert not hotupdate.valid_pack_path("../evil.zip")
+assert not hotupdate.valid_pack_path(".hidden/model.zip")
+assert not hotupdate.valid_pack_path("model/evil.sh")
+assert hotupdate.valid_pack_path("bridge.js")   # signed WebUI layer
+assert hotupdate.valid_pack_path("index.html")
+assert hotupdate.valid_pack_path("style.css")
+# ...but exactly the trio, root, case-exact (client sync):
+assert not hotupdate.valid_pack_path("Bridge.js")
+assert not hotupdate.valid_pack_path("ui/bridge.js")
+assert not hotupdate.valid_pack_path("other.js")
+assert not hotupdate.valid_pack_path("page.html")
+assert not hotupdate.valid_pack_path("version.json")
+assert not hotupdate.valid_pack_path("VERSION.JSON")
+assert hotupdate.valid_pack_path("model/detector.zip")
+assert not ed25519.verify(bytes(32), b"hello hotupdate", SIG)
+assert not ed25519.verify(PUB, b"hello hotupdate", bytes(64))
+with tempfile.TemporaryDirectory() as td:
+    td = Path(td)
+    (td / "pack/.hidden").mkdir(parents=True)
+    (td / "pack/.hidden/model.zip").write_bytes(b"x")
+    write_seed(td)
+    r = subprocess.run([sys.executable, str(HERE / "hotupdate.py"), "pack",
+                        "--src", str(td / "pack"), "--version",
+                        "2026.12.20-9", "--min-shell", "0.1.0",
+                        "--key", str(td / "seed.b64"),
+                        "--out", str(td / "dist"), *TK],
+                       capture_output=True, text=True, env=CLEAN_ENV)
+    assert r.returncode == 1, (r.stdout, r.stderr)
+assert not hotupdate.valid_version("2026.02.31-1")
+assert not hotupdate.valid_version("2026.02.29-1")   # 2026 not leap
+assert hotupdate.valid_version("2028.02.29-1")       # 2028 leap
+assert not hotupdate.valid_pack_path("manifest.json")
+assert not hotupdate.valid_pack_path("slot-complete.json")
+try:
+    hotupdate.validate_parameters(
+        {"dangerTtcSeconds": 2.2, "cautionTtcSeconds": 2.4})
+    raise AssertionError("collapsed TTC parameters accepted")
+except SystemExit:
+    pass
+print("client-alignment guards ok")
+
+# --- P1: reserved names are case-insensitive (root component) ---
+for reserved in ("Manifest.json", "MANIFEST.JSON", "Parameters.json",
+                 "slot-complete.JSON", "Manifest.json/evil.json"):
+    assert not hotupdate.valid_pack_path(reserved), reserved
+assert hotupdate.valid_pack_path("ui/manifest.json")  # nested is fine
+print("reserved-name case-insensitivity ok")
+
+# --- P1/P2: cross-parameter check uses shell defaults; envelope ---
+# Tightened envelope (client HotUpdate.swift is the strict side):
+# vehicle 0.45-0.70, person 0.35-0.60, danger 1.5-2.2,
+# caution 2.4-3.8; effective caution-danger >= 0.8 AND
+# caution >= danger * 1.4 (absent key = shell default).
+assert hotupdate.PARAMETER_DEFAULTS == {
+    "vehicleNightThreshold": 0.55, "personThreshold": 0.45,
+    "dangerTtcSeconds": 1.8, "cautionTtcSeconds": 3.0}
+assert hotupdate.PARAMETER_BOUNDS == {
+    "vehicleNightThreshold": (0.45, 0.70),
+    "personThreshold": (0.35, 0.60),
+    "dangerTtcSeconds": (1.5, 2.2),
+    "cautionTtcSeconds": (2.4, 3.8)}
+assert hotupdate.MIN_TTC_GAP_SECONDS == 0.8
+assert hotupdate.MIN_CAUTION_DANGER_RATIO == 1.4
+
+
+def params_rejected(params, needle=None):
+    """validate_parameters must die (SystemExit via die()); when
+    needle is given the refusal must name that rule, so a case
+    meant to trip the ratio rule cannot pass by tripping gap."""
+    import contextlib
+    import io
+    err = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(err):
+            hotupdate.validate_parameters(params)
+    except SystemExit:
+        if needle is not None:
+            assert needle in err.getvalue(), (params, err.getvalue())
+        return
+    raise AssertionError(f"bad parameters accepted: {params}")
+
+
+hotupdate.validate_parameters({})
+# Each parameter exactly at its bounds passes (danger/caution
+# extremes paired so the cross-parameter rules also hold).
+for good in ({"vehicleNightThreshold": 0.45},
+             {"vehicleNightThreshold": 0.70},
+             {"personThreshold": 0.35},
+             {"personThreshold": 0.60},
+             {"dangerTtcSeconds": 1.5},          # vs def caution 3.0
+             {"dangerTtcSeconds": 2.2,
+              "cautionTtcSeconds": 3.8},
+             {"dangerTtcSeconds": 1.5,
+              "cautionTtcSeconds": 2.4},         # gap 0.9, ratio 1.6
+             {"cautionTtcSeconds": 3.8},         # vs def danger 1.8
+             # All four at one end of the envelope at once.
+             {"vehicleNightThreshold": 0.45, "personThreshold": 0.60,
+              "dangerTtcSeconds": 1.5, "cautionTtcSeconds": 2.4},
+             {"vehicleNightThreshold": 0.70, "personThreshold": 0.35,
+              "dangerTtcSeconds": 2.2, "cautionTtcSeconds": 3.8}):
+    hotupdate.validate_parameters(good)
+# Just outside each bound is refused (old envelope values
+# included: vehicle 0.40/0.80, person 0.30/0.70, danger
+# 1.2/2.5, caution 2.0/4.5 must all be dead now).
+for bad in ({"vehicleNightThreshold": 0.44},
+            {"vehicleNightThreshold": 0.40},
+            {"vehicleNightThreshold": 0.71},
+            {"vehicleNightThreshold": 0.80},
+            {"personThreshold": 0.34},
+            {"personThreshold": 0.30},
+            {"personThreshold": 0.61},
+            {"personThreshold": 0.70},
+            {"dangerTtcSeconds": 1.49},
+            {"dangerTtcSeconds": 1.2},
+            {"dangerTtcSeconds": 2.21, "cautionTtcSeconds": 3.8},
+            {"dangerTtcSeconds": 2.5, "cautionTtcSeconds": 3.8},
+            {"dangerTtcSeconds": 1.5, "cautionTtcSeconds": 2.39},
+            {"dangerTtcSeconds": 1.5, "cautionTtcSeconds": 2.0},
+            {"cautionTtcSeconds": 3.81},
+            {"cautionTtcSeconds": 4.5}):
+    params_rejected(bad, "outside")
+# Gap boundary, ratio comfortably satisfied both sides:
+# 1.7 -> 2.49 is gap 0.79 (refuse), 1.7 -> 2.5 is gap 0.80.
+params_rejected({"dangerTtcSeconds": 1.7,
+                 "cautionTtcSeconds": 2.49}, "by at least")
+hotupdate.validate_parameters({"dangerTtcSeconds": 1.7,
+                               "cautionTtcSeconds": 2.5})
+# Ratio boundary, gap satisfied both sides: danger 2.1,
+# caution 2.919 is exactly 1.39x (gap 0.819, refuse on ratio),
+# caution 2.94 is exactly 1.4x (gap 0.84, pass).
+params_rejected({"dangerTtcSeconds": 2.1,
+                 "cautionTtcSeconds": 2.919}, "ratio")
+hotupdate.validate_parameters({"dangerTtcSeconds": 2.1,
+                               "cautionTtcSeconds": 2.94})
+# Missing-key effective values: only danger 2.2 given, caution
+# falls back to the 3.0 default -- gap 0.8 passes but ratio
+# 3.0/2.2 = 1.36 < 1.4, so it must refuse on the ratio rule.
+params_rejected({"dangerTtcSeconds": 2.2}, "ratio")
+# Only caution 2.4 given vs default danger 1.8: gap 0.6 < 0.8.
+params_rejected({"cautionTtcSeconds": 2.4}, "by at least")
+# Inverted / collapsed tiers inside the bounds.
+params_rejected({"dangerTtcSeconds": 2.2,
+                 "cautionTtcSeconds": 2.4})
+print("cross-parameter effective values + envelope ok")
+
+# --- P1: replay floor / bundled / UI trio unit gates ---
+hotupdate.check_version_floor("2026.12.20-1")
+for below in ("2026.12.19-9", "2026.12.19-1", "2026.12.19-2"):
+    try:
+        hotupdate.check_version_floor(below)
+        raise AssertionError(f"below-floor version accepted: {below}")
+    except SystemExit:
+        pass
+hotupdate.check_ui_trio([], "unit")
+hotupdate.check_ui_trio(
+    ["index.html", "style.css", "bridge.js", "ui/strings.json"], "unit")
+for partial in (["index.html"], ["index.html", "bridge.js"]):
+    try:
+        hotupdate.check_ui_trio(partial, "unit")
+        raise AssertionError(f"partial trio accepted: {partial}")
+    except SystemExit:
+        pass
+print("replay floor + UI trio unit gates ok")
+
+
+def signed_manifest(path, version, files):
+    """Craft a correctly-signed manifest (test key) for verify
+    negative tests: files = [(path, bytes), ...]."""
+    manifest = {
+        "version": version, "minShellVersion": "0.1.0",
+        "files": [{"path": p,
+                   "sha256": hashlib.sha256(b).hexdigest(),
+                   "size": len(b)} for p, b in files],
+        "parameters": {}, "signature": "",
+    }
+    manifest["signature"] = base64.b64encode(
+        ed25519.sign(SEED, hotupdate.canonical_bytes(manifest))
+    ).decode()
+    Path(path).write_text(json.dumps(manifest))
+    return path
+
+
+with tempfile.TemporaryDirectory() as td:
+    td = Path(td)
+    (td / "pack").mkdir()
+    (td / "pack/index.html").write_text("<html></html>")
+    (td / "pack/style.css").write_text("body{}")
+    (td / "pack/bridge.js").write_text("void 0")
+    write_seed(td)
+    run = make_runner()
+
+    # Test key needs BOTH flags: one flag alone refuses.
+    run("pack", "--src", str(td / "pack"), "--version",
+        "2026.12.20-1", "--min-shell", "0.1.0",
+        "--key", str(td / "seed.b64"), "--out", str(td / "dist"),
+        "--allow-test-key", "--skip-shell-anchor-check", expect=1)
+    # WebUI trio packs + verifies (sibling public.b64 binding).
+    run("pack", "--src", str(td / "pack"), "--version",
+        "2026.12.20-1", "--min-shell", "0.1.0",
+        "--key", str(td / "seed.b64"), "--out", str(td / "dist"), *TK)
+    vdir = td / "dist/2026.12.20-1"
+    run("verify", "--manifest", str(vdir / "manifest.json"),
+        "--pubkey", str(td / "public.b64"),
+        "--files-root", str(vdir), *TK)
+    # Packed output modes normalized for static hosting.
+    assert stat_mod.S_IMODE(os.stat(vdir).st_mode) == 0o755
+    assert stat_mod.S_IMODE(
+        os.stat(vdir / "manifest.json").st_mode) == 0o644
+    assert stat_mod.S_IMODE(
+        os.stat(vdir / "index.html").st_mode) == 0o644
+    # Verifying against the test pubkey WITHOUT the anchor skip
+    # must fail: it is not the shell trust anchor (no false
+    # assurance from a random public.b64).
+    run("verify", "--manifest", str(vdir / "manifest.json"),
+        "--pubkey", str(td / "public.b64"),
+        "--files-root", str(vdir),
+        "--allow-test-key", "--i-understand-test-key", expect=1)
+
+    # P1: extra file in dist (seed dropped in) -> verify refuses.
+    (vdir / "seed.b64").write_text("AAAA")
+    run("verify", "--manifest", str(vdir / "manifest.json"),
+        "--pubkey", str(td / "public.b64"),
+        "--files-root", str(vdir), *TK, expect=1)
+    (vdir / "seed.b64").unlink()
+    (vdir / "stray.txt").write_text("x")
+    run("verify", "--manifest", str(vdir / "manifest.json"),
+        "--pubkey", str(td / "public.b64"),
+        "--files-root", str(vdir), *TK, expect=1)
+    (vdir / "stray.txt").unlink()
+
+    # P1: min-shell above current shell hard-fails without the
+    # flag (and leaves no version dir), succeeds with it.
+    run("pack", "--src", str(td / "pack"), "--version",
+        "2026.12.20-2", "--min-shell", "1.0",
+        "--key", str(td / "seed.b64"), "--out", str(td / "dist"),
+        *TK, expect=1)
+    assert not (td / "dist/2026.12.20-2").exists()
+    run("pack", "--src", str(td / "pack"), "--version",
+        "2026.12.20-2", "--min-shell", "1.0",
+        "--allow-future-min-shell",
+        "--key", str(td / "seed.b64"), "--out", str(td / "dist"), *TK)
+
+    # P1: wrong-seed guard -- explicit mismatched pubkey, sibling
+    # mismatched public.b64, and no binding source at all.
+    (td / "other.b64").write_text(
+        base64.b64encode(OTHER_PUB).decode())
+    run("pack", "--src", str(td / "pack"), "--version",
+        "2026.12.20-3", "--min-shell", "0.1.0",
+        "--key", str(td / "seed.b64"),
+        "--pubkey", str(td / "other.b64"),
+        "--out", str(td / "dist"), *TK, expect=1)
+    write_seed(td / "wrongkeys", pub=OTHER_PUB)
+    run("pack", "--src", str(td / "pack"), "--version",
+        "2026.12.20-3", "--min-shell", "0.1.0",
+        "--key", str(td / "wrongkeys/seed.b64"),
+        "--out", str(td / "dist"), *TK, expect=1)
+    write_seed(td / "lonely", pub=None)
+    run("pack", "--src", str(td / "pack"), "--version",
+        "2026.12.20-3", "--min-shell", "0.1.0",
+        "--key", str(td / "lonely/seed.b64"),
+        "--out", str(td / "dist"), *TK, expect=1)
+
+    # P1: zip entries -- duplicate, case-duplicate, executable
+    # extension, executable bit all refused; clean model zip ok.
+    def zip_pack(seq, entries, expect):
+        src = td / f"zpack{seq}"
+        src.mkdir()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with zipfile.ZipFile(src / "model.zip", "w") as zf:
+                for name, data, ext_attr in entries:
+                    info = zipfile.ZipInfo(name)
+                    if ext_attr is not None:
+                        info.external_attr = ext_attr
+                    zf.writestr(info, data)
+        run("pack", "--src", str(src), "--version",
+            f"2026.12.20-{seq}", "--min-shell", "0.1.0",
+            *MODEL,
+            "--key", str(td / "seed.b64"),
+            "--out", str(td / "dist"), *TK, expect=expect)
+
+    zip_pack(4, [("weights.bin", b"a", None),
+                 ("weights.bin", b"b", None)], expect=1)
+    zip_pack(5, [("Weights.bin", b"a", None),
+                 ("weights.BIN", b"b", None)], expect=1)
+    zip_pack(6, [("evil.js", b"alert(1)", None)], expect=1)
+    zip_pack(7, [("run.sh", b"echo hi", None)], expect=1)
+    zip_pack(8, [("weights.bin", b"a", 0o755 << 16)], expect=1)
+    zip_pack(9, [("Detector.mlpackage/Manifest.json", b"{}", None),
+                 ("Detector.mlpackage/Data/weights.bin", b"a",
+                  None)], expect=0)
+
+    # --- Review 3/5 P1: trio incomplete / below floor / NUL ---
+    (td / "partial").mkdir()
+    (td / "partial/index.html").write_text("<html></html>")
+    (td / "partial/style.css").write_text("body{}")
+    run("pack", "--src", str(td / "partial"), "--version",
+        "2026.12.20-20", "--min-shell", "0.1.0",
+        "--key", str(td / "seed.b64"), "--out", str(td / "dist"),
+        *TK, expect=1)
+    trio_files = [("index.html", b"<html></html>"),
+                  ("style.css", b"body{}"),
+                  ("bridge.js", b"void 0")]
+    signed_manifest(td / "partial-manifest.json", "2026.12.20-20",
+                    trio_files[:2])
+    run("verify", "--manifest", str(td / "partial-manifest.json"),
+        "--pubkey", str(td / "public.b64"),
+        "--signature-only", *TK, expect=1)
+    for below in ("2026.12.19-9", "2026.12.19-1"):
+        run("pack", "--src", str(td / "pack"), "--version", below,
+            "--min-shell", "0.1.0",
+            "--key", str(td / "seed.b64"), "--out", str(td / "dist"),
+            *TK, expect=1)
+        signed_manifest(td / "below-manifest.json", below, trio_files)
+        run("verify", "--manifest", str(td / "below-manifest.json"),
+            "--pubkey", str(td / "public.b64"),
+            "--signature-only", *TK, expect=1)
+    (td / "nulpack").mkdir()
+    for name, data in trio_files:
+        (td / "nulpack" / name).write_bytes(
+            data + (b"\x00" if name == "bridge.js" else b""))
+    run("pack", "--src", str(td / "nulpack"), "--version",
+        "2026.12.20-20", "--min-shell", "0.1.0",
+        "--key", str(td / "seed.b64"), "--out", str(td / "dist"),
+        *TK, expect=1)
+
+    # --- P1: seed leak surface ---
+    (td / "leakpack").mkdir()
+    for name, data in trio_files:
+        (td / "leakpack" / name).write_bytes(data)
+    seed_b64 = base64.b64encode(SEED).decode()
+    (td / "leakpack/notes.txt").write_text(f"backup: {seed_b64}\n")
+    r = run("pack", "--src", str(td / "leakpack"), "--version",
+            "2026.12.20-20", "--min-shell", "0.1.0",
+            "--key", str(td / "seed.b64"), "--out", str(td / "dist"),
+            *TK, expect=1)
+    assert seed_b64 not in r.stdout + r.stderr  # never echo the seed
+    # Seed file group/other-readable: hard refuse (was warning).
+    os.chmod(td / "seed.b64", 0o644)
+    run("pack", "--src", str(td / "pack"), "--version",
+        "2026.12.20-20", "--min-shell", "0.1.0",
+        "--key", str(td / "seed.b64"), "--out", str(td / "dist"),
+        *TK, expect=1)
+    os.chmod(td / "seed.b64", 0o600)
+    # Seed directory not 0700: hard refuse.
+    write_seed(td / "openkeys2")
+    os.chmod(td / "openkeys2", 0o755)
+    run("pack", "--src", str(td / "pack"), "--version",
+        "2026.12.20-20", "--min-shell", "0.1.0",
+        "--key", str(td / "openkeys2/seed.b64"),
+        "--out", str(td / "dist"), *TK, expect=1)
+    # --key through a symlink: refuse.
+    (td / "seed-link.b64").symlink_to(td / "seed.b64")
+    run("pack", "--src", str(td / "pack"), "--version",
+        "2026.12.20-20", "--min-shell", "0.1.0",
+        "--key", str(td / "seed-link.b64"),
+        "--out", str(td / "dist"), *TK, expect=1)
+    # Env seed: refused by default, explicit flag + warning only.
+    env = dict(CLEAN_ENV, HOTUPDATE_ED25519_SEED_B64=seed_b64)
+    run("pack", "--src", str(td / "pack"), "--version",
+        "2026.12.20-21", "--min-shell", "0.1.0",
+        "--pubkey", str(td / "public.b64"),
+        "--out", str(td / "dist"), *TK, expect=1, env=env)
+    r = run("pack", "--src", str(td / "pack"), "--version",
+            "2026.12.20-21", "--min-shell", "0.1.0",
+            "--pubkey", str(td / "public.b64"),
+            "--allow-env-seed",
+            "--out", str(td / "dist"), *TK, env=env)
+    assert "WARNING" in r.stderr
+
+    # --- P1: verify-dist root layout + drift ---
+    dist = td / "hosting/dist"
+    archive = dist / "packs/2026.12.20-1"
+    archive.mkdir(parents=True)
+    for name in ("index.html", "style.css", "bridge.js",
+                 "manifest.json"):
+        shutil.copyfile(vdir / name, dist / name)
+        shutil.copyfile(vdir / name, archive / name)
+    run("verify-dist", "--dist", str(dist),
+        "--pubkey", str(td / "public.b64"), *TK)
+    # Root file drift.
+    (dist / "index.html").write_text("<html>drift</html>")
+    run("verify-dist", "--dist", str(dist),
+        "--pubkey", str(td / "public.b64"), *TK, expect=1)
+    shutil.copyfile(vdir / "index.html", dist / "index.html")
+    # Archive manifest byte drift (same JSON, different bytes).
+    orig = (archive / "manifest.json").read_bytes()
+    (archive / "manifest.json").write_text(
+        json.dumps(json.loads(orig), indent=4))
+    run("verify-dist", "--dist", str(dist),
+        "--pubkey", str(td / "public.b64"), *TK, expect=1)
+    (archive / "manifest.json").write_bytes(orig)
+    # Extra root file / seed beside dist / wrong archive version.
+    (dist / "stray.txt").write_text("x")
+    run("verify-dist", "--dist", str(dist),
+        "--pubkey", str(td / "public.b64"), *TK, expect=1)
+    (dist / "stray.txt").unlink()
+    (td / "hosting/seed.b64").write_text("AAAA")
+    run("verify-dist", "--dist", str(dist),
+        "--pubkey", str(td / "public.b64"), *TK, expect=1)
+    (td / "hosting/seed.b64").unlink()
+    archive.rename(dist / "packs/2026.12.20-99")
+    run("verify-dist", "--dist", str(dist),
+        "--pubkey", str(td / "public.b64"), *TK, expect=1)
+    (dist / "packs/2026.12.20-99").rename(archive)
+    run("verify-dist", "--dist", str(dist),
+        "--pubkey", str(td / "public.b64"), *TK)
+
+    # keygen: seed.b64 (0600) + public.b64 in a 0700 directory,
+    # pair matches, and packs/verifies end to end.
+    run("keygen", "--out", str(td / "keys"))
+    assert stat_mod.S_IMODE(os.stat(td / "keys").st_mode) == 0o700
+    assert stat_mod.S_IMODE(
+        os.stat(td / "keys/seed.b64").st_mode) == 0o600
+    gen_seed = base64.b64decode(
+        (td / "keys/seed.b64").read_text().strip())
+    gen_pub = base64.b64decode(
+        (td / "keys/public.b64").read_text().strip())
+    assert ed25519.public_key(gen_seed) == gen_pub
+    run("keygen", "--out", str(td / "keys"), expect=1)  # no overwrite
+    (td / "openkeys").mkdir()
+    os.chmod(td / "openkeys", 0o755)
+    run("keygen", "--out", str(td / "openkeys"), expect=1)
+    # Generated (non-anchor) key: pack without anchor skip fails,
+    # with the explicit skip it packs/verifies.
+    run("pack", "--src", str(td / "pack"), "--version",
+        "2026.12.20-10", "--min-shell", "0.1.0",
+        "--key", str(td / "keys/seed.b64"),
+        "--pubkey", str(td / "keys/public.b64"),
+        "--out", str(td / "dist"), expect=1)
+    run("pack", "--src", str(td / "pack"), "--version",
+        "2026.12.20-10", "--min-shell", "0.1.0",
+        "--key", str(td / "keys/seed.b64"),
+        "--pubkey", str(td / "keys/public.b64"),
+        "--skip-shell-anchor-check",
+        "--out", str(td / "dist"))
+    run("verify",
+        "--manifest", str(td / "dist/2026.12.20-10/manifest.json"),
+        "--pubkey", str(td / "keys/public.b64"),
+        "--skip-shell-anchor-check",
+        "--files-root", str(td / "dist/2026.12.20-10"))
+
+    # --- P1: keygen repo/symlink/rotation guards ---
+    repo_keys = HERE.parent / "keys-should-not-exist"
+    run("keygen", "--out", str(repo_keys), expect=1)
+    assert not repo_keys.exists()
+    run("keygen", "--out", str(td / "pedestrian-native/keys"),
+        expect=1)
+    assert not (td / "pedestrian-native").exists()
+    run("keygen", "--out", str(td / "hotupdate-dist/keys"), expect=1)
+    (td / "realparent").mkdir()
+    (td / "linkparent").symlink_to(td / "realparent",
+                                   target_is_directory=True)
+    run("keygen", "--out", str(td / "linkparent/keys"), expect=1)
+    # Rotation: --force alone refuses and keeps the old seed;
+    # double flag rotates.
+    before = (td / "keys/seed.b64").read_bytes()
+    r = run("keygen", "--out", str(td / "keys"), "--force", expect=1)
+    assert "ROTAT" in r.stderr
+    assert (td / "keys/seed.b64").read_bytes() == before
+    run("keygen", "--out", str(td / "keys"), "--force",
+        "--i-understand-rotation")
+    assert (td / "keys/seed.b64").read_bytes() != before
+    # Pub exists, seed lost: same rotation gate.
+    (td / "keys/seed.b64").unlink()
+    run("keygen", "--out", str(td / "keys"), "--force", expect=1)
+    run("keygen", "--out", str(td / "keys"), "--force",
+        "--i-understand-rotation")
+    # Stale keygen temp (may contain seed) is swept.
+    (td / "stalekeys").mkdir()
+    os.chmod(td / "stalekeys", 0o700)
+    (td / "stalekeys/seed.b64.tmp-stale").write_text("AAAA")
+    run("keygen", "--out", str(td / "stalekeys"))
+    assert not (td / "stalekeys/seed.b64.tmp-stale").exists()
+print("P1 pack/verify/keygen/verify-dist guards ok")
 print("ALL PASS")

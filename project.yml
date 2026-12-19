@@ -1,21 +1,36 @@
 # XcodeGen 專案定義 — CI 與本機都用 `xcodegen generate` 產生 Pedestrian.xcodeproj
-# 安裝：brew install xcodegen（CI workflow 已含）
-# 注意：Bundle ID / Team ID 為佔位，施工前換成 Howard p12 profile 對應值（見 CI.md §2）
+# 工具鏈釘版：Xcode 16.4 + XcodeGen 2.49.1（CI 下載固定版並驗 SHA-256，
+# 見 .github/workflows/ios.yml 的 XCODE_VERSION/XCODEGEN_VERSION；
+# 本機 generate 也須同版，minimumXcodeGenVersion 會擋舊版）。
+# 升版須三處同步改：workflow env、本檔 options、CI 產物斷言的 minOS。
+# Bundle ID 統一為 com.howard.pedestrian（project.yml 與 ci/ExportOptions-*.plist 須一致，
+# CI 會斷言 .app 的 CFBundleIdentifier）；Team ID 仍為佔位，簽名時換 Howard p12 profile 對應值（見 CI.md §2）
 name: Pedestrian
 options:
   bundleIdPrefix: com.howard
   deploymentTarget:
-    iOS: "18.0"          # PiP/多工相機先不做（FEATURE_PIP 預設關）；前景定位
-  xcodeVersion: "16.0"
+    iOS: "18.0"          # PiP 暫停提示浮窗運行時開關預設關；前景偵測、切背景暫停
+  xcodeVersion: "16.4"               # 與 CI 釘版 Xcode 一致，勿單邊改
+  minimumXcodeGenVersion: "2.49.1"   # 與 CI 釘版 XcodeGen 一致
   generateEmptyDirectories: true
 
 settings:
   base:
+    # 維持 Swift 5 語言模式（load-bearing）：現行程式有 nonisolated(unsafe)/
+    # CVPixelBuffer 跨 queue/non-Sendable Detector 等，Swift 6 模式會變 error，
+    # 勿直接升 6.0。全檔只能定義一次；CI 以 -showBuildSettings 斷言實際值 5.0，
+    # ci/static_checks.py 亦斷言單一來源。
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "0.1.0"        # 全檔只能定義一次（CI 斷言單一來源並與 Info.plist 比對）
+    CURRENT_PROJECT_VERSION: "1"        # 本機預設；CI 以 run_number*100+run_attempt 注入（rerun 不撞號），勿靠改這裡升版
     TARGETED_DEVICE_FAMILY: "1"        # iPhone only
     ENABLE_PREVIEWS: NO
+    # warning 不得抑制：CI archive log 的 Swift warning 致命化
+    # 靠 log 掃描，抑制會讓 warning 不進 log 假通過（static
+    # gate 斷言本值恰 NO 且無未核准 script phase/xcconfig）。
+    SWIFT_SUPPRESS_WARNINGS: NO
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    DEAD_CODE_STRIPPING: YES
 
 targets:
   Pedestrian:
@@ -27,14 +42,63 @@ targets:
           - Info.plist                 # 由 info.properties 生成，避免重複
           - Generated-Info.plist       # XcodeGen 產生的 Info.plist，不進 build phase
       - path: Sources
-      - path: Models                   # YOLO26n.mlpackage / YOLO26nDepth.mlpackage（CI 轉換產出）
+      - path: WebUI                    # 顯示層（index.html/style.css/bridge.js）
+        type: folder                   # folder reference 保留 WebUI/ 結構進 bundle，
+                                       # 含 version.json bundle 版號標記（現行
+                                       # 2026.12.19-1，與包版號同格式 seq>=1；
+                                       # 熱更新包版號嚴格大於標記才勝出，
+                                       # CI allowlist 恰四檔斷言）
+        buildPhase: resources          # WebUILoader 以 subdirectory: "WebUI" 找 index.html
+      # .mlpackage 是目錄 bundle：逐檔明列 type: file + sources，
+      # 強制進 Compile Sources 由 Xcode 編成 .mlmodelc 放 bundle 根目錄
+      # （Detector/DepthEstimator 以 Bundle.main 根目錄找 .mlmodelc）。
+      # 不可只寫 path: Models 靠走訪：舊版 XcodeGen 不認 mlpackage bundle，
+      # 會把 Manifest.json/model.mlmodel/weight.bin 攤平進 bundle，模型找不到。
+      - path: Models/YOLO26n.mlpackage
+        type: file
+        buildPhase: sources
+        optional: true                 # CI 轉換產出；缺檔時 xcodegen 不報錯（執行期 fail-closed）
+      - path: Models/YOLO26nDepth.mlpackage
+        type: file
+        buildPhase: sources
         optional: true
-        excludes:
-          - .gitkeep
+      # AppIcon（1024 單尺寸，actool 生成各尺寸進 Assets.car）與
+      # privacy manifest 放在 ci/ 下明列引用；缺 icon/privacy 會被
+      # CI 產物斷言擋下（Assets.car / PrivacyInfo.xcprivacy 必須進 bundle）。
+      - path: ci/Assets.xcassets
+        buildPhase: resources
+      - path: ci/PrivacyInfo.xcprivacy
+        type: file
+        buildPhase: resources
+    # 系統 framework 明列（與 App/Sources 的 import 一一對應）：
+    # 不靠 autolinking 猜，新增 import 必須同步加在這裡；
+    # CI 產物斷言檢查執行檔實際連結的關鍵 framework 與無外來 dylib
+    # （未用到的 framework 可能被 linker dead-strip，不逐一要求出現）。
+    dependencies:
+      - sdk: AVFoundation.framework    # 相機擷取、警告音
+      - sdk: AVKit.framework           # PiP 暫停提示浮窗（運行時開關預設關）
+      - sdk: Accelerate.framework      # 深度圖數值運算
+      - sdk: Combine.framework         # WarningEngine 狀態發布
+      - sdk: CoreGraphics.framework
+      - sdk: CoreHaptics.framework     # 方向性震動
+      - sdk: CoreML.framework          # YOLO26n / depth 模型
+      - sdk: CoreMedia.framework       # CMSampleBuffer 時間戳
+      - sdk: CoreMotion.framework      # 陀螺儀傾角/側傾
+      - sdk: CoreVideo.framework       # CVPixelBuffer
+      - sdk: CryptoKit.framework       # 熱更新簽章驗證
+      - sdk: Foundation.framework
+      - sdk: QuartzCore.framework
+      - sdk: SwiftUI.framework
+      - sdk: UIKit.framework
+      - sdk: Vision.framework          # VNCoreMLRequest 偵測
+      - sdk: WebKit.framework          # WKWebView（WebBridge/WebMessageHandler import WebKit）
     info:
       path: App/Generated-Info.plist
       properties:
         CFBundleDisplayName: 行人障礙警告
+        CFBundleIdentifier: $(PRODUCT_BUNDLE_IDENTIFIER)
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)   # CI 注入 build number（github.run_number）
         UILaunchScreen: {}
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
@@ -42,21 +106,43 @@ targets:
           - UIInterfaceOrientationPortrait
         # 相機授權（必填，缺了 crash）
         NSCameraUsageDescription: 行走時用後鏡頭偵測前方障礙物並警告。影像只在本機處理，不上傳。
-        # PiP 先不做：不宣告 voip（避免 Guideline 2.5.4 風險），前景定位。
-        # 日後啟用 PiP：加回 voip + audio 背景模式，並開啟 FEATURE_PIP（見下）。
-        # audio 保留供警告音；若審核要求可一併移除。
+        # audio 供警告音；voip 只供 PiP 暫停提示浮窗（運行時
+        # 開關、預設關）在背景存活顯示「偵測已暫停」卡片，
+        # 不是通話、不保相機（多工相機明示關閉），切背景偵測
+        # 照樣暫停、回前景不自動恢復。非通話 App 宣告 voip
+        # 上架審核高風險（Guideline 2.5.4），前提是自用側載
+        # （p12/Ad Hoc/TestFlight 內部）；上架版須移除 voip
+        # 並停用 PiP 浮窗。本段須與 App/Info.plist 片段逐值一致。
         UIBackgroundModes:
           - audio
+          - voip
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.howard.pedestrian   # TODO: 換 Howard 的 Bundle ID
+        PRODUCT_BUNDLE_IDENTIFIER: com.howard.pedestrian   # 與 ci/ExportOptions-*.plist 一致，勿單邊改
         DEVELOPMENT_TEAM: ""                                # TODO: 簽名 job 由 workflow 注入
         CODE_SIGN_STYLE: Manual
         CODE_SIGNING_ALLOWED: YES                           # unsigned job 以參數覆寫 NO
         SWIFT_EMIT_LOC_STRINGS: YES
-        # PiP build flag：預設關。啟用時改為 "$(inherited) FEATURE_PIP"
-        # 並在上方加回 voip 背景模式。不可設空字串，會吃掉 Debug 的 DEBUG。
+        # 產物契約明示（CI 逐項斷言）：arm64 only、min iOS 18.0、AppIcon。
+        VALID_ARCHS: arm64
+        ARCHS: arm64
+        ONLY_ACTIVE_ARCH: NO
+        SUPPORTS_MACCATALYST: NO
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+        GENERATE_INFOPLIST_FILE: NO   # Info.plist 由下方 info.properties 生成，不讓 Xcode 再生成一份合併
+        IPHONEOS_DEPLOYMENT_TARGET: "18.0"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        # PiP 程式碼編入正式 build、運行時開關預設關
+        # （WarningEngine.pipEnabled），不再用 build flag 閘門。
+        # 不可設空字串，會吃掉 Debug 的 DEBUG。
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited)"
+      configs:
+        Release:
+          SWIFT_OPTIMIZATION_LEVEL: "-O"
+          SWIFT_COMPILATION_MODE: wholemodule
+          # dSYM 隨 CI artifact 保存（UUID 與執行檔比對後才 upload），
+          # 不進 IPA；改回 dwarf 會讓 crash 報告無法符號化。
+          DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
 
 schemes:
   Pedestrian:

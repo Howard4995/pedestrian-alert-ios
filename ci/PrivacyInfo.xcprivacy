@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Privacy manifest（隨 bundle 出貨，project.yml 以 resources 引用本檔）。
+  內容須與程式實際行為一致，改行為先改這裡：
+  - 不追蹤、不蒐集任何資料：影像只在本機處理、不上傳（見 NSCameraUsageDescription）。
+  - Required-reason API 兩類，皆為程式現行實際使用：
+    * UserDefaults（WarningEngine 設定、HotUpdate A/B 槽指標）→ CA92.1
+      （存取自己 App 的 defaults）
+    * systemUptime（WarningEngine 幀齡/TTC 計時）→ 35F9.1
+      （量測 App 內事件間隔時間）
+  未使用 file timestamp / disk space / active keyboard 等其他 required-reason API；
+  日後新增使用時必須同步在此宣告，否則上架審查會擋。
+-->
+<plist version="1.0">
+<dict>
+	<key>NSPrivacyTracking</key>
+	<false/>
+	<key>NSPrivacyTrackingDomains</key>
+	<array/>
+	<key>NSPrivacyCollectedDataTypes</key>
+	<array/>
+	<key>NSPrivacyAccessedAPITypes</key>
+	<array>
+		<dict>
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategoryUserDefaults</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>CA92.1</string>
+			</array>
+		</dict>
+		<dict>
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategorySystemBootTime</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>35F9.1</string>
+			</array>
+		</dict>
+	</array>
+</dict>
+</plist>

@@ -1,0 +1,347 @@
+import Foundation
+import UIKit
+import WebKit
+
+/// 網頁按鈕事件 -> 原生（JS -> Swift 單向）。
+///
+/// JS 端呼叫格式（唯一入口，type 必填）：
+/// ```js
+/// window.webkit.messageHandlers.native.postMessage({ type: "start" });
+/// window.webkit.messageHandlers.native.postMessage({ type: "stop" });
+/// window.webkit.messageHandlers.native.postMessage({ type: "toggleMute" });
+/// window.webkit.messageHandlers.native.postMessage({ type: "settingsOpen" });
+/// window.webkit.messageHandlers.native.postMessage({ type: "settingsClose" });
+/// window.webkit.messageHandlers.native.postMessage({ type: "ready" });
+/// window.webkit.messageHandlers.native.postMessage({ type: "ack", seq: 42 });
+/// window.webkit.messageHandlers.native.postMessage({
+///   type: "settings",
+///   values: { phoneHeightM: 1.10, soundOn: true }   // 只送有改的欄位
+/// });
+/// window.webkit.messageHandlers.native.postMessage({ type: "clearSettings" });
+/// ```
+///
+/// 定版單套：handler 名只有 `native`，bridge.js 同步使用此名。
+/// 事件：ready/ack{seq}/start/stop/toggleMute/settingsOpen/
+/// settingsClose/settings{values}/clearSettings。舊別名（mute30/
+/// preview*/settingsToggle 等）一律不受理，避免雙套協定漂移。
+/// 來源檢查（P0-3）：只收主 frame、且 frame URL 恰為目前載入根目錄
+/// 的 index.html 的訊息；子 frame / 其他 file 路徑 / 遠端頁面全擋。
+/// allowedRootURL 未設定時 fail-closed 全擋。
+///
+/// 事件 -> 原生對應：
+/// - ready            -> 重置 sheet 同步狀態、engine.prepare()、呼叫 onReady
+/// - ack {seq}        -> onAck(seq)（快照確認，WebBridge 凍結偵測用）
+/// - start            -> engine.start()（已在跑則忽略，避免重啟 watchdog/相機；
+///                       非前景（inactive/background）一律拒，見下）
+/// - stop             -> engine.stop()（未在跑則忽略）
+/// - toggleMute       -> engine.toggleMute()（靜音 30 秒，再按取消；只擋聲音不擋震動）
+/// - settingsOpen/Close
+///                    -> onSettingsVisibilityChange(Bool)
+///                       設定頁是網頁 sheet（bridge.js setSheet），原生據此
+///                       壓掉預覽小窗（engine.webSettingsOpen）。
+/// - settings {values}-> 節流合併後逐欄寫入 engine（數值夾在 UI 範圍內；
+///                       偵測中不可把聲音與震動同時關掉、不可 clearSettings）
+/// - clearSettings    -> engine.clearSettings()（偵測中拒絕）
+/// 未知 type / 格式錯誤一律忽略，不 crash、不假裝成功。
+/// 前景把關（P0-1）：start/settings/clearSettings 只在
+/// applicationState == .active 受理；背景/inactive 一律拒
+/// 且不排隊到回前景自動執行——voip 保活使 suspend 後排隊
+/// 的 JS 訊息真送達，背景 start 不可重啟引擎、背景
+/// settings/clearSettings 不可整包改設定。回前景須由
+/// 使用者重新操作。stop 為安全動作，任何狀態受理。
+///
+/// 生命週期：WKUserContentController 會強引用 handler。本 handler 只弱引用
+/// engine、callback 由持有者管理；webView 釋放前請呼叫 uninstall(from:)
+/// 解除註冊，避免 controller 洩漏 handler。
+final class WebMessageHandler: NSObject, WKScriptMessageHandler {
+
+    /// 定版 handler 名（JS: messageHandlers.native），只註冊這一個。
+    static let handlerName = "native"
+
+    private weak var engine: WarningEngine?
+
+    /// 目前允許的介面根目錄（WebBridge 載入前設定、卸載時清除）。
+    /// nil 時所有訊息一律拒絕（fail-closed）。
+    var allowedRootURL: URL?
+    /// 網頁載入完成（ready）：持有者可在此推送第一份狀態快照回 JS。
+    var onReady: (@MainActor () -> Void)?
+    /// JS 成功 render 快照後的確認（seq 為該快照序號）。
+    var onAck: (@MainActor (Int) -> Void)?
+    /// 設定頁開/關請求。未設定時 settingsOpen/Close/Toggle 為 no-op
+    /// （網頁 sheet 自己開關，不依賴原生）。
+    var onSettingsVisibilityChange: (@MainActor (Bool) -> Void)?
+
+    /// 目前原生認知的設定頁開關狀態（快照 settingsOpen 回送 JS 同步）。
+    private(set) var settingsOpen = false
+    /// 設定節流：滑桿 input 連發只合併最新值，120ms 後一次套用，
+    /// 避免 60Hz 寫 engine/UserDefaults 並觸發快照風暴（P1）。
+    private var pendingSettings: [String: Any] = [:]
+    private var settingsFlushWork: DispatchWorkItem?
+    /// 待送設定最早入列時刻：節流不可被連續 input 無限延後（餓死）。
+    private var pendingSettingsSince: Date?
+    /// ready 只收一次/每載入世代：JS 重複送 ready 會重置原生凍結
+    /// 偵測與恢復計數（WebBridge.onReady），等於自帶看門狗解除鍵。
+    /// load/detach/recover 時由 resetTransientState(rearmReady:) 重新武裝。
+    private var readyArmed = true
+    static let knownSettingKeys: Set<String> = [
+        "phoneHeightM", "longEdgeFovDeg", "depthScale", "walkSpeed",
+        "previewOn", "soundOn", "vibrationOn", "depthOn",
+    ]
+    /// 控制事件最小間隔（JS 端已有 pending 鎖，這是原生第二道防連按/灌爆）。
+    private var lastControlAt: [String: Date] = [:]
+    /// 已註冊的 controller（弱引用）：重複 install 同名 handler
+    /// 行為未定義（可能例外），以此冪等化；uninstall 後清除。
+    private weak var installedController: WKUserContentController?
+
+    init(engine: WarningEngine) {
+        self.engine = engine
+        super.init()
+    }
+
+    /// 註冊到 WKWebView 的 userContentController（單一定版名）。
+    /// 同一個 controller 只呼叫一次；重複註冊同名 handler 行為未定義。
+    @MainActor   // WKUserContentController 為 @MainActor API；呼叫端 makeUIView/dismantleUIView 亦然
+    func install(into controller: WKUserContentController) {
+        guard installedController !== controller else { return }
+        if let installedController {
+            installedController.removeScriptMessageHandler(
+                forName: Self.handlerName)
+        }
+        controller.add(self, name: Self.handlerName)
+        installedController = controller
+    }
+
+    /// webView 釋放前解除註冊，斷開 controller 對 handler 的強引用。
+    @MainActor
+    func uninstall(from controller: WKUserContentController) {
+        controller.removeScriptMessageHandler(forName: Self.handlerName)
+        if installedController === controller { installedController = nil }
+    }
+
+    // MARK: - WKScriptMessageHandler
+
+    func userContentController(_ userContentController: WKUserContentController,
+                               didReceive message: WKScriptMessage) {
+        guard message.name == Self.handlerName,
+              // P0-3 frame 檢查：只收主 frame，且其 URL 恰為允許根目錄
+              // 的 index.html（子 frame、其他本機檔案、遠端頁全擋）。
+              message.frameInfo.isMainFrame,
+              let root = allowedRootURL,
+              let frameURL = message.frameInfo.request.url,
+              frameURL.isFileURL,
+              frameURL.query == nil, frameURL.fragment == nil,
+              // P1-2：同 WebBridge 導航鎖，/var 與 /private/var
+              // 正規化差異不可把合法主 frame 訊息全擋下（ready 永不
+              // 到達、恢復迴圈）；兩邊解 symlink 後再比。
+              frameURL.standardizedFileURL.resolvingSymlinksInPath().path
+                == root.standardizedFileURL.appending(path: "index.html")
+                    .resolvingSymlinksInPath().path,
+              let body = message.body as? [String: Any], body.count <= 4,
+              let type = body["type"] as? String, type.count <= 32
+        else { return }
+        // WebKit 保證在主執行緒回呼；engine 為 @MainActor，assumeIsolated 安全。
+        MainActor.assumeIsolated {
+            handle(type: type, body: body)
+        }
+    }
+
+    @MainActor
+    private func handle(type: String, body: [String: Any]) {
+        guard let engine else { return }
+        switch type {
+        case "ready":
+            guard readyArmed else { return }
+            readyArmed = false
+            // 新頁面 sheet 必為關閉：先同步原生認知，避免重載後
+            // webSettingsOpen 殘留 true 永久壓掉預覽（P1 sheet 同步）。
+            resetTransientState()
+            engine.prepare()
+            onReady?()
+        case "ack":
+            if let seq = Self.intValue(body["seq"]), seq > 0 { onAck?(seq) }
+        case "start":
+            // 背景/inactive 拒絕（不排隊、不自動執行）；
+            // engine.start() 另有前景把關縱深防禦。
+            guard UIApplication.shared.applicationState == .active
+            else { return }
+            // start/stop 共用節流鍵：分開計時可交替連按以 3Hz 重啟相機。
+            guard controlAllowed("run") else { return }
+            flushPendingSettings()
+            if !engine.isRunning { engine.start() }
+        case "stop":
+            // 停止永不被節流擋下（安全動作）；只記錄時刻，
+            // 使緊接的 start 受節流，交替連按仍被限制。
+            lastControlAt["run"] = Date()
+            flushPendingSettings()
+            if engine.isRunning { engine.stop() }
+        case "toggleMute":
+            guard controlAllowed("toggleMute") else { return }
+            engine.toggleMute()
+        case "settingsOpen":
+            // open/close 共用節流鍵：分開計時可交替連發讓 sheet 與
+            // 原生預覽壓制狀態 5Hz 閃爍（同 start/stop 共用鍵理由）。
+            guard controlAllowed("sheet", interval: 0.2) else { return }
+            setSettingsOpen(true)
+        case "settingsClose":
+            guard controlAllowed("sheet", interval: 0.2) else { return }
+            flushPendingSettings()
+            setSettingsOpen(false)
+        case "settings":
+            // 背景/inactive 拒絕且不入列：節流待套設定不可
+            // 在背景或回前景時自動套用。
+            guard UIApplication.shared.applicationState == .active
+            else { return }
+            if let values = body["values"] as? [String: Any],
+               values.count <= 8 {
+                queueSettings(values)
+            }
+        case "clearSettings":
+            // JS 控制邊界：偵測中不准整包重置校準/聲音/震動設定；
+            // 背景/inactive 一律拒（不排隊自動執行）。
+            guard UIApplication.shared.applicationState == .active,
+                  !engine.isRunning,
+                  controlAllowed("clearSettings", interval: 1) else { return }
+            pendingSettings = [:]
+            pendingSettingsSince = nil
+            settingsFlushWork?.cancel(); settingsFlushWork = nil
+            engine.clearSettings()
+        default:
+            break // 未知事件忽略（熱更新顯示層送新事件時舊殼不 crash）
+        }
+    }
+
+    /// 頁面重載/死亡恢復時由 WebBridge 呼叫：sheet 認知歸零、
+    /// 未套用的節流設定丟棄、控制節流重置，不殘留舊頁面狀態。
+    @MainActor
+    func resetTransientState(rearmReady: Bool = false) {
+        if rearmReady { readyArmed = true }
+        // 待套用設定是使用者已表達的意圖（120ms 節流窗內頁面死亡/
+        // 重載不該把它吞掉，否則設定看似改了、實際沒生效）：
+        // 重置前先套用，再清其餘暫態。flush 本身會清 pending；
+        // 非前景時 flush 依前景把關丟棄，不背景/回前景自動套用。
+        flushPendingSettings()
+        lastControlAt = [:]
+        if settingsOpen || engine?.webSettingsOpen == true {
+            setSettingsOpen(false)
+        } else {
+            settingsOpen = false
+        }
+    }
+
+    @MainActor
+    private func controlAllowed(_ type: String,
+                                interval: TimeInterval = 0.3) -> Bool {
+        let now = Date()
+        if let last = lastControlAt[type],
+           now.timeIntervalSince(last) < interval { return false }
+        lastControlAt[type] = now
+        return true
+    }
+
+    @MainActor
+    private func queueSettings(_ values: [String: Any]) {
+        // 只存已知欄位：未知鍵跨訊息累積不進 pending 佔記憶體。
+        for (key, value) in values where Self.knownSettingKeys.contains(key) {
+            pendingSettings[key] = value
+        }
+        guard !pendingSettings.isEmpty else { return }
+        let now = Date()
+        if pendingSettingsSince == nil { pendingSettingsSince = now }
+        // 120ms 合併窗，但自最早入列起最多等 500ms：連續滑桿 input
+        // 每則都重設計時器的舊寫法會讓設定永遠不套用（餓死）。
+        let waited = now.timeIntervalSince(pendingSettingsSince ?? now)
+        let delay = min(0.12, max(0.01, 0.5 - waited))
+        settingsFlushWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated { self?.flushPendingSettings() }
+        }
+        settingsFlushWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    @MainActor
+    private func flushPendingSettings() {
+        settingsFlushWork?.cancel(); settingsFlushWork = nil
+        // 節流計時器在切 inactive/背景後才觸發（或重載重置
+        // 時已非前景）：待套設定直接丟棄，不在背景套用、
+        // 也不留到回前景自動套用；使用者回前景重新操作。
+        guard UIApplication.shared.applicationState == .active else {
+            pendingSettings = [:]; pendingSettingsSince = nil; return
+        }
+        guard !pendingSettings.isEmpty, let engine else {
+            pendingSettings = [:]; pendingSettingsSince = nil; return
+        }
+        let values = pendingSettings
+        pendingSettings = [:]
+        pendingSettingsSince = nil
+        applySettings(values, to: engine)
+    }
+
+    @MainActor
+    private func setSettingsOpen(_ open: Bool) {
+        settingsOpen = open
+        engine?.webSettingsOpen = open   // ContentView 據此壓原生預覽小窗
+        onSettingsVisibilityChange?(open)
+    }
+
+    /// 設定值逐欄套用：只認 engine 已有的欄位，數值夾在設定頁 UI 範圍內
+    /// （與 index.html 的 min/max 一致），
+    /// 型別不對或非有限數值直接跳過該欄，不整包失敗。
+    @MainActor
+    private func applySettings(_ values: [String: Any], to engine: WarningEngine) {
+        if let v = Self.numberValue(values["phoneHeightM"]) {
+            engine.phoneHeightM = Self.clamp(v, 0.8, 1.4)
+        }
+        if let v = Self.numberValue(values["longEdgeFovDeg"]) {
+            engine.longEdgeFovDeg = Self.clamp(v, 40, 85)
+        }
+        if let v = Self.numberValue(values["depthScale"]) {
+            engine.depthScale = Self.clamp(v, 0.5, 2.0)
+        }
+        if let v = Self.numberValue(values["walkSpeed"]) {
+            engine.walkSpeed = Self.clamp(v, 0.6, 2.2)
+        }
+        if let v = Self.boolValue(values["previewOn"]) { engine.previewOn = v }
+        // JS 控制邊界：偵測中聲音與震動不可同時關閉（至少留一條
+        // 警告通道）；同包同時送兩者也擋。非偵測中維持使用者自由。
+        let wantSound = Self.boolValue(values["soundOn"]) ?? engine.soundOn
+        let wantVibration = Self.boolValue(values["vibrationOn"])
+            ?? engine.vibrationOn
+        if !(engine.isRunning && !wantSound && !wantVibration) {
+            engine.soundOn = wantSound
+            engine.vibrationOn = wantVibration
+        }
+        if let v = Self.boolValue(values["depthOn"]) { engine.depthOn = v }
+    }
+
+    // MARK: - 值萃取（JS 橋接過來的是 NSNumber，需分清 bool 與 number）
+
+    private static func numberValue(_ raw: Any?) -> Double? {
+        // 同 boolValue：不能用 `is Bool` 判別，NSNumber(1) 也會通過，
+        // 會誤殺 walkSpeed: 1 這類合法數值；用 CFBoolean 型別排除。
+        guard let raw,
+              CFGetTypeID(raw as CFTypeRef) != CFBooleanGetTypeID(),
+              let n = raw as? NSNumber else { return nil }
+        let v = n.doubleValue
+        return v.isFinite ? v : nil
+    }
+
+    private static func boolValue(_ raw: Any?) -> Bool? {
+        guard let raw else { return nil }
+        // NSNumber(1) 也能 as? Bool 成功，必須用 CFBoolean 型別判別，
+        // 否則 settings {soundOn: 1} 這種錯誤格式會被誤收。
+        guard CFGetTypeID(raw as CFTypeRef) == CFBooleanGetTypeID(),
+              let b = raw as? Bool else { return nil }
+        return b
+    }
+
+    private static func intValue(_ raw: Any?) -> Int? {
+        guard let v = numberValue(raw), v == v.rounded(),
+              v >= 0, v <= 1_000_000_000 else { return nil }
+        return Int(v)
+    }
+
+    private static func clamp(_ v: Double, _ lo: Double, _ hi: Double) -> Double {
+        min(max(v, lo), hi)
+    }
+}

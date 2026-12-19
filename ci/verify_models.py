@@ -1,0 +1,443 @@
+#!/usr/bin/env python3
+"""模型驗證（fail-closed，不只看大小）。
+
+預設（bundled 模型）：逐檔 SHA-256 須與 ci/model_hashes.json 完全相符，
+不符直接失敗——不自動重轉、不跳過、不降級成 warning。模型損壞/被換掉
+是必須人看的事件；CI 重轉只允許在兩顆 .mlpackage 完全缺席時發生
+（workflow 分流），且重轉路徑另有權重雜湊與 I/O 驗證把關。
+
+--skip-hash：僅供 CI 重轉產物（雜湊必然與 bundled 不同）。跳過雜湊
+比對，但仍做結構檢查；搭配 --require-io 時強制 I/O 驗證，coremltools
+缺席也直接失敗（不假裝驗過）。
+--require-io：以 coremltools 讀 model spec，斷言介面符合 Swift 端契約
+（Detector 640 + coordinates/confidence 兩路 multiArray；DepthEstimator
+640 + 恰一路 multiArray 輸出，名稱不限——bundled 深度模型實際輸出名為
+var_1249，ultralytics 匯出不保證叫 depth，寫死名稱會誤殺正常模型；
+Swift 端亦以「恰一路 multiArray」辨識、不認名稱）。同時斷言恰一路
+image 輸入、無必填非 image 輸入、輸出集合不多不少、浮點型別與形狀，
+以及偵測模型 classLabels 恰為 COCO 80 類且順序相符（Detector 載入
+契約，不符真機拒載失明；此處讀 spec 內的字串向量等效檢查，權威
+驗證仍是 ci/verify_model_io.swift 以 CoreML 本體讀 classLabels）。
+防 imgsz 轉錯、兩顆模型互換、nms 沒烘進去這類「大小正常但介面錯」的壞模型。
+--write：故意換模型後重寫 model_hashes.json（須與模型同 commit）。
+"""
+import hashlib, json, sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+HASH_FILE = ROOT / "ci" / "model_hashes.json"
+MODELS = ["Models/YOLO26n.mlpackage", "Models/YOLO26nDepth.mlpackage"]
+
+# Swift 端介面契約（Detector.swift / DepthEstimator.swift validateInterface）：
+# detect 經 Vision 吃 image、回 coordinates+confidence（nms 已烘入）；
+# depth 吃 image、回恰一路 multiArray 公尺深度圖，輸出名不限
+# （bundled 實檔輸出名 var_1249、形狀應為 [1,1,640,640]；
+# 舊 416 偵測/深度模型在此與 Swift 端皆 fail-closed 拒載）。
+# 形狀：-1 為彈性維度（Swift 端允許），已知維度須相符；其餘維度
+# 須為正。depth 已知末兩維須為 640x640、領先維須為 1。
+# COCO 80 類順序契約，須與 Sources/Detector.swift 的
+# expectedClassLabels、ci/verify_model_io.swift 的
+# expectedClassLabels 逐字一致（三處同步，改一邊改全部）。
+COCO_CLASS_LABELS = [
+    "person", "bicycle", "car", "motorcycle", "airplane", "bus",
+    "train", "truck", "boat", "traffic light", "fire hydrant",
+    "stop sign", "parking meter", "bench", "bird", "cat", "dog",
+    "horse", "sheep", "cow", "elephant", "bear", "zebra",
+    "giraffe", "backpack", "umbrella", "handbag", "tie",
+    "suitcase", "frisbee", "skis", "snowboard", "sports ball",
+    "kite", "baseball bat", "baseball glove", "skateboard",
+    "surfboard", "tennis racket", "bottle", "wine glass", "cup",
+    "fork", "knife", "spoon", "bowl", "banana", "apple",
+    "sandwich", "orange", "broccoli", "carrot", "hot dog",
+    "pizza", "donut", "cake", "chair", "couch", "potted plant",
+    "bed", "dining table", "toilet", "tv", "laptop", "mouse",
+    "remote", "keyboard", "cell phone", "microwave", "oven",
+    "toaster", "sink", "refrigerator", "book", "clock", "vase",
+    "scissors", "teddy bear", "hair drier", "toothbrush",
+]
+
+IO_EXPECT = {
+    "Models/YOLO26n.mlpackage": {
+        "image_input": ("image", 640, 640),
+        "named_outputs": ["coordinates", "confidence"],
+        "single_array_output": False,
+        "depth_shape": False,
+        "class_labels": COCO_CLASS_LABELS,
+    },
+    "Models/YOLO26nDepth.mlpackage": {
+        "image_input": ("image", 640, 640),
+        "named_outputs": [],
+        "single_array_output": True,
+        "depth_shape": True,
+        "class_labels": None,
+    },
+}
+
+# multiArray dataType 以 proto enum 名稱判斷（_is_float_array_type），
+# 不寫死數字，避免 coremltools 版本間 enum 值漂移。
+
+
+def _is_float_array_type(feat) -> bool:
+    """multiArray 型別須為浮點（FLOAT16/FLOAT32/DOUBLE）。
+
+    以 proto enum 名稱判斷；取不到名稱時 fail-closed 回 False。
+    """
+    try:
+        from coremltools.proto import FeatureTypes_pb2
+        name = FeatureTypes_pb2.ArrayFeatureType.ArrayDataType.Name(
+            feat.type.multiArrayType.dataType)
+    except Exception:
+        return False
+    return name in ("FLOAT16", "FLOAT32", "DOUBLE")
+
+
+def _shape_errors(model: str, out_name: str, shape: list,
+                  depth_shape: bool) -> list:
+    errors = []
+    if not shape:
+        return [f"{model}: output '{out_name}' has empty shape"]
+    for dim in shape:
+        if dim == 0 or dim < -1:
+            errors.append(
+                f"{model}: output '{out_name}' has invalid shape {shape}")
+            return errors
+    if depth_shape:
+        if not (2 <= len(shape) <= 4):
+            errors.append(
+                f"{model}: depth output '{out_name}' rank {len(shape)} "
+                f"shape {shape}, expected [H,W]/[1,H,W]/[1,1,H,W]")
+        else:
+            for dim in shape[:-2]:
+                if dim not in (1, -1):
+                    errors.append(
+                        f"{model}: depth output '{out_name}' leading dims "
+                        f"must be 1, shape {shape}")
+            for dim in shape[-2:]:
+                if dim not in (640, -1):
+                    errors.append(
+                        f"{model}: depth output '{out_name}' spatial dims "
+                        f"must be 640, shape {shape} (wrong imgsz?)")
+    elif out_name == "coordinates":
+        if len(shape) != 2 or shape[-1] not in (4, -1):
+            errors.append(
+                f"{model}: 'coordinates' shape {shape}, "
+                "expected [N,4] (x,y,w,h)")
+    elif out_name == "confidence":
+        if len(shape) != 2 or shape[-1] not in (80, -1):
+            errors.append(
+                f"{model}: 'confidence' shape {shape}, "
+                "expected [N,80] (COCO 80 classes)")
+    return errors
+
+
+def _spec_string_vectors(spec) -> list:
+    """遞迴收集 spec proto 內所有 repeated string 欄位值。
+
+    classLabels 在 spec 中的位置隨匯出方式而異（NMS layer 的
+    classLabels、classifier 的 stringClassLabels 等），寫死 proto
+    路徑會隨 coremltools/ultralytics 版本漂移；改為收集全部
+    字串向量再找恰為 COCO-80 順序者。權威驗證仍是
+    ci/verify_model_io.swift 以 CoreML 本體讀
+    MLModelDescription.classLabels（與 Detector 同一讀法），
+    此處是 coremltools 路徑的等效早期檢查：找不到即 fail-closed，
+    不假裝驗過。只遞迴 message 欄位、不碰 bytes（權重不在 spec
+    內聯的大欄位亦不逐字節走）。
+    """
+    vectors = []
+    stack = [spec]
+    seen = 0
+    while stack:
+        msg = stack.pop()
+        seen += 1
+        if seen > 200000:  # spec 異常巨大時停損，呼叫端 fail-closed
+            break
+        try:
+            fields = msg.ListFields()
+        except Exception:
+            continue
+        for field, value in fields:
+            # proto descriptor 常數：TYPE_STRING=9, TYPE_MESSAGE=11。
+            # repeated 判斷：protobuf 7.x 已移除 field.label，
+            # 改用 field.is_repeated（2026-12-20 本機實測 label
+            # 屬性不存在，舊寫法讓所有 repeated 欄位都被當單值、
+            # classLabels 向量永遠找不到）；舊版才退回 label==3。
+            ftype = getattr(field, "type", None)
+            repeated = getattr(field, "is_repeated", None)
+            if repeated is None:
+                repeated = getattr(field, "label", None) == 3
+            if repeated and ftype == 9:
+                vectors.append([str(v) for v in value])
+            elif ftype == 11:
+                if repeated:
+                    stack.extend(value)
+                else:
+                    stack.append(value)
+    return vectors
+
+
+def _class_label_errors(model: str, spec, expected: list) -> list:
+    """classLabels 須恰為 expected 順序（比對鏡像 Detector：
+    lower + strip 後逐一相等，CI 不比真機嚴也不鬆）。"""
+    vectors = _spec_string_vectors(spec)
+    for vec in vectors:
+        if [v.strip().lower() for v in vec] == expected:
+            return []
+    # 診斷：有同長向量時指出第一個不符位置，否則列出找到的長度。
+    for vec in vectors:
+        if len(vec) == len(expected):
+            norm = [v.strip().lower() for v in vec]
+            idx = next(i for i, (a, b) in enumerate(zip(norm, expected))
+                       if a != b)
+            return [f"{model}: classLabels not COCO-80 in order "
+                    f"(first mismatch at index {idx}: got "
+                    f"{norm[idx]!r}, expected {expected[idx]!r}); "
+                    "Detector would reject this model on device"]
+    lengths = sorted({len(v) for v in vectors})
+    return [f"{model}: no COCO-80 classLabels vector in spec "
+            f"(string vector lengths found: {lengths}); Detector "
+            "would reject this model on device"]
+
+
+def sha(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def collect() -> dict:
+    out = {}
+    for model in MODELS:
+        pkg = ROOT / model
+        manifest = pkg / "Manifest.json"
+        if not manifest.is_file():
+            raise SystemExit(f"::error::missing {manifest}")
+        try:
+            manifest_data = json.loads(manifest.read_text())
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"::error::unparseable {manifest}: {exc}")
+        if not isinstance(manifest_data, dict) or not manifest_data:
+            raise SystemExit(f"::error::manifest is not a non-empty "
+                             f"object: {manifest}")
+        if pkg.is_symlink():
+            raise SystemExit(f"::error::model package is a symlink: {pkg}")
+        for f in sorted(pkg.rglob("*")):
+            if f.is_symlink():
+                raise SystemExit(f"::error::symlink inside model "
+                                 f"package: {f}")
+            if f.is_file():
+                if f.stat().st_size == 0:
+                    raise SystemExit(f"::error::empty file in model "
+                                     f"package: {f}")
+                out[str(f.relative_to(ROOT))] = {
+                    "sha256": sha(f), "size": f.stat().st_size}
+    return out
+
+
+def _effective_shape(feat) -> list:
+    """multiArray 有效形狀：shape 優先，空時讀 shapeRange。
+
+    ultralytics NMS pipeline 匯出把 coordinates/confidence 的
+    shape 清空、改寫 shapeRange（實測 [(0,-1),(4,4)] /
+    [(0,-1),(80,80)]）；Swift 端 multiArrayConstraint.shape
+    讀到的就是 [-1,4]/[-1,80]。此處等效換算：lower==upper
+    為固定維，否則彈性維 -1；range 不合法（lower<0、upper
+    既非 -1 又 <lower）回傳含 0 的形狀讓 _shape_errors
+    fail-closed，不猜。
+    """
+    ma = feat.type.multiArrayType
+    shape = list(ma.shape)
+    if shape:
+        return shape
+    out = []
+    for r in ma.shapeRange.sizeRanges:
+        lo, hi = r.lowerBound, r.upperBound
+        if lo < 0 or (hi != -1 and hi < lo):
+            out.append(0)
+        elif lo == hi:
+            out.append(lo)
+        else:
+            out.append(-1)
+    return out
+
+
+def verify_io(models_dir: Path = ROOT / "Models") -> list:
+    """回傳錯誤清單；coremltools 缺席時回傳一筆錯誤（呼叫端決定是否致命）。
+
+    models_dir 供 convert_models.py --out 非預設佈局時驗實際產出目錄，
+    不再因路徑對不上就跳過 I/O 驗證。
+    """
+    try:
+        import coremltools as ct
+    except ImportError:
+        return ["coremltools not installed; model I/O not verified"]
+    errors = []
+    for model, expect in IO_EXPECT.items():
+        pkg = models_dir / Path(model).name
+        if not pkg.is_dir():
+            errors.append(f"{model}: package not found at {pkg}")
+            continue
+        try:
+            spec = ct.models.MLModel(str(pkg)).get_spec()
+        except Exception as exc:  # spec 讀不了 = 壞模型，直接報
+            errors.append(f"{model}: cannot load spec: {exc}")
+            continue
+        inputs = {i.name: i for i in spec.description.input}
+        outputs = {o.name: o for o in spec.description.output}
+        # 恰一路 image 輸入、無必填非 image 輸入（與 Swift 端一致：
+        # Vision/DepthEstimator 不會代填必填輸入，存在即推論必失敗）。
+        image_inputs = [n for n, f in inputs.items()
+                        if f.type.WhichOneof("Type") == "imageType"]
+        if len(image_inputs) != 1:
+            errors.append(
+                f"{model}: expected exactly 1 image input, "
+                f"found {sorted(image_inputs)} (inputs: {sorted(inputs)})")
+        for in_name, feat in inputs.items():
+            # isOptional 在 proto 的 FeatureType 上（feat.type.isOptional），
+            # 不在 FeatureDescription 上；寫 feat.isOptional 會 AttributeError
+            # 崩潰而非回報錯誤（2026-12-20 本機 coremltools 9.0 實測）。
+            if feat.type.WhichOneof("Type") != "imageType" \
+                    and not feat.type.isOptional:
+                errors.append(
+                    f"{model}: required non-image input '{in_name}' "
+                    "would never be filled by the app")
+        name, width, height = expect["image_input"]
+        feat = inputs.get(name)
+        if feat is None or feat.type.WhichOneof("Type") != "imageType":
+            errors.append(
+                f"{model}: image input '{name}' missing "
+                f"(inputs: {sorted(inputs)})")
+        else:
+            got = (feat.type.imageType.width, feat.type.imageType.height)
+            if got != (width, height):
+                errors.append(
+                    f"{model}: image input is {got[0]}x{got[1]}, "
+                    f"expected {width}x{height} (wrong imgsz?)")
+        array_outputs = {n: f for n, f in outputs.items()
+                         if f.type.WhichOneof("Type") == "multiArrayType"}
+        if expect["single_array_output"]:
+            # 深度：恰一路 multiArray、名稱不限（bundled 為 var_1249），
+            # 且不得有其他輸出（Swift 端以唯一 multiArray 辨識，
+            # 多一路即拒載，CI 必須先擋）。
+            if len(outputs) != 1 or len(array_outputs) != 1:
+                errors.append(
+                    f"{model}: expected exactly 1 multiArray output "
+                    f"(any name, e.g. var_1249), found outputs "
+                    f"{sorted(outputs)}")
+            check = list(array_outputs.items())
+        else:
+            if set(outputs) != set(expect["named_outputs"]):
+                errors.append(
+                    f"{model}: outputs {sorted(outputs)}, expected "
+                    f"exactly {sorted(expect['named_outputs'])}")
+            check = [(n, outputs[n]) for n in expect["named_outputs"]
+                     if n in outputs]
+        for out_name, feat in check:
+            if feat.type.WhichOneof("Type") != "multiArrayType":
+                errors.append(
+                    f"{model}: output '{out_name}' is not multiArray")
+                continue
+            if not _is_float_array_type(feat):
+                errors.append(
+                    f"{model}: output '{out_name}' dataType is not "
+                    "FLOAT16/FLOAT32/DOUBLE")
+            shape = _effective_shape(feat)
+            errors += _shape_errors(model, out_name, shape,
+                                    expect["depth_shape"])
+        if not expect["single_array_output"]:
+            shapes = {n: _effective_shape(outputs[n])
+                      for n in expect["named_outputs"]
+                      if n in outputs
+                      and outputs[n].type.WhichOneof("Type") == "multiArrayType"}
+            ns = {s[0] for s in shapes.values() if s and s[0] != -1}
+            if len(ns) > 1:
+                errors.append(
+                    f"{model}: coordinates/confidence row counts differ "
+                    f"{shapes} (nms output contract broken)")
+        if expect.get("class_labels"):
+            errors += _class_label_errors(
+                model, spec, expect["class_labels"])
+        print(f"[io] {model}: inputs={sorted(inputs)} "
+              f"outputs={sorted(outputs)}")
+    return errors
+
+
+def main() -> int:
+    args = set(sys.argv[1:])
+    unknown = args - {"--write", "--skip-hash", "--require-io"}
+    if unknown:
+        print(f"::error::unknown arguments: {sorted(unknown)}")
+        return 2
+    if "--write" in args and args & {"--skip-hash", "--require-io"}:
+        print("::error::--write cannot be combined with "
+              "--skip-hash/--require-io")
+        return 2
+    actual = collect()
+    if "--write" in args:
+        HASH_FILE.write_text(
+            json.dumps(actual, indent=2, sort_keys=True) + "\n")
+        print(f"wrote {HASH_FILE} ({len(actual)} files)")
+        io_errors = verify_io()
+        for err in io_errors:
+            print(f"::warning::model I/O after --write: {err}")
+        if io_errors:
+            # coremltools 缺席只是「沒驗」可警告；已安裝卻驗不過是壞模型，
+            # 雜湊已寫入也必須 exit 1，否則壞模型會被當正常更新提交。
+            only_missing = all("not installed" in e for e in io_errors)
+            if not only_missing:
+                print("::error::hashes written but model I/O FAILED; "
+                      "do not commit these models/hashes")
+                return 1
+            print("::warning::hashes written but I/O not verified; "
+                  "run verify_models.py --require-io (with coremltools) "
+                  "before committing the new models")
+        return 0
+    fail = False
+    if "--skip-hash" in args:
+        # 只給 CI 重轉路徑；bundled 路徑永遠不准帶這個旗標（workflow 控管）。
+        print("::warning::hash check skipped (reconverted models); "
+              "weights hash + I/O verification must have passed instead")
+    else:
+        if not HASH_FILE.is_file():
+            print("::error::ci/model_hashes.json missing; run "
+                  "verify_models.py --write after intentional model change")
+            return 1
+        try:
+            expected = json.loads(HASH_FILE.read_text())
+        except (OSError, ValueError) as exc:
+            print(f"::error::ci/model_hashes.json unparseable: {exc}")
+            return 1
+        if not isinstance(expected, dict) or not expected:
+            print("::error::ci/model_hashes.json is not a non-empty object")
+            return 1
+        if actual != expected:
+            for k in sorted(set(actual) | set(expected)):
+                if actual.get(k) != expected.get(k):
+                    print(f"::error::model file mismatch {k}: "
+                          f"actual={actual.get(k)} expected={expected.get(k)}")
+            print("::error::bundled model hash mismatch; failing instead "
+                  "of reconverting over a corrupt/swapped model. If the "
+                  "change is intentional, update ci/model_hashes.json "
+                  "(verify_models.py --write) in the same commit.")
+            fail = True
+        else:
+            print(f"Models verified: {len(actual)} files, hashes match "
+                  "ci/model_hashes.json")
+    io_errors = verify_io()
+    if io_errors:
+        # --require-io 時任何 I/O 問題（含 coremltools 缺席）都致命；
+        # 未要求時只印警告，bundled 路徑的 I/O 由 ci/verify_model_io.swift
+        # 在 runner 上以 CoreML 本體驗（不需 pip coremltools）。
+        level = "error" if "--require-io" in args else "warning"
+        for err in io_errors:
+            print(f"::{level}::model I/O: {err}")
+        if "--require-io" in args:
+            fail = True
+    elif "--require-io" in args:
+        print("Model I/O verified (names/types/input sizes match Swift side)")
+    return 1 if fail else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

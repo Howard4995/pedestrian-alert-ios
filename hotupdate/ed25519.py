@@ -67,6 +67,13 @@ def _decode_point(s):
     x = _xrecover(y)
     if (x & 1) != sign:
         x = _Q - x
+    # _xrecover returns *some* x even when none exists on the curve;
+    # reject points not satisfying -x^2 + y^2 = 1 + d x^2 y^2, and
+    # the x=0/sign=1 encoding (invalid per RFC 8032).
+    if x == 0 and sign:
+        raise ValueError("bad point sign")
+    if (-x * x + y * y - 1 - _D * x * x * y * y) % _Q != 0:
+        raise ValueError("point not on curve")
     return x, y
 
 
@@ -110,6 +117,11 @@ def verify(pub: bytes, message: bytes, signature: bytes) -> bool:
     S = int.from_bytes(signature[32:], "little")
     if S >= _L:
         return False
+    # Reject small-order A/R (identity and friends): they make the
+    # verification equation forgeable for crafted signatures.
+    for P in (A, R):
+        if P == (0, 1) or _scalarmult(P, _L) != (0, 1):
+            return False
     k = int.from_bytes(
         hashlib.sha512(signature[:32] + pub + message).digest(), "little") % _L
     # [S]B == R + [k]A

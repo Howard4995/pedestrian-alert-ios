@@ -1,16 +1,156 @@
-# 行人障礙物警告 — GitHub Actions iOS CI 簽名管線設計
+# 行人障礙物警告 — GitHub Actions iOS CI（現況：unsigned 自簽；簽名管線為未實作設計）
 
-版本：v1（2026-12-19）
-狀態：設計文件，未建立 repo、未放任何 secret、未實跑。施工前需完成 §2 資產確認。
+版本：v1（2026-12-19）；現況段落更新 2026-12-20。
+狀態：**實際已實作的只有 unsigned 路徑（見下「現況」）**。§0 以下的 CI 簽名 /
+Ad Hoc / TestFlight 管線是**未實作的未來設計**：沒有對應 workflow job、沒有放
+任何 secret、Howard 也尚未決定是否接受 p12 進 GitHub。不要把 §0 以下寫的流程
+當成現行發布方式。
 前置文件：`pedestrian-native-spec.md` §5（簽名與分發）、§6（熱更新）；本目錄 `README.md`、`Sources/HotUpdate.swift`。
 
-目標：Howard 只需**最初裝一次**，之後原生殼更新由 CI 自動簽名發布（他點更新即可，不重簽），
-日常介面／模型／參數走熱更新包（連重裝都不用）。他明確說過不可能每次改版都自己重簽——
-本管線就是把「簽名」這件事從他手上拿掉，同時把私鑰風險講清楚、壓到最小。
+## 現況（實際已實作，2026-12-20）
+
+```
+push main / 手動觸發（PR 只檢查、不 upload artifact）
+  ├─ .github/workflows/ios.yml static-checks（ubuntu test gate，
+  │    永遠跑、trigger 無 paths filter：靜態契約含 dist 根佈局 +
+  │    殼內公鑰驗簽 + 版號關係、同步常數交叉比對、seed 形狀內容
+  │    掃描、UIBackgroundModes 恰 [audio, voip]、Sources/App
+  │    無 PiP 條件編譯閘門殘留、pipEnabled 預設/載入恰 false、
+  │    多工相機明示 false 無 =true、AVKit 列入 critical 必連結
+  │    清單斷言 + 驗證器單元測試（含背景模式漂移/閘門回歸/
+  │    預設翻開/多工相機開啟/AVKit 移除 mutation）+ hotupdate
+  │    測試/python canonical
+  │    向量 + WebUI/version.json 標記斷言）
+  └─ unsigned-ipa（macos-15，needs static-checks；dist-only 變更
+       （只動 hotupdate-dist/文件/工具）跳過本 job，static 不跳，
+       required status check 應設 static-checks；
+       Xcode 16.4 + XcodeGen 2.49.1 釘版、actions 釘 commit SHA；
+       另以釘版 swiftc 實跑 Swift canonical 向量）
+       ├─ 模型分流（fail-closed）：兩顆 .mlpackage 完全缺席才用鎖定
+       │   權重（ci/weights.lock.json 先驗雜湊）+ 鎖定版本重轉；
+       │   只缺一顆/不完整直接 fail；bundled 逐檔 SHA-256 對
+       │   ci/model_hashes.json，兩條路徑都驗 CoreML I/O 契約
+       │   （深度輸出名稱不限、恰一路 multiArray，實檔 var_1249）
+       ├─ xcodegen generate → xcodebuild archive（CODE_SIGNING_ALLOWED=NO，
+       │   build number = run_number*100 + run_attempt；
+       │   'nearly matches' 警告出現即 fail）
+       ├─ 靜態預檢（App/Info.plist 片段與 project.yml 一致、
+       │   UIBackgroundModes 兩處恰 [audio, voip]；
+       │   ExportOptions 維持空佔位、workflow 不得啟用簽名 export）
+       ├─ 產物斷言（執行檔 arm64/minOS/連結 framework、.mlmodelc 必要檔
+       │   與權重大小 + 編譯後 I/O 再驗、WebUI 恰四檔（含 version.json
+       │   標記）逐檔雜湊、Assets.car、
+       │   PrivacyInfo 內容、Info.plist 契約（背景模式恰
+       │   [audio, voip]）、unsigned 純度：無簽名痕跡/
+       │   簽名資產/原始權重）+ IPA 結構斷言（路徑穿越/重複 entry、
+       │   Info.plist 契約、Mach-O 執行檔）
+       └─ artifact：pedestrian-alert-unsigned-ipa-build-<n>-<短SHA>
+            （內含 pedestrian-alert-unsigned-build-<n>-<短SHA>.ipa + .sha256）
+  └─ Howard 下載 artifact，用自己的 p12/profile 自簽後安裝
+```
+
+- CI **不持有任何簽名 secret**（含熱更新 seed，seed 只在 repo 外本機
+  保管、CI 不發熱更新包），沒有 signed / Ad Hoc / TestFlight job，
+  也沒有自動發布或「點更新」；殼每次更新都要 Howard 重新自簽。
+  介面/參數熱更新**已接通、尚未部署**：App 啟動檢查
+  `https://raw.githubusercontent.com/Howard4995/pedestrian-alert-ios/main/hotupdate-dist/manifest.json`
+  （Ed25519 驗簽、A/B 槽、失敗退回內建版；內建標記
+  `WebUI/version.json` = `2026.12.19-1`、首包 `2026.12.20-1` 為歷史、
+  目前 dist `2026.12.20-3` 勝出），
+  但 `hotupdate-dist/` 尚未推送且 raw 未登入存取要求 repo 公開
+  （目前 private）——託管三選項待 Howard 拍板：(a) 公開整個 repo
+  （整個 git 歷史含已刪檔案公開、fork/clone 後轉 private 收不回、
+  模型權重授權散布、公開前歷史 secret 掃描、與本文件 §0 以下
+  「p12 進 CI 需 private」直接衝突）、(b) 另開只放 manifest + 三檔
+  的公開 repo/Pages/R2 靜態託管、原始碼維持 private（推薦；殼未
+  正式安裝前改 URL 幾乎零成本，現在是免費窗口）、(c) VPS 靜態託管
+  （網域/TLS 到期、主機被入侵可扣留更新或重播舊包、需可用性監控）。
+  未拍板前不部署；部署前 App 每次啟動檢查失敗退 bundled 屬預期，
+  不可宣稱已部署。殼內重播下限 `minimumPackVersion = "2026.12.20-1"`，
+  目前 dist `2026.12.20-3` 含新 `bridge.js`、三檔與現行 WebUI 逐位元組
+  相同、`parameters {}`（首包 `2026.12.20-1` 為歷史、已存檔至 repo 外）；seed 在 repo 外
+  `~/workspace/pedestrian-hotupdate-keys/seed.b64`（0600、無離線備份，
+  遺失只能新鑰 + 重簽殼），公鑰已寫入殼。模型熱更新未啟用
+  （含模型檔整包拒絕）。客戶端切槽後試啟動（未確認上限 3 次自動
+  回退 lastKnownGood/bundled、第一次耗盡 7 天冷卻第二次永久
+  封殺）、discard 分級（packFault 才記失敗）、rollback 只認
+  lastKnownGood、偵測中只暫存停止後切槽、下載 deadline 240 秒
+  可取消、參數包絡 vehicle 0.45–0.70/person 0.35–0.60/
+  dangerTtc 1.5–2.2/cautionTtc 2.4–3.8（caution−danger ≥ 0.8 且
+  caution ≥ danger×1.4）皆已實作，App 呼叫端已接線（啟動試啟動
+  檢查、偵測閘門、停止後切槽、健康確認與專屬文案），但未編譯/
+  真機驗證。發版流程與金鑰保管見 `hotupdate/README.md`
+  （根佈局驗證指令
+  `python3 hotupdate/hotupdate.py verify-dist --dist hotupdate-dist`，
+  預設殼內信任錨）；CI 對熱更新只做把關（static gate 的 dist
+  根佈局/驗簽/版號關係、同步常數交叉比對、seed 形狀掃描、
+  hotupdate 測試/canonical 向量/標記斷言 + macOS Swift canonical
+  實跑 + bundle/IPA WebUI 四檔 allowlist）。
+- 釘版（與 `project.yml` / workflow env 同步，升版三處一起改）：
+  App 版本 `MARKETING_VERSION 0.1.0`（`project.yml` 單一來源，CI 斷言
+  與 Info.plist `CFBundleShortVersionString` 一致；**不是**由 tag 注入）、
+  build number = `run_number*100 + run_attempt`（本機預設 1）、
+  Bundle ID `com.howard.pedestrian`、iOS 18.0（deployment target 與
+  MinimumOSVersion）、iPhone only、Swift 5.0 語言模式、
+  Xcode 16.4、XcodeGen 2.49.1（固定 zip + SHA-256）、macos-15 runner、
+  actions 釘 commit SHA、artifact 保留 30 天（PR 不 upload）。
+- PiP：暫停提示浮窗已編入正式 build、運行時開關預設關（使用者
+  可開，開啟時誠實提示偵測切背景暫停）；窗只有「偵測已暫停」
+  靜態卡片、無相機畫面、不延續偵測，切背景偵測照樣暫停、
+  回前景不自動恢復。`UIBackgroundModes=[audio, voip]`，voip
+  只供暫停卡片浮窗在背景存活、非通話不保相機；非通話宣告
+  voip 上架審核高風險（Guideline 2.5.4），自用側載前提，
+  上架版須移除 voip 並停用浮窗；**目前無 build-flag 切分，
+  產不出無 voip 的上架版（殘留）**，CI 斷言的是自用側載版
+  契約。開啟 PiP 後 voip 使程序在背景保活維持浮窗，長時間
+  浮窗可能增加耗電/發熱，未真機量測，開關文案須揭露此代價。
+  CI 在 static gate、macOS Preflight、產物/IPA 斷言三層把關
+  背景模式恰 [audio, voip]，static gate 另斷言 Sources/App
+  無 PiP 條件編譯閘門殘留（閘門已移除，PiP 由上方 archive
+  一併編譯，不再另跑閘門開啟的 type-check）、pipEnabled
+  型別/預設值/載入預設恰 false（翻預設即紅）、
+  isMultitaskingCameraAccessEnabled 明示 false 且無 =true
+  （開多工相機即紅），產物斷言 critical framework 必連結
+  清單含 AVKit（只在 allowlist 允許不算，static gate 同步
+  把關清單本身）。PiP 浮起三情境/卡片呈現/還原/收起/鎖屏/
+  耗電保活尚未真機驗證（清單見 README），不可宣稱背景偵測
+  持續。
+- 模型：YOLO26n（imgsz 640、nms 烘入）+ YOLO26n-depth（imgsz 640）
+  （定案 640/640，舊 416 模型 CI/Swift 契約 fail-closed 拒載）
+  轉 CoreML，**非 OpenCore**。bundled 模型隨 repo 提交、CI 逐檔驗
+  SHA-256；僅兩顆完全缺席時才重轉，重轉釘選組合為 Python 3.12.3 /
+  numpy 2.3.5 / torch 2.7.0 / torchvision 0.22.0 / coremltools 9.0 /
+  ultralytics 8.4.249（`ci/requirements-coreml.txt`），權重以
+  `ci/weights.lock.json` 固定 URL + SHA-256 鎖定；transitive 依賴
+  未逐一釘版/雜湊，不可宣稱完全可重現。depth 輸出名 bundled 實檔為
+  `var_1249`，CI/程式契約只要求恰一路 multiArray、名稱不限。
+- 未驗證（CI 尚未實際跑過，不可宣稱通過）：整體 Swift 編譯、
+  `WKNavigationDelegate` 兩 `decidePolicyFor` 的
+  `@MainActor @Sendable` decisionHandler 簽名與導航鎖實際被呼叫
+  （workflow 已把 `nearly matches` 警告致命化，首次 archive log
+  須人工確認無此警告）、MainActor isolation 無警告/錯誤。
+  真機待驗證清單（fps、柱子綠→黃→紅時機、暫停/恢復訊號可分辨、
+  roll 符號、Vision letterbox 框底映射、depth z 定義、硬體
+  FOV/stabilization、背景 haptics 完成、PiP 暫停卡片浮窗等）見
+  README，該清單全數
+  未驗證；未捲尺校準前 App 永不給綠，CI 綠燈不代表可給綠。
+- `ci/ExportOptions-adhoc.plist` / `ExportOptions-testflight.plist` 是未被
+  workflow 使用的空佔位（teamID/profile 皆空），留待日後若決定做簽名管線再填。
+- `.gitignore` 已擋 `*.p12` / `*.mobileprovision` / `*.xcodeproj/` 等，
+  防簽名資產與 XcodeGen 生成物誤提交。
 
 ---
 
-## 0. 一句話架構
+## 未來設計（未實作）：CI 簽名管線
+
+以下 §0–§6 是當初為「殼更新免 Howard 重簽」做的設計，**尚未施工**。
+目標（未達成）：Howard 只需**最初裝一次**，之後原生殼更新由 CI 自動簽名發布
+（他點更新即可，不重簽），日常介面／模型／參數走熱更新包（連重裝都不用）。
+他明確說過不可能每次改版都自己重簽——本設計就是把「簽名」這件事從他手上
+拿掉，同時把私鑰風險講清楚、壓到最小；是否採用、是否接受 p12 進 GitHub，
+仍待他決定（見 §5 風險 1、§6 步驟 1）。在此之前，現況就是上面的 unsigned 自簽。
+
+## 0. 一句話架構（未來設計）
 
 ```
 push / 手動觸發
@@ -20,8 +160,9 @@ push / 手動觸發
        ├─ export IPA（Ad Hoc 或 App Store/TestFlight 兩種 exportOptions）
        ├─ Ad Hoc：IPA 上傳 GitHub Release（私有 repo）→ Howard 下載安裝
        └─ TestFlight：App Store Connect API key 上傳 → TestFlight App 點更新
-熱更新包（獨立 workflow，Linux runner 即可）
-  └─ 打包模型/參數/文案 → Ed25519 簽 manifest → 發布到靜態 HTTPS → App 背景下載驗簽套用
+熱更新包（已接通、未部署；本機 pack，不走 CI workflow）
+  └─ 打包 WebUI 三檔/參數 → Ed25519 簽 manifest → 推送 hotupdate-dist/
+     → App 啟動檢查下載驗簽套用（模型未啟用；見 hotupdate/README.md）
 ```
 
 三把鑰匙、三個信任域，**絕不混用**：
@@ -30,7 +171,7 @@ push / 手動觸發
 |---|---|---|---|
 | Apple Distribution p12＋密碼 | 簽原生殼 IPA | GitHub environment secret（Howard 自己貼） | 等於整個 Team 簽名身分，可簽任意 App |
 | App Store Connect API key（.p8） | 上傳 TestFlight | GitHub environment secret | 可上傳/管理該帳號 App（依角色） |
-| Ed25519 熱更新私鑰 | 簽熱更新 manifest | GitHub environment secret（與上面分開的 environment） | 可推送假模型/參數到已安裝 App |
+| Ed25519 熱更新 seed | 簽熱更新 manifest | repo 外本機離線保管（不進 GitHub） | 可推送假介面/參數到已安裝 App |
 
 ---
 
@@ -46,13 +187,24 @@ push / 手動觸發
 | 適合 | 只裝本人一台、干擾最少 | 更新體驗最好、之後加測試者方便 |
 
 建議：**先 Ad Hoc 跑通**（資產最少、不用 ASC record），殼穩定後再加 TestFlight 通道；
-兩通道共用同一個 archive job，只差 export 與上傳步驟。注意 voip 背景模式配方
-（非通話 App 保活相機）在 TestFlight 內部無審核問題，但**外部測試與上架高風險**
-（Guideline 2.5.4），上架版需 build flag 切分、移除 voip 宣告（見原生規格 §3.3）。
+兩通道共用同一個 archive job，只差 export 與上傳步驟。注意現行版
+已宣告 `UIBackgroundModes=[audio, voip]`：PiP 編入正式 build、
+運行時開關預設關，窗只有「偵測已暫停」靜態卡片、無相機畫面，
+偵測切背景照樣暫停；voip 只供暫停卡片浮窗在背景存活、非通話
+不保相機。自用 Ad Hoc/TestFlight 內部無審核問題，但**外部測試
+與上架高風險**（Guideline 2.5.4），上架版須移除 voip 宣告並
+停用浮窗（殼切分/改版），不可宣稱現行版可直接上架；目前無
+build-flag 切分，產不出無 voip 的上架版（殘留）。開啟 PiP 後
+voip 程序保活的耗電/發熱未真機量測。
 
 ---
 
-## 2. 使用者需提供清單（Howard 本人操作，Muse 不經手私鑰）
+## 2. 使用者需提供清單（僅未來簽名設計需要；現行 unsigned 路徑不需提供任何 secret）
+
+> 現況提醒：本節清單是日後若決定施工簽名管線才需要的資產確認。
+> 現在的 unsigned + 自簽流程不需要 Howard 把 p12/profile/任何 secret 交給 CI。
+
+（Howard 本人操作，Muse 不經手私鑰）
 
 ### 2.1 先確認（不用給任何檔案，先回答問題）
 
@@ -70,7 +222,7 @@ push / 手動觸發
 
 ### 2.2 之後由 Howard 自己貼入 GitHub secrets（不經聊天、不經 Muse）
 
-在 repo → Settings → Environments 建兩個受保護 environment（`ios-release`、`hotupdate`），
+在 repo → Settings → Environments 建受保護 environment（`ios-release`），
 各自設 required reviewer = Howard 本人（發布前人工核准）。Secrets 清單：
 
 `ios-release` environment：
@@ -82,11 +234,12 @@ push / 手動觸發
   不要給 Admin；自動 provisioning 才需要更高權限，本管線用手動 profile，不需要）
 - `KEYCHAIN_PASSWORD` — CI 臨時 keychain 密碼（隨機產生即可，與其他密碼無關）
 
-`hotupdate` environment：
-- `HOTUPDATE_ED25519_PRIVATE_KEY` — 熱更新簽章私鑰（新產生的獨立金鑰對，公鑰寫進 App）
+熱更新 seed **不進 GitHub**：本期發版在本機 pack，seed 只放在 repo 外
+（離線目錄 + 加密備份，見 `hotupdate/README.md` §4），不建 `hotupdate`
+environment、不放 secret。公鑰填入 `HotUpdate.swift` 隨殼發布。
 
-非 secret、直接寫進 repo 設定檔（`ci/config.env` 或 workflow env）：
-Team ID、Bundle ID、scheme 名、Xcode 版本、export method。這些不是秘密，寫死反而可稽核。
+非 secret、直接寫進 repo 設定檔（workflow env / `project.yml`；現行無 `ci/config.env`，不要引用不存在的檔案）：
+Team ID、Bundle ID（現行 `com.howard.pedestrian`）、scheme 名（`Pedestrian`）、Xcode 版本（現行釘 16.4）、export method。這些不是秘密，寫死反而可稽核。
 
 **紅線**：p12 與密碼不進聊天、不進一般檔案、不進 repo、不進 build artifact/log。
 Base64 只是編碼不是加密，貼進 secret 前在本機處理，貼完刪掉剪貼簿與暫存檔。
@@ -130,7 +283,7 @@ jobs:
     steps:
       - uses: actions/checkout@<固定SHA>
       - name: 選 Xcode 版本
-        run: sudo xcode-select -s /Applications/Xcode_16.x.app && xcodebuild -version
+        run: sudo xcode-select -s /Applications/Xcode_16.4.app && xcodebuild -version  # 與現行釘版一致，升版同步 project.yml
       - name: 匯入憑證到臨時 keychain
         env:
           P12_B64: ${{ secrets.IOS_DIST_CERT_P12_BASE64 }}
@@ -180,8 +333,12 @@ jobs:
 `ExportOptions-testflight.plist`：`method=app-store-connect`（新版 Xcode 名稱，
 舊版 `app-store`），其餘相同。
 
-版本號：`MARKETING_VERSION` 由 tag 注入，`CURRENT_PROJECT_VERSION`（build number）
-用 `github.run_number` 或時間戳，確保 TestFlight 每版遞增、不可重複。
+版本號：現行 `MARKETING_VERSION 0.1.0` 為 `project.yml` 單一來源
+（CI 斷言與 Info.plist 一致），**未**由 tag 注入；未來簽名管線若改由
+tag 注入，須同步改 `project.yml` 與 CI 版本斷言，不可只改 workflow。
+`CURRENT_PROJECT_VERSION`（build number）沿用現行
+`run_number*100 + run_attempt`（rerun 不撞號），確保 TestFlight
+每版遞增、不可重複。
 
 ### 3.3 發布步驟
 
@@ -206,52 +363,89 @@ jobs:
 
 ---
 
-## 4. 熱更新包發布 workflow（獨立、Linux runner）
+## 4. 熱更新發布（已接通、尚未部署；本機 pack，不走 CI）
 
-與殼完全分開：不同 environment、不同金鑰、不同觸發。殼一年更新幾次，
-熱更新包可能每週發，權限面必須隔離——熱更新 workflow 被攻破不能拿到 p12，
-殼 workflow 不需要熱更新私鑰。
+與殼完全分開：不同金鑰、不同觸發。殼一年更新幾次，熱更新包可能每週
+發，權限面必須隔離——CI 不持有熱更新 seed、不發包，發版在本機完成；
+CI 對熱更新只做把關（見現況段）。完整流程、金鑰保管與輪替見
+`hotupdate/README.md`，本節只記 CI 相關契約：
 
-```yaml
-# .github/workflows/hotupdate.yml（骨架）
-name: Hot Update Pack
-on:
-  workflow_dispatch:
-    inputs:
-      channel: { type: choice, options: [dev, internal, stable], required: true }
-permissions:
-  contents: read
-jobs:
-  pack:
-    runs-on: ubuntu-latest
-    environment: hotupdate
-    steps:
-      - uses: actions/checkout@<固定SHA>
-      - name: 打包（模型/參數/文案）並算 hash
-        run: ./ci/pack-hotupdate.sh   # 產出 pack/ 與 manifest 草稿
-      - name: Ed25519 簽 manifest
-        env:
-          SIGN_KEY: ${{ secrets.HOTUPDATE_ED25519_PRIVATE_KEY }}
-        run: ./ci/sign-manifest.py   # 簽 canonical JSON，私鑰只在記憶體/暫存、用後刪
-      - name: 發布到靜態 HTTPS
-        run: ./ci/publish.sh          # 上傳 pack 檔 + manifest.json（manifest 最後上傳）
-```
-
-要點（對齊原生規格 §6 與 `HotUpdate.swift` 驗證鏈）：
-
-- manifest 含：包版本、通道、`minShellVersion`/`maxShellVersion`、bridge API 版本、
-  模型 schema 版本、逐檔 SHA-256＋size、參數、Ed25519 簽章。App 端驗簽→相容→
-  逐檔 hash→參數白名單上下限→A/B 槽→非偵測中啟用→健康檢查失敗回退。
-- **發布順序**：先上傳 pack 檔案、最後才更新 manifest 指標，避免 App 抓到
-  指向未上傳檔案的 manifest。舊版 pack 保留不刪（回退與舊殼需要）。
-- 託管：靜態 HTTPS 即可（GitHub Pages 需注意 repo 可見性與流量；
-  或 Cloudflare R2/Pages、S3+CloudFront）。manifest URL 寫死在殼內，
-  換託管 = 發新殼，所以一開始選可長期維持的網域/路徑。
-- 通道：`stable` 先推 Howard 一台 canary，通過再擴大；kill switch =
-  發一個停用壞版本的 manifest（版本號更高、內容回退 last-known-good），
-  防降級規則只允許回到已驗證版本。
-- 熱更新內容邊界（Guideline 2.5.2）：只放模型檔、參數、文案、版面設定；
-  不放可執行程式碼、任意 JS 警告邏輯。新增參數白名單項目 = 改殼 = 走 §3 管線。
+- **託管 URL**（寫死在殼內）：
+  `https://raw.githubusercontent.com/Howard4995/pedestrian-alert-ios/main/hotupdate-dist/manifest.json`，
+  WebUI 三檔與 manifest 同目錄。**部署前提**：raw 未登入存取要求 repo
+  公開；repo 目前 private 且 `hotupdate-dist/` 尚未推送，App 抓不到
+  manifest、顯示檢查失敗並誠實退 bundled，屬預期。託管三選項待
+  Howard 拍板（未拍板前不部署）：(a) 公開整個 repo——整個 git 歷史
+  含已刪檔案公開、fork/clone 後轉 private 收不回、模型權重授權
+  散布、公開前歷史 secret 掃描，且與 §0 以下 p12 進 CI 需 private
+  直接衝突；(b) 另開只放 manifest + 三檔的公開 repo/Pages/R2 靜態
+  託管、原始碼維持 private（推薦；殼未正式安裝前改 URL 幾乎零成本，
+  現在是免費窗口，改 URL 需發新殼）；(c) VPS 靜態託管——網域/TLS
+  到期、主機被入侵可扣留更新或重播舊包、需可用性監控（改 URL 同樣
+  需新殼）。帳號/repo/`main` 任一改名 URL 即死、需新殼，目前無
+  可用性監控。未完成前不可宣稱已部署。
+- **發版流程**（完整版見 `hotupdate/README.md` §5）：本機
+  `hotupdate.py pack`（seed 在 repo 外 0600/目錄 0700；工具硬擋
+  三檔不齊、版號 <2026.12.20-1 或 ≤2026.12.19-1、改名 seed
+  簽入、pubkey 不符殼內錨；env seed 預設拒 `--allow-env-seed`
+  才放行；`keygen --force` 須加 `--i-understand-rotation`；危險
+  旗標雙旗標：`--allow-model`+`--i-understand-model-not-enabled`、
+  測試鑰雙旗標、`--allow-placeholder-zip`，皆只供離線測試）→
+  `verify` packs 存檔（無 `--files-root` 須明加
+  `--signature-only`，發版不可用）→ 複製三檔 + manifest 到
+  `hotupdate-dist/` 根（三檔先、manifest 最後，舊版 packs 存檔
+  先移出 dist，`packs/` 恰留本次版）→
+  `python3 hotupdate/hotupdate.py verify-dist --dist hotupdate-dist`
+  （預設殼內信任錨驗簽）→ 確認 main/工作樹乾淨後 git add/commit/
+  push → 部署後未登入 curl 驗 raw URL（不用登入瀏覽器，避免
+  private 誤判）→ App 啟動/停止偵測時檢查確認（偵測中只下載
+  暫存、停止後 `applyPendingInstallIfSafe` 切槽；下載 deadline
+  240 秒可取消）。同一次 commit 同推時 CDN 逐檔快取可短暫新
+  manifest + 舊三檔，裝置雜湊失敗屬預期、等待數分鐘重試。任一
+  步失敗整包丟棄維持現行版；切槽後試啟動未確認上限 3 次自動
+  回退 lastKnownGood/bundled（第一次耗盡 7 天冷卻、第二次永久
+  封殺），discard 只有 `packFault` 記失敗版號、
+  `transient`/`shellSide` 本次抑制下次重試，rollback 只認
+  lastKnownGood 否則退 bundled（操作者須知見
+  `hotupdate/README.md` §5.9）。
+  Kill switch
+  = 發版號更高、內容為 last-known-good 的包（完整程序與限制見
+  `hotupdate/README.md` §5.5；刪 manifest/轉 private 不會讓已套壞包
+  裝置退回）。
+- **版號**：格式統一 `YYYY.MM.DD-<seq>`、dash 分隔、seq ≥ 1（無
+  seq 0）；內建標記 `WebUI/version.json` = `2026.12.19-1`，首包
+  `2026.12.20-1` 為歷史，目前 dist `2026.12.20-3`（含新 `bridge.js`、
+  三檔同現行 WebUI、`parameters {}`），殼內重播下限
+  `minimumPackVersion = "2026.12.20-1"`，數值比較、防降版與重播
+  下限由客戶端強制。
+- **包邊界**：恰 WebUI 三檔 + 白名單參數（整組取代、上下限夾制）；
+  **模型熱更新未啟用**，含模型檔整包拒絕。警告決策永遠在原生殼，
+  新增參數白名單項目 = 改殼 = 走殼更新管線。
+- **CI 把關**：static gate（`static-checks`，永遠跑）跑
+  `ci/static_checks.py`——dist 根佈局驗證（根恰 manifest + 三檔 +
+  `packs/`、根 manifest 以殼內公鑰驗簽、根三檔 hash、根與
+  `packs/<根版號>/` 逐位元組相同、版號 > bundle 標記且
+  ≥ `minimumPackVersion`、minShell ≤ 現行殼、參數包絡與跨參數
+  規則）、同步常數交叉比對（hotupdate.py / HotUpdate.swift /
+  project.yml / README 的參數上下限/預設/gap 0.8/ratio 1.4、
+  UI 三檔/副檔名白名單、殼版號、manifest URL）、seed 掃描
+  （檔名 + 44 字元 base64 seed 形狀內容，白名單僅殼內公鑰與
+  已知測試公鑰；殘留：去 padding/urlsafe/hex/拆行認不出）、
+  `hotupdate/test_hotupdate.py`、python canonical 向量
+  （`canonical_test_vectors()`）、`WebUI/version.json` 標記斷言；
+  macOS job 以釘版 swiftc 編 `Sources/HotUpdate.swift` +
+  `ci/canonical_vector_check.swift` 實跑 Swift canonical 向量；
+  bundle/IPA 斷言 WebUI 恰四檔（含 `version.json`）allowlist 與
+  逐檔雜湊。canonical 或同步常數任一漂移，簽出的包在裝置端
+  必敗，必須在 gate 就紅。dist-only 變更跳過 macOS build，
+  static gate 不跳。
+- **push 即部署的防護**：dist push 到 `main` 即等於部署，CI 事後
+  跑、紅燈擋不住已推送內容。建議：`main` branch protection（禁
+  force-push/刪分支）、`hotupdate-dist/` 變更走 PR、required
+  status check 設 **`static-checks`**（`unsigned-ipa` 在
+  dist-only 變更被跳過、回報 skipped 不擋 merge，當唯一
+  required check 等於無把關）、workflow 變更需審查（清單見
+  `hotupdate/README.md` §5.8；目前是否已設定以 GitHub 設定為準）。
 
 ---
 
@@ -271,12 +465,29 @@ jobs:
    到期當天才發現 = App 打不開且 CI 簽不出來。
 4. **macOS runner 成本與版本漂移**：private repo macOS 分鐘數貴；runner 映像更新
    可能移除舊 Xcode。固定 Xcode 版本、build 失敗先看 runner 變更公告。
-5. **voip 配方審核風險**：自用 Ad Hoc/TestFlight 內部無審核；外部測試/上架
-   高機率被 Guideline 2.5.4 拒。CI 應支援 build flag 切分（自用版含 voip、
-   上架版移除），不要等送審被拒才改架構。
-6. **熱更新私鑰外洩 = 可推送假模型**：等於能改安全判斷輸入。與 p12 分開
-   environment、分開核准；App 端參數上下限與模型健康檢查是最後防線；
-   撤銷方式 = 發新殼換公鑰（所以殼更新管線必須永遠可用）。
+5. **voip 審核風險（現行已宣告、自用側載前提）**：現行版
+   `UIBackgroundModes=[audio, voip]`，voip 只供 PiP「偵測已暫停」
+   卡片浮窗存活（開關預設關、無相機畫面、偵測切背景暫停、
+   非通話不保相機）。自用 Ad Hoc/TestFlight 內部無審核；外部
+   測試/上架高機率被 Guideline 2.5.4 拒。**目前無 build-flag
+   切分，產不出無 voip 的上架版（殘留）**：上架前須先做殼切分
+   （自用版含 voip、上架版移除 voip 並停用浮窗），不要等送審
+   被拒才改架構；CI 現行斷言恰 [audio, voip] 防宣告漂移，
+   上架切分時須同步改 CI 契約（背景模式、pipEnabled 預設、
+   多工相機、AVKit critical 清單）。開啟 PiP 後 voip 使程序
+   在背景保活，長時間浮窗耗電/發熱未真機量測，須在開關文案
+   揭露並列入真機驗證。
+6. **熱更新 seed 外洩 = 可推送假介面/參數**：seed 只在 repo 外本機
+   保管、不進 GitHub/CI，CI gate 掃 repo 與 `hotupdate-dist/` 的
+   seed/私鑰檔名與格式防誤提交（進 git 歷史即視同外洩，刪檔救不回）。
+   App 端參數上下限與 UI 邊界是最後防線，警告邏輯碰不到；seed 遺失
+   則簽不出新包（含 kill switch）。現況 seed 在 repo 外
+   `~/workspace/pedestrian-hotupdate-keys/seed.b64`（0600、無離線
+   備份）。復原/輪替都是新金鑰對（產在新目錄、不用 `--force` 覆寫
+   舊 seed）+ 新公鑰進新殼 + 提高 `minimumPackVersion` + 重新自簽
+   安裝；單公鑰無雙鑰重疊期，換鑰即 flag day，舊殼永久擱淺只能
+   逐台換殼。所以 seed 加密離線備份 + 還原演練與殼更新管線必須
+   永遠可用。細節見 `hotupdate/README.md` §4。
 7. **供應鏈**：`actions/checkout` 等第三方 action 被攻破可竊 secrets。
    固定 SHA、少用第三方 action（能用 shell 寫的不要裝 action）、
    上傳 TestFlight 優先用 Xcode 內建工具而非社群 action。
@@ -285,18 +496,36 @@ jobs:
 
 ---
 
-## 6. 施工順序（資產確認後）
+## 6. 施工順序（未來簽名設計；資產確認後）
+
+> 現況對照：步驟 4 的 unsigned build 已是現行路徑（`ios.yml` 的 `unsigned-ipa`
+> job，產物由 Howard 自簽）；步驟 1–3、5、7 的簽名/Ad Hoc/TestFlight 部分
+> 均未施工。熱更新已接通本機但未部署（託管三選項未拍板、`hotupdate-dist/` 未推送，見 §4）。
 
 1. Howard 回答 §2.1、決定 Ad Hoc 先行或直接 TestFlight、決定是否接受 p12 進 GitHub。
-2. 建 private repo、放原生專案（需先有 `.xcodeproj`——目前只有骨架原始碼，
-   專案檔要在 Mac/Xcode 產生或用 XcodeGen/Tuist 以設定檔生成，後者較適合 CI 並可版控）。
+2. 建 private repo、放原生專案（`.xcodeproj` 由 XcodeGen 依 `project.yml` 生成、
+   不版控，見 `.gitignore`）。
 3. Howard 自己建 environments、貼 secrets、設 required reviewer 與 branch protection。
 4. 先跑 **unsigned build**（`CODE_SIGNING_ALLOWED=NO`）驗證專案能在 CI 編譯，
-   再開簽名 job——把「編不過」與「簽不過」分開除錯。
-5. Ad Hoc 首發：CI 簽出 IPA → Howard 安裝 → 真機驗震動/相機/熱更新（PiP 先不做）（模擬器驗不了）。
-6. 熱更新 workflow 與託管上線，發第一個只改文案的包驗證全鏈（下載→驗簽→套用→回退）。
+   再開簽名 job——把「編不過」與「簽不過」分開除錯。（已完成：即現行路徑）
+5. Ad Hoc 首發：CI 簽出 IPA → Howard 安裝 → 真機驗震動/相機/熱更新/
+   PiP 暫停卡片（預設關不浮窗；開啟後浮起三情境——回主畫面/
+   切其他 App/鎖屏解鎖——只浮暫停卡片、無相機畫面、偵測確實
+   暫停；卡片呈現、點窗還原不自動恢復、收起/關開關立即收窗、
+   鎖屏行為、長時間浮窗耗電保活對照；完整清單見 README）
+   （模擬器驗不了）。
+6. 熱更新已接通本機（canonical 雙端 CI 驗證、UI 三檔白名單、安裝/
+   消費端、試啟動/discard 分級/rollback LKG、verify-dist、CI dist
+   驗證與 App 呼叫端接線皆已施工，模型未啟用，未編譯/真機驗證）；
+   剩下的是部署：Howard
+   拍板託管三選項（公開整個 repo / 另開公開靜態託管（推薦）/ VPS
+   託管，見 §4），推送 `hotupdate-dist/` 目前 dist `2026.12.20-3` 後
+   未登入 curl 驗 URL + 真機驗啟動檢查全鏈。未拍板前不部署，在此
+   之前不可宣稱已部署。
 7. 需要時加 TestFlight 通道；設到期提醒（憑證/profile/會員/TestFlight 90 天）。
 
-未驗證事項：Howard 的 p12 類型與到期、profile 是否存在、Bundle ID、ASC record、
-GitHub repo 與付費意願、laptop 是否 Mac（影響本機備援與專案檔產生方式）。
-以上任一未定，workflow 只能停在骨架，不能宣稱管線可用。
+未驗證事項（未來簽名設計）：Howard 的 p12 類型與到期、profile 是否存在、
+ASC record、付費意願、laptop 是否 Mac（影響本機備援）。
+（Bundle ID 已定為 `com.howard.pedestrian` 並由 CI 斷言，不在此列。）
+以上任一未定，簽名管線只能停在設計，不能宣稱可用；現行 unsigned 自簽路徑
+不受這些事項影響。

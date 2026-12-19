@@ -2,10 +2,18 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
   合併用片段：把下列鍵值併入 Xcode 生成的 Info.plist，不要整檔覆蓋。
+  實際來源是 project.yml info.properties；本片段須與它逐值一致，
+  CI 預檢（ios.yml Preflight）會斷言，改一邊必須同步另一邊。
   - NSCameraUsageDescription：相機授權說明（必填，缺了直接 crash）
-  - UIBackgroundModes：PiP 先不做，不宣告 voip（前景定位）。
+  - UIBackgroundModes：
       audio  → 警告音
-    日後啟用 PiP：加 voip + 開 FEATURE_PIP build flag。
+      voip   → 只供 PiP 暫停提示浮窗（運行時開關、預設關）在
+               背景存活顯示「偵測已暫停」卡片；不是通話、不保
+               相機，切背景偵測照樣暫停、回前景不自動恢復。
+               非通話 App 宣告 voip 上架審核高風險
+               （Guideline 2.5.4），前提是自用側載
+               （p12/Ad Hoc/TestFlight 內部）；上架版須移除
+               voip 並停用 PiP 浮窗。
 -->
 <plist version="1.0">
 <dict>
@@ -14,6 +22,7 @@
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>
+		<string>voip</string>
 	</array>
 </dict>
 </plist>

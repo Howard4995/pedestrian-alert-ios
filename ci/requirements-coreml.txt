@@ -10,3 +10,12 @@ coremltools==9.0
 numpy==2.3.5
 torch==2.7.0
 torchvision==0.22.0
+# 注意：以上只釘直接依賴；transitive 依賴由 pip 解析、未逐一釘版/雜湊
+# （CI 以 pip check + convert_models.check_versions 把關直接依賴版本，
+# 權重本身另有 ci/weights.lock.json 雜湊）。日後若要完全可重現，
+# 以 pip-tools 產生含 --hash 的 lock 檔取代本檔，不要手寫猜測版本。
+# CI 安裝加 --only-binary=:all:（拒 sdist，避免 transitive 套件
+# 以原始碼建置執行任意 setup.py），並以 pip freeze 記錄實際
+# 解析版本供追溯。transitive 釘版+--hash 仍是殘留：產生含 hash
+# 的完整 lock 須在 macOS arm64/Python 3.12.3 上以 pip-tools
+# 實測解析，不可手寫猜測版本/hash。

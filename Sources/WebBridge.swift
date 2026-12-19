@@ -1,0 +1,2229 @@
+import SwiftUI
+import UIKit
+import WebKit
+import Combine
+import CryptoKit
+import Foundation
+
+/// 原生核心 + 網頁介面層（Capacitor 式，但不引第三方框架）：
+/// - 原生 Swift：相機 / CoreML 雙模型 / 陀螺儀 / 警告決策（WarningEngine）
+///   / 聲音 / CoreHaptics 震動。safetyGate 永遠在原生，熱更新碰不到。
+/// - 網頁層（WebUI/index.html + style.css + bridge.js）：只顯示
+///   WarningState（狀態帶 / BEV / 巨字 / 預覽小窗 / 設定），按鈕事件回傳原生。
+///   介面就是網頁版原型 v24 的顯示層抽出，改版面不用重簽。
+///
+/// Bridge 協定：
+/// - JS -> 原生：webkit.messageHandlers.native.postMessage({type, ...})（單一定版）
+///   type: ready | ack{seq,gen} | start | stop | toggleMute |
+///         settingsOpen | settingsClose | settings{values} | clearSettings
+///   先經 WebMessageGate（本檔）：type 白名單、ack/settings/control
+///   token-bucket 節流、未知 type 直接丟棄、ready 每載入世代只收一次
+///   且須在該世代 didCommit 後（舊頁 ready 不綁新世代）；stop 永不節流、
+///   載入過渡期也放行（使用者不可被困）。再由 WebMessageHandler 複查
+///   主 frame 且 URL 恰為載入根目錄 index.html。
+///   JS 控制邊界：JS 送的只是意圖（start/stop/設定值），警告等級、
+///   顏色、聲音、震動全由原生決定；偵測中不可同時關聲音+震動、
+///   不可 clearSettings（WebMessageHandler 把關）。
+/// - 原生 -> JS：window.PedestrianUI.render(payload)（唯一入口，不接受
+///   JS 自行定義的 onNativeState 攔截）。節流 10Hz（timer，.common
+///   runloop mode，UI tracking 不停滯）+ 內容不變不重送（0.5 秒
+///   心跳除外，去重以已 ack 指紋為準，未 ack 不樂觀假設送達）；
+///   danger 不等 timer、繞過節流立即推送。
+///   JS render 成功後經雙 requestAnimationFrame 回 ack{seq,gen}
+///   （綁快照序號與載入世代，見 bridge.js schedulePaintAck）；
+///   雙 rAF 不證明 compositor 已上屏，ack 續期效力以擷取錨點
+///   封頂（擷取後 1.2 秒 + 0.65 秒寬限），同錨點心跳 ack 不
+///   續期。eval 回呼與 paint-ack 雙通道逐包監看凍結（後續
+///   10Hz 推送不餵飽最舊未回呼的逾時），任一逾時走死亡恢復
+///   並切原生全屏備援（ContentView 不透明全屏 + 原生
+///   banner/按鈕），綠色不無限殘留。
+///   凍結/ready 逾時一律單調時鐘（systemUptime）+ 背景/ inactive
+///   豁免（回前景時把背景期間從年齡扣除），牆鐘跳變與切背景不誤判。
+/// - 子資源邊界（原生強制，不靠頁面 CSP）：WKContentRuleList 封鎖
+///   一切載入，只放行載入根目錄下三檔；編譯失敗 fail-closed 不載入。
+///   導航鎖只准主 frame 以 .other/.reload 載入根目錄 index.html；
+///   JS 自行 reload 視為新世代（遞增 generation、切備援、排
+///   ready 逾時），失敗走死亡恢復，不繞世代與備援。
+/// 預覽小窗不在網頁層：原生 PreviewOverlay 直接掛 AVCaptureVideoPreviewLayer
+/// 疊在 WebView 右上（零編碼），網頁 #viewport 保持隱藏。
+///
+/// 熱更新（已接通、未部署推送）：介面三檔可由熱更新包換掉，載入
+/// 優先序與信任檢查見 WebUILoader.swift。bridge 死亡時以實際載入
+/// 版號 discard（reason 分級：只有 packFault 永久封殺，transient/
+/// shellSide 只本次抑制退 bundled），絕不白畫面；偵測中自動恢復
+/// 重載凍結目前生效 UI 版，不切 pending/已切槽未載入的新版。
+/// 邊界（Guideline 2.5.2）：熱更新只換顯示層資源，不含警告邏輯。
+
+/// 原生 -> JS 快照（JSON schema v1）。欄位與 bridge.js render() 一一對應，
+/// 改一邊要改另一邊。頂層 hfovDeg/blindZoneM/gateReady 為 bridge.js 相容
+/// 欄位，bev 巢狀物件為同一份 BEV 資料的正規位置，兩處同源同值。
+struct WebUIPayload: Encodable {
+    /// BEV 鳥瞰圖參數（rangeM/corridorHalfM 對齊 bridge.js 與 ContentView）。
+    struct BEV: Encodable {
+        var rangeM: Double = 6.0
+        var corridorHalfM: Double = 0.6
+        var hfovDeg: Double
+        var blindZoneM: Double
+        var gateReady: Bool
+        /// 地面可見區多邊形環（[lat, dist] 公尺，左緣近→遠＋右緣
+        /// 遠→近），Geometry.visibleLatRangeM 逐列保守內縮後組裝
+        /// （webPayload）。nil = 算不出/閘門關，輸出明確 null，
+        /// JS 退回保守重建或不宣稱覆蓋，不可假造。
+        var visiblePolygon: [[Double]]? = nil
+    }
+    struct Settings: Encodable {
+        var phoneHeightM: Double
+        var longEdgeFovDeg: Double
+        var depthScale: Double
+        var walkSpeed: Double
+        var previewOn: Bool
+        var soundOn: Bool
+        var vibrationOn: Bool
+        var depthOn: Bool
+    }
+    struct ObstacleDTO: Encodable {
+        var id: String
+        var label: String
+        var superClass: String
+        var dist: Double?
+        var lat: Double?
+        var bearing: Double
+        var level: String          // clear / caution / danger
+        var levelRaw: Int          // WarningLevel.rawValue（2/3/4）
+        var inCorridor: Bool
+        var tooClose: Bool
+        var depthUnknown: Bool
+        var distText: String
+        var distRangeText: String
+        var ttcText: String
+        var srcText: String
+        var color: String          // BEV 顏色（原生決定，顯示層不判斷等級色）
+    }
+    var v: Int = 1                 // schema 版本
+    var seq: Int = 0               // 推送序號（Coordinator 送出時蓋，單調遞增）
+    // 快照世代（Coordinator 蓋 loadGeneration）：JS ack 須原樣
+    // 回帶 gen，gate/Coordinator 驗證 ack 綁定該世代快照，
+    // 舊頁/自行 reload 前的 ack 不得替新世代續期。
+    var gen: Int = 0
+    var tsMs: Int64 = 0            // 送出時刻 epoch 毫秒（Coordinator 蓋）
+    // P0 #7：state 本身的年齡（毫秒，webPayload 組包時算，錨點為
+    // 幀擷取時刻、單調時鐘，見 WarningEngine.stateAnchorUptime）。
+    // JS 以 stateAgeMs + 傳輸時間（收到牆鐘 - tsMs）+ 收到後單調
+    // 經過時間判 stale（>1.2 秒）；心跳重送舊 clear 時年齡持續
+    // 長大，不被 tsMs/收到時刻洗白餵飽 stale 防線。
+    var stateAgeMs: Int = 0
+    var level: String              // notReady / degraded / clear / caution / danger
+    var levelRaw: Int              // WarningLevel.rawValue（0–4）
+    var bannerText: String
+    var gateReady: Bool
+    var isRunning: Bool
+    var cameraReady: Bool
+    var modeLabel: String
+    var nearestArrow: String
+    var nearestTitle: String
+    var nearestDistance: String
+    var nearestSub: String
+    var tiltDeg: Double
+    var rollDeg: Double
+    var tiltValid: Bool
+    var blindZoneM: Double
+    var hfovDeg: Double
+    var fps: Double
+    var detectorReady: Bool
+    var depthReady: Bool
+    var gyroReady: Bool = false
+    var soundReady: Bool = false
+    var vibrationReady: Bool = false
+    var muted: Bool
+    var muteRemaining: Int
+    var settingsOpen: Bool = false   // 原生 sheet 認知，JS 同步用（P1）
+    // 第5輪整合D：WebUI 獨立驗證欄位（整合A 已暴露，webPayload
+    // 接真值）。nil 輸出明確 null = 未知/無目標，JS fail-closed
+    // 降級（近似挑目標、深度未確認、永不綠）；非 null exact 採用。
+    // depthAgeMs 為組包當下即時圖齡（引擎計算），JS 以 ≤1200ms
+    // 獨立複驗 depthFresh，不只信旗標。
+    var warnTargetId: String? = nil
+    var nearestId: String? = nil
+    var depthFresh: Bool? = nil
+    var depthAgeMs: Int? = nil
+    /// 螢幕喚醒鎖實測（引擎 wakeLockHeld：isRunning 且系統
+    /// isIdleTimerDisabled），不以意圖推測。
+    var wakeLockHeld: Bool = false
+    /// 校準旗標：幾何為引擎宣稱（捲尺擬合＋holdout 證據入口才
+    /// 成立）、深度為有效值（綁模型版本，換模型自動不成立）；
+    /// JS 獨立驗證，任一未校準（深度開啟時）永不給綠。
+    var geometryCalibrated: Bool = false
+    var depthScaleCalibrated: Bool = false
+    var settings: Settings
+    var bev: BEV
+    var obstacles: [ObstacleDTO]
+}
+
+extension WebUIPayload {
+    private enum CodingKeys: String, CodingKey {
+        case v, seq, gen, tsMs, stateAgeMs, level, levelRaw, bannerText
+        case gateReady, isRunning, cameraReady, modeLabel
+        case nearestArrow, nearestTitle, nearestDistance, nearestSub
+        case tiltDeg, rollDeg, tiltValid, blindZoneM, hfovDeg, fps
+        case detectorReady, depthReady, gyroReady, soundReady
+        case vibrationReady, muted, muteRemaining, settingsOpen
+        case warnTargetId, nearestId, depthFresh, depthAgeMs
+        case wakeLockHeld, geometryCalibrated, depthScaleCalibrated
+        case settings, bev, obstacles
+    }
+    /// Optional 欄位輸出明確 null（合成 Encodable 會省略 key）：
+    /// null = 未知/無目標，JS 維持誠實降級顯示（近似挑目標、
+    /// 深度新鮮度未確認、永不綠）；非 null 才是原生真值，
+    /// JS exact 採用、不近似替代。
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(v, forKey: .v)
+        try c.encode(seq, forKey: .seq)
+        try c.encode(gen, forKey: .gen)
+        try c.encode(tsMs, forKey: .tsMs)
+        try c.encode(stateAgeMs, forKey: .stateAgeMs)
+        try c.encode(level, forKey: .level)
+        try c.encode(levelRaw, forKey: .levelRaw)
+        try c.encode(bannerText, forKey: .bannerText)
+        try c.encode(gateReady, forKey: .gateReady)
+        try c.encode(isRunning, forKey: .isRunning)
+        try c.encode(cameraReady, forKey: .cameraReady)
+        try c.encode(modeLabel, forKey: .modeLabel)
+        try c.encode(nearestArrow, forKey: .nearestArrow)
+        try c.encode(nearestTitle, forKey: .nearestTitle)
+        try c.encode(nearestDistance, forKey: .nearestDistance)
+        try c.encode(nearestSub, forKey: .nearestSub)
+        try c.encode(tiltDeg, forKey: .tiltDeg)
+        try c.encode(rollDeg, forKey: .rollDeg)
+        try c.encode(tiltValid, forKey: .tiltValid)
+        try c.encode(blindZoneM, forKey: .blindZoneM)
+        try c.encode(hfovDeg, forKey: .hfovDeg)
+        try c.encode(fps, forKey: .fps)
+        try c.encode(detectorReady, forKey: .detectorReady)
+        try c.encode(depthReady, forKey: .depthReady)
+        try c.encode(gyroReady, forKey: .gyroReady)
+        try c.encode(soundReady, forKey: .soundReady)
+        try c.encode(vibrationReady, forKey: .vibrationReady)
+        try c.encode(muted, forKey: .muted)
+        try c.encode(muteRemaining, forKey: .muteRemaining)
+        try c.encode(settingsOpen, forKey: .settingsOpen)
+        try c.encode(warnTargetId, forKey: .warnTargetId)
+        try c.encode(nearestId, forKey: .nearestId)
+        try c.encode(depthFresh, forKey: .depthFresh)
+        try c.encode(depthAgeMs, forKey: .depthAgeMs)
+        try c.encode(wakeLockHeld, forKey: .wakeLockHeld)
+        try c.encode(geometryCalibrated, forKey: .geometryCalibrated)
+        try c.encode(depthScaleCalibrated, forKey: .depthScaleCalibrated)
+        try c.encode(settings, forKey: .settings)
+        try c.encode(bev, forKey: .bev)
+        try c.encode(obstacles, forKey: .obstacles)
+    }
+}
+
+extension WebUIPayload.BEV {
+    private enum CodingKeys: String, CodingKey {
+        case rangeM, corridorHalfM, hfovDeg, blindZoneM, gateReady
+        case visiblePolygon
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(rangeM, forKey: .rangeM)
+        try c.encode(corridorHalfM, forKey: .corridorHalfM)
+        try c.encode(hfovDeg, forKey: .hfovDeg)
+        try c.encode(blindZoneM, forKey: .blindZoneM)
+        try c.encode(gateReady, forKey: .gateReady)
+        try c.encode(visiblePolygon, forKey: .visiblePolygon)
+    }
+}
+
+extension WebUIPayload.ObstacleDTO {
+    private enum CodingKeys: String, CodingKey {
+        case id, label, superClass, dist, lat, bearing, level, levelRaw
+        case inCorridor, tooClose, depthUnknown
+        case distText, distRangeText, ttcText, srcText, color
+    }
+    /// dist/lat 未知時輸出明確 null（合成 Encodable 會省略 key），
+    /// JS 端以 `o.dist == null` 判斷距離未知，schema 也較完整。
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(label, forKey: .label)
+        try c.encode(superClass, forKey: .superClass)
+        try c.encode(dist, forKey: .dist)   // Optional overload：nil -> null
+        try c.encode(lat, forKey: .lat)
+        try c.encode(bearing, forKey: .bearing)
+        try c.encode(level, forKey: .level)
+        try c.encode(levelRaw, forKey: .levelRaw)
+        try c.encode(inCorridor, forKey: .inCorridor)
+        try c.encode(tooClose, forKey: .tooClose)
+        try c.encode(depthUnknown, forKey: .depthUnknown)
+        try c.encode(distText, forKey: .distText)
+        try c.encode(distRangeText, forKey: .distRangeText)
+        try c.encode(ttcText, forKey: .ttcText)
+        try c.encode(srcText, forKey: .srcText)
+        try c.encode(color, forKey: .color)
+    }
+}
+
+extension WarningEngine {
+    /// 組 bridge 快照（主執行緒）。
+    func webPayload() -> WebUIPayload {
+        func levelName(_ l: WarningLevel) -> String {
+            switch l {
+            case .notReady: return "notReady"
+            case .degraded: return "degraded"
+            case .clear: return "clear"
+            case .caution: return "caution"
+            case .danger: return "danger"
+            }
+        }
+        func color(_ l: WarningLevel) -> String {
+            switch l {
+            case .danger: return "#ff4545"
+            case .caution: return "#ffc531"
+            default: return "#2ee66b"
+            }
+        }
+        // 非有限值（NaN/Inf）會讓 JSONEncoder 整包 throw、快照靜默停送，
+        // 一律先消毒；四捨五入縮小 payload 並讓去重指紋穩定。
+        func fin(_ x: Double, _ places: Double) -> Double {
+            guard x.isFinite else { return 0 }
+            let m = pow(10, places)
+            return (x * m).rounded() / m
+        }
+        func finOpt(_ x: Double?, _ places: Double) -> Double? {
+            guard let x, x.isFinite else { return nil }
+            return fin(x, places)
+        }
+        // P1-1：JS validatePayload 對每欄都有範圍/長度上限，任一欄
+        // 超出就整包打回 stale 並觸發原生 ack 逾時恢復迴圈。原生組包
+        // 先夾進 schema 範圍（夾值只影響顯示，警告判定早已在原生完成，
+        // 不可因一個顯示欄位異常就讓整個介面反覆死亡恢復）。
+        func clampFin(_ x: Double, _ lo: Double, _ hi: Double,
+                      _ places: Double) -> Double {
+            min(max(fin(x, places), lo), hi)
+        }
+        func clampOpt(_ x: Double?, _ lo: Double, _ hi: Double,
+                      _ places: Double) -> Double? {
+            finOpt(x, places).map { min(max($0, lo), hi) }
+        }
+        // JS schema 以 String.length（UTF-16 code unit）計長，Swift
+        // text.count 是 grapheme cluster：emoji/ZWJ/組合字元一字可占
+        // 多個 UTF-16 unit，舊 trunc 會放行超長字串整包被打回。
+        // 改以 UTF-16 長度截斷，且不切開 grapheme（不產生孤立代理對）。
+        func trunc(_ text: String, _ maxUTF16: Int) -> String {
+            guard text.utf16.count > maxUTF16 else { return text }
+            var result = ""
+            var used = 0
+            for character in text {
+                let units = String(character).utf16.count
+                if used + units > maxUTF16 { break }
+                result.append(character)
+                used += units
+            }
+            return result
+        }
+        // JS schema 要求 bannerText/label 非空：首個 grapheme 本身
+        // 超過上限時 trunc 回空字串，須退回 fail-closed 文案。
+        func truncNonEmpty(_ text: String, _ maxUTF16: Int,
+                           fallback: String) -> String {
+            let truncated = trunc(text, maxUTF16)
+            return truncated.isEmpty ? fallback : truncated
+        }
+        // 障礙上限 64（JS schema）且 id 不可空/重複：超量截斷、
+        // 空 id 補序號、重複 id 只留第一筆，避免整包被打回。
+        var seenObstacleIDs: Set<String> = []
+        let obstacleDTOs: [WebUIPayload.ObstacleDTO] = obstacles
+            .prefix(64).enumerated().compactMap { index, o in
+                // id 也夾 UTF-16 長度（JS 無上限但 payload 不可無界）；
+                // 截斷後才查空/重複，避免截斷製造重複 id 整包被打回。
+                let truncatedID = trunc(o.id, 100)
+                let oid = truncatedID.isEmpty ? "obstacle-\(index)" : truncatedID
+                guard seenObstacleIDs.insert(oid).inserted else { return nil }
+                // 障礙等級 schema 只收 clear/caution/danger：引擎若給
+                // degraded/notReady 障礙，顯示層以 caution 呈現
+                // （fail-closed，不洗成 clear、也不整包打回）。
+                let obstacleLevel: WarningLevel =
+                    (o.level == .clear || o.level == .danger) ? o.level : .caution
+                return .init(
+                    id: oid,
+                    label: truncNonEmpty(o.label, 100, fallback: "障礙物"),
+                    // superClass schema 只收四值；未知 rawValue 降為
+                    // unknown，不整包打回（fail-closed 呈現）。
+                    superClass: ["vehicle", "person", "static", "unknown"]
+                        .contains(o.superClass.rawValue)
+                        ? o.superClass.rawValue : "unknown",
+                    dist: clampOpt(o.dist, 0, 50, 3),
+                    lat: clampOpt(o.lat, -20, 20, 3),
+                    bearing: clampFin(o.bearing, -180, 180, 1),
+                    level: levelName(obstacleLevel),
+                    levelRaw: obstacleLevel.rawValue,
+                    inCorridor: o.inCorridor,
+                    tooClose: o.tooClose, depthUnknown: o.depthUnknown,
+                    distText: trunc(o.distText, 100),
+                    distRangeText: trunc(o.distRangeText, 100),
+                    ttcText: trunc(o.ttcText, 100),
+                    srcText: trunc(o.srcText, 100),
+                    color: color(obstacleLevel))
+            }
+        // bev.visiblePolygon（第5輪整合D）：Geometry
+        // .visibleLatRangeM 含 tiltBias/roll，逐列 0.2m 保守內縮
+        // （向中心縮 max(0.05m, 寬 3%)，同 bridge.js 保守重建）。
+        // 幾何設定鏡像 WarningEngine.geometrySnapshot（private，
+        // 直向 720×1280 假設）；引擎若改傳校準紀錄/FOV 知識，
+        // 此處須同步，否則多邊形與 blindZoneM 基準漂移——JS 另以
+        // blindZoneM 交叉驗證前緣，不符整區不宣稱（fail-closed）。
+        // 閘門關/未運行/列數不足回 nil，不宣稱覆蓋；中段列算不出
+        // 即截斷，不跨缺口橋接假可見區。
+        let visiblePolygon: [[Double]]? = {
+            guard isRunning, state.gateReady else { return nil }
+            var geo = GroundGeometry(config: GeometryConfig(
+                phoneHeightM: phoneHeightM,
+                longEdgeFovDeg: longEdgeFovDeg,
+                tiltBiasDeg: tiltBiasDeg,
+                calibrated: geometryCalibrated,
+                calibration: geometryCalibrationRecord,
+                fovKnowledge: currentFovKnowledge))
+            geo.streamWidth = 720
+            geo.streamHeight = 1280
+            var left: [[Double]] = []
+            var right: [[Double]] = []
+            var d = 0.2
+            while d <= 6.0 + 0.001 {
+                let dist = min(d, 6.0)
+                guard let range = geo.visibleLatRangeM(
+                    atForwardM: dist, tiltDeg: tiltDeg,
+                    rollDeg: rollDeg) else {
+                    if left.isEmpty { d += 0.2; continue }  // 近盲區
+                    break                                   // 中段缺口截斷
+                }
+                let inset = max(0.05, (range.right - range.left) * 0.03)
+                guard range.right - range.left > inset * 2 else {
+                    if left.isEmpty { d += 0.2; continue }
+                    break
+                }
+                left.append([fin(range.left + inset, 3), fin(dist, 3)])
+                right.append([fin(range.right - inset, 3), fin(dist, 3)])
+                d += 0.2
+            }
+            guard left.count >= 2 else { return nil }
+            return left + right.reversed()
+        }()
+        return WebUIPayload(
+            stateAgeMs: max(0, stateAgeMs),
+            level: levelName(state.level),
+            levelRaw: state.level.rawValue,
+            bannerText: truncNonEmpty(
+                state.bannerText, 500,
+                fallback: "⚠ 狀態不明，無法確認前方是否安全"),
+            gateReady: state.gateReady,
+            isRunning: isRunning,
+            cameraReady: cameraReady,
+            modeLabel: trunc(state.modeLabel, 100),
+            nearestArrow: trunc(state.nearestArrow, 8),
+            nearestTitle: trunc(state.nearestTitle, 200),
+            nearestDistance: trunc(state.nearestDistance, 100),
+            nearestSub: trunc(state.nearestSub, 500),
+            tiltDeg: clampFin(tiltDeg, -180, 180, 1),
+            rollDeg: clampFin(rollDeg, -180, 180, 1),
+            tiltValid: tiltValid,
+            blindZoneM: clampFin(blindZoneM, 0, 99, 2),
+            hfovDeg: clampFin(hfovDeg, 10, 180, 1),
+            fps: clampFin(fps, 0, 240, 1),
+            detectorReady: detectorReady, depthReady: depthReady,
+            gyroReady: gyroFresh,
+            soundReady: soundChannelReady,
+            vibrationReady: vibrationChannelReady,
+            muted: muted,
+            muteRemaining: min(max(muteRemaining, 0), 30),
+            settingsOpen: webSettingsOpen,
+            // 第5輪整合A 暴露真值：id 與障礙 DTO 同樣截 100
+            // UTF-16，JS exact 比對才對得上；空 id 視為無目標。
+            // depthAgeMs 夾 JS schema 上限，圖齡再舊也不整包打回。
+            warnTargetId: warnTargetId.flatMap {
+                let t = trunc($0, 100); return t.isEmpty ? nil : t
+            },
+            nearestId: nearestId.flatMap {
+                let t = trunc($0, 100); return t.isEmpty ? nil : t
+            },
+            depthFresh: depthFresh,
+            depthAgeMs: depthAgeMs.map { min(max($0, 0), 86_400_000) },
+            wakeLockHeld: wakeLockHeld,
+            geometryCalibrated: geometryCalibrated,
+            // 深度校準送有效值（綁模型版本），非原始宣稱旗標：
+            // 換模型後宣稱不成立，JS 不可據舊旗標給綠。
+            depthScaleCalibrated: depthScaleCalibratedEffective,
+            settings: .init(phoneHeightM: clampFin(phoneHeightM, 0.8, 1.4, 3),
+                            longEdgeFovDeg: clampFin(longEdgeFovDeg, 40, 85, 2),
+                            depthScale: clampFin(depthScale, 0.5, 2.0, 3),
+                            walkSpeed: clampFin(walkSpeed, 0.6, 2.2, 2),
+                            previewOn: previewOn, soundOn: soundOn,
+                            vibrationOn: vibrationOn, depthOn: depthOn),
+            bev: .init(hfovDeg: clampFin(hfovDeg, 10, 180, 1),
+                       blindZoneM: clampFin(blindZoneM, 0, 99, 2),
+                       gateReady: state.gateReady,
+                       visiblePolygon: visiblePolygon),
+            obstacles: obstacleDTOs)
+    }
+
+}
+
+/// WKWebView 宿主：載入 WebUI、收 JS 事件、10Hz 推快照。
+/// 載入失敗（熱更新包壞掉等）→ 退回內建版；內建也失敗 → 原生錯誤畫面
+/// （fail-closed：不假裝介面正常，警告聲音/震動仍由原生發出）。
+struct WebUIView: UIViewRepresentable {
+    @ObservedObject var engine: WarningEngine
+    /// 原生備援「重新載入介面」計數；變化時 .id 重建 WebView，
+    /// 新 Coordinator 以此 token 為初始 lastRetryToken，
+    /// 不把重建誤判為第二次手動重試（雙重 load/清失效標記）。
+    var retryToken: Int = 0
+    /// JS start 成對閘門（呼叫端 session 提供）：介面版與
+    /// 參數版不一致時回 false 擋下 start，不進 split 偵測。
+    var startGate: (() -> Bool)? = nil
+    /// 載入失敗回報綁 retryToken：舊 WebView 實例的遲到
+    /// async 回報由呼叫端以 token 忽略，不寫新實例狀態。
+    var onLoadFailedChange: ((Bool, Int) -> Void)? = nil
+    /// ready 已確認的實際載入版號與來源（健康確認用）：非 nil 表示
+    /// 該版 bridge 已 ready，source == .hotUpdate 時呼叫端可
+    /// HotUpdater.confirmHealthy(version:)；(nil, nil) 表示目前無
+    /// ready 介面（死亡恢復/載入失敗/重載開始），不可據此確認。
+    /// 第三參數為 retryToken，舊實例遲到 ready 由呼叫端忽略。
+    /// 載入中但未 ready 的版號見 Coordinator.loadedVersion。
+    var onLoadedVersionChange:
+        ((String?, WebUILoader.Source?, Int) -> Void)? = nil
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(engine: engine, initialRetryToken: retryToken)
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        // 訊息先經 gate（節流/世代綁定/白名單）再轉 WebMessageHandler；
+        // handler 本身不直接註冊，避免繞過 gate。
+        context.coordinator.messageGate.install(into: config.userContentController)
+        // 顯示層不需要任何網路/媒體權限；相機在原生。JS 控制邊界：
+        // 不准開新視窗、不准 inline 媒體、不准偵測電話/連結預覽。
+        config.mediaTypesRequiringUserActionForPlayback = .all
+        config.allowsInlineMediaPlayback = false
+        config.dataDetectorTypes = []
+        config.preferences.javaScriptCanOpenWindowsAutomatically = false
+        // 顯示層不需任何持久化（localStorage/快取/cookie）：非持久
+        // store 讓熱更新/重載不殘留舊頁面狀態，也少一條資料外洩面。
+        config.websiteDataStore = .nonPersistent()
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.navigationDelegate = context.coordinator
+        webView.allowsBackForwardNavigationGestures = false
+        webView.allowsLinkPreview = false
+        webView.isFindInteractionEnabled = false
+        // 不透明：凍結畫面不可透出底層；死亡時另由 ContentView
+        // 不透明全屏備援（原生 banner + 啟動/停止/靜音/重載按鈕）
+        // 完整覆蓋 WebView，凍結的綠色 clear 看不到也點不到。
+        webView.isOpaque = true
+        webView.backgroundColor = UIColor(red: 0.04, green: 0.055, blue: 0.075, alpha: 1)
+        webView.scrollView.isScrollEnabled = false
+        webView.scrollView.bounces = false
+        // safe area 由 CSS env() 處理（ContentView 全螢幕鋪滿）：
+        // scrollView 不可再自動加 inset，否則版面被推兩次。
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        let token = retryToken
+        context.coordinator.updateStartGate(startGate)
+        context.coordinator.updateLoadedVersionHandler { version, source in
+            DispatchQueue.main.async {
+                onLoadedVersionChange?(version, source, token)
+            }
+        }
+        context.coordinator.attach(webView: webView) { failed in
+            DispatchQueue.main.async {
+                onLoadFailedChange?(failed, token)
+            }
+        }
+        return webView
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        // 回呼每次 update 刷新（token 不變，.id 重建才換）：
+        // makeUIView 捕捉的舊回呼在 SwiftUI 重建狀態儲存後
+        // 可能寫進已失效的位置，備援遮罩永遠不出現/不消失。
+        let token = retryToken
+        context.coordinator.updateStartGate(startGate)
+        context.coordinator.updateLoadFailedHandler { failed in
+            DispatchQueue.main.async {
+                onLoadFailedChange?(failed, token)
+            }
+        }
+        context.coordinator.updateLoadedVersionHandler { version, source in
+            DispatchQueue.main.async {
+                onLoadedVersionChange?(version, source, token)
+            }
+        }
+        context.coordinator.retryIfRequested(token: retryToken)
+    }
+
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        coordinator.detach()
+        uiView.stopLoading()
+        uiView.navigationDelegate = nil
+        coordinator.messageGate.uninstall(from: uiView.configuration.userContentController)
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        private let engine: WarningEngine
+        let messageHandler: WebMessageHandler
+        let messageGate: WebMessageGate
+        private weak var webView: WKWebView?
+        private var timer: Timer?
+        /// 去重指紋（不含 seq/tsMs/stateAgeMs）：lastPayloadJSON 為
+        /// 最近「已送」指紋，lastAckedPayloadJSON 為最近「已 ack」
+        /// 指紋。去重以 acked 為準——已送未 ack 不樂觀假設送達，
+        /// 超過 in-flight 寬限（danger 0.15s/一般 0.3s）即重送，
+        /// 不等 0.5 秒心跳（舊寫法 danger 被去重延遲的根源）。
+        private var lastPayloadJSON = ""
+        private var lastAckedPayloadJSON = ""
+        private var pendingFingerprints: [Int: String] = [:]  // seq -> 指紋
+        private var lastSentLevel: String?
+        private var lastSentSettingsOpen: Bool?
+        private var lastSentIsRunning: Bool?
+        /// 以下時刻全為單調時鐘 systemUptime（秒）：牆鐘跳變
+        /// （NTP/手動改時間）不影響凍結/ready/節流判定。
+        private var lastSentAt: TimeInterval = -.infinity
+        private var seq = 0
+        private var engineCancellable: AnyCancellable?
+        private var jsReady = false
+        private var onLoadFailed: ((Bool) -> Void)?
+        /// 實際載入（或載入中）版號與來源：discard 綁此版號（不以
+        /// 當下 active 為準，競態下新裝好包不被誤記失敗），健康確認
+        /// 亦以此為準。ready 後另以 onLoadedVersionChange 通知呼叫端。
+        private(set) var loadedVersion: String?
+        private(set) var loadedSource: WebUILoader.Source?
+        private var loadedResolution: WebUILoader.Resolution?
+        private var onLoadedVersionChange:
+            ((String?, WebUILoader.Source?) -> Void)?
+        /// 已丟棄/抑制/版號不符而失效的版號：偵測中凍結與自動重載
+        /// 不得復活它（手動重試才清除，見 retryIfRequested）。
+        private var invalidatedLoadedVersion: String?
+        /// discard 回 busy（安裝/rollback 進行中）待退避重試：未丟棄
+        /// 成功前不宣稱退回、不重載同一壞包，停原生備援。
+        private var pendingDiscard: (version: String,
+                                      reason: WebUILoader.DiscardReason,
+                                      recordFreezeDeath: Bool)?
+        /// 偵測中不可切新版且舊版不可凍結重載：停備援，timer 等
+        /// 偵測停止（isDetectingActive 轉 false）後補載。
+        private var loadDeferredForDetecting = false
+        /// content-rule 編譯窗口後 resolution 過期的連續重 resolve
+        /// 次數（有界，ready/實際載入/手動重試歸零）。
+        private var staleResolutionReloads = 0
+        /// bridge 死亡原因（discard reason 分級依據，見
+        /// discardReason(for:version:)）。
+        private enum DeadBridgeCause {
+            case jsFreeze            // ready 後 eval/ack 逾時
+            case evalFailure         // render 連續 throw/缺失
+            case readyTimeout        // 分段 ready 逾時（未 ready）
+            case navigationFailure   // 導航載入失敗
+            case webContentTerminated
+            case contentRuleFailure  // content rule 編譯失敗（殼端）
+        }
+        // P0 #11 bridge 死亡恢復：ready timeout / WebContent 終止重載。
+        private var readyTimeout: DispatchWorkItem?
+        private var reloadWork: DispatchWorkItem?
+        private var reloadDeferred = false  // 退避到期時在背景，回前景再載
+        private var loadGeneration = 0
+        private var readyGeneration = -1    // ready 每世代只收一次
+        private var recoveryAttempts = 0  // 連續未 ready 的恢復次數，ready 後歸零
+        private var detached = false
+        /// 恢復進行中（已排退避重載）：didFail + WebContent 終止等
+        /// 重複死亡訊號不重複計數/排程，避免一次死亡吃光恢復額度。
+        private var recovering = false
+        /// 載入階段（分段逾時）：compiling 規則編譯 -> loading 等
+        /// didCommit -> committed 等 ready -> finished 等 ready 收尾。
+        private enum LoadPhase { case idle, compiling, loading, committed, finished, ready }
+        private var loadPhase: LoadPhase = .idle
+        private var loadStartedAt: TimeInterval = 0
+        private var phaseDeadlineAt: TimeInterval = 0
+        private var hardDeadlineAt: TimeInterval = 0
+        /// willResignActive 時刻（單調）：非 nil 表示 inactive/背景，
+        /// 凍結與 ready 判定暫停；回前景時把這段期間從各年齡扣除。
+        private var suspendedAt: TimeInterval?
+        private var lifecycleObservers: [NSObjectProtocol] = []
+        /// evaluateJavaScript 未回呼集合（evalID -> 送出單調時刻）。
+        /// P0-1：舊寫法單一 evalPendingSince 每推一包就被覆寫成現在，
+        /// 10Hz 推送把 2 秒凍結門檻永遠餵飽、永不觸發。改逐包追蹤，
+        /// 以「最舊未回呼」判凍結；回呼只清自己那包。
+        private var evalPending: [Int: TimeInterval] = [:]
+        private var evalCounter = 0
+        private var evalFailures = 0
+        /// 快照確認（P0）：JS render 成功經雙 rAF 回 ack{seq,gen}。
+        /// 雙 rAF 不證明 compositor 已上屏，故 ack 的效力以擷取
+        /// 錨點封頂：paintAckDeadline 不得晚於被 ack 快照擷取後
+        /// 1.2 秒 + 0.65 秒 paint 寬限，且只有錨點前進（引擎新
+        /// 幀）的 ack 能續期；同錨點心跳 ack 不續期、不更新
+        /// lastAckAt，舊狀態心跳無法無限延長綠窗。eval 回呼只
+        /// 證明 JS 引擎有回應；任一逾時走死亡恢復切原生備援。
+        private var lastAckSeq = 0
+        private var lastAckAt: TimeInterval = 0
+        private var paintAckDeadline: TimeInterval = .infinity
+        /// 最近一次「續期」ack 的擷取錨點：同錨點（引擎未發布
+        /// 新幀）的心跳/內容變化 ack 不得再續期 deadline。
+        private var lastAckedAnchorUptime: TimeInterval = -.infinity
+        /// seq -> 快照綁定資訊：世代、心跳（內容已 ack 重送）、
+        /// 安全相關（偵測中且非 notReady）、擷取錨點
+        /// （sentUptime - stateAgeMs）。ack 查無此 seq 或世代
+        /// 不符一律不認，不以寬限假設 paint 成功。
+        private var pendingSnapshotInfo:
+            [Int: (sentUptime: TimeInterval, stateAgeMs: Int,
+                   generation: Int, isHeartbeat: Bool,
+                   safetyRelevant: Bool,
+                   anchorUptime: TimeInterval)] = [:]
+        /// 恢復計數（P1）：60 秒窗內恢復次數上限，ready 不清零——
+        /// 「ready 後立刻死亡」反覆橫跳也不能無限重載。窗外自動衰減。
+        private var recoveryTimestamps: [TimeInterval] = []
+        /// JS 自行 reload 時刻（60 秒窗上限，防 reload 繞過
+        /// 恢復 rate limit 無限重置介面/世代）。
+        private var jsReloadTimestamps: [TimeInterval] = []
+        private var lastRetryToken = 0
+        private var lastManualRetryAt: TimeInterval = -.infinity
+        /// content rule cache 綁 controller 身分 + 規則內容 hash：
+        /// 只記 rootPath 的舊寫法在 WebView/controller 重建時誤判
+        /// 已掛規則，新 controller 無封鎖直接載入（fail-open）。
+        private weak var ruleListController: WKUserContentController?
+        private var ruleListIdentifier: String?
+        /// 分段 ready 逾時：總上限 4s（舊 8s×3 次+退避≈27s 才停
+        /// 備援）；編譯 1.5s / commit 2.5s / committed 後 ready 1.5s /
+        /// finished 後 0.75s，任一階段卡住提早恢復。本地三檔載入
+        /// 正常遠低於此，冷啟 WebContent 亦有餘裕。
+        private static let readyHardTimeoutSeconds: TimeInterval = 4
+        private static let compileTimeoutSeconds: TimeInterval = 1.5
+        private static let commitTimeoutSeconds: TimeInterval = 2.5
+        private static let committedReadyTimeoutSeconds: TimeInterval = 1.5
+        private static let finishedReadyTimeoutSeconds: TimeInterval = 0.75
+        private static let maxRecoveryAttempts = 2
+        private static let maxRecoveriesPerMinute = 5
+        /// 凍結/ack 逾時與綠窗一致（擷取後 1.2 秒）：舊值 2/2.5 秒
+        /// 使靜止 clear 時 JS/paint 凍結最長約 2.5 秒才切備援。
+        /// 正常 eval 回呼與雙 rAF ack 皆遠低於此（毫秒級），
+        /// inactive/背景另有豁免，不誤殺。
+        private static let freezeTimeoutSeconds: TimeInterval = 1.2
+        private static let ackTimeoutSeconds: TimeInterval = 1.2
+
+        init(engine: WarningEngine, initialRetryToken: Int = 0) {
+            self.engine = engine
+            self.messageHandler = WebMessageHandler(engine: engine)
+            self.messageGate = WebMessageGate(target: messageHandler)
+            // .id(reloadToken) 重建的新實例：attach 的首次
+            // load 就是本次重載，不再由 retryIfRequested
+            // 二次 load（清 invalidated/復活壞包/雙世代）。
+            self.lastRetryToken = initialRetryToken
+        }
+
+        func updateStartGate(_ gate: (() -> Bool)?) {
+            messageGate.startGate = gate
+        }
+
+        private func nowUptime() -> TimeInterval {
+            ProcessInfo.processInfo.systemUptime
+        }
+
+        func updateLoadFailedHandler(_ handler: @escaping (Bool) -> Void) {
+            onLoadFailed = handler
+        }
+
+        func updateLoadedVersionHandler(
+            _ handler: @escaping (String?, WebUILoader.Source?) -> Void) {
+            onLoadedVersionChange = handler
+        }
+
+        func attach(webView: WKWebView, onLoadFailed: @escaping (Bool) -> Void) {
+            // attach 冪等：重複 attach 不可疊第二個 timer/cancellable
+            // （雙 timer 雙倍推送、凍結偵測互相干擾）。
+            if self.webView === webView, timer != nil {
+                self.onLoadFailed = onLoadFailed
+                return
+            }
+            if timer != nil { detach() }
+            self.webView = webView
+            self.onLoadFailed = onLoadFailed
+            detached = false
+            installLifecycleObservers()
+            messageHandler.onReady = { [weak self] in
+                // ready 綁載入世代：每世代只收一次，且須已 didCommit
+                // （gate 亦擋 commit 前的 ready 並短暫保留等 commit，
+                // 舊頁 ready 不得冒充新頁 ready 解除備援遮罩）。
+                guard let self, !self.detached,
+                      self.readyGeneration != self.loadGeneration,
+                      self.loadPhase == .committed
+                        || self.loadPhase == .finished else { return }
+                self.readyGeneration = self.loadGeneration
+                self.loadPhase = .ready
+                self.jsReady = true
+                self.recoveryAttempts = 0
+                self.staleResolutionReloads = 0
+                self.loadDeferredForDetecting = false
+                // 這版已 ready 證明可載入，失效標記清除；下次死亡
+                // 仍以 loadedVersion 綁定 discard，無限橫跳由
+                // recoveryTimestamps 窗口上限擋。
+                self.invalidatedLoadedVersion = nil
+                self.evalPending = [:]
+                self.evalFailures = 0
+                self.lastAckSeq = self.seq
+                self.lastAckAt = self.nowUptime()
+                self.paintAckDeadline = self.lastAckAt
+                    + Self.ackTimeoutSeconds
+                self.lastAckedAnchorUptime = -.infinity
+                self.pendingSnapshotInfo = [:]
+                self.readyTimeout?.cancel(); self.readyTimeout = nil
+                self.reloadWork?.cancel(); self.reloadWork = nil
+                self.reloadDeferred = false
+                self.recovering = false
+                self.lastPayloadJSON = ""
+                self.lastAckedPayloadJSON = ""
+                self.pendingFingerprints = [:]
+                self.lastSentLevel = nil
+                self.lastSentSettingsOpen = nil
+                self.lastSentIsRunning = nil
+                self.onLoadFailed?(false)
+                // ready 已確認的實際載入版號：呼叫端健康確認
+                // （confirmHealthy）以此為準，不以當下 active 猜測。
+                self.onLoadedVersionChange?(self.loadedVersion,
+                                            self.loadedSource)
+                self.pushSnapshot(force: true)
+            }
+            messageHandler.onAck = { [weak self] ackSeq in
+                guard let self, !self.detached, self.jsReady,
+                      ackSeq > self.lastAckSeq, ackSeq <= self.seq,
+                      // ack 綁快照世代：查無待 ack 資訊（舊世代/
+                      // 已修剪/偽造 seq）或世代不符一律不認，
+                      // 不以寬限假設該快照已 paint 上屏。
+                      let info = self.pendingSnapshotInfo[ackSeq],
+                      info.generation == self.loadGeneration
+                else { return }
+                self.lastAckSeq = ackSeq
+                let now = self.nowUptime()
+                if info.safetyRelevant {
+                    // P0 心跳不得續期：錨點未前進（同擷取幀的
+                    // 心跳重送或內容變化）只推進 lastAckSeq，
+                    // deadline/lastAckAt 不動，舊狀態到期即切
+                    // 備援。錨點前進（引擎新幀）才續期，且
+                    // deadline 封頂擷取後 1.2 秒 + 0.65 秒
+                    // paint 寬限，ack 不能證明上屏的效力有界。
+                    if info.anchorUptime
+                        > self.lastAckedAnchorUptime + 0.05 {
+                        self.lastAckedAnchorUptime = info.anchorUptime
+                        self.lastAckAt = now
+                        self.paintAckDeadline = min(
+                            now + 0.65,
+                            info.anchorUptime
+                                + Self.ackTimeoutSeconds + 0.65)
+                    }
+                } else {
+                    // 未偵測/notReady 為 fail-closed 畫面，ack
+                    // 只作 paint 存活證明，可正常續期。
+                    self.lastAckAt = now
+                    self.paintAckDeadline = now + Self.ackTimeoutSeconds
+                    self.lastAckedAnchorUptime = info.anchorUptime
+                }
+                self.pendingSnapshotInfo = self.pendingSnapshotInfo
+                    .filter { $0.key > ackSeq }
+                if let fingerprint = self.pendingFingerprints[ackSeq] {
+                    self.lastAckedPayloadJSON = fingerprint
+                }
+                self.pendingFingerprints = self.pendingFingerprints
+                    .filter { $0.key > ackSeq }
+            }
+            // sheet 開/關以原生認知為真相，變更當下強制回送快照同步
+            // JS，避免節流/去重讓 settingsOpen 遲到、JS 本地防打架窗
+            // 過期後被舊快照把已關的 sheet 重新打開（throttle desync）。
+            messageHandler.onSettingsVisibilityChange = { [weak self] _ in
+                self?.pushSnapshot(force: true)
+            }
+            load()
+            // 10Hz 快照推送（與網頁版 BEV 重繪節奏一致）；內容不變不重送，
+            // 但傾角/倒數這類連續量靠 JSON 內容變化自然觸發。
+            // timer 掛 .common mode：scheduledTimer 預設 .default，
+            // UI tracking（捲動/手勢）期間停滯，快照中斷被 JS 誤判
+            // stale、凍結偵測也跟著停擺。
+            let snapshotTimer = Timer(timeInterval: 0.1, repeats: true) {
+                [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    // 偵測中延後的補載：偵測停止才載新版，偵測中
+                    // 絕不切換介面（見 load() 凍結邏輯）。
+                    if self.loadDeferredForDetecting, !self.jsReady,
+                       !HotUpdater.isDetectingActive {
+                        self.loadDeferredForDetecting = false
+                        self.load()
+                        return
+                    }
+                    // P0-1 JS/paint 凍結偵測：最舊未回呼 eval >1.2
+                    // 秒、已送快照 >1.2 秒未獲 paint-ack，或超過
+                    // paintAckDeadline（最後 paint 的狀態已逾擷取後
+                    // 1.2 秒綠窗）仍未獲下一次 ack，走死亡恢復，先切
+                    // 原生全屏備援遮住可能殘留的綠色畫面。
+                    // 逐包追蹤不被後續推送餵飽（見 evalPending 註解）。
+                    // inactive/背景豁免：JS 被系統節流/凍結不是死亡，
+                    // 回前景時年齡扣除背景期間（appDidBecomeActive）。
+                    if self.jsReady, self.suspendedAt == nil,
+                       UIApplication.shared.applicationState == .active {
+                        let now = self.nowUptime()
+                        if let oldest = self.evalPending.values.min(),
+                           now - oldest > Self.freezeTimeoutSeconds {
+                            self.recoverFromDeadBridge(cause: .jsFreeze)
+                            return
+                        }
+                        // deadline 到期即切備援，不以 seq 已 ack
+                        // 豁免：同錨點心跳 ack 已推進 lastAckSeq
+                        // 卻不續期，若仍要求 seq 未 ack，心跳
+                        // 會以競態無限掩蓋舊狀態到期。
+                        if now > self.paintAckDeadline
+                            || now - self.lastAckAt
+                                > Self.ackTimeoutSeconds {
+                            self.recoverFromDeadBridge(cause: .jsFreeze)
+                            return
+                        }
+                    }
+                    self.pushSnapshot()
+                }
+            }
+            snapshotTimer.tolerance = 0.01
+            RunLoop.main.add(snapshotTimer, forMode: .common)
+            timer = snapshotTimer
+            // danger 立即推送：objectWillChange 在變更前觸發，async 到下一
+            // runloop 讀到的就是新 state；非 danger 直接跳過，交給 timer。
+            // 已在 danger 時的更新也即時送（上限約 20Hz 合併），不等
+            // 10Hz timer、不被去重/節流延遲。
+            engineCancellable = engine.objectWillChange.sink { [weak self] _ in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, self.engine.state.level == .danger
+                        else { return }
+                        if self.lastSentLevel == "danger",
+                           self.nowUptime() - self.lastSentAt < 0.05 {
+                            return
+                        }
+                        self.pushSnapshot()
+                    }
+                }
+            }
+        }
+
+        // MARK: - 生命週期（背景豁免）
+
+        private func installLifecycleObservers() {
+            guard lifecycleObservers.isEmpty else { return }
+            let center = NotificationCenter.default
+            lifecycleObservers = [
+                center.addObserver(
+                    forName: UIApplication.willResignActiveNotification,
+                    object: nil, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, self.suspendedAt == nil else { return }
+                        self.suspendedAt = self.nowUptime()
+                    }
+                },
+                center.addObserver(
+                    forName: UIApplication.didBecomeActiveNotification,
+                    object: nil, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.appDidBecomeActive() }
+                },
+            ]
+        }
+
+        private func appDidBecomeActive() {
+            guard !detached else { return }
+            // suspendedAt 可能為 nil（attach 時已 inactive，沒收到
+            // willResignActive）：仍須重排 deadline/補載/同步，
+            // 不可直接返回讓 ready 逾時永遠不排。
+            let delta = suspendedAt.map { max(0, nowUptime() - $0) } ?? 0
+            suspendedAt = nil
+            // 把 inactive/背景期間從各年齡扣除：JS 與原生同時被
+            // 系統凍結，這段時間不算凍結、不算 ready 逾時。
+            if delta > 0 {
+                evalPending = evalPending.mapValues { $0 + delta }
+                lastAckAt += delta
+                if paintAckDeadline.isFinite { paintAckDeadline += delta }
+                if lastAckedAnchorUptime.isFinite {
+                    lastAckedAnchorUptime += delta
+                }
+                pendingSnapshotInfo = pendingSnapshotInfo.mapValues {
+                    (sentUptime: $0.sentUptime + delta,
+                     stateAgeMs: $0.stateAgeMs,
+                     generation: $0.generation,
+                     isHeartbeat: $0.isHeartbeat,
+                     safetyRelevant: $0.safetyRelevant,
+                     anchorUptime: $0.anchorUptime + delta)
+                }
+                if lastSentAt.isFinite { lastSentAt += delta }
+                loadStartedAt += delta
+                phaseDeadlineAt += delta
+                hardDeadlineAt += delta
+            }
+            if reloadDeferred {
+                reloadDeferred = false
+                if !jsReady {
+                    // 背景期間延後的 discard 重試優先：未丟棄成功
+                    // 前不直接 load 同一壞包。
+                    if pendingDiscard != nil {
+                        attemptPendingDiscardThenLoad()
+                    } else {
+                        load()
+                    }
+                    return
+                }
+            }
+            if loadDeferredForDetecting, !jsReady,
+               !HotUpdater.isDetectingActive {
+                loadDeferredForDetecting = false
+                load()
+                return
+            }
+            if jsReady {
+                pushSnapshot(force: true)   // 回前景立即同步最新狀態
+            } else if loadPhase != .idle, loadPhase != .ready {
+                scheduleReadyDeadline(generation: loadGeneration)
+            }
+        }
+
+        func detach() {
+            // 卸載時絕不靜默 discard：session 不知情下 state
+            // 退 bundled、新實例載 bundled、參數仍熱更新版
+            // 即 split-brain。待丟棄壞包留給新實例再次死亡
+            // 恢復/session 結算/下次啟動試啟動機制處理。
+            pendingDiscard = nil
+            onLoadedVersionChange?(nil, nil)
+            detached = true
+            jsReady = false
+            loadPhase = .idle
+            loadGeneration += 1   // 在途 eval/規則編譯回呼一律失效
+            evalPending = [:]
+            pendingFingerprints = [:]
+            pendingSnapshotInfo = [:]
+            paintAckDeadline = .infinity
+            lastAckedAnchorUptime = -.infinity
+            messageGate.invalidate()
+            messageHandler.allowedRootURL = nil
+            messageHandler.resetTransientState(rearmReady: true)
+            recovering = false
+            reloadDeferred = false
+            loadDeferredForDetecting = false
+            staleResolutionReloads = 0
+            loadedVersion = nil
+            loadedSource = nil
+            loadedResolution = nil
+            loadedRootURL = nil
+            invalidatedLoadedVersion = nil
+            suspendedAt = nil
+            for observer in lifecycleObservers {
+                NotificationCenter.default.removeObserver(observer)
+            }
+            lifecycleObservers = []
+            timer?.invalidate(); timer = nil
+            engineCancellable?.cancel(); engineCancellable = nil
+            readyTimeout?.cancel(); readyTimeout = nil
+            reloadWork?.cancel(); reloadWork = nil
+        }
+
+        /// 原生備援「重新載入介面」：使用者手動重試才重置恢復計數，
+        /// 自動路徑仍受窗口上限約束，不無限重載。手動重試亦有
+        /// 2 秒最小間隔（連按不重置 rate limit 洗掉上限），且介面
+        /// 已 ready 時不重載健康頁面。
+        func retryIfRequested(token: Int) {
+            guard token != lastRetryToken else { return }
+            lastRetryToken = token
+            guard !detached, !jsReady else { return }
+            let now = nowUptime()
+            guard now - lastManualRetryAt >= 2 else { return }
+            lastManualRetryAt = now
+            recoveryAttempts = 0
+            recoveryTimestamps = []
+            recovering = false
+            reloadDeferred = false
+            loadDeferredForDetecting = false
+            staleResolutionReloads = 0
+            reloadWork?.cancel(); reloadWork = nil
+            if engine.isRunning, pendingDiscard != nil {
+                // 偵測中手動重試不得 discard+退 bundled
+                // （參數仍熱更新版 split）：停備援延後，
+                // 停止後 timer/appDidBecomeActive 補結算。
+                loadDeferredForDetecting = true
+                onLoadFailed?(true)
+                onLoadedVersionChange?(nil, nil)
+                return
+            }
+            // 待丟棄壞包先重試 discard，busy 仍不重載同一壞包。
+            if pendingDiscard != nil {
+                attemptPendingDiscardThenLoad()
+                return
+            }
+            // 手動重試是使用者明確意圖：清除失效標記，允許凍結
+            // 重載舊版（偵測中）或載目前 active（非偵測中）。
+            // 已 packFault 丟棄/本次抑制的版 resolve 不會再回傳，
+            // 清除標記不會復活它。
+            invalidatedLoadedVersion = nil
+            load()
+        }
+
+        private var loadedRootURL: URL?
+
+        /// resolution 根目錄三檔仍在（一般檔案、非 symlink、非空）：
+        /// 偵測中凍結舊版與編譯窗口後重查用。熱更新版為已驗證
+        /// 快照，bundle 版為 bundle 內建三檔。
+        private func snapshotFilesExist(
+            _ resolution: WebUILoader.Resolution) -> Bool {
+            WebUILoader.requiredFiles.allSatisfy { name in
+                let url = resolution.rootURL.appending(path: name)
+                guard let values = try? url.resourceValues(
+                        forKeys: [.isRegularFileKey,
+                                  .isSymbolicLinkKey, .fileSizeKey])
+                else { return false }
+                return values.isRegularFile == true
+                    && values.isSymbolicLink != true
+                    && (values.fileSize ?? 0) > 0
+            }
+        }
+
+        private func load() {
+            reloadWork?.cancel(); reloadWork = nil
+            reloadDeferred = false
+            recovering = false
+            guard var resolution = WebUILoader.resolve() else {
+                readyTimeout?.cancel(); readyTimeout = nil
+                loadPhase = .idle
+                jsReady = false
+                loadedVersion = nil
+                loadedSource = nil
+                loadedResolution = nil
+                // P0 停止永遠可用：resolve 失敗切原生備援時保留
+                // 上一頁根目錄與 gate 來源檢查（closeForRecovery
+                // 只關一般訊息），舊頁 stop 仍可達 handler；
+                // invalidate/清 allowedRootURL 會把停止路徑封死。
+                // loadedRootURL 保留供 stop 來源比對，下次 load
+                // 成功即覆寫；導航鎖仍以它為準不放行新導航。
+                loadGeneration += 1
+                messageGate.closeForRecovery()
+                messageHandler.resetTransientState(rearmReady: true)
+                onLoadFailed?(true)
+                onLoadedVersionChange?(nil, nil)
+                return
+            }
+            // 待丟棄壞包（discard busy 重試中）：resolve 仍回同一
+            // 版時不重載它、不宣稱已退回，停備援排 discard 重試。
+            if let pending = pendingDiscard,
+               resolution.source == .hotUpdate,
+               resolution.version == pending.version {
+                loadPhase = .idle
+                jsReady = false
+                onLoadFailed?(true)
+                onLoadedVersionChange?(nil, nil)
+                scheduleDiscardRetry()
+                return
+            }
+            // 偵測中凍結目前生效 UI 版：pending 暫存不在 state，
+            // resolve 本來就載不到它（loader 偵測閘門擋切槽）；
+            // 但已切槽未載入的新版會被 resolve 回傳，自動恢復
+            // 重載若直接載它就是偵測中換介面。此處凍結舊版
+            // 快照重載；舊版已失效（discard/抑制/版號不符）且
+            // 新版不可切時停原生備援，等偵測停止補載。唯一放行
+            // 的切換是舊熱更新版已丟棄後退 bundled（必要備援，
+            // 不是 pending 新版）。
+            var frozenForDetecting = false
+            // 不只信 isDetectingActive：isRunning onChange 排程
+            // 窗口內閘門可能未更新，直接查 engine 與 appState。
+            if HotUpdater.isDetectingActive || engine.isRunning
+                || UIApplication.shared.applicationState
+                    == .background {
+                let pendingVersion = HotUpdater.hasPendingStagedInstall
+                    ? HotUpdater.pendingStagedVersion() : nil
+                let wouldSwitch = resolution.version != loadedVersion
+                    || resolution.source != loadedSource
+                let isPendingVersion = pendingVersion != nil
+                    && resolution.version == pendingVersion
+                    && resolution.version != loadedVersion
+                if wouldSwitch || isPendingVersion {
+                    if let previous = loadedResolution,
+                       invalidatedLoadedVersion != previous.version,
+                       snapshotFilesExist(previous) {
+                        resolution = previous
+                        frozenForDetecting = true
+                    } else if resolution.source == .bundled,
+                              engine.hotParameterVersion == nil
+                                || !engine.isRunning,
+                              invalidatedLoadedVersion != nil
+                                || loadedResolution.map(
+                                    { !snapshotFilesExist($0) }) == true {
+                        // 退 bundled 放行：參數已是殼預設（成對）
+                        // 或未偵測（回前景/停止後 session 同步
+                        // 參數、啟動閘門擋 split 偵測）。偵測中
+                        // 參數仍熱更新版時不載 bundled 造成
+                        // split，停原生備援等停止後補載成對。
+                    } else if loadedResolution == nil,
+                              !isPendingVersion,
+                              !engine.isRunning,
+                              UIApplication.shared.applicationState
+                                != .background {
+                        // 首次載入無舊版可凍結且未偵測/非背景：
+                        // 載目前 active 版（pending 暫存不在
+                        // state，不會被載到；參數由 session
+                        // 消費成對，成對前啟動閘門擋偵測）。
+                        // 偵測中/背景首次載入（reloadToken 重建
+                        // 新實例）若版號與參數不一致走下方延後，
+                        // 不先載新版造成 split。
+                    } else if loadedResolution == nil,
+                              !isPendingVersion,
+                              (resolution.source == .bundled
+                                && engine.hotParameterVersion == nil)
+                                || (resolution.source == .hotUpdate
+                                    && resolution.version
+                                        == engine.hotParameterVersion) {
+                        // 首次載入且與參數已成對：偵測中/背景
+                        // 重建亦可載同版，不切版。
+                    } else {
+                        loadDeferredForDetecting = true
+                        loadPhase = .idle
+                        jsReady = false
+                        messageGate.closeForRecovery()
+                        onLoadFailed?(true)
+                        onLoadedVersionChange?(nil, nil)
+                        return
+                    }
+                }
+            }
+            loadDeferredForDetecting = false
+            // 重載開始即作廢舊 ready：新世代 ready 前 session
+            // 不得以舊版 ready 確認健康/宣稱成對。
+            onLoadedVersionChange?(nil, nil)
+            loadedResolution = resolution
+            loadedVersion = resolution.version
+            loadedSource = resolution.source
+            loadedRootURL = resolution.rootURL.standardizedFileURL
+            jsReady = false
+            lastPayloadJSON = ""
+            lastAckedPayloadJSON = ""
+            pendingFingerprints = [:]
+            lastSentLevel = nil
+            lastSentSettingsOpen = nil
+            lastSentIsRunning = nil
+            evalPending = [:]
+            evalFailures = 0
+            pendingSnapshotInfo = [:]
+            lastAckSeq = seq
+            lastAckAt = nowUptime()
+            paintAckDeadline = lastAckAt + Self.ackTimeoutSeconds
+            lastAckedAnchorUptime = -.infinity
+            messageHandler.resetTransientState(rearmReady: true)
+            // handler/gate 來源檢查與導航鎖共用同一根目錄，載入前先設定。
+            messageHandler.allowedRootURL = loadedRootURL
+            loadGeneration += 1
+            let generation = loadGeneration
+            // gate 綁世代：commit 前只放行 stop，舊頁訊息不進新世代。
+            if let loadedRootURL {
+                messageGate.beginGeneration(generation, root: loadedRootURL)
+            }
+            // 分段 ready 計時自載入開始（含規則編譯）：編譯永不回呼、
+            // 導航不 commit、bridge.js 不 ready 各有階段逾時，總上限
+            // 4 秒；首載失敗不再等約 27 秒才停在原生備援。
+            loadPhase = .compiling
+            loadStartedAt = nowUptime()
+            hardDeadlineAt = loadStartedAt + Self.readyHardTimeoutSeconds
+            phaseDeadlineAt = min(loadStartedAt + Self.compileTimeoutSeconds,
+                                  hardDeadlineAt)
+            scheduleReadyDeadline(generation: generation)
+            // P0-4 原生封鎖子資源：先編譯 content rule list（封鎖一切、
+            // 只放行根目錄三檔）才載入；編譯失敗 fail-closed 切備援，
+            // 不靠頁面自帶 CSP（熱更新包可改掉 CSP）。
+            let resolutionToLoad = resolution
+            installContentRules(root: resolutionToLoad.rootURL,
+                                generation: generation) { [weak self] ok in
+                guard let self, !self.detached,
+                      self.loadGeneration == generation else { return }
+                guard ok, let webView = self.webView else {
+                    // 規則編譯失敗是殼端原因（shellSide，不封殺
+                    // 好包），走有界恢復退避重試後停備援。
+                    self.recoverFromDeadBridge(cause: .contentRuleFailure)
+                    return
+                }
+                // content-rule 非同步編譯窗口後、實際載入前重查：
+                // state 已變（discard/切槽/抑制/快照消失）就不載
+                // 過期 resolution，重新 resolve（有界次數，超限
+                // 停備援等手動重試）。偵測中凍結版刻意不對應目前
+                // state，改重查快照三檔仍在且未失效；偵測已停止
+                // 則重新 resolve 載目前 active 版，不再凍結。
+                let stillValid = frozenForDetecting
+                    ? ((HotUpdater.isDetectingActive
+                        || self.engine.isRunning)
+                        && self.snapshotFilesExist(resolutionToLoad)
+                        && self.invalidatedLoadedVersion
+                            != resolutionToLoad.version)
+                    : WebUILoader.isResolutionStillCurrent(
+                        resolutionToLoad)
+                guard stillValid else {
+                    guard self.staleResolutionReloads < 2 else {
+                        self.loadPhase = .idle
+                        self.jsReady = false
+                        self.readyTimeout?.cancel()
+                        self.readyTimeout = nil
+                        self.onLoadFailed?(true)
+                        self.onLoadedVersionChange?(nil, nil)
+                        return
+                    }
+                    self.staleResolutionReloads += 1
+                    self.load()
+                    return
+                }
+                self.staleResolutionReloads = 0
+                self.loadPhase = .loading
+                self.phaseDeadlineAt = min(
+                    self.nowUptime() + Self.commitTimeoutSeconds,
+                    self.hardDeadlineAt)
+                self.scheduleReadyDeadline(generation: generation)
+                webView.loadFileURL(resolutionToLoad.indexURL,
+                                    allowingReadAccessTo:
+                                        resolutionToLoad.rootURL)
+            }
+        }
+
+        /// 依目前階段 deadline 排 ready 逾時檢查。到期時若在
+        /// inactive/背景（suspendedAt 非 nil）不誤判死亡，
+        /// appDidBecomeActive 扣除背景期間後重排。
+        private func scheduleReadyDeadline(generation: Int) {
+            // didCommit/didFinish 觸發 gate flush ready 後，呼叫端
+            // 仍會走到這裡：已 ready 不再排逾時。
+            guard !jsReady, loadPhase != .ready, loadPhase != .idle
+            else { return }
+            readyTimeout?.cancel()
+            let phase = loadPhase
+            let delay = max(0, min(phaseDeadlineAt, hardDeadlineAt)
+                            - nowUptime())
+            let work = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, !self.detached,
+                          self.loadGeneration == generation,
+                          self.loadPhase == phase,
+                          !self.jsReady,
+                          self.suspendedAt == nil,
+                          UIApplication.shared.applicationState == .active
+                    else { return }
+                    self.recoverFromDeadBridge(cause: .readyTimeout)
+                }
+            }
+            readyTimeout = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay,
+                                          execute: work)
+        }
+
+        /// 編譯並掛上子資源封鎖規則：block 全部，僅 ignore-previous
+        /// 放行根目錄下 index.html/style.css/bridge.js（恰好三檔）。
+        /// allow regex 同時涵蓋 standardized 與 resolvingSymlinks
+        /// 兩種根路徑寫法（/var vs /private/var）：只放行字面寫法時
+        /// WebKit 正規化後的 style.css/bridge.js 請求會被自己擋下。
+        /// cache 綁 controller 身分 + 規則內容 SHA-256 identifier：
+        /// 同 controller 同規則才沿用，controller 重建必重掛。
+        private func installContentRules(root: URL, generation: Int,
+                                         completion: @escaping @MainActor (Bool) -> Void) {
+            guard let webView else { completion(false); return }
+            let controller = webView.configuration.userContentController
+            var rootStrings: [String] = []
+            for candidate in [root.standardizedFileURL,
+                              root.standardizedFileURL.resolvingSymlinksInPath()] {
+                var string = candidate.absoluteString
+                if !string.hasSuffix("/") { string += "/" }
+                if !rootStrings.contains(string) { rootStrings.append(string) }
+            }
+            var ruleObjects: [[String: Any]] = [
+                ["trigger": ["url-filter": ".*"],
+                 "action": ["type": "block"]],
+            ]
+            for rootString in rootStrings {
+                let pattern = "^"
+                    + NSRegularExpression.escapedPattern(for: rootString)
+                    + "(index\\.html|style\\.css|bridge\\.js)$"
+                ruleObjects.append(
+                    ["trigger": ["url-filter": pattern],
+                     "action": ["type": "ignore-previous-rules"]])
+            }
+            // JSONSerialization 產生規則字串，不手寫跳脫（反斜線/
+            // 引號跳脫錯誤會讓編譯必失敗、介面永遠進備援）。
+            guard let rulesData = try? JSONSerialization.data(
+                    withJSONObject: ruleObjects),
+                  let rules = String(data: rulesData, encoding: .utf8)
+            else { completion(false); return }
+            // identifier 綁規則內容 hash：規則變了 identifier 必變，
+            // 不會沿用 store 裡舊規則；同內容跨啟動穩定不累積。
+            let digest = SHA256.hash(data: rulesData)
+                .map { String(format: "%02x", $0) }.joined()
+            let identifier = "pedestrian-webui-" + String(digest.prefix(32))
+            if ruleListController === controller,
+               ruleListIdentifier == identifier {
+                completion(true)
+                return
+            }
+            WKContentRuleListStore.default().compileContentRuleList(
+                forIdentifier: identifier, encodedContentRuleList: rules)
+            { [weak self, weak controller] ruleList, _ in
+                MainActor.assumeIsolated {
+                    guard let self, !self.detached,
+                          self.loadGeneration == generation else { return }
+                    guard let ruleList, let controller,
+                          self.webView?.configuration
+                            .userContentController === controller
+                    else { completion(false); return }
+                    controller.removeAllContentRuleLists()
+                    controller.add(ruleList)
+                    self.ruleListController = controller
+                    self.ruleListIdentifier = identifier
+                    completion(true)
+                }
+            }
+        }
+
+        /// bridge 死亡統一恢復：導航失敗 / ready timeout /
+        /// WebContent 終止 / JS 凍結 / eval 連續失敗 / content
+        /// rule 編譯失敗共用。熱更新版先以實際載入版號 discard
+        /// （reason 分級，見 discardReason(for:version:)）退
+        /// bundled；DiscardOutcome 誠實處理——busy 不宣稱退回、
+        /// 不重載同一壞包（退避重試 discard），versionMismatch
+        /// 絕不丟棄已切換的新版。bundled 死亡則有限次退避重載，
+        /// 仍不 ready 就停原生全屏備援（fail-closed，不無限
+        /// 轉圈/重載迴圈；60 秒窗內恢復次數另有上限，ready
+        /// 不清零；手動重試亦有最小間隔，不洗掉 rate limit）。
+        /// 恢復期間只停顯示層推送，原生警告聲音/震動不受影響；
+        /// gate 關閉新世代訊息但 stop 仍放行，使用者可停。
+        private func recoverFromDeadBridge(cause: DeadBridgeCause) {
+            guard !detached else { return }
+            guard !recovering else {
+                onLoadFailed?(true)
+                return
+            }
+            recovering = true
+            jsReady = false
+            loadPhase = .idle
+            loadGeneration += 1   // 在途 eval 回呼失效，不誤清新頁面狀態
+            messageGate.closeForRecovery()
+            evalPending = [:]
+            pendingFingerprints = [:]
+            pendingSnapshotInfo = [:]
+            paintAckDeadline = .infinity
+            lastAckedAnchorUptime = -.infinity
+            evalFailures = 0
+            messageHandler.resetTransientState(rearmReady: true)
+            // 重載期間畫面凍結在最後一幀（可能殘留綠色 clear）：先切
+            // 原生全屏備援（即時 bannerText），ready 成功後清除。
+            onLoadFailed?(true)
+            onLoadedVersionChange?(nil, nil)
+            readyTimeout?.cancel(); readyTimeout = nil
+            lastPayloadJSON = ""
+            lastAckedPayloadJSON = ""
+            lastSentLevel = nil
+            lastSentSettingsOpen = nil
+            lastSentIsRunning = nil
+            let now = nowUptime()
+            recoveryTimestamps = recoveryTimestamps.filter { now - $0 < 60 }
+            recoveryTimestamps.append(now)
+            if loadedSource == .hotUpdate, let deadVersion = loadedVersion {
+                let graded = discardReason(for: cause, version: deadVersion)
+                let outcome = WebUILoader.discardHotUpdate(
+                    expectedVersion: deadVersion, reason: graded.reason)
+                switch outcome {
+                case .discarded, .cleanupFailed:
+                    // cleanupFailed 時狀態/抑制已生效、殘留檔案
+                    // 不會被重新採用，退 bundled 成立（不宣稱
+                    // 清理成功，介面無此文案）。
+                    if graded.recordFreezeDeath {
+                        recordPostReadyFreezeDeath(version: deadVersion)
+                    }
+                    invalidatedLoadedVersion = deadVersion
+                    pendingDiscard = nil
+                    ruleListController = nil   // 根目錄將改變，規則重編
+                    ruleListIdentifier = nil
+                    recoveryAttempts = 0   // 新版（bundled）重新計有界重試
+                    load()
+                case .alreadyBundled:
+                    invalidatedLoadedVersion = deadVersion
+                    pendingDiscard = nil
+                    ruleListController = nil
+                    ruleListIdentifier = nil
+                    recoveryAttempts = 0
+                    load()
+                case .versionMismatch:
+                    // 目前 active 已是別版（新裝/rollback）：絕不
+                    // 丟棄它。load() 依偵測凍結決定載新版或停
+                    // 備援等偵測停止，偵測中不切換。
+                    invalidatedLoadedVersion = deadVersion
+                    pendingDiscard = nil
+                    ruleListController = nil
+                    ruleListIdentifier = nil
+                    recoveryAttempts = 0
+                    load()
+                case .busy:
+                    // 安裝/rollback 進行中：未丟棄、未退回，不
+                    // 重載同一壞包，停備援退避重試 discard。
+                    pendingDiscard = (version: deadVersion,
+                                      reason: graded.reason,
+                                      recordFreezeDeath:
+                                        graded.recordFreezeDeath)
+                    scheduleDiscardRetry()
+                }
+                return
+            }
+            guard recoveryAttempts < Self.maxRecoveryAttempts,
+                  recoveryTimestamps.count <= Self.maxRecoveriesPerMinute
+            else {
+                onLoadFailed?(true)   // 停在原生備援，等使用者按重新載入
+                return
+            }
+            recoveryAttempts += 1
+            // 小退避（0.5s/1s）避免 WebContent 連續崩潰時重載迴圈
+            // 燒 CPU；配合 4 秒分段逾時，首載全失敗約 13 秒內停備援
+            // （備援遮罩在第一次恢復即已顯示，非等到最後）。
+            reloadWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, !self.detached, !self.jsReady
+                    else { return }
+                    // 背景到期不載入（JS 會被凍結誤判 ready 逾時），
+                    // 回前景由 appDidBecomeActive 補載。
+                    guard self.suspendedAt == nil,
+                          UIApplication.shared.applicationState == .active
+                    else { self.reloadDeferred = true; return }
+                    self.load()
+                }
+            }
+            reloadWork = work
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 0.5 * Double(recoveryAttempts),
+                execute: work)
+        }
+
+        /// discard reason 分級（只有 packFault 永久封殺）：
+        /// - contentRuleFailure：殼端規則編譯失敗，shellSide。
+        /// - evalFailure：ready 後 render 連續 throw/缺失，包的
+        ///   JS 本身壞，packFault。
+        /// - jsFreeze：ready 後凍結，第一次 transient（本次抑制
+        ///   退 bundled）並記錄；同版再次凍結（跨啟動）才
+        ///   packFault，避免暫時卡頓永久封殺已確認健康的好包，
+        ///   也不讓每啟動必凍的壞包無限重來。
+        /// - readyTimeout/navigationFailure/webContentTerminated：
+        ///   transient（冷啟逾時/暫時 IO/記憶體壓力不得封殺
+        ///   好包）；未 ready 的重複失敗由試啟動機制
+        ///   （beginLaunchTrialCheck，3 次耗盡回退+冷卻）有界
+        ///   處理。殘留：ready 後 WebContent 反覆終止只每次
+        ///   本次退 bundled，不永久封殺（記憶體壓力與 JS 崩潰
+        ///   無法區分，寧可每啟動退一次也不誤殺）。
+        private func discardReason(for cause: DeadBridgeCause,
+                                   version: String)
+            -> (reason: WebUILoader.DiscardReason,
+                recordFreezeDeath: Bool) {
+            switch cause {
+            case .contentRuleFailure:
+                return (.shellSide, false)
+            case .evalFailure:
+                return (.packFault, false)
+            case .jsFreeze:
+                return postReadyFreezeDeathCount(version: version) >= 1
+                    ? (.packFault, false) : (.transient, true)
+            case .readyTimeout, .navigationFailure,
+                 .webContentTerminated:
+                return (.transient, false)
+            }
+        }
+
+        // ready 後凍結死亡的跨啟動記錄（單一版號，30 天過期）：
+        // 格式 "version|count|epoch"。只供 jsFreeze 分級升級，
+        // 不作其他判定；版號不同即視為無記錄。
+        private static let freezeDeathDefaultsKey =
+            "webBridge.postReadyFreezeDeath.v1"
+
+        private func postReadyFreezeDeathCount(version: String) -> Int {
+            guard let raw = UserDefaults.standard.string(
+                    forKey: Self.freezeDeathDefaultsKey)
+            else { return 0 }
+            let parts = raw.split(separator: "|")
+            guard parts.count == 3, String(parts[0]) == version,
+                  let count = Int(parts[1]),
+                  let epoch = Double(parts[2]),
+                  Date().timeIntervalSince1970 - epoch < 30 * 24 * 3600
+            else { return 0 }
+            return count
+        }
+
+        private func recordPostReadyFreezeDeath(version: String) {
+            let count = postReadyFreezeDeathCount(version: version) + 1
+            UserDefaults.standard.set(
+                "\(version)|\(count)|\(Int(Date().timeIntervalSince1970))",
+                forKey: Self.freezeDeathDefaultsKey)
+        }
+
+        /// discard busy 退避重試（有界：maxRecoveryAttempts +
+        /// 60 秒窗上限；耗盡停備援，pendingDiscard 保留供手動
+        /// 重試/回前景再試，不無限重載同一壞包）。
+        private func scheduleDiscardRetry() {
+            guard pendingDiscard != nil, !detached, !jsReady else { return }
+            if engine.isRunning {
+                // 偵測中不 discard/不吃重試額度：延後到停止後
+                // timer 補載時再走 discard 結算。
+                loadDeferredForDetecting = true
+                return
+            }
+            let now = nowUptime()
+            recoveryTimestamps = recoveryTimestamps.filter { now - $0 < 60 }
+            guard recoveryAttempts < Self.maxRecoveryAttempts,
+                  recoveryTimestamps.count <= Self.maxRecoveriesPerMinute
+            else {
+                onLoadFailed?(true)
+                return
+            }
+            recoveryAttempts += 1
+            reloadWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, !self.detached, !self.jsReady,
+                          self.pendingDiscard != nil else { return }
+                    guard self.suspendedAt == nil,
+                          UIApplication.shared.applicationState == .active
+                    else { self.reloadDeferred = true; return }
+                    self.attemptPendingDiscardThenLoad()
+                }
+            }
+            reloadWork = work
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 0.5 * Double(recoveryAttempts),
+                execute: work)
+        }
+
+        /// 重試待丟棄壞包的 discard，成功/版號不符才 load；
+        /// 仍 busy 則再排退避（有界），不載同一壞包。
+        private func attemptPendingDiscardThenLoad() {
+            guard let pending = pendingDiscard else {
+                load()
+                return
+            }
+            if engine.isRunning {
+                // 偵測中不 discard+退 bundled（參數仍舊版
+                // split）：停備援延後，停止後補結算載成對版。
+                loadDeferredForDetecting = true
+                onLoadFailed?(true)
+                onLoadedVersionChange?(nil, nil)
+                return
+            }
+            let outcome = WebUILoader.discardHotUpdate(
+                expectedVersion: pending.version, reason: pending.reason)
+            switch outcome {
+            case .discarded, .cleanupFailed:
+                if pending.recordFreezeDeath {
+                    recordPostReadyFreezeDeath(version: pending.version)
+                }
+                invalidatedLoadedVersion = pending.version
+                pendingDiscard = nil
+                ruleListController = nil
+                ruleListIdentifier = nil
+                recoveryAttempts = 0
+                load()
+            case .alreadyBundled, .versionMismatch:
+                invalidatedLoadedVersion = pending.version
+                pendingDiscard = nil
+                ruleListController = nil
+                ruleListIdentifier = nil
+                recoveryAttempts = 0
+                load()
+            case .busy:
+                onLoadFailed?(true)
+                scheduleDiscardRetry()
+            }
+        }
+
+        /// 節流推送：一般快照最密 12.5Hz（timer 10Hz 為主節奏）且
+        /// 已 ack 內容不變不重送（0.5 秒心跳除外，心跳帶重算的
+        /// stateAgeMs 讓 JS 判 stale；同擷取錨點的心跳 ack 不
+        /// 續期 paint-ack 期限，見 onAck）。danger、settingsOpen/
+        /// isRunning 轉換與 force（ready/設定變更/回前景）繞過節流
+        /// 立即送；已送未 ack 的相同內容只等 in-flight 寬限就重送，
+        /// 不樂觀假設送達而延遲 danger。
+        private func pushSnapshot(force: Bool = false) {
+            guard jsReady, let webView else { return }
+            // 背景不推送：JS 被凍結，eval 只會累積；回前景 force 同步。
+            guard UIApplication.shared.applicationState != .background
+            else { return }
+            var payload = engine.webPayload()
+            let now = nowUptime()
+            let danger = payload.level == "danger"
+            let transition = payload.settingsOpen != lastSentSettingsOpen
+                || payload.isRunning != lastSentIsRunning
+                || (danger && lastSentLevel != "danger")
+            let immediate = force || danger || transition
+            // inactive（來電/控制中心）期間只送 danger/force，
+            // 一般快照等回 active 的 force 同步，不餵 eval 佇列。
+            if suspendedAt != nil, !immediate { return }
+            if !immediate, now - lastSentAt < 0.08 { return }
+            // 指紋不含 seq/tsMs/stateAgeMs，否則每包都不同、去重失效。
+            // 心跳重送時帶的是當下重算的 stateAgeMs，JS 靠它判 stale。
+            var fingerprintPayload = payload
+            fingerprintPayload.seq = 0
+            fingerprintPayload.gen = 0
+            fingerprintPayload.tsMs = 0
+            fingerprintPayload.stateAgeMs = 0
+            // depthAgeMs 每包遞增，同 stateAgeMs 不入指紋，否則
+            // 去重失效、靜止畫面也 10Hz 重送；depthFresh 翻轉
+            // 仍改指紋即時推送，圖齡顯示靠 0.5 秒心跳更新。
+            fingerprintPayload.depthAgeMs = nil
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            guard let fpData = try? encoder.encode(fingerprintPayload),
+                  let fingerprint = String(data: fpData, encoding: .utf8)
+            else { return }
+            if !force {
+                // 已 ack 且內容相同：0.5 秒心跳前不重送（danger
+                // 亦然，畫面已確認 paint 該 danger）。心跳須密於
+                // paintAckDeadline 寬限 0.65 秒，引擎新幀（錨點
+                // 前進）的心跳 ack 才能續期；同錨點不續期。
+                if fingerprint == lastAckedPayloadJSON,
+                   now - lastSentAt < 0.5 { return }
+                // 已送未 ack 且內容相同：in-flight 寬限後重送，
+                // 不等心跳（eval 遺失/JS 打回時 danger 不被去重困住）。
+                if fingerprint == lastPayloadJSON,
+                   fingerprint != lastAckedPayloadJSON,
+                   now - lastSentAt < (danger ? 0.15 : 0.3) { return }
+            }
+            // eval 未回呼上限：JS 卡住時不無界累積推送，凍結偵測
+            // 以最舊未回呼為準照常觸發；danger 仍可送。
+            if evalPending.count >= 30, !danger { return }
+            seq += 1
+            payload.seq = seq
+            payload.gen = loadGeneration
+            payload.tsMs = Int64(Date().timeIntervalSince1970 * 1000)
+            guard let data = try? encoder.encode(payload),
+                  let json = String(data: data, encoding: .utf8) else { return }
+            lastPayloadJSON = fingerprint
+            lastSentLevel = payload.level
+            lastSentSettingsOpen = payload.settingsOpen
+            lastSentIsRunning = payload.isRunning
+            lastSentAt = now
+            pendingFingerprints[seq] = fingerprint
+            if pendingFingerprints.count > 60 {
+                pendingFingerprints = pendingFingerprints
+                    .filter { $0.key > seq - 60 }
+            }
+            // paint-ack 綁定材料：世代、心跳（內容已 ack 重送）、
+            // 安全相關、擷取錨點（送出時刻 - 組包年齡）。
+            pendingSnapshotInfo[seq] = (
+                sentUptime: now,
+                stateAgeMs: payload.stateAgeMs,
+                generation: loadGeneration,
+                isHeartbeat: fingerprint == lastAckedPayloadJSON,
+                safetyRelevant: payload.isRunning
+                    && payload.level != "notReady",
+                anchorUptime: now
+                    - Double(payload.stateAgeMs) / 1000)
+            if pendingSnapshotInfo.count > 60 {
+                pendingSnapshotInfo = pendingSnapshotInfo
+                    .filter { $0.key > seq - 60 }
+            }
+            // U+2028/U+2029 在 JSON 字串內合法、JS 字面值需跳脫。
+            let safeJSON = json
+                .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+                .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+            // 逐包追蹤（P0-1/P1 eval generation）：每包獨立 ID +
+            // 載入世代；回呼只清自己那包，舊世代回呼不碰新頁面計數，
+            // 後續推送不覆寫最舊未回呼時刻，凍結門檻不被餵飽。
+            // PedestrianUI 缺失時主動 throw 計 eval 失敗，不靜默成功。
+            evalCounter += 1
+            let evalID = evalCounter
+            let generation = loadGeneration
+            evalPending[evalID] = nowUptime()
+            webView.evaluateJavaScript(
+                "(function(){if(!window.PedestrianUI"
+                + "||typeof window.PedestrianUI.render!==\"function\")"
+                + "{throw new Error(\"PedestrianUI missing\")};"
+                + "window.PedestrianUI.render(\(safeJSON))})()")
+            { [weak self] _, error in
+                MainActor.assumeIsolated {
+                    guard let self, !self.detached,
+                          self.loadGeneration == generation else { return }
+                    self.evalPending[evalID] = nil
+                    if error != nil {
+                        self.evalFailures += 1
+                        // 送達失敗不留去重指紋：下一 tick 立即重送，
+                        // 不等心跳。
+                        self.lastPayloadJSON = ""
+                        self.lastAckedPayloadJSON = ""
+                        if self.evalFailures >= 3 {
+                            self.evalFailures = 0
+                            self.recoverFromDeadBridge(cause: .evalFailure)
+                        }
+                    } else {
+                        self.evalFailures = 0
+                    }
+                }
+            }
+        }
+
+        // MARK: 導航鎖：只准主 frame 載入根目錄 index.html（P0-3）
+        // iOS 18 SDK 簽名：decisionHandler 為 @MainActor @Sendable
+        // （第3輪審查D P0-1：少 @Sendable 在新 SDK 不再符合
+        // WKNavigationDelegate 要求，導航鎖會靜默失效/編譯不過）。
+        // 子資源（css/js）不走導航決策，由 content rule list 封鎖；
+        // 這裡連「導航到根目錄 bridge.js」也擋，只准 index.html。
+        private func isAllowedIndexURL(_ url: URL?) -> Bool {
+            guard let url, url.isFileURL, url.query == nil,
+                  url.fragment == nil,
+                  // file URL 帶 host（file://host/path）路徑相同也擋，
+                  // 只認本機無 host 的載入 URL。
+                  url.host == nil || url.host?.isEmpty == true,
+                  let root = loadedRootURL
+            else { return false }
+            // P1-2：WebKit 可能把 /var 正規化成 /private/var（或反之），
+            // standardizedFileURL 不解 symlink，字面路徑比對會把自己
+            // 載入的 index.html 也擋下（白畫面）。兩邊都解 symlink
+            // 後再比；根目錄本身已在 loader 驗過非 symlink。
+            return url.standardizedFileURL.resolvingSymlinksInPath().path
+                == root.appending(path: "index.html")
+                    .standardizedFileURL.resolvingSymlinksInPath().path
+        }
+
+        func webView(_ webView: WKWebView,
+                     decidePolicyFor navigationAction: WKNavigationAction,
+                     decisionHandler: @escaping @MainActor @Sendable
+                        (WKNavigationActionPolicy) -> Void) {
+            // 只准主 frame 發起、主 frame 為目標、程式載入/reload；
+            // 連結點擊、表單、子 frame（含子 frame 導航主 frame 的
+            // frame-busting）、前進後退一律擋（顯示層無合法導航需求）。
+            guard navigationAction.sourceFrame.isMainFrame,
+                  navigationAction.targetFrame?.isMainFrame == true,
+                  navigationAction.navigationType == .other
+                    || navigationAction.navigationType == .reload,
+                  isAllowedIndexURL(navigationAction.request.url)
+            else {
+                decisionHandler(.cancel)
+                return
+            }
+            // P0 JS 自行 reload（location.reload / location 指派
+            // 同 URL）不得繞世代與備援：原生 load() 導航時
+            // loadPhase 必為 .loading；其餘階段的同 URL 導航
+            // 一律視為新世代重載——遞增 loadGeneration、gate
+            // 重新綁世代（舊頁訊息/ack 不進新世代）、作廢舊
+            // ready、切原生備援遮罩、排分段 ready 逾時；重載
+            // 失敗（導航失敗/ready 逾時）走死亡恢復切備援，
+            // 不停留在舊世代的 jsReady 假健康狀態。
+            if loadPhase != .loading {
+                let now = nowUptime()
+                jsReloadTimestamps = jsReloadTimestamps
+                    .filter { now - $0 < 60 }
+                jsReloadTimestamps.append(now)
+                guard jsReloadTimestamps.count
+                        <= Self.maxRecoveriesPerMinute,
+                      let root = loadedRootURL else {
+                    decisionHandler(.cancel)
+                    recoverFromDeadBridge(cause: .jsFreeze)
+                    return
+                }
+                loadGeneration += 1
+                let generation = loadGeneration
+                jsReady = false
+                recovering = false
+                evalPending = [:]
+                evalFailures = 0
+                pendingFingerprints = [:]
+                pendingSnapshotInfo = [:]
+                lastPayloadJSON = ""
+                lastAckedPayloadJSON = ""
+                lastSentLevel = nil
+                lastSentSettingsOpen = nil
+                lastSentIsRunning = nil
+                lastAckSeq = seq
+                lastAckAt = now
+                paintAckDeadline = now + Self.ackTimeoutSeconds
+                lastAckedAnchorUptime = -.infinity
+                messageHandler.resetTransientState(rearmReady: true)
+                messageGate.beginGeneration(generation, root: root)
+                loadPhase = .loading
+                loadStartedAt = now
+                hardDeadlineAt = now + Self.readyHardTimeoutSeconds
+                phaseDeadlineAt = min(
+                    now + Self.commitTimeoutSeconds, hardDeadlineAt)
+                onLoadedVersionChange?(nil, nil)
+                onLoadFailed?(true)   // 重載期間切原生備援遮罩
+                scheduleReadyDeadline(generation: generation)
+            }
+            decisionHandler(.allow)
+        }
+
+        func webView(_ webView: WKWebView,
+                     decidePolicyFor navigationResponse: WKNavigationResponse,
+                     decisionHandler: @escaping @MainActor @Sendable
+                        (WKNavigationResponsePolicy) -> Void) {
+            let ok = navigationResponse.isForMainFrame
+                && navigationResponse.canShowMIMEType
+                && navigationResponse.response.mimeType == "text/html"
+                && isAllowedIndexURL(navigationResponse.response.url)
+            decisionHandler(ok ? .allow : .cancel)
+        }
+
+        /// 載入階段推進（分段逾時 + gate 世代放行）：didCommit 後
+        /// 才接受該世代 ready/一般訊息；didFinish 後 ready 只剩
+        /// 0.75 秒收尾寬限。舊世代的遲到回呼在 phase 不符時忽略
+        /// （compiling/idle/ready 階段的 commit/finish 不推進）。
+        func webView(_ webView: WKWebView,
+                     didCommit navigation: WKNavigation!) {
+            guard loadPhase == .loading else { return }
+            loadPhase = .committed
+            phaseDeadlineAt = min(
+                nowUptime() + Self.committedReadyTimeoutSeconds,
+                hardDeadlineAt)
+            messageGate.setAccepting(true, generation: loadGeneration)
+            scheduleReadyDeadline(generation: loadGeneration)
+        }
+
+        func webView(_ webView: WKWebView,
+                     didFinish navigation: WKNavigation!) {
+            guard loadPhase == .loading || loadPhase == .committed
+            else { return }
+            loadPhase = .finished
+            phaseDeadlineAt = min(
+                nowUptime() + Self.finishedReadyTimeoutSeconds,
+                hardDeadlineAt)
+            messageGate.setAccepting(true, generation: loadGeneration)
+            scheduleReadyDeadline(generation: loadGeneration)
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!,
+                     withError error: Error) { handleLoadFailure(error) }
+        func webView(_ webView: WKWebView,
+                     didFailProvisionalNavigation navigation: WKNavigation!,
+                     withError error: Error) { handleLoadFailure(error) }
+
+        /// 導航鎖取消（-999）與政策中斷（102）是我們自己擋下的結果，
+        /// 不是 bridge 死亡；若也走恢復，JS 試圖導航一次就觸發重載
+        /// 迴圈。其餘失敗才恢復。
+        private func handleLoadFailure(_ error: Error) {
+            let nsError = error as NSError
+            if nsError.code == NSURLErrorCancelled { return }
+            if nsError.domain == WKError.errorDomain,
+               nsError.code == WKError.Code.frameLoadInterruptedByPolicyChange.rawValue {
+                return
+            }
+            recoverFromDeadBridge(cause: .navigationFailure)
+        }
+
+        /// P0 #11：WebContent 程序死亡（記憶體壓力/JS 崩潰）時畫面停在
+        /// 最後一幀，可能殘留綠色 clear 且永遠不會自己恢復。立即停推
+        /// 快照並重載介面；重載後 bridge.js 重新送 ready，原生 seq 續增、
+        /// JS 端 lastSeq 歸零，不會被 seq 驗證擋下。連續死亡超過上限
+        /// 由 recoverFromDeadBridge 切原生備援。
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            recoverFromDeadBridge(cause: .webContentTerminated)
+        }
+    }
+}
+
+
+/// JS -> 原生訊息閘門（註冊為 messageHandlers.native，轉交
+/// WebMessageHandler 做最終來源檢查與事件處理）：
+/// - type 白名單：未知 type 直接丟棄，不進 handler（flooding 防線）。
+/// - token bucket 節流：ack 40/s、settings 20/s、control 10/s、
+///   ready 3 burst；合法流量（ack 約 10–20Hz、settings 合併後
+///   約 8Hz）遠低於上限，灌爆只丟棄超額不影響正常事件。
+/// - stop 永不節流、載入過渡期（commit 前/恢復中）也放行，
+///   只要求主 frame + URL 恰為目前根目錄 index.html：
+///   stale/凍結/重載時使用者永遠停得掉（原生備援另有停止鈕）。
+/// - 世代綁定：beginGeneration 後 accepting=false，didCommit 才
+///   放行一般訊息；ready 每世代只轉交一次。commit 前到達的 ready
+///   短暫保留（最多 0.5 秒）等 commit——script message 與
+///   didCommit 回呼順序不保證，保留避免合法 ready 被丟棄後
+///   handler readyArmed 未消耗卻等不到第二個 ready 而重載迴圈；
+///   逾時未 commit 則丟棄（舊頁 ready 不綁新世代）。
+/// - settingsOpen/Close 間隔不足 0.25 秒時保留最新意圖延遲轉交，
+///   不被 handler 的 0.2 秒 sheet 節流丟棄——丟棄 close 會讓原生
+///   認知停在 open，快照同步把 JS 已關的 sheet 重新打開（desync）。
+/// 本類別只在主執行緒存取（WebKit 回呼、Coordinator、Dispatch
+/// main queue 皆主執行緒），不做額外同步。
+private final class WebMessageGate: NSObject, WKScriptMessageHandler {
+
+    /// JS start 成對閘門（Coordinator 轉交 session）：回
+    /// false 時丟棄 start，介面/參數不一致不進偵測。
+    var startGate: (() -> Bool)?
+    private weak var target: WebMessageHandler?
+    private weak var installedController: WKUserContentController?
+    private var generation = -1
+    private var accepting = false
+    private var readySeen = false
+    private var allowedIndexPath: String?
+    private var allowedIndexResolvedPath: String?
+    private var buckets: [String: (tokens: Double, last: TimeInterval)] = [:]
+    private var lastSheetForwardAt: TimeInterval = -.infinity
+    private var pendingSheetMessage: WKScriptMessage?
+    private var pendingSheetWork: DispatchWorkItem?
+    private var pendingReadyMessage: WKScriptMessage?
+    private var pendingReadyWork: DispatchWorkItem?
+    private var pendingReadyAttempts = 0
+    private var pendingSettingsMessage: WKScriptMessage?
+    private var pendingSettingsWork: DispatchWorkItem?
+
+    private static let knownTypes: Set<String> = [
+        "ready", "ack", "start", "stop", "toggleMute",
+        "settingsOpen", "settingsClose", "settings", "clearSettings",
+    ]
+
+    init(target: WebMessageHandler) {
+        self.target = target
+        super.init()
+    }
+
+    @MainActor
+    func install(into controller: WKUserContentController) {
+        guard installedController !== controller else { return }
+        if let installedController {
+            installedController.removeScriptMessageHandler(
+                forName: WebMessageHandler.handlerName)
+        }
+        controller.add(self, name: WebMessageHandler.handlerName)
+        installedController = controller
+    }
+
+    @MainActor
+    func uninstall(from controller: WKUserContentController) {
+        controller.removeScriptMessageHandler(
+            forName: WebMessageHandler.handlerName)
+        if installedController === controller { installedController = nil }
+        invalidate()
+    }
+
+    /// 新載入世代：關閉一般訊息直到 didCommit，ready 重新武裝。
+    func beginGeneration(_ generation: Int, root: URL) {
+        self.generation = generation
+        accepting = false
+        readySeen = false
+        lastSheetForwardAt = -.infinity
+        let index = root.standardizedFileURL.appending(path: "index.html")
+        allowedIndexPath = index.standardizedFileURL.path
+        allowedIndexResolvedPath =
+            index.standardizedFileURL.resolvingSymlinksInPath().path
+        cancelPendingSheet()
+        cancelPendingReady()
+        cancelPendingSettings()
+    }
+
+    func setAccepting(_ value: Bool, generation: Int) {
+        guard generation == self.generation else { return }
+        accepting = value
+        if value { flushPendingReady() }
+    }
+
+    /// 死亡恢復：關閉一般訊息，但保留根目錄讓 stop 仍可放行。
+    func closeForRecovery() {
+        accepting = false
+        cancelPendingSheet()
+        cancelPendingReady()
+        cancelPendingSettings()
+    }
+
+    func invalidate() {
+        accepting = false
+        generation = -1
+        allowedIndexPath = nil
+        allowedIndexResolvedPath = nil
+        cancelPendingSheet()
+        cancelPendingReady()
+        cancelPendingSettings()
+    }
+
+    // MARK: - WKScriptMessageHandler
+
+    func userContentController(_ userContentController: WKUserContentController,
+                               didReceive message: WKScriptMessage) {
+        guard message.name == WebMessageHandler.handlerName,
+              message.frameInfo.isMainFrame,
+              let body = message.body as? [String: Any], body.count <= 4,
+              let type = body["type"] as? String, type.count <= 32
+        else { return }
+        // stop 優先：不節流、不等 commit，只驗來源（見類別註解）。
+        if type == "stop" {
+            if isAllowedFrame(message) { forward(message) }
+            return
+        }
+        guard Self.knownTypes.contains(type) else { return }
+        switch type {
+        case "ack":
+            // P0 ack 綁快照世代：gen 必須恰為目前載入世代，
+            // 缺 gen（舊版 bridge.js）/舊世代 ack 直接丟棄，
+            // 不替目前世代續期 paint deadline；舊包因此走
+            // ack 逾時恢復退 bundled，不假裝 paint 健康。
+            guard let genNumber = body["gen"] as? NSNumber,
+                  CFGetTypeID(genNumber) != CFBooleanGetTypeID(),
+                  genNumber.doubleValue == Double(generation),
+                  generation >= 0,
+                  consumeBucket("ack", capacity: 40, refillPerSecond: 40)
+            else { return }
+        case "settings":
+            if !consumeBucket("settings", capacity: 20, refillPerSecond: 20) {
+                // 超額不直接丟棄最終值：保留最新一筆延遲轉交，
+                // 避免滑桿放開的最終值遺失造成設定 desync。
+                if isAllowedFrame(message), accepting {
+                    holdSettings(message)
+                }
+                return
+            }
+        case "ready":
+            guard consumeBucket("ready", capacity: 3, refillPerSecond: 1)
+            else { return }
+        default:
+            guard consumeBucket("control", capacity: 10, refillPerSecond: 10)
+            else { return }
+        }
+        guard isAllowedFrame(message) else { return }
+        if type == "ready" {
+            guard !readySeen else { return }
+            if accepting {
+                readySeen = true
+                forward(message)
+            } else {
+                holdReady(message)
+            }
+            return
+        }
+        guard accepting else { return }
+        if type == "start", let startGate, !startGate() {
+            return
+        }
+        if type == "settingsOpen" || type == "settingsClose" {
+            forwardSheet(message)
+            return
+        }
+        forward(message)
+    }
+
+    /// 主 frame URL 恰為目前根目錄 index.html（handler 會再複查）。
+    /// 先比 standardized 路徑（合法流量免 symlink 解析成本，
+    /// flooding 時不做檔案系統存取），不符才比 resolved 路徑。
+    private func isAllowedFrame(_ message: WKScriptMessage) -> Bool {
+        guard let frameURL = message.frameInfo.request.url,
+              frameURL.isFileURL,
+              frameURL.query == nil, frameURL.fragment == nil,
+              frameURL.host == nil || frameURL.host?.isEmpty == true,
+              let allowedIndexPath, let allowedIndexResolvedPath
+        else { return false }
+        let standardized = frameURL.standardizedFileURL.path
+        if standardized == allowedIndexPath { return true }
+        return frameURL.standardizedFileURL.resolvingSymlinksInPath().path
+            == allowedIndexResolvedPath
+    }
+
+    private func forward(_ message: WKScriptMessage) {
+        guard let target, let installedController else { return }
+        target.userContentController(installedController, didReceive: message)
+    }
+
+    private func consumeBucket(_ key: String, capacity: Double,
+                               refillPerSecond: Double) -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        var bucket = buckets[key] ?? (tokens: capacity, last: now)
+        bucket.tokens = min(capacity, bucket.tokens
+            + max(0, now - bucket.last) * refillPerSecond)
+        bucket.last = now
+        guard bucket.tokens >= 1 else {
+            buckets[key] = bucket
+            return false
+        }
+        bucket.tokens -= 1
+        buckets[key] = bucket
+        return true
+    }
+
+    // MARK: - sheet 延遲轉交（最新意圖不遺失）
+
+    private func forwardSheet(_ message: WKScriptMessage) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let elapsed = now - lastSheetForwardAt
+        if elapsed >= 0.25 {
+            cancelPendingSheet()
+            lastSheetForwardAt = now
+            forward(message)
+            return
+        }
+        pendingSheetMessage = message
+        pendingSheetWork?.cancel()
+        let capturedGeneration = generation
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.generation == capturedGeneration, self.accepting,
+                  let pending = self.pendingSheetMessage else { return }
+            self.pendingSheetMessage = nil
+            self.pendingSheetWork = nil
+            self.lastSheetForwardAt =
+                ProcessInfo.processInfo.systemUptime
+            self.forward(pending)
+        }
+        pendingSheetWork = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + (0.25 - elapsed + 0.02), execute: work)
+    }
+
+    private func cancelPendingSheet() {
+        pendingSheetWork?.cancel()
+        pendingSheetWork = nil
+        pendingSheetMessage = nil
+    }
+
+    // MARK: - ready 保留等 commit
+
+    private func holdReady(_ message: WKScriptMessage) {
+        guard pendingReadyMessage == nil else { return }
+        pendingReadyMessage = message
+        pendingReadyAttempts = 0
+        schedulePendingReadyRetry()
+    }
+
+    private func schedulePendingReadyRetry() {
+        let capturedGeneration = generation
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.generation == capturedGeneration,
+                  self.pendingReadyMessage != nil else { return }
+            if self.accepting {
+                self.flushPendingReady()
+                return
+            }
+            self.pendingReadyAttempts += 1
+            if self.pendingReadyAttempts >= 10 {
+                self.cancelPendingReady()   // 0.5 秒未 commit：丟棄
+                return
+            }
+            self.schedulePendingReadyRetry()
+        }
+        pendingReadyWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
+    }
+
+    private func flushPendingReady() {
+        guard accepting, !readySeen, let pending = pendingReadyMessage
+        else { return }
+        cancelPendingReady()
+        readySeen = true
+        forward(pending)
+    }
+
+    private func cancelPendingReady() {
+        pendingReadyWork?.cancel()
+        pendingReadyWork = nil
+        pendingReadyMessage = nil
+        pendingReadyAttempts = 0
+    }
+
+    // MARK: - settings 超額保留最新值
+
+    private func holdSettings(_ message: WKScriptMessage) {
+        pendingSettingsMessage = message
+        guard pendingSettingsWork == nil else { return }
+        let capturedGeneration = generation
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.generation == capturedGeneration,
+                  self.accepting,
+                  let pending = self.pendingSettingsMessage else { return }
+            self.pendingSettingsMessage = nil
+            self.pendingSettingsWork = nil
+            self.forward(pending)
+        }
+        pendingSettingsWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: work)
+    }
+
+    private func cancelPendingSettings() {
+        pendingSettingsWork?.cancel()
+        pendingSettingsWork = nil
+        pendingSettingsMessage = nil
+    }
+}

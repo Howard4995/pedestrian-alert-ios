@@ -1,110 +1,2978 @@
 import SwiftUI
+import UIKit
 import AVFoundation
 
-/// 主畫面：狀態帶 + 鳥瞰圖（BEV）+ 最近障礙巨字 + 一顆按鈕。
-/// 橫幅/巨字/BEV/聲音/震動全部讀同一個 WarningEngine.state（單一真相），
-/// 不允許各畫各的（網頁版「紅橫幅＋沒有已知障礙物」矛盾的教訓）。
-struct ContentView: View {
-    @EnvironmentObject var engine: WarningEngine
+// MARK: - 熱更新呼叫端狀態機
 
-    var body: some View {
-        VStack(spacing: 0) {
-            statusBand
-            birdEyeView
-                .frame(maxHeight: .infinity)
-            nearestCard
-            controls
+/// 熱更新接線的單一狀態持有者（PedestrianApp 以 @StateObject
+/// 持有，ContentView 重建不遺失/不雙份）。原則：
+/// - 生效版 effectiveVersion = 介面與參數同版的一對；作用槽
+///   state 已翻但未套用者是 pendingVersion，文案明示兩者，
+///   不把 state 版號冒充生效版。
+/// - 偵測中/非前景絕不套用參數、不重建 WebView、不 discard；
+///   一律記 pending，停止且回前景（scenePhase==.active）後
+///   才同時切 UI+參數。手動「重新載入介面」在 pending+偵測中
+///   直接擋下（重載會先載新 UI、參數仍舊版 split-brain）。
+///   WebBridge 自動恢復重載凍結目前成對版（偵測中連退
+///   bundled 亦延後停原生備援）；ready/loadFailed 回報綁
+///   reloadToken，舊 WebView 實例的遲到回報一律忽略。
+///   啟動消費/套用驗證期間若介面已先切版而參數未同版，
+///   原生與 JS 啟動偵測皆擋下（canStartDetection），
+///   不讓 split 狀態進偵測；pending 新版但現行成對版
+///   完整者可照常偵測，停止後才切換。
+/// - 參數只走 HotUpdater.activeParameters(bundledVersion:)
+///   （含 bundle version.json 比較，舊包不遮蔽新殼），且在
+///   背景執行緒重驗，不凍結主執行緒停止按鈕；完成後重驗
+///   世代/偵測/前景/期望版號才套。呼叫端不再自行
+///   readState+verifiedSlotManifest 繞過 bundle 比較，
+///   也不再呼叫 WebUILoader.resolve() 預測版號（重驗+寫
+///   快照副作用）；介面版號以 state+marker 預測並標示為
+///   預測，實際載入版以 bridge onLoadedVersionChange 的
+///   ready 回報綁定：非 nil = 該版 bridge ready、來源
+///   .hotUpdate 且版號與 awaiting/effective 同版時，經
+///   confirmAwaiting 把關（前景/未偵測/參數同版/state 同版）
+///   寫入 confirmHealthy——此為主要健康確認訊號；健康檢查窗
+///   （前景 6 秒未載入失敗的推論）僅為備援。(nil, nil) =
+///   目前無 ready 介面，不可據此確認。
+/// - 偵測閘門 HotUpdater.setDetectingActive(true) = 不可切槽：
+///   偵測中或非前景一律 true，前景且未偵測才 false。閘門開啟
+///   時檢查只下載驗證暫存（staged，尚未切槽），停止且回前景
+///   後 applyPendingInstallIfSafe 切槽再走套用+健康確認；
+///   已切槽未套用（pending）與已暫存未切槽（staged）文案分開。
+/// - 試啟動：PedestrianApp init 儘早 beginLaunchTrialCheck
+///   （本層 once 把關，onAppear 僅備援）；健康確認就緒才
+///   confirmHealthy(實際生效版)，確認寫入前不宣稱更新完成。
+/// - discard 用 expectedVersion 綁定 + 分級 reason：UI 連續
+///   載入失敗/槽重驗失敗 = packFault（記失敗），暫時/殼端
+///   原因只本次抑制；結果依 DiscardOutcome 分 busy /
+///   versionMismatch / cleanupFailed / alreadyBundled，不靠
+///   state 猜測，版號不符時新包不被誤記失敗。
+/// - 套用後文案先「載入確認中」：bridge ready 回報同版即
+///   確認（主要訊號，含 ready 先於參數套用到達、套用後補
+///   確認）；健康檢查窗（綁版號/世代/失敗集數，只計前景
+///   時間，背景凍結不誤殺好包）為備援推論。新包套用強制
+///   一輪檢查，含 loadFailed 已為 true 的備援情境（不等
+///   false→true 轉換）。偵測中/背景收到 ready 只存訊號，
+///   停止且回前景後才寫入確認。
+@MainActor
+final class HotUpdateSession: ObservableObject {
+    @Published private(set) var statusText = "熱更新：尚未檢查"
+    /// WebView 重建計數（.id）：只在介面版號真的要換、
+    /// discard 退內建、或使用者手動重載時遞增；同版重套
+    /// 不重建（不洗 Coordinator 恢復計數/JS 狀態）。
+    @Published private(set) var reloadToken = 0
+
+    private(set) var effectiveVersion: String?   // nil = 內建版一對
+    private(set) var pendingVersion: String?
+    private(set) var awaitingReadyVersion: String?
+    /// bridge 最近一次 ready 回報（onLoadedVersionChange）：
+    /// 非 nil = 該版介面已 ready。主要健康確認訊號；ready
+    /// 可能先於參數套用到達（啟動載入），故先存下、套用後
+    /// 補確認。(nil, nil) 回報或 WebView 重建（bumpReload）
+    /// 即清除，舊實例的 ready 不冒充新介面就緒。
+    private var bridgeReadyVersion: String?
+    private var bridgeReadySource: WebUILoader.Source?
+    private var confirmedVersion: String?
+    private var requestedUIVersion: String?
+    private var requestedUIKnown = false
+    private var splitSuspected = false
+    private var pendingSyncToBundled = false
+    private var pendingDiscard:
+        (version: String, reason: String, kind: HotUpdateFailureKind)?
+    private var discardRetry:
+        (version: String, reason: String, kind: HotUpdateFailureKind)?
+    /// 試啟動檢查（beginLaunchTrialCheck）once 與結果文案；
+    /// autoRolledBack 文案在退回內建同步時呈現一次後清除。
+    private var launchTrialChecked = false
+    private var launchTrialText: String?
+    private var launchTrialVersion: String?
+    private var launchTrialAutoRollback = false
+    private var lastParamNotes = ""
+
+    private var currentPhase: ScenePhase = .inactive
+    private var loadFailed = false
+    private var awaitingSawFailure = false
+    private var failureStreak = 0
+    private var launchConsumed = false
+    private var checking = false
+    private var lastCheckUptime: TimeInterval?
+    private var failureRetryCount = 0
+    private var updater: HotUpdater?
+    private var checkTask: Task<Void, Never>?
+    private var applyTask: Task<Void, Never>?
+    private var healthTask: Task<Void, Never>?
+    private var retryTask: Task<Void, Never>?
+    private var settleRetryTask: Task<Void, Never>?
+    private var confirmRetryTask: Task<Void, Never>?
+    private var idleRecheckTask: Task<Void, Never>?
+    private var applyGeneration = 0
+    private var healthGeneration = 0
+    /// 非同步參數驗證進行中（世代綁定，舊 task 不清新旗標）。
+    private var applyInFlightGeneration: Int?
+    private var lastStartBlockAnnounceUptime: TimeInterval = -.infinity
+
+    /// 殼版號缺失/不合法回 nil：本次不檢查不套用不 discard，
+    /// 絕不用 "0.0.0" 把好包判不相容/記失敗。
+    private let shellVersion: String?
+    /// bundle version.json 標記版號；缺失/損壞回 nil
+    /// （fail-closed：熱更新不遮蔽無標記新殼，不 discard）。
+    private let bundledMarkerVersion: String?
+    private let bundledMarkerPresent: Bool
+
+    init() {
+        let shell = Bundle.main.object(
+            forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        shellVersion = shell.flatMap {
+            HotUpdater.shellVersionParts($0) != nil ? $0 : nil
         }
-        .background(Color.black)
-        .onAppear { engine.prepare() }
+        var marker: String?
+        var present = false
+        for sub in ["WebUI", nil] as [String?] {
+            guard let url = Bundle.main.url(
+                forResource: "version", withExtension: "json",
+                subdirectory: sub) else { continue }
+            present = true
+            if let data = try? Data(contentsOf: url), data.count <= 65536,
+               let obj = try? JSONSerialization.jsonObject(with: data),
+               let dict = obj as? [String: Any],
+               let v = dict["version"] as? String,
+               HotUpdater.packVersionKey(v) != nil,
+               HotUpdater.isSanePackVersion(v) {
+                marker = v
+            }
+            break
+        }
+        bundledMarkerVersion = marker
+        bundledMarkerPresent = present
+        // fail-closed：前景且未偵測被確認前，閘門先關閉切槽；
+        // onAppear/onScenePhase/onRunningChanged 再精確同步。
+        HotUpdater.setDetectingActive(true)
     }
 
-    // MARK: - 狀態帶（顏色 = 警告等級，綠色僅在全齊備時出現）
-    private var statusBand: some View {
-        Text(engine.state.bannerText)
-            .font(.headline)
-            .foregroundStyle(.white)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 10)
-            .background(engine.state.bannerColor)
+    /// 啟動儘早試啟動檢查（PedestrianApp init 呼叫，WebView
+    /// resolve 前；onAppear 備援呼叫亦 once）。同程序核心只
+    /// 計一次，結果文案在此保存，後續 resolve/activeParameters
+    /// 的重複呼叫回 noPending 不覆蓋。殼版號不合法時不呼叫
+    /// （不以假版號觸發回退/記失敗）。
+    func beginLaunchTrialCheckEarly() {
+        guard !launchTrialChecked else { return }
+        launchTrialChecked = true
+        guard let shellVersion else {
+            launchTrialText = "殼版號缺失或不合法，未做試啟動檢查"
+                + "（未記錄任何失敗版號）"
+            statusText = "熱更新：\(launchTrialText!)，使用內建版"
+            return
+        }
+        switch HotUpdater.beginLaunchTrialCheck(
+            shellVersion: shellVersion,
+            bundledVersion: bundledMarkerVersion) {
+        case .noPending:
+            break
+        case .trial(let version, let attempt):
+            launchTrialVersion = version
+            launchTrialText = "熱更新 \(version) 試啟動第 "
+                + "\(attempt)/\(HotUpdater.maxTrialLaunches) 次，"
+                + "待介面與引擎健康確認；未確認前不算更新完成，"
+                + "次數耗盡後下次啟動將自動回退"
+            statusText = launchTrialText!
+        case .autoRolledBack(let from, let to):
+            launchTrialVersion = from
+            launchTrialAutoRollback = true
+            launchTrialText = "熱更新 \(from) 試啟動未確認，"
+                + "已自動回退至"
+                + (to == "bundled" ? "內建版" : to)
+                + "，本次不採用 \(from)"
+            statusText = launchTrialText!
+        case .busy:
+            launchTrialText = "熱更新試啟動檢查忙碌未完成，"
+                + "將由介面載入/參數路徑重試，本次保守維持現行版"
+            statusText = launchTrialText!
+        }
     }
 
-    // MARK: - 鳥瞰圖佔位（施工：FOV 楔形外塗暗、3/6m 環、只標最近一個、
-    //        未知/側邊邊緣箭頭、ego 圓點、較遠灰色；覆蓋範圍不可誇大）
-    private var birdEyeView: some View {
-        ZStack {
-            Color(white: 0.08)
-            // 相機預覽層：PiP 的 activeVideoCallSourceView 必須是這個 view。
-            // 施工時改 UIViewRepresentable 包 CameraSession.previewLayer。
-            CameraPreviewView(session: engine.camera.session)
-                .opacity(engine.isRunning ? 0.35 : 0)
-            if !engine.isRunning {
-                VStack(spacing: 8) {
-                    Text("行人障礙物警告（原型）")
-                        .font(.title3.bold()).foregroundStyle(.white)
-                    Text("目前認不出樓梯、坑洞、三角錐、玻璃門。\n距離未校準前僅供參考，不能取代看路。")
-                        .font(.footnote).foregroundStyle(.gray)
-                        .multilineTextAlignment(.center)
+    /// 偵測閘門同步：setDetectingActive(true) 語意為「不可
+    /// 切槽」——偵測中或非前景皆 true，前景且未偵測才 false。
+    /// 檢查下載途中開始偵測/切背景，核心只暫存不切槽。
+    /// 前景判定不只信 scenePhase 快照：onChange(of: isRunning)
+    /// 帶的 phase 可能過期（PiP/切背景與停偵測同窗）。
+    /// appState==.background 一律否決過期的 .active 快照；
+    /// appState==.active 則收斂過期的背景快照；啟動過渡期
+    /// scene .active + appState .inactive 視為前景（參數套用
+    /// 另有引擎 appState 把關，擋下時記 pending 重試）。
+    private var isForeground: Bool {
+        let appState = UIApplication.shared.applicationState
+        if appState == .background { return false }
+        return appState == .active || currentPhase == .active
+    }
+
+    private func syncDetectingGate(engine: WarningEngine) {
+        HotUpdater.setDetectingActive(
+            engine.isRunning || !isForeground)
+    }
+
+    /// 目前介面成對版號（nil = bundled）：bridge ready 實際
+    /// 回報優先，其次 requested 預測；兩者皆無回 known=false。
+    private func uiPairVersion() -> (known: Bool, version: String?) {
+        if let bridgeReadySource {
+            return (true, bridgeReadySource == .hotUpdate
+                ? bridgeReadyVersion : nil)
+        }
+        if requestedUIKnown { return (true, requestedUIVersion) }
+        return (false, nil)
+    }
+
+    /// 啟動偵測閘門（原生按鈕與 JS start 共用）：介面版與
+    /// 參數版不一致（啟動消費驗證中介面先載新版、discard
+    /// 後參數未 reset、bridge 先退 bundled 等）一律擋下並
+    /// 觸發結算收斂，不讓 split 狀態進偵測。pending/staged
+    /// 新版但現行成對版完整者放行（偵測中不切換、停止後套）。
+    /// 介面載入失敗但 requested 與參數同版者放行原生備援偵測。
+    func canStartDetection(engine: WarningEngine) -> Bool {
+        if engine.isRunning { return true }
+        syncDetectingGate(engine: engine)
+        let paramVersion = engine.hotParameterVersion
+        var blockedReason: String?
+        let ui = uiPairVersion()
+        if ui.known, ui.version != paramVersion {
+            blockedReason = "介面版（\(ui.version ?? "內建版")）與"
+                + "參數版（\(paramVersion ?? "殼預設")）不一致"
+        } else if !ui.known,
+                  applyInFlightGeneration != nil || !launchConsumed {
+            // 介面版未知且消費/驗證未完成：作用槽預測版與
+            // 參數不同版時，介面可能已先載新版，擋下等成對。
+            let predicted = predictedUIVersion(
+                state: HotUpdater.readState())
+            if predicted != paramVersion {
+                blockedReason = "熱更新 \(predicted ?? "內建版") "
+                    + "介面/參數尚未同步成對"
+            }
+        }
+        if blockedReason == nil, pendingSyncToBundled,
+           paramVersion != nil {
+            blockedReason = "參數尚未同步退回殼預設"
+        }
+        guard let blockedReason else { return true }
+        splitSuspected = true
+        statusText = "熱更新：\(blockedReason)，暫不啟動偵測；"
+            + "同步成對後再啟動（目前參數為"
+            + "\(paramVersion.map { "熱更新 \($0)" } ?? "殼預設")）"
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - lastStartBlockAnnounceUptime >= 5 {
+            lastStartBlockAnnounceUptime = now
+            announce("介面與參數版本尚未同步，暫不啟動偵測")
+        }
+        if isForeground {
+            checkStateDrift(engine: engine)
+            _ = settlePending(engine: engine)
+        }
+        return false
+    }
+
+    // MARK: 文案輔助（誠實：生效版與 pending 分開講）
+
+    private var effectiveText: String {
+        effectiveVersion.map { "現行版 \($0)" } ?? "內建版"
+    }
+    private var pendingSuffix: String {
+        var text = ""
+        if let pendingVersion {
+            text += "；\(pendingVersion) 已下載並切換至作用槽，"
+                + "尚未套用（目前介面與參數仍為\(effectiveText)）"
+        }
+        if let staged = HotUpdater.pendingStagedVersion(),
+           staged != pendingVersion {
+            text += "；\(staged) 已下載暫存（尚未切換作用槽），"
+                + "停止偵測且回前景後套用"
+                + "（目前介面與參數仍為\(effectiveText)）"
+        }
+        return text
+    }
+    private func announce(_ message: String) {
+        guard isForeground else { return }
+        UIAccessibility.post(notification: .announcement,
+                             argument: message)
+    }
+
+    /// 介面版號預測（無副作用，不呼叫 resolve 重驗/寫快照）：
+    /// 啟用閘門、state 非 bundled、達重播下限、非失敗版、
+    /// 且嚴格新於 bundle 標記才預測熱更新 UI，否則內建。
+    /// 槽內容重驗由 activeParameters 與 bridge resolve 把關；
+    /// 預測與參數版不一致時不套參數（防 split-brain）。
+    private func predictedUIVersion(
+        state: HotUpdater.ActiveState) -> String? {
+        guard HotUpdater.isActivationAllowed,
+              state.version != "bundled",
+              HotUpdater.isSanePackVersion(state.version),
+              HotUpdater.isAtOrAboveReplayFloor(state.version),
+              !HotUpdater.isFailedVersion(state.version),
+              let marker = bundledMarkerVersion,
+              let stateKey = HotUpdater.packVersionKey(state.version),
+              let markerKey = HotUpdater.packVersionKey(marker),
+              HotUpdater.keyCompare(stateKey, markerKey) > 0
+        else { return nil }
+        return state.version
+    }
+
+    // MARK: 生命週期入口（ContentView 轉呼叫）
+
+    func onAppear(engine: WarningEngine, phase: ScenePhase) {
+        beginLaunchTrialCheckEarly()   // 備援（App init 已呼叫則 no-op）
+        currentPhase = phase
+        syncDetectingGate(engine: engine)
+        // 背景預熱不消費不檢查；回前景 activate 才做。
+        if phase == .active { activate(engine: engine) }
+    }
+
+    func onScenePhase(engine: WarningEngine, phase: ScenePhase) {
+        currentPhase = phase
+        syncDetectingGate(engine: engine)
+        if phase == .active {
+            activate(engine: engine)
+        }
+        // inactive/background：不套用不 discard 不宣讀；
+        // 健康檢查只計前景時間，自動暫停累計。
+    }
+
+    func onRunningChanged(engine: WarningEngine, running: Bool,
+                          phase: ScenePhase) {
+        currentPhase = phase
+        syncDetectingGate(engine: engine)
+        if running {
+            retryTask?.cancel(); retryTask = nil
+            idleRecheckTask?.cancel(); idleRecheckTask = nil
+            if let staged = HotUpdater.pendingStagedVersion() {
+                statusText = "熱更新 \(staged) 已下載暫存"
+                    + "（尚未切換作用槽）；偵測中不切換"
+                    + "（目前仍為\(effectiveText)），"
+                    + "停止偵測後套用"
+            } else if let pendingVersion {
+                statusText = "熱更新 \(pendingVersion) 已下載並切換至"
+                    + "作用槽；偵測中不切換介面與參數"
+                    + "（目前仍為\(effectiveText)），停止偵測後套用。"
+                    + "偵測中請勿重新載入介面，以免介面先切新版、"
+                    + "參數仍舊版"
+            }
+        } else if isForeground {
+            // 停偵測觸發：先漂移偵測（偵測中 bridge discard
+            // 退 bundled 等，pendingSync 在此補記），ready
+            // 延後的健康確認補寫，再結算，否則檢查。
+            checkStateDrift(engine: engine)
+            tryConfirmAwaitingFromReady(engine: engine)
+            if !settlePending(engine: engine) {
+                checkIfIdle(engine: engine, force: false)
+            }
+        }
+        // 背景停偵測（鎖屏 suspend）不在此套用，等回前景。
+    }
+
+    private func activate(engine: WarningEngine) {
+        guard isForeground else { return }
+        if !launchConsumed {
+            launchConsumed = true   // once：重入不重跑 consume
+            consumeOnLaunch(engine: engine)
+            return
+        }
+        checkStateDrift(engine: engine)
+        // 背景收到 ready 而延後的健康確認，回前景補寫。
+        tryConfirmAwaitingFromReady(engine: engine)
+        if !engine.isRunning, !settlePending(engine: engine) {
+            checkIfIdle(engine: engine, force: false)
+        }
+    }
+
+    /// state 與生效版漂移偵測（WebBridge 內部 discard、
+    /// 外部下載翻槽）：只標記/結算，不在偵測中或背景切換。
+    private func checkStateDrift(engine: WarningEngine) {
+        if let staged = HotUpdater.pendingStagedVersion(),
+           engine.isRunning || !isForeground {
+            statusText = "熱更新 \(staged) 已下載暫存"
+                + "（尚未切換作用槽）；偵測中或背景不切換"
+                + "（目前仍為\(effectiveText)），"
+                + "停止偵測且回前景後套用"
+        }
+        let state = HotUpdater.readState()
+        if state.version == "bundled",
+           effectiveVersion != nil
+            || engine.hotParameterVersion != nil,
+           pendingVersion == nil, !pendingSyncToBundled {
+            // 介面恢復流程已 discard 退內建，參數仍舊包
+            // （effective 可能已被清、參數版才是真相）：
+            // 標待同步，停止且回前景後 reset（不重建已就緒 UI）。
+            pendingSyncToBundled = true
+            splitSuspected = true
+            statusText = "熱更新介面已被丟棄退回內建版，參數仍為"
+                + "\(engine.hotParameterVersion.map { "熱更新 \($0)" } ?? effectiveText)"
+                + "；停止偵測且回前景後同步退回殼預設"
+        } else if state.version != "bundled",
+                  state.version != effectiveVersion,
+                  pendingVersion == nil {
+            pendingVersion = state.version
+            if engine.isRunning || !isForeground {
+                statusText = "熱更新 \(state.version) 已在作用槽；"
+                    + "偵測中或背景不切換（目前仍為\(effectiveText)），"
+                    + "停止偵測且回前景後套用"
+            }
+        }
+    }
+
+    // MARK: 啟動消費與檢查
+
+    private func consumeOnLaunch(engine: WarningEngine) {
+        guard let shellVersion else {
+            if !engine.resetHotUpdateParametersIfIdle(),
+               engine.hotParameterVersion != nil {
+                // 非前景/偵測中參數未退預設：記 pending，
+                // 停止且回前景後同步，不宣稱參數已是殼預設。
+                pendingSyncToBundled = true
+                splitSuspected = true
+            }
+            effectiveVersion = nil
+            statusText = "熱更新：殼版號缺失或不合法，本次不檢查不套用"
+                + "（未記錄任何失敗版號），使用內建版"
+                + (pendingSyncToBundled
+                    ? "；參數待停止且回前景後同步退回殼預設" : "")
+            return
+        }
+        guard HotUpdater.isActivationAllowed else {
+            if !engine.resetHotUpdateParametersIfIdle(),
+               engine.hotParameterVersion != nil {
+                pendingSyncToBundled = true
+                splitSuspected = true
+            }
+            effectiveVersion = nil
+            statusText = "熱更新：未啟用（信任錨或啟用前提未完成），"
+                + "使用內建版"
+                + (pendingSyncToBundled
+                    ? "；參數待停止且回前景後同步退回殼預設" : "")
+            return
+        }
+        if engine.isRunning {
+            // 啟動即偵測（異常路徑）：不消費，記 pending 停後套。
+            let state = HotUpdater.readState()
+            if state.version != "bundled" {
+                pendingVersion = state.version
+            }
+            statusText = "熱更新：偵測中不切換，停止偵測後套用"
+                + pendingSuffix
+            return
+        }
+        // 首次 WebView 已由 bridge resolve 載入，參數在此補齊
+        // 同版；套完再檢查新包。reloadUI=false 不無謂重建。
+        applyActive(engine: engine, expected: nil,
+                    reloadUI: false, thenCheck: true)
+    }
+
+    func checkIfIdle(engine: WarningEngine, force: Bool) {
+        syncDetectingGate(engine: engine)
+        guard isForeground, !engine.isRunning,
+              !checking else { return }
+        // staged 先結算：閘門開啟的 checkAndApply 會取消暫存，
+        // 絕不在有暫存時直接再檢查。
+        if pendingVersion != nil || pendingDiscard != nil
+            || discardRetry != nil || pendingSyncToBundled
+            || HotUpdater.hasPendingStagedInstall {
+            _ = settlePending(engine: engine)
+            return
+        }
+        guard let shellVersion else {
+            statusText = "熱更新：殼版號缺失或不合法，本次不檢查"
+                + "（未記錄任何失敗版號），維持\(effectiveText)"
+            return
+        }
+        guard HotUpdater.isActivationAllowed else {
+            statusText = "熱更新：未啟用（信任錨或啟用前提未完成），"
+                + "維持\(effectiveText)"
+            return
+        }
+        // 60 秒節流用單調時鐘，牆鐘跳變不影響。
+        let now = ProcessInfo.processInfo.systemUptime
+        if !force, let last = lastCheckUptime, now - last < 60 {
+            scheduleIdleRecheck(engine: engine)
+            return
+        }
+        guard let updater = updater
+                ?? HotUpdater.makeDefault(
+                    shellVersion: shellVersion,
+                    bundledVersion: bundledMarkerVersion ?? "bundled")
+        else {
+            statusText = "熱更新：manifest 位址未定案或不合法，"
+                + "維持\(effectiveText)"
+            return
+        }
+        self.updater = updater
+        lastCheckUptime = now
+        checking = true
+        statusText = "熱更新：檢查中…（目前\(effectiveText)）"
+        checkTask?.cancel()
+        checkTask = Task { @MainActor [weak self] in
+            // checkAndApply 無取消語意：取消本 task 不停下載；
+            // 下載途中開始偵測/切背景，閘門使核心只暫存不切槽
+            // （stagedAwaitingSafePoint），結果回來時以當下
+            // 偵測/前景狀態決定套用或待結算，不在背景宣讀。
+            // 閘門已由 setDetectingActive 維護，用無參數版。
+            _ = await updater.checkAndApply()
+            guard let self else { return }
+            self.checking = false
+            self.handleOutcome(engine: engine,
+                               outcome: updater.lastOutcome)
+        }
+    }
+
+    private func handleOutcome(engine: WarningEngine,
+                               outcome: HotUpdateOutcome) {
+        let state = HotUpdater.readState()
+        let maintain = "維持\(effectiveText)\(pendingSuffix)"
+        switch outcome {
+        case .applied(let version):
+            handleApplied(engine: engine, version: version,
+                          pendingConfirmation: false)
+            return
+        case .appliedPendingConfirmation(let version):
+            // 已切槽試啟動，健康確認前不宣稱更新完成。
+            handleApplied(engine: engine, version: version,
+                          pendingConfirmation: true)
+            return
+        case .stagedAwaitingSafePoint(let version):
+            failureRetryCount = 0
+            statusText = "熱更新 \(version) 已下載驗證並暫存"
+                + "（尚未切換作用槽）；偵測中或背景不切換"
+                + "（目前仍為\(effectiveText)），"
+                + "停止偵測且回前景後套用"
+            announce("熱更新已下載暫存，停止偵測後套用")
+            if isForeground, !engine.isRunning {
+                _ = settlePending(engine: engine)
+            }
+            return
+        case .missingBundledVersion:
+            statusText = "熱更新未套用：內建版標記"
+                + (bundledMarkerPresent ? "損壞" : "缺失")
+                + "，無法證明更新包比內建版新，保守維持"
+                + "\(effectiveText)（未記錄失敗版號）"
+        case .pendingConfirmation(let version):
+            statusText = "熱更新 \(version) 尚待健康確認，"
+                + "不疊加新試啟動；先確認現行版健康，"
+                + "\(maintain)"
+            if state.version == version,
+               version != effectiveVersion {
+                pendingVersion = version
+                if isForeground, !engine.isRunning {
+                    _ = settlePending(engine: engine)
+                    return
                 }
-                .padding()
+            }
+        case .trialExhausted(let version):
+            // 冷卻結束後同版仍被曾裝最高版高水位擋下，
+            // 不是等冷卻就能重裝；修復只能發更高版號。
+            statusText = "熱更新 \(version) 試啟動次數耗盡、"
+                + "冷卻中不重裝，\(maintain)；"
+                + "冷卻後同版仍會被歷史最高版擋下，"
+                + "修復須發更高版號"
+        case .cancelled:
+            statusText = "熱更新檢查已取消，未套用，\(maintain)"
+        case .notNewer(let version):
+            failureRetryCount = 0
+            if HotUpdater.packVersionKey(version) != nil {
+                statusText = "熱更新：伺服器版 \(version) 不比"
+                    + "\(effectiveText)新，未套用；\(maintain)"
+            } else {
+                // 版號未回報時無從證明「沒有更新的包」，
+                // 只呈現未套用，不宣稱已是最新。
+                statusText = "熱更新：檢查完成，未套用新包"
+                    + "（伺服器版號未回報）；\(maintain)"
+            }
+        case .disabled:
+            statusText = "熱更新：未啟用（信任錨或啟用前提未完成），"
+                + maintain
+        case .invalidManifestURL:
+            statusText = "熱更新：manifest 位址未定案或不合法，\(maintain)"
+        case .busy:
+            statusText = "熱更新：已有檢查或更新操作進行中，"
+                + "未重複檢查，\(maintain)"
+            scheduleFailureRetry(engine: engine)
+        case .incompatibleShell(let required, let shell):
+            statusText = "熱更新不相容：需殼版 \(required)，"
+                + "目前 \(shell)，\(maintain)"
+        case .failedVersion(let version):
+            // 失敗版號同時進歷史下限，同版重發（含同版
+            // 重簽不同內容）不會套用，修復須更高版號。
+            statusText = HotUpdater.packVersionKey(version) != nil
+                ? "熱更新 \(version) 先前失敗已略過，\(maintain)"
+                    + "；修復須發更高版號，同版重發不會套用"
+                : "熱更新：該版先前失敗已略過（版號未回報），\(maintain)"
+                    + "；修復須發更高版號，同版重發不會套用"
+        case .badSignature:
+            statusText = "熱更新檢查失敗（簽章驗證失敗），\(maintain)"
+            scheduleFailureRetry(engine: engine)
+        case .invalidManifest:
+            statusText = "熱更新檢查失敗（manifest 不合法），\(maintain)"
+            scheduleFailureRetry(engine: engine)
+        case .downloadFailed:
+            statusText = "熱更新檢查失敗（下載失敗），\(maintain)"
+            scheduleFailureRetry(engine: engine)
+        case .deadlineExceeded:
+            statusText = "熱更新檢查失敗（下載逾時），\(maintain)"
+            scheduleFailureRetry(engine: engine)
+        case .slotInvalid:
+            statusText = "熱更新檢查失敗（更新包重驗失敗），\(maintain)"
+            scheduleFailureRetry(engine: engine)
+        case .belowReplayFloor(let version):
+            statusText = HotUpdater.packVersionKey(version) != nil
+                ? "熱更新 \(version) 低於重播下限已拒絕，\(maintain)"
+                    + "；修復須改發更高版號的新包"
+                : "熱更新：該版低於重播下限已拒絕（版號未回報），\(maintain)"
+                    + "；修復須改發更高版號的新包"
+        case .replayBlocked(let version, let highestSeen):
+            // 高水位擋下分三種：版號倒退（重播舊包/託管
+            // 凍結換回舊版）、同版號內容不一致（同版重簽）、
+            // 高水位記錄異常 fail-closed（highestSeen 為
+            // "unknown" 等不合法值）。三者都不宣稱已是
+            // 最新版；不排失敗重試，前景待機定期重查會在
+            // 伺服器改發更高版號時再檢查。
+            if let versionKey = HotUpdater.packVersionKey(version),
+               let highestKey = HotUpdater.packVersionKey(highestSeen) {
+                if HotUpdater.keyCompare(versionKey, highestKey) < 0 {
+                    statusText = "熱更新未套用：伺服器版 \(version) "
+                        + "低於本機曾見/曾裝最高版 \(highestSeen)，"
+                        + "已拒絕降級/重播，\(maintain)；"
+                        + "不代表已是最新版，若持續出現，"
+                        + "可能是託管凍結或舊包重播，"
+                        + "修復須發高於 \(highestSeen) 的新版號"
+                } else if HotUpdater.keyCompare(versionKey,
+                                                 highestKey) == 0 {
+                    statusText = "熱更新未套用：伺服器版 \(version) "
+                        + "與本機曾見/曾裝最高版 \(highestSeen) "
+                        + "版號相同但內容不一致"
+                        + "（或無法證明內容相同），"
+                        + "已拒絕同版重發，\(maintain)；"
+                        + "不代表已是最新版，修復須發更高版號，"
+                        + "同版號重簽不會套用"
+                } else {
+                    // 理論上不應發生（來包高於歷史最高仍被
+                    // 擋），不臆測原因，保守呈現。
+                    statusText = "熱更新未套用：伺服器版 \(version) "
+                        + "與本機曾見/曾裝最高版 \(highestSeen) "
+                        + "的歷史記錄不一致，已保守拒絕，"
+                        + "\(maintain)；不代表已是最新版"
+                }
+            } else {
+                let shown = HotUpdater.packVersionKey(version) != nil
+                    ? "伺服器版 \(version)" : "該版（版號未回報）"
+                statusText = "熱更新未套用：無法核對本機歷史"
+                    + "最高版（記錄異常或版號不合法），"
+                    + "保守拒絕\(shown)，\(maintain)；"
+                    + "不代表已是最新版"
+            }
+        case .modelUpdateNotEnabled(let path):
+            // payload 是模型檔路徑，不是版號。
+            statusText = "熱更新包含模型檔（\(path)），本期不啟用"
+                + "已整包拒絕，\(maintain)"
+        case .notChecked:
+            statusText = "熱更新：檢查未完成，\(maintain)"
+            scheduleFailureRetry(engine: engine)
+        }
+        // 忙碌解除後結算待重試 discard；前景待機定期重查。
+        if isForeground, !engine.isRunning,
+           discardRetry != nil {
+            _ = settlePending(engine: engine)
+        }
+        // 有暫存時不排定期重查（重查會取消暫存），
+        // 停止且回前景的結算事件負責套用。
+        if !HotUpdater.hasPendingStagedInstall {
+            scheduleIdleRecheck(engine: engine)
+        }
+    }
+
+    /// 已切槽（applied / appliedPendingConfirmation 共用）：
+    /// 偵測中或背景只記 pending 不切 UI/參數，前景未偵測
+    /// 才同時套用並進健康確認窗。
+    private func handleApplied(engine: WarningEngine,
+                               version: String,
+                               pendingConfirmation: Bool) {
+        failureRetryCount = 0
+        let state = HotUpdater.readState()
+        guard state.version == version else {
+            if state.version != "bundled",
+               state.version != effectiveVersion {
+                pendingVersion = state.version
+            }
+            statusText = "熱更新下載回報 \(version)，但作用槽為 "
+                + "\(state.version)，未宣稱套用；維持\(effectiveText)"
+                + pendingSuffix
+            if isForeground, !engine.isRunning {
+                _ = settlePending(engine: engine)
+            }
+            return
+        }
+        if engine.isRunning || !isForeground {
+            pendingVersion = version
+            pendingDiscard = nil   // 新包套用取代舊版 discard
+            statusText = "熱更新 \(version) 已下載並驗證、已切換至"
+                + "作用槽"
+                + (pendingConfirmation ? "（試啟動待健康確認）" : "")
+                + "；偵測中或背景不切換介面與參數"
+                + "（目前仍為\(effectiveText)），停止偵測且回前景"
+                + "後同時套用並確認健康。偵測中介面若被迫重新載入，"
+                + "可能先載新介面、參數仍舊版，請先停下再停止偵測同步"
+            announce("熱更新已下載，停止偵測後套用")
+        } else {
+            applyActive(engine: engine, expected: version,
+                        reloadUI: true, thenCheck: false)
+        }
+    }
+
+    /// 檢查失敗有界重試（120/300/600 秒，前景未偵測才真的查）。
+    private func scheduleFailureRetry(engine: WarningEngine) {
+        guard failureRetryCount < 3 else { return }
+        let delays: [TimeInterval] = [120, 300, 600]
+        let delay = delays[failureRetryCount]
+        failureRetryCount += 1
+        retryTask?.cancel()
+        retryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard let self, !Task.isCancelled else { return }
+            if self.isForeground, !engine.isRunning {
+                self.checkIfIdle(engine: engine, force: true)
+            } else {
+                // 偵測中/背景不查，延後再試（不吃重試額度）。
+                self.failureRetryCount = max(0, self.failureRetryCount - 1)
+                self.scheduleFailureRetry(engine: engine)
             }
         }
     }
 
-    // MARK: - 最近障礙巨字（兩行結構 + 自適應縮字，禁止溢出裁切）
-    private var nearestCard: some View {
-        VStack(spacing: 2) {
-            Text(engine.state.nearestTitle)          // 例：「↗ 車輛 右前」
-                .font(.system(size: 34, weight: .bold))
-            Text(engine.state.nearestDistance)       // 例：「約 3.2–4.8 公尺」
-                .font(.system(size: 28, weight: .semibold))
-            Text(engine.state.nearestSub)            // 例：「請往左閃避」
-                .font(.subheadline).foregroundStyle(.secondary)
+    /// 前景待機定期重查（10 分鐘；偵測中/背景不查）。
+    private func scheduleIdleRecheck(engine: WarningEngine) {
+        idleRecheckTask?.cancel()
+        idleRecheckTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(600))
+            guard let self, !Task.isCancelled,
+                  self.isForeground,
+                  !engine.isRunning else { return }
+            self.checkIfIdle(engine: engine, force: false)
         }
-        .foregroundStyle(.white)
-        .lineLimit(1)
-        .minimumScaleFactor(0.5)
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 12)
     }
 
-    // MARK: - 控制（一顆主按鈕；靜音/設定為次要）
-    private var controls: some View {
-        HStack(spacing: 16) {
-            Button(engine.isRunning ? "停止" : "開始偵測") {
-                if engine.isRunning { engine.stop() } else { engine.start() }
-            }
-            .font(.title3.bold())
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 14)
-            .background(engine.isRunning ? Color.red : Color.green)
-            .foregroundStyle(.white)
-            .clipShape(RoundedRectangle(cornerRadius: 14))
+    // MARK: 結算 pending（停止且回前景才呼叫）
 
-            Button("靜音30秒") { engine.mute(seconds: 30) }
-                .foregroundStyle(.white)
+    @discardableResult
+    private func settlePending(engine: WarningEngine) -> Bool {
+        syncDetectingGate(engine: engine)
+        guard isForeground, !engine.isRunning else {
+            return false
         }
-        .padding()
+        // 順序：已切槽 pending 先套用確認（試啟動未確認時
+        // 暫存切槽會被核心拒絕並丟棄暫存）；其次 staged
+        // 暫存切槽（新包取代舊版 discard/同步）；再 discard。
+        if let pendingVersion {
+            applyActive(engine: engine, expected: pendingVersion,
+                        reloadUI: true, thenCheck: false)
+            return true
+        }
+        if HotUpdater.hasPendingStagedInstall {
+            return applyStaged(engine: engine)
+        }
+        if let discardRetry {
+            attemptDiscard(engine: engine,
+                           version: discardRetry.version,
+                           reason: discardRetry.reason,
+                           kind: discardRetry.kind)
+            return true
+        }
+        if let pendingDiscard {
+            attemptDiscard(engine: engine,
+                           version: pendingDiscard.version,
+                           reason: pendingDiscard.reason,
+                           kind: pendingDiscard.kind)
+            return true
+        }
+        if pendingSyncToBundled {
+            syncToBundled(
+                engine: engine,
+                reloadUI: loadFailed,
+                text: "熱更新已退回內建版，參數同步回殼預設")
+            return true
+        }
+        return false
+    }
+
+    /// 停止且回前景後切換暫存安裝，再走既有套用+健康確認。
+    /// busy 時暫存保留排重試；其餘失敗暫存已被核心丟棄，
+    /// 依 lastOutcome 誠實呈現（不宣稱已套用）。
+    private func applyStaged(engine: WarningEngine) -> Bool {
+        guard let staged = HotUpdater.pendingStagedVersion()
+        else { return false }
+        syncDetectingGate(engine: engine)   // 前景未偵測 → false
+        guard let shellVersion,
+              let updater = updater ?? HotUpdater.makeDefault(
+                  shellVersion: shellVersion,
+                  bundledVersion: bundledMarkerVersion ?? "bundled")
+        else {
+            statusText = "熱更新 \(staged) 已下載暫存，但殼版號或"
+                + "manifest 位址不合法，無法切換，維持\(effectiveText)"
+            return true
+        }
+        self.updater = updater
+        statusText = "熱更新 \(staged) 已下載暫存，正在切換"
+            + "作用槽並載入確認中（確認前不宣稱更新完成）"
+        if let version = updater.applyPendingInstallIfSafe() {
+            applyActive(engine: engine, expected: version,
+                        reloadUI: true, thenCheck: false)
+            return true
+        }
+        switch updater.lastOutcome {
+        case .busy:
+            statusText = "熱更新 \(staged) 已下載暫存，更新操作"
+                + "進行中尚未切換（目前仍為\(effectiveText)），"
+                + "稍後自動重試"
+            scheduleSettleRetry(engine: engine)
+        case .stagedAwaitingSafePoint(let version):
+            statusText = "熱更新 \(version) 已下載暫存"
+                + "（尚未切換作用槽）；偵測中或背景不切換，"
+                + "停止偵測且回前景後套用"
+        default:
+            handleOutcome(engine: engine,
+                          outcome: updater.lastOutcome)
+        }
+        return true
+    }
+
+    /// busy 後重試結算（暫存切槽/discard）：前景未偵測
+    /// 且無檢查進行中才真的結算，其餘等待不吃額度。
+    private func scheduleSettleRetry(engine: WarningEngine) {
+        settleRetryTask?.cancel()
+        settleRetryTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(10))
+                guard let self,
+                      self.discardRetry != nil
+                          || HotUpdater.hasPendingStagedInstall
+                else { return }
+                if self.isForeground,
+                   !engine.isRunning, !self.checking {
+                    _ = self.settlePending(engine: engine)
+                    return
+                }
+            }
+        }
+    }
+
+    // MARK: 套用（背景重驗 → 主執行緒結算）
+
+    private func applyActive(engine: WarningEngine,
+                             expected: String?,
+                             reloadUI: Bool, thenCheck: Bool) {
+        guard isForeground, !engine.isRunning else {
+            let state = HotUpdater.readState()
+            if state.version != "bundled",
+               state.version != effectiveVersion {
+                pendingVersion = state.version
+            }
+            statusText = "熱更新：偵測中或背景不切換"
+                + "（目前仍為\(effectiveText)）\(pendingSuffix)"
+            return
+        }
+        guard let shellVersion else {
+            statusText = "熱更新：殼版號缺失或不合法，本次不套用"
+                + "（未記錄任何失敗版號），維持\(effectiveText)"
+            return
+        }
+        applyGeneration += 1
+        let generation = applyGeneration
+        applyInFlightGeneration = generation
+        let marker = bundledMarkerVersion ?? "bundled"
+        statusText = "熱更新：驗證更新包中…（目前\(effectiveText)）"
+        applyTask?.cancel()
+        applyTask = Task { @MainActor [weak self] in
+            // 全量重驗（逐檔雜湊+驗簽）移出主執行緒，
+            // 不凍結停止按鈕；stateless 讀取可跨執行緒。
+            let params = await Task.detached(priority: .userInitiated) {
+                HotUpdater.activeParameters(
+                    shellVersion: shellVersion, bundledVersion: marker)
+            }.value
+            guard let self, !Task.isCancelled,
+                  generation == self.applyGeneration else { return }
+            self.applyInFlightGeneration = nil
+            self.finishApply(engine: engine, params: params,
+                             expected: expected, reloadUI: reloadUI,
+                             thenCheck: thenCheck)
+        }
+    }
+
+    private func finishApply(engine: WarningEngine,
+                             params: HotUpdateParameters,
+                             expected: String?,
+                             reloadUI: Bool, thenCheck: Bool) {
+        guard isForeground, !engine.isRunning else {
+            // 驗證期間開始偵測/切背景：不切換，記 pending。
+            let state = HotUpdater.readState()
+            if state.version != "bundled",
+               state.version != effectiveVersion {
+                pendingVersion = state.version
+            }
+            statusText = "熱更新：偵測中或背景不切換"
+                + "（目前仍為\(effectiveText)）\(pendingSuffix)"
+            return
+        }
+        let state = HotUpdater.readState()
+        if params.sourceVersion == "bundled" {
+            finishBundled(engine: engine, state: state,
+                          expected: expected, reloadUI: reloadUI)
+        } else {
+            finishHot(engine: engine, params: params, state: state,
+                      expected: expected, reloadUI: reloadUI)
+        }
+        // pending trial 期間亦觸發檢查（整合接線確認＋補
+        // 缺口）：啟動消費 thenCheck 已獨立於 WebUI ready
+        // 觸發 checkAndApply（壞包 UI 已死、永遠不 ready
+        // 時緊急包仍能下載，核心對 pending trial 只擋
+        // 不高於 pending 的版號）；但 settle/handleApplied
+        // 路徑 thenCheck=false，套用試啟動包後若停留在
+        // 前景待機，無下一個生命週期事件就不再檢查。
+        // 故套用後仍有 awaiting/pending trial 且無待結算
+        // 項時補觸發 checkIfIdle（60 秒節流、節流時排
+        // 10 分鐘定期重查）；有待結算項時不觸發，避免
+        // checkIfIdle→settlePending→applyActive 迴圈，
+        // 結算完成後由本處再補。
+        let trialPending = awaitingReadyVersion != nil
+            || HotUpdater.pendingTrial() != nil
+        let nothingToSettle = pendingVersion == nil
+            && pendingDiscard == nil && discardRetry == nil
+            && !pendingSyncToBundled
+            && !HotUpdater.hasPendingStagedInstall
+        if thenCheck || (trialPending && nothingToSettle) {
+            checkIfIdle(engine: engine, force: false)
+        }
+    }
+
+    private func finishBundled(engine: WarningEngine,
+                               state: HotUpdater.ActiveState,
+                               expected: String?, reloadUI: Bool) {
+        if state.version == "bundled" {
+            let mismatch = expected.map {
+                "熱更新 \($0) 未成為生效版；"
+            } ?? ""
+            syncToBundled(engine: engine, reloadUI: reloadUI,
+                          text: mismatch + "目前使用內建版，參數為殼預設")
+            return
+        }
+        // state 是熱更新版但參數回 bundled：分辨原因，
+        // 只有槽重驗失敗才 discard 記失敗，其餘不誤記好包。
+        pendingVersion = nil
+        if !HotUpdater.isActivationAllowed {
+            syncToBundled(engine: engine, reloadUI: reloadUI,
+                          text: "熱更新：未啟用（信任錨或啟用前提"
+                              + "未完成），使用內建版")
+            return
+        }
+        guard let marker = bundledMarkerVersion else {
+            syncToBundled(
+                engine: engine, reloadUI: reloadUI,
+                text: "熱更新 \(state.version) 未套用：內建版標記"
+                    + (bundledMarkerPresent ? "損壞" : "缺失")
+                    + "，無法證明比內建版新，保守使用內建版"
+                    + "（未記錄失敗版號）")
+            return
+        }
+        if let stateKey = HotUpdater.packVersionKey(state.version),
+           let markerKey = HotUpdater.packVersionKey(marker),
+           HotUpdater.keyCompare(stateKey, markerKey) <= 0 {
+            syncToBundled(
+                engine: engine, reloadUI: reloadUI,
+                text: "熱更新 \(state.version) 不比內建版 \(marker) 新，"
+                    + "未套用，使用內建版（未記錄失敗版號）")
+            return
+        }
+        if HotUpdater.isFailedVersion(state.version)
+            || !HotUpdater.isAtOrAboveReplayFloor(state.version) {
+            syncToBundled(
+                engine: engine, reloadUI: reloadUI,
+                text: "熱更新 \(state.version) 為已失敗或低於重播下限"
+                    + "版號，未套用，使用內建版")
+            return
+        }
+        // 槽重驗失敗：綁定此版 discard 退內建。
+        // 槽重驗失敗屬包本身故障：packFault 記失敗退內建。
+        attemptDiscard(engine: engine, version: state.version,
+                       reason: "熱更新 \(state.version) 重驗失敗",
+                       kind: .packFault)
+    }
+
+    private func finishHot(engine: WarningEngine,
+                           params: HotUpdateParameters,
+                           state: HotUpdater.ActiveState,
+                           expected: String?, reloadUI: Bool) {
+        let version = params.sourceVersion
+        guard state.version == version,
+              predictedUIVersion(state: state) == version else {
+            // 介面預測版與參數版不一致：不套參數防 split-brain。
+            if state.version != "bundled",
+               state.version != effectiveVersion {
+                pendingVersion = state.version
+            }
+            statusText = "熱更新：介面版與參數版不一致"
+                + "（作用槽 \(state.version)、參數 \(version)），"
+                + "未套用，維持\(effectiveText)\(pendingSuffix)"
+            return
+        }
+        let alreadyConfirmed = effectiveVersion == version
+            && confirmedVersion == version
+            && engine.hotParameterVersion == version
+            && !loadFailed
+        guard let rejected = engine.applyHotUpdateParametersIfIdle(params)
+        else {
+            // nil = 偵測中或非前景被引擎擋下，參數未動：
+            // 記 pending，停止且回前景後由 settlePending 再套。
+            pendingVersion = version
+            statusText = "熱更新 \(version) 待套用：偵測中或非前景"
+                + "不切換參數（目前仍為\(effectiveText)），"
+                + "停止且回前景後套用"
+            return
+        }
+        // ["<notForeground>"]/["<running>"] 是引擎非前景/
+        // 偵測中哨兵，不是參數被拒鍵：參數根本未動、未退
+        // 殼預設。須區別於整組被拒，記 pending 回前景再套，
+        // 不可宣稱本版生效、不可寫健康確認。
+        if rejected.contains("<notForeground>")
+            || rejected.contains("<running>") {
+            pendingVersion = version
+            statusText = "熱更新 \(version) 待套用：非前景或偵測中"
+                + "未切換參數（目前仍為\(effectiveText)），"
+                + "停止且回前景後套用"
+            return
+        }
+        // 參數整組被拒（引擎已退殼預設、hotParameterVersion
+        // 清 nil）或套用後參數版不符：UI 版 != 參數版，
+        // 絕不把本版宣稱為生效/健康確認。整包退回
+        // bundled+殼預設成對狀態（transient 抑制，不永久
+        // 封殺——可能是殼 bounds 變更）；discard busy 時
+        // discardRetry 保留、split 明示、啟動閘門擋偵測，
+        // 結算重試收斂，不假裝已退回。
+        if !rejected.isEmpty
+            || engine.hotParameterVersion != version {
+            awaitingReadyVersion = nil
+            splitSuspected = true
+            lastParamNotes = paramNotes(params: params,
+                                        rejected: rejected)
+            attemptDiscard(
+                engine: engine, version: version,
+                reason: "熱更新 \(version) 參數整組被拒"
+                    + "（\(rejected.joined(separator: "、"))），"
+                    + "介面與參數無法同版，未宣稱更新完成",
+                kind: .transient)
+            return
+        }
+        effectiveVersion = version
+        pendingVersion = nil
+        pendingDiscard = nil
+        discardRetry = nil
+        pendingSyncToBundled = false
+        splitSuspected = false
+        lastParamNotes = paramNotes(params: params, rejected: rejected)
+        let mismatchNote = (expected != nil && expected != version)
+            ? "（下載回報 \(expected!) 與生效候選不一致，以作用槽為準）"
+            : ""
+        let needReload = reloadUI
+            && (!requestedUIKnown || requestedUIVersion != version
+                || loadFailed)
+        if needReload {
+            bumpReload(engine: engine)
+        }
+        requestedUIVersion = version
+        requestedUIKnown = true
+        if alreadyConfirmed, !needReload,
+           bridgeReadySource == nil
+            || (bridgeReadySource == .hotUpdate
+                && bridgeReadyVersion == version) {
+            awaitingReadyVersion = nil
+            // 本程序已健康確認過；再呼叫 confirmHealthy 冪等
+            // 補寫 lastKnownGood（版號綁定實際生效版）。
+            _ = HotUpdater.confirmHealthy(version: version)
+            statusText = "熱更新 \(version) 已套用，介面已確認就緒"
+                + mismatchNote + lastParamNotes
+            return
+        }
+        // UI ready 前不宣稱更新完成；強制一輪健康檢查
+        // （含 loadFailed 已 true 的備援情境）。
+        awaitingReadyVersion = version
+        awaitingSawFailure = loadFailed
+        let trialNote = (launchTrialVersion == version
+            && !launchTrialAutoRollback)
+            ? "；\(launchTrialText ?? "")" : ""
+        statusText = "熱更新 \(version) 介面載入確認中"
+            + "（參數已套用；等介面 ready 回報寫入健康確認，"
+            + "健康檢查窗為備援；確認前不宣稱更新完成）"
+            + trialNote + mismatchNote + lastParamNotes
+        scheduleHealth(engine: engine, version: version,
+                       confirmWindow: true)
+        // ready 可能已先到達（啟動時介面先載、參數後套，
+        // 且未重建 WebView）：同版即以主要訊號立即確認，
+        // 不等備援健康窗；確認成功會取消健康 task。
+        tryConfirmAwaitingFromReady(engine: engine)
+    }
+
+    /// 參數消費落差揭露（與 WarningEngine 註解同步）。
+    private func paramNotes(params: HotUpdateParameters,
+                            rejected: [String]) -> String {
+        var notes = "；參數整組取代"
+        if !rejected.isEmpty {
+            notes += "；參數整組被拒（\(rejected.joined(separator: "、"))），"
+                + "已退殼預設"
+        }
+        let d = HotUpdater.parameterDefaults
+        if params.vehicleNightThreshold
+            != d["vehicleNightThreshold"] {
+            notes += "；車輛門檻全天生效（無日夜訊號，bicycle 除外）"
+        }
+        if params.personThreshold != d["personThreshold"] {
+            notes += "；行人門檻含靜物，未知障礙層不適用"
+        }
+        if params.vehicleNightThreshold
+                != d["vehicleNightThreshold"]
+            || params.personThreshold != d["personThreshold"] {
+            notes += "；續命門檻固定、立即進場為門檻+0.15，"
+                + "標籤挑選仍用內建門檻"
+        }
+        return notes
+    }
+
+    private func syncToBundled(engine: WarningEngine,
+                               reloadUI: Bool, text: String) {
+        guard isForeground, !engine.isRunning else {
+            pendingSyncToBundled = true
+            statusText = text + "；偵測中或背景先不同步參數，"
+                + "停止且回前景後同步（目前參數仍為\(effectiveText)）"
+            return
+        }
+        guard engine.resetHotUpdateParametersIfIdle() else {
+            // 非前景/偵測中參數未退預設：記 pending 回前景
+            // 再同步，不宣稱介面與參數已同為內建版一對。
+            pendingSyncToBundled = true
+            splitSuspected = true
+            statusText = text
+                + "；參數待停止且回前景後同步退回殼預設"
+                + "（目前參數仍為\(effectiveText)）"
+            return
+        }
+        confirmRetryTask?.cancel(); confirmRetryTask = nil
+        // bundled 生效不呼叫 confirmHealthy（無試啟動可確認）。
+        var presentedText = text
+        if launchTrialAutoRollback, let trial = launchTrialText {
+            presentedText += "；\(trial)"
+            launchTrialText = nil
+            launchTrialVersion = nil
+            launchTrialAutoRollback = false
+        }
+        effectiveVersion = nil
+        pendingSyncToBundled = false
+        awaitingReadyVersion = nil
+        confirmedVersion = nil
+        // 是否重載以實際介面版為準，不以 effective 猜測：
+        // bridge 已 ready bundled 且未載入失敗才免重載；
+        // 介面仍熱更新版/未知/載入失敗一律重載退 bundled，
+        // 不把 requested 假寫成 nil 宣稱已成對。重載完成
+        // 前 splitSuspected 保留，ready bundled 後才清。
+        let uiAlreadyBundled = !loadFailed
+            && bridgeReadySource != .hotUpdate
+            && requestedUIVersion == nil
+            && predictedUIVersion(state: HotUpdater.readState()) == nil
+        if reloadUI || !uiAlreadyBundled {
+            splitSuspected = true
+            bumpReload(engine: engine)
+            requestedUIVersion = nil
+            requestedUIKnown = true
+            statusText = presentedText + "；介面重新載入中"
+                + "（載入確認前介面與參數尚未成對）"
+            scheduleHealth(engine: engine, version: nil,
+                           confirmWindow: true)
+        } else {
+            splitSuspected = false
+            requestedUIVersion = nil
+            requestedUIKnown = true
+            statusText = presentedText
+        }
+    }
+
+    private func bumpReload(engine: WarningEngine) {
+        // JS 狀態全失：sheet 旗標同步重置，不殘留壓預覽。
+        engine.webSettingsOpen = false
+        // 新 WebView 實例尚未 ready：舊實例的 ready 回報
+        // 作廢（detach 不發 (nil, nil)），等新實例回報。
+        bridgeReadyVersion = nil
+        bridgeReadySource = nil
+        reloadToken += 1
+    }
+
+    // MARK: discard（expectedVersion 綁定 + 分級）
+
+    /// 版號綁定 discard：作用槽已是別版時核心回
+    /// versionMismatch 且不動狀態，新包不被誤記失敗，
+    /// 故不再需要舊 pending 避讓；呼叫端仍把關偵測中/
+    /// 背景不退回。kind=.packFault 才記永久失敗，
+    /// .transient/.shellSide 只本次抑制、下次啟動可重試。
+    private func attemptDiscard(engine: WarningEngine,
+                                version: String, reason: String,
+                                kind: HotUpdateFailureKind) {
+        syncDetectingGate(engine: engine)
+        guard isForeground, !engine.isRunning else {
+            pendingDiscard = (version, reason, kind)
+            statusText = "\(reason)；偵測中或背景不退回"
+                + "（介面與參數維持\(effectiveText)一對），"
+                + "目前靠原生備援與聲震警告，請先停下，"
+                + "停止且回前景後退回內建版"
+            return
+        }
+        switch WebUILoader.discardHotUpdate(
+            expectedVersion: version, reason: kind) {
+        case .discarded(_, let recordedFailed):
+            finishDiscard(engine: engine, reason: reason,
+                          recordedFailed: recordedFailed,
+                          cleanupFailed: false)
+        case .cleanupFailed(_, let recordedFailed):
+            // 狀態/抑制已生效，殘留檔案不會被重新採用。
+            finishDiscard(engine: engine, reason: reason,
+                          recordedFailed: recordedFailed,
+                          cleanupFailed: true)
+        case .busy:
+            // 未退回：不 reset 參數、不重建、不宣稱退回。
+            discardRetry = (version, reason, kind)
+            statusText = "\(reason)；更新操作進行中，未退回"
+                + "（介面與參數維持\(effectiveText)），稍後自動重試"
+            scheduleSettleRetry(engine: engine)
+        case .versionMismatch(let current):
+            pendingDiscard = nil
+            discardRetry = nil
+            if current == "bundled" {
+                // 作用槽已退 bundled：參數仍熱更新版時記
+                // 待同步，不把 "bundled" 當 pending 版號套用。
+                if engine.hotParameterVersion != nil
+                    || effectiveVersion != nil {
+                    pendingSyncToBundled = true
+                    splitSuspected = true
+                }
+            } else if current != effectiveVersion {
+                pendingVersion = current
+            }
+            statusText = "\(reason)；作用槽已是 \(current)，"
+                + "未丟棄也未記錄 \(version) 失敗"
+                + "（版號綁定保護），維持\(effectiveText)"
+                + pendingSuffix
+            _ = settlePending(engine: engine)
+        case .alreadyBundled:
+            pendingDiscard = nil
+            discardRetry = nil
+            syncToBundled(
+                engine: engine,
+                reloadUI: loadFailed || effectiveVersion != nil,
+                text: "\(reason)，已是內建版")
+        }
+    }
+
+    private func finishDiscard(engine: WarningEngine,
+                               reason: String,
+                               recordedFailed: Bool,
+                               cleanupFailed: Bool) {
+        discardRetry = nil
+        pendingDiscard = nil
+        pendingVersion = nil
+        confirmRetryTask?.cancel(); confirmRetryTask = nil
+        let paramVersionBefore = engine.hotParameterVersion
+        let resetDone = engine.resetHotUpdateParametersIfIdle()
+        if !resetDone, paramVersionBefore != nil {
+            // 非前景/偵測中參數未退預設：介面照退內建，
+            // 參數仍舊版——effective 保留參數版真相、
+            // split 不清除、文案明示未成對，停止且回前景
+            // 由 pendingSyncToBundled 同步，不假裝已退回。
+            pendingSyncToBundled = true
+            splitSuspected = true
+            effectiveVersion = paramVersionBefore
+        } else {
+            pendingSyncToBundled = false
+            splitSuspected = true   // 介面重載 ready 前未成對
+            effectiveVersion = nil
+        }
+        awaitingReadyVersion = nil
+        confirmedVersion = nil
+        bumpReload(engine: engine)
+        requestedUIVersion = nil
+        requestedUIKnown = true
+        statusText = "\(reason)，已退回內建版"
+            + (recordedFailed
+                ? "（失敗版號已記錄，不會再採用）"
+                : "（只本次抑制該版，未記錄永久失敗，"
+                    + "下次啟動可重試）")
+            + (cleanupFailed
+                ? "（檔案清理未完全成功，殘留不會被重新採用）"
+                : "")
+            + (pendingSyncToBundled
+                ? "；介面退回內建版重新載入中，但參數仍為"
+                    + "熱更新 \(effectiveVersion ?? "")，尚未成對，"
+                    + "停止偵測且回前景後同步退回殼預設，"
+                    + "同步前不啟動偵測"
+                : "；介面重新載入中（載入確認前尚未成對）")
+        announce("熱更新介面異常，已退回內建版")
+        scheduleHealth(engine: engine, version: nil,
+                       confirmWindow: true)
+        // discard 後排定期重查（整合接線）：試啟動壞包退回
+        // 後若停留在前景待機，修復包（更高版號）不應等
+        // 下一個生命週期事件才被發現；10 分鐘 idle 重查
+        // 由 checkIfIdle 把關（前景未偵測、節流）。
+        if !HotUpdater.hasPendingStagedInstall {
+            scheduleIdleRecheck(engine: engine)
+        }
+    }
+
+    // MARK: 介面健康檢查（綁版號/世代/集數，只計前景時間）
+
+    /// bridge ready 回報（WebUIView.onLoadedVersionChange，
+    /// 主要健康確認訊號）：非 nil = 該版介面 bridge 已
+    /// ready；(nil, nil) = 目前無 ready 介面（死亡恢復/
+    /// 載入失敗），清除存訊號、不可據此確認（載入失敗
+    /// 本身由 noteLoadFailed 處理）。ready 版號與
+    /// awaiting/effective 同版且來源 .hotUpdate 時經
+    /// confirmAwaiting 把關寫入 confirmHealthy；偵測中/
+    /// 背景只存訊號，停止且回前景由 resume 掛鉤補確認；
+    /// ready 先於參數套用到達者由 finishHot 補確認。
+    func noteLoadedVersion(engine: WarningEngine,
+                           version: String?,
+                           source: WebUILoader.Source?,
+                           token: Int) {
+        // 舊 WebView 實例的遲到回報（async dispatch 排在
+        // reloadToken 重建之後）一律忽略：舊 ready 不冒充
+        // 新介面就緒、舊 (nil, nil) 不清新實例狀態。
+        guard token == reloadToken else { return }
+        guard let version, let source else {
+            bridgeReadyVersion = nil
+            bridgeReadySource = nil
+            return
+        }
+        bridgeReadyVersion = version
+        bridgeReadySource = source
+        // 實際載入版覆寫 requested 預測（凍結舊版重載時
+        // requested 可能誤記 pending 新版）。
+        requestedUIVersion = source == .hotUpdate ? version : nil
+        requestedUIKnown = true
+        // bridge 已 ready 是介面就緒的權威訊號（bridge 在
+        // 回報前已發 loadFailed=false；此處同步 session
+        // 副本，避免 onChange 順序使 confirmAwaiting 誤擋）。
+        loadFailed = false
+        failureStreak = 0
+        let uiVersion: String? = source == .hotUpdate ? version : nil
+        if uiVersion != engine.hotParameterVersion
+            || uiVersion != effectiveVersion {
+            // 介面版與參數版不一致（pending 期間先載新介面、
+            // bridge discard 先退 bundled、參數被拒退預設）：
+            // 誠實標示；未偵測且前景且無驗證進行中立即結算
+            // 收斂（不等回前景/停止事件），偵測中只標示、
+            // 停止後同步，期間啟動閘門擋新偵測。
+            splitSuspected = true
+            if engine.isRunning || !isForeground {
+                statusText = "介面版（\(uiVersion ?? "內建版")）與"
+                    + "參數版（\(engine.hotParameterVersion ?? "殼預設")）"
+                    + "暫不一致；偵測中或背景不切換，停止偵測且"
+                    + "回前景後同步成對"
+            } else if applyInFlightGeneration == nil {
+                checkStateDrift(engine: engine)
+                if !settlePending(engine: engine),
+                   pendingVersion == nil, !pendingSyncToBundled,
+                   pendingDiscard == nil, discardRetry == nil {
+                    // state 與介面/參數三方漂移但無待結算項
+                    // （如參數已套、effective 未跟上）：重跑
+                    // 套用以作用槽為準成對，不宣稱已一致。
+                    applyActive(engine: engine, expected: nil,
+                                reloadUI: false, thenCheck: false)
+                }
+            }
+            return
+        }
+        if !pendingSyncToBundled { splitSuspected = false }
+        tryConfirmAwaitingFromReady(engine: engine)
+    }
+
+    /// 以存下的 ready 訊號確認 awaiting 版：版號須與
+    /// awaiting/effective/作用槽三者同版、來源須
+    /// .hotUpdate（bundled ready 不確認熱更新包）；其餘
+    /// 把關（前景/未偵測/參數同版/未載入失敗）全走
+    /// confirmAwaiting，不在此繞過。
+    private func tryConfirmAwaitingFromReady(
+        engine: WarningEngine) {
+        guard let awaiting = awaitingReadyVersion,
+              awaiting == effectiveVersion,
+              bridgeReadyVersion == awaiting,
+              bridgeReadySource == .hotUpdate,
+              HotUpdater.readState().version == awaiting
+        else { return }
+        confirmAwaiting(engine: engine, version: awaiting)
+    }
+
+    func noteLoadFailed(engine: WarningEngine, failed: Bool,
+                        phase: ScenePhase) {
+        currentPhase = phase
+        syncDetectingGate(engine: engine)
+        loadFailed = failed
+        if failed {
+            failureStreak += 1
+            if awaitingReadyVersion != nil { awaitingSawFailure = true }
+            if pendingVersion != nil, engine.isRunning {
+                splitSuspected = true
+                statusText = "介面載入失敗；待套用新版 \(pendingVersion!)"
+                    + " 已在作用槽，自動恢復重載可能先載新介面、"
+                    + "參數仍為\(effectiveText)，請先停下，"
+                    + "停止偵測後同步套用"
+            }
+            // 即使已在備援（failed 本來就 true 的新包套用後），
+            // scheduleHealth 亦強制重排一輪，不等轉換事件。
+            scheduleHealth(engine: engine, version: effectiveVersion,
+                           confirmWindow: awaitingReadyVersion != nil)
+        } else {
+            failureStreak = 0
+            checkStateDrift(engine: engine)
+            if pendingDiscard != nil,
+               HotUpdater.readState().version == effectiveVersion {
+                // 同版介面已恢復：取消待 discard，不誤殺好包。
+                pendingDiscard = nil
+                statusText = "熱更新介面已恢復，維持\(effectiveText)"
+                    + pendingSuffix
+            }
+            // 主要訊號優先：ready 已存且同版即確認；否則
+            // 沿用「曾失敗後恢復」的推論確認（備援）。
+            tryConfirmAwaitingFromReady(engine: engine)
+            if let awaiting = awaitingReadyVersion,
+               awaiting == effectiveVersion, awaitingSawFailure,
+               bridgeReadySource == nil
+                || (bridgeReadySource == .hotUpdate
+                    && bridgeReadyVersion == awaiting),
+               HotUpdater.readState().version == awaiting,
+               pendingVersion == nil {
+                confirmAwaiting(engine: engine, version: awaiting)
+            } else if pendingSyncToBundled, !engine.isRunning,
+                      isForeground {
+                _ = settlePending(engine: engine)
+            }
+        }
+    }
+
+    /// UI ready + 參數同版 + 未載入失敗 + 前景且未偵測，
+    /// 才寫入健康確認（confirmHealthy 綁實際生效版；
+    /// bundled 不呼叫）。主要呼叫路徑是 bridge ready
+    /// 回報（tryConfirmAwaitingFromReady），健康檢查窗
+    /// 推論與失敗後恢復為備援，三者共用此把關。偵測中/
+    /// 背景不寫入：保留 awaiting 並排重試，停止且回前景
+    /// 由 resume 掛鉤補確認。寫入失敗（忙碌/版號已變）
+    /// 不宣稱確認完成：忙碌排重試，版號已變走漂移結算。
+    private func confirmAwaiting(engine: WarningEngine,
+                                 version: String,
+                                 confirmAttempt: Int = 0) {
+        guard effectiveVersion == version,
+              engine.hotParameterVersion == version,
+              !loadFailed else {
+            statusText = "熱更新 \(version) 健康確認條件未齊"
+                + "（介面/參數/生效版未同版），未寫入確認，"
+                + "維持\(effectiveText)"
+            return
+        }
+        if let bridgeReadySource,
+           bridgeReadySource != .hotUpdate
+            || bridgeReadyVersion != version {
+            // 實際 ready 介面是別版/bundled：三者不一致，
+            // 絕不寫健康確認；標 split 並結算收斂成對。
+            splitSuspected = true
+            statusText = "熱更新 \(version) 實際介面版與參數版"
+                + "不一致，未寫入健康確認；同步成對前不宣稱"
+                + "更新完成"
+            if isForeground, !engine.isRunning {
+                checkStateDrift(engine: engine)
+                _ = settlePending(engine: engine)
+            }
+            return
+        }
+        guard isForeground, !engine.isRunning else {
+            // 偵測中/背景收到 ready 只存訊號不寫入確認；
+            // awaiting 保留，停止且回前景補確認（重試與
+            // resume 掛鉤雙路徑），未確認前不算更新完成。
+            statusText = "熱更新 \(version) 介面已就緒；"
+                + "偵測中或背景先不寫入健康確認，停止偵測且"
+                + "回前景後確認（未確認前不算更新完成）"
+            scheduleConfirmRetry(engine: engine, version: version,
+                                 attempt: confirmAttempt + 1)
+            return
+        }
+        guard HotUpdater.readState().version == version else {
+            awaitingReadyVersion = nil
+            statusText = "熱更新 \(version) 作用槽版號已變，"
+                + "未寫入健康確認，維持\(effectiveText)"
+                + pendingSuffix
+            checkStateDrift(engine: engine)
+            if isForeground, !engine.isRunning {
+                _ = settlePending(engine: engine)
+            }
+            return
+        }
+        if HotUpdater.confirmHealthy(version: version) {
+            awaitingReadyVersion = nil
+            awaitingSawFailure = false
+            confirmedVersion = version
+            confirmRetryTask?.cancel(); confirmRetryTask = nil
+            healthGeneration += 1
+            healthTask?.cancel(); healthTask = nil
+            if launchTrialVersion == version {
+                launchTrialText = nil
+                launchTrialVersion = nil
+            }
+            statusText = "熱更新 \(version) 已套用，介面已確認就緒"
+                + "（健康確認已寫入）" + lastParamNotes
+                + pendingSuffix
+        } else {
+            // 多為操作忙碌：保留 awaiting 重試，未確認前
+            // 不宣稱更新完成（試啟動計數仍在）。
+            statusText = "熱更新 \(version) 介面已就緒，但健康"
+                + "確認未寫入（可能更新操作忙碌），將自動重試；"
+                + "未確認前不算更新完成"
+            scheduleConfirmRetry(engine: engine, version: version,
+                                 attempt: confirmAttempt + 1)
+        }
+    }
+
+    private func scheduleConfirmRetry(engine: WarningEngine,
+                                      version: String,
+                                      attempt: Int) {
+        confirmRetryTask?.cancel()
+        confirmRetryTask = Task { @MainActor [weak self] in
+            // 有界重試（最多 12 次、每次前景+未偵測+就緒
+            // 才真的確認）；背景/偵測中/載入失敗只等待不吃
+            // 額度，逾時誠實呈現（awaiting 仍保留，停止且
+            // 回前景的 resume 掛鉤仍可補確認）。
+            var waited = 0
+            while !Task.isCancelled, waited < 60 {
+                try? await Task.sleep(for: .seconds(5))
+                waited += 1
+                guard let self, !Task.isCancelled,
+                      self.awaitingReadyVersion == version,
+                      self.effectiveVersion == version
+                else { return }
+                if self.isForeground, !engine.isRunning,
+                   !self.loadFailed {
+                    if attempt > 12 {
+                        self.statusText = "熱更新 \(version) 介面已就緒，"
+                            + "但健康確認多次未寫入；下次啟動仍計"
+                            + "試啟動次數，未確認前不算更新完成"
+                    } else {
+                        self.confirmAwaiting(
+                            engine: engine, version: version,
+                            confirmAttempt: attempt)
+                    }
+                    return
+                }
+            }
+        }
+    }
+
+    /// 單一健康 task（新排程取消舊的）：綁版號+世代+失敗集數，
+    /// 只累計前景時間（背景凍結不計、不 discard 好包）；
+    /// 持續失敗 5 秒前景時間才判死。確認窗為備援推論：
+    /// bridge ready 回報（主要訊號）未到時，6 秒前景時間
+    /// 未失敗才確認就緒（bridge ready 逾時 4 秒，未就緒必
+    /// 已切備援 loadFailed=true）；ready 先到者已確認並
+    /// 取消本 task，不等窗滿。
+    private func scheduleHealth(engine: WarningEngine,
+                                version: String?,
+                                confirmWindow: Bool) {
+        healthGeneration += 1
+        let generation = healthGeneration
+        let streak = failureStreak
+        healthTask?.cancel()
+        healthTask = Task { @MainActor [weak self] in
+            var activeSeconds = 0
+            var failureSeconds = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard let self, !Task.isCancelled,
+                      generation == self.healthGeneration,
+                      self.effectiveVersion == version else { return }
+                guard self.isForeground else { continue }
+                activeSeconds += 1
+                if self.loadFailed {
+                    failureSeconds += 1
+                    if failureSeconds >= 5,
+                       self.failureStreak >= streak {
+                        self.handleHealthFailure(engine: engine,
+                                                 version: version)
+                        return
+                    }
+                } else {
+                    failureSeconds = 0
+                    if confirmWindow, activeSeconds >= 6 {
+                        if let version,
+                           self.awaitingReadyVersion == version {
+                            self.confirmAwaiting(engine: engine,
+                                                 version: version)
+                        } else if version == nil {
+                            if self.bridgeReadySource == .bundled {
+                                self.splitSuspected = false
+                                self.statusText = self.statusText
+                                    .replacingOccurrences(
+                                        of: "介面重新載入中",
+                                        with: "介面已就緒")
+                            } else if self.bridgeReadySource
+                                        == .hotUpdate {
+                                // 實際介面仍熱更新版、參數已退
+                                // 預設：不宣稱就緒成對，結算
+                                // 重載退 bundled。
+                                self.splitSuspected = true
+                                self.pendingSyncToBundled = true
+                                if !engine.isRunning {
+                                    _ = self.settlePending(
+                                        engine: engine)
+                                }
+                            }
+                            // bridgeReady 未回報且未載入失敗：
+                            // 推論就緒但不清除 split 標示，
+                            // ready 回報到達才確認成對。
+                        }
+                        return
+                    }
+                    if !confirmWindow { return }   // 已恢復
+                }
+                if activeSeconds > 60 { return }
+            }
+        }
+    }
+
+    private func handleHealthFailure(engine: WarningEngine,
+                                     version: String?) {
+        guard let version else {
+            statusText = "內建介面載入失敗，維持原生備援"
+                + "（無熱更新包可退回）"
+            return
+        }
+        // UI 連續載入失敗 = 包本身故障（packFault）。
+        // 偵測中/背景由 attemptDiscard 把關排 pending；
+        // 作用槽已是新版時版號綁定回 versionMismatch，
+        // 不誤記新包、改結算新版。
+        if engine.isRunning || !isForeground {
+            announce("熱更新介面異常，停止偵測後退回內建版")
+        }
+        attemptDiscard(
+            engine: engine, version: version,
+            reason: "熱更新 \(version) 介面連續載入失敗",
+            kind: .packFault)
+    }
+
+    // MARK: 手動重新載入（備援按鈕）
+
+    /// 回傳是否已執行重載/結算。pending+偵測中擋下（重載會
+    /// 先切新 UI 造成 split-brain）；pending+未偵測改結算套用；
+    /// 背景不重載。
+    @discardableResult
+    func manualReload(engine: WarningEngine,
+                      phase: ScenePhase) -> Bool {
+        currentPhase = phase
+        syncDetectingGate(engine: engine)
+        guard phase == .active else {
+            statusText = "熱更新：背景不重新載入介面，維持\(effectiveText)"
+                + pendingSuffix
+            return false
+        }
+        if engine.isRunning,
+           pendingVersion != nil || pendingDiscard != nil
+            || discardRetry != nil || pendingSyncToBundled {
+            // pending/discard/待同步期間偵測中重載會先切
+            // 介面版（新版或 bundled）、參數仍舊版 split。
+            // staged 暫存未切槽不在此列：重載仍現行成對版。
+            statusText = "偵測中重新載入會先切介面版、參數仍為"
+                + "\(effectiveText)，已暫停重新載入；"
+                + "請先停下，停止偵測後同時同步成對"
+            announce("偵測中不重新載入介面，停止偵測後同步熱更新")
+            return false
+        }
+        if !engine.isRunning, settlePending(engine: engine) {
+            return true
+        }
+        checkStateDrift(engine: engine)
+        if !engine.isRunning, settlePending(engine: engine) {
+            return true
+        }
+        bumpReload(engine: engine)
+        requestedUIVersion = predictedUIVersion(
+            state: HotUpdater.readState())
+        requestedUIKnown = true
+        if requestedUIVersion != effectiveVersion {
+            splitSuspected = true
+            statusText = "介面重新載入中；載入版預測為"
+                + "\(requestedUIVersion ?? "內建版")，參數仍為"
+                + "\(effectiveText)，停止且回前景後同步"
+        } else if HotUpdater.hasPendingStagedInstall {
+            // 暫存未切槽：重載仍是現行版，無 split-brain。
+            statusText = "介面重新載入中\(pendingSuffix)"
+        }
+        scheduleHealth(engine: engine, version: effectiveVersion,
+                       confirmWindow: awaitingReadyVersion != nil)
+        return true
     }
 }
 
-/// AVCaptureVideoPreviewLayer 的 SwiftUI 包裝。
-/// PiP 配方需要「正在顯示預覽的 view」作為 activeVideoCallSourceView，
-/// 因此 preview layer 必須掛在這個 view 上並保持強引用鏈。
-struct CameraPreviewView: UIViewRepresentable {
-    let session: AVCaptureSession
 
-    func makeUIView(context: Context) -> PreviewUIView {
-        let view = PreviewUIView()
-        view.previewLayer.session = session
-        view.previewLayer.videoGravity = .resizeAspectFill
-        return view
+/// 主介面 = WebUI 顯示層（WKWebView，見 Sources/WebBridge.swift 的 WebUIView / WebUI/bridge.js）。
+/// 狀態真相只有 WarningEngine：相機/CoreML/陀螺儀/警告決策/聲音/震動全在
+/// 原生，WebUI 只畫快照、回傳按鈕與設定事件。
+/// WebUI 載入失敗時顯示原生備援（狀態文案 + 啟動/停止），不假裝介面正常；
+/// 即使顯示層掛掉，原生聲音/震動警告仍照常運作。
+///
+/// 第5輪（fail-closed 補強，本檔範圍）：
+/// - 切 inactive/background 當下先蓋不透明原生遮罩、再請 engine 發暫停
+///   訊號並停偵測；回前景遮罩不自動消失（除非偵測仍在跑且已驗證新鮮
+///   幀），凍結/過期的 WebUI 綠色畫面永遠露不出來假裝保護中。
+/// - idle timer 只在「前景 + 偵測中」停用，停止/切背景/離開畫面即恢復，
+///   不讓螢幕在未偵測時假裝還在保護、也不在偵測中被系統熄屏。
+/// - 啟動/降級狀態以原生條即時呈現（未開始、模型未就緒、相機權限、
+///   認不出的障礙、完整降級理由不截斷），設定/靜音/雙通道關閉的
+///   變更由 @Published 直接推導，不等下一幀 publish、不顯示過期綠。
+/// - 設定 sheet 開啟時壓掉預覽小窗，並留一顆原生緊急停止（JS 凍結時
+///   sheet 內的停止鈕按不到，原生停止永遠可用）。
+@MainActor
+struct ContentView: View {
+    @EnvironmentObject var engine: WarningEngine
+    @EnvironmentObject var hot: HotUpdateSession
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @State private var webUILoadFailed = false
+    /// 切出前景（鎖屏/來電/切 App）的不透明原生遮罩。回前景後預設
+    /// 保留到使用者明確選擇（啟動/顯示介面），或偵測仍在跑且新鮮幀
+    /// 已驗證（授權對話框等短暫 inactive）才自動解除——回前景瞬間
+    /// WebUI 可能還停在切出前的綠色畫面，不可閃現假安全。
+    @State private var sceneCoverVisible = false
+    @State private var sceneCoverReason = "已切出 App"
+    /// 回前景新鮮度檢查的 task 身分；每次 phase/遮罩變化遞增重跑。
+    @State private var foregroundCheckToken = 0
+    /// 前景凍結 watchdog 結果：偵測中但 stateAgeMs 超過門檻
+    /// （引擎不再 publish 新狀態）即 true。凍結時沒有任何
+    /// @Published 變化觸發重繪，必須靠 staleWatchdog 計時器
+    /// 主動翻此旗標，狀態條/橫幅色才會降級，不殘留綠色無限。
+    @State private var stateStale = false
+    /// 遮罩下按啟動的時刻（systemUptime）：遮罩只能在啟動後
+    /// 首個新鮮幀確認後撤除，啟動前殘留的 clear 狀態（年齡
+    /// 大於啟動後經過時間）不算新鮮幀。nil = 非此路徑。
+    @State private var coverAwaitingFreshSinceUptime: TimeInterval?
+    /// 相機權限不是 @Published，回前景/啟停時遞增強制重讀系統狀態，
+    /// 不沿用去設定改完權限前的舊文案。
+    @State private var cameraAuthRefresh = 0
+    /// 備援按鈕防連按（原生直連 engine，無 JS pending 鎖保護）：
+    /// 各按鈕獨立計時（P1-12：共用計時器會讓按靜音後 0.5 秒內
+    /// 按不了重新載入/啟動，緊急時誤擋）；停止永遠優先不受擋，
+    /// 但停止會重置啟動計時，防啟停交替連按重啟相機。
+    @State private var lastFallbackRunTapAt: Date = .distantPast
+    @State private var lastFallbackRetryTapAt: Date = .distantPast
+    @State private var lastFallbackMuteTapAt: Date = .distantPast
+    /// 偵測中 PiP 原生面板（左上 pill 開啟）：WebUI 設定 sheet
+    /// 無 PiP 開關，偵測中正常畫面靠此入口切換，不必先停止。
+    @State private var pipSheetOpen = false
+    /// 回前景宣讀用：記住最近非 idle phase（active/failed/
+    /// dismissed），PedestrianApp 可能先於本檔收窗把 phase
+    /// 洗回 idle，宣讀仍能講浮窗結果。
+    @State private var lastNonIdlePiPPhase: WarningEngine.PiPPhase?
+    /// chip 尺寸跟隨動態字體（上限見 pipAnchorChip，窄寬
+    /// 不與右上預覽重疊）。
+    @ScaledMetric(relativeTo: .caption1) private var pipChipHeight: CGFloat = 44
+    @ScaledMetric(relativeTo: .caption1) private var pipChipWidth: CGFloat = 150
+    /// 熱更新狀態全在 HotUpdateSession（PedestrianApp 持有），
+    /// 本檔不另存 @State 副本，避免雙份/重建遺失。
+    var body: some View {
+        ZStack {
+            // WebView 透明，底色在此（與 WebUI CSS --bg 同色系，載入不閃白）
+            LinearGradient(colors: [Color(red: 0.04, green: 0.07, blue: 0.10),
+                                    Color(red: 0.027, green: 0.043, blue: 0.063)],
+                           startPoint: .top, endPoint: .bottom)
+                .ignoresSafeArea()
+            WebUIView(engine: engine,
+                      retryToken: hot.reloadToken,
+                      // JS start 與原生啟動共用成對閘門：
+                      // 介面/參數不一致時擋下不進偵測。
+                      startGate: {
+                          MainActor.assumeIsolated {
+                              hot.canStartDetection(engine: engine)
+                          }
+                      },
+                      // loadFailed/ready 回報綁 reloadToken：
+                      // 舊 WebView 實例遲到回報不寫新實例狀態。
+                      onLoadFailedChange: { failed, token in
+                          MainActor.assumeIsolated {
+                              guard token == hot.reloadToken
+                              else { return }
+                              webUILoadFailed = failed
+                          }
+                      },
+                      onLoadedVersionChange: { version, source, token in
+                          MainActor.assumeIsolated {
+                              hot.noteLoadedVersion(
+                                  engine: engine, version: version,
+                                  source: source, token: token)
+                          }
+                      })
+                // reloadToken 變化即重建 WebView（session 只在
+                // 介面版號真的要換/discard/手動重載時遞增，
+                // 同版重套不重建洗 JS 狀態；dismantle detach
+                // 舊 coordinator）。
+                .id(hot.reloadToken)
+                // Safe area 由 WebUI CSS env(safe-area-inset-*) 處理
+                // （viewport-fit=cover），原生端全螢幕鋪滿不重複留白。
+                .ignoresSafeArea()
+                // 備援/遮罩蓋住時，VoiceOver 不可再讀到下層可能過期
+                // 的網頁狀態（視覺遮住但輔助科技仍宣讀綠色同樣是假安全）。
+                .accessibilityHidden(webUILoadFailed || sceneCoverVisible)
+            if showNativeStatusStrip {
+                nativeStatusStrip
+            }
+            if showSheetStopPill {
+                sheetStopPill
+            }
+            if webUILoadFailed {
+                fallback
+            }
+            if sceneCoverVisible {
+                sceneCover
+            }
+            if showPiPRunningPill {
+                pipRunningPill
+            }
+            // PiP anchor chip 保留在階層最上層：武裝/浮起中
+            // source view 不可被移除（系統以此判定可浮起與
+            // 還原目標）；sheet/遮罩/備援開啟時只降 alpha +
+            // VO 隱藏壓制視覺（不移除、不 alpha 0，避免系統
+            // 判定不可浮起），取捨是 chip 仍留淡淡輪廓，
+            // 但不遮 sheet/banner/遮罩文字判讀。不攔觸控、
+            // 不蓋停止鈕（左上，預覽小窗在右上）。
+            if showPiPAnchor {
+                pipAnchorChip
+            }
+        }
+        // 原生預覽只有一套；WebUI 載入失敗、設定 sheet 開啟、切出
+        // 前景遮罩期間一律壓掉，不浮在 sheet/遮罩之上、不與網頁
+        // pip 雙預覽（網頁 pip 已移除），也不在背景露出凍結幀。
+        // 註：previewOverlay 擴充函式與 modifier 本體在
+        // PreviewOverlay.swift 皆已標 @MainActor（第5輪整合B），
+        // 隔離不依賴呼叫端推論。
+        .previewOverlay(isSuppressed: webUILoadFailed
+                        || engine.webSettingsOpen
+                        || sceneCoverVisible
+                        || scenePhase != .active)
+        .sheet(isPresented: $pipSheetOpen) {
+            pipControlSheet
+        }
+        .preferredColorScheme(.dark)
+        .onAppear {
+            engine.prepare()
+            // 熱更新 once 消費/檢查在 session 內把關，
+            // 重入與背景預熱不重跑（見 HotUpdateSession）。
+            hot.onAppear(engine: engine, phase: scenePhase)
+            if scenePhase != .active {
+                sceneCoverReason = "App 不在前景"
+                sceneCoverVisible = true
+            }
+            syncIdleTimer()
+        }
+        .onDisappear {
+            // 畫面離開即恢復自動熄屏，不把 idle timer 停用狀態
+            // 遺留在其他畫面假裝仍在偵測保護。
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
+        .onChange(of: scenePhase) { _, phase in
+            handleScenePhase(phase)
+        }
+        .onChange(of: engine.isRunning) { _, running in
+            cameraAuthRefresh += 1
+            syncIdleTimer()
+            // 停偵測且前景才結算 pending；背景停（鎖屏）等回前景。
+            hot.onRunningChanged(engine: engine, running: running,
+                                 phase: scenePhase)
+        }
+        .onChange(of: webUILoadFailed) { _, failed in
+            if failed {
+                // JS 已死/凍結，sheet 開關狀態不可信：原生真相重置
+                // 為關閉，恢復後由快照 settingsOpen 同步 JS 收 sheet，
+                // 預覽小窗不被殘留的 true 永久壓掉、也不浮在死 sheet 上。
+                engine.webSettingsOpen = false
+                announce("介面未就緒，已切換原生備援，無法靠畫面確認前方是否安全")
+            }
+            hot.noteLoadFailed(engine: engine, failed: failed,
+                               phase: scenePhase)
+        }
+        .onChange(of: engine.pipEnabled) { _, enabled in
+            // Toggle 本身已宣讀開/關值，此處只補後果不重複
+            // 狀態：PiP 不是背景偵測。背景中不宣讀。
+            guard scenePhase == .active else { return }
+            announce(enabled
+                ? "裝置支援時偵測中切背景會嘗試浮起暫停卡片，不保證浮起；偵測仍會暫停，不會在背景保護你，回 App 須手動重新啟動鏡頭。浮窗靠 voip 背景保活維持，長時間浮窗可能增加耗電與發熱，尚未真機量測"
+                : "切到背景時偵測暫停且無浮窗")
+        }
+        .onChange(of: engine.pipPhase) { _, phase in
+            if phase != .idle { lastNonIdlePiPPhase = phase }
+            // phase 變化宣讀（前景才宣讀；背景的 failed/
+            // dismissed 由回前景宣讀補講結果，不遺失）。
+            guard scenePhase == .active else { return }
+            switch phase {
+            case .failed:
+                let reason = engine.pipFailureReason
+                    .map { "（\($0)）" } ?? ""
+                announce("PiP 浮窗未能浮起\(reason)，切背景偵測仍會暫停，沒有浮窗提示")
+            case .dismissed:
+                announce("PiP 浮窗已收起，偵測仍暫停，沒有在保護你")
+            case .active:
+                announce(engine.isRunning
+                    ? "PiP 浮窗顯示中，偵測進行中；切背景偵測將暫停"
+                    : "PiP 浮窗顯示中，偵測已暫停，沒有在保護你")
+            case .idle:
+                // anchorNotReady/disarming 後 phase 回 idle：
+                // chip 已掛上時 onAppear 不會重發，在此補一次
+                // pipAnchorHosted 重驗/排隊補武裝（引擎把關
+                // 開關/偵測/failed/dismissed，anchor 仍未就緒
+                // 時保持 idle 不迴圈——phase 不再變化）。
+                if engine.pipEnabled, engine.isRunning {
+                    engine.pipAnchorHosted()
+                }
+            case .armed:
+                break   // 武裝成功由 chip/pill 文案呈現，不吵
+            }
+        }
+        .onChange(of: dualChannelOff) { _, off in
+            // 雙通道關閉不可繞過降級：設定變更當下（不等下一幀
+            // publish）原生條即顯示、並以 VoiceOver 宣讀。
+            if off, engine.isRunning {
+                announce("警告聲音與震動皆已關閉，不會有聲震警告，只能靠畫面")
+            }
+        }
+        .task(id: foregroundCheckToken) {
+            await dismissSceneCoverWhenFresh()
+        }
+        .task {
+            await staleWatchdog()
+        }
     }
 
-    func updateUIView(_ uiView: PreviewUIView, context: Context) {}
+    /// 前景 stale watchdog：每 250ms 查 stateAgeMs（單調時鐘
+    /// 錨定幀擷取時刻，心跳重送不洗白）。偵測中年齡 >1.2 秒
+    /// 即判定狀態凍結，翻 stateStale 觸發重繪——原生狀態條
+    /// 強制顯示降級理由、備援/遮罩橫幅不給綠；恢復 publish
+    /// 後年齡回落即自動解除。只在旗標翻轉時寫 @State，
+    /// 不因計時器本身頻繁重繪 WebView。
+    private func staleWatchdog() async {
+        while !Task.isCancelled {
+            let stale = engine.isRunning && engine.stateAgeMs > 1200
+            if stale != stateStale {
+                stateStale = stale
+                if stale, scenePhase == .active {
+                    announce("偵測結果已超過一點二秒未更新，"
+                        + "畫面狀態凍結，不可視為安全，請先停下")
+                }
+            }
+            try? await Task.sleep(for: .milliseconds(250))
+        }
+    }
 
-    final class PreviewUIView: UIView {
-        override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
-        var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+    // MARK: - Scene phase / idle timer
+
+    /// 前景偵測、PiP 只顯示暫停卡片：inactive（鎖屏/來電/控制
+    /// 中心）與 background 都先蓋遮罩再停，PiP 開關開啟不改變
+    /// 此順序與暫停語意。順序不可反：先停後蓋的空窗會露出殘留
+    /// 綠色；暫停訊號由 engine.suspendFor* 在 stop 前發出（逐
+    /// 通道送達、未送達 latch 重試在 WarningEngine 內，本檔不
+    /// 重複實作）。回前景收起 PiP 浮窗、不自動恢復偵測。
+    private func handleScenePhase(_ phase: ScenePhase) {
+        switch phase {
+        case .inactive:
+            sceneCoverReason = "畫面被中斷（鎖屏、來電或系統畫面）"
+            sceneCoverVisible = true
+            coverAwaitingFreshSinceUptime = nil
+            foregroundCheckToken += 1
+            // 偵測中 inactive 亦暫停，不靜默停；授權對話框期間
+            // engine 內部把關不誤殺啟動流程，遮罩回前景驗證新鮮
+            // 幀後自動解除（見 dismissSceneCoverWhenFresh）。
+            engine.suspendForInactive()
+        case .background:
+            sceneCoverReason = "已切出 App"
+            sceneCoverVisible = true
+            coverAwaitingFreshSinceUptime = nil
+            foregroundCheckToken += 1
+            engine.suspendForBackground()
+            if !engine.isRunning {
+                // 未偵測時 suspend 不走 stop，sheet 旗標不會被清；
+                // 背景期間 JS sheet 狀態不可信，原生重置、回前景
+                // 由快照同步 JS（settingsOpen=false 收 sheet）。
+                engine.webSettingsOpen = false
+            }
+        case .active:
+            cameraAuthRefresh += 1
+            foregroundCheckToken += 1
+            // 先記 phase 再收窗：PedestrianApp 可能已先呼叫
+            // handleReturnToForeground 把 active/armed 洗回
+            // idle，故以 lastNonIdlePiPPhase 為準補結果。
+            let pipPhaseBefore = engine.pipPhase != .idle
+                ? engine.pipPhase : lastNonIdlePiPPhase
+            // 回前景收起 PiP 浮窗/解除武裝（偵測仍在跑的短暫
+            // inactive 例外，engine 內把關）；不自動恢復偵測。
+            // PedestrianApp 亦呼叫（不依賴本檔掛載），重複安全。
+            engine.handleReturnToForeground()
+            if sceneCoverVisible, !engine.isRunning {
+                var message = "偵測已暫停，無法確認前方是否安全，請重新啟動鏡頭"
+                if engine.pipEnabled {
+                    switch pipPhaseBefore {
+                    case .active:
+                        message += "。PiP 浮窗已收起"
+                    case .failed:
+                        message += "。PiP 浮窗未能浮起，沒有浮窗提示"
+                    case .dismissed:
+                        message += "。PiP 浮窗已在背景被收起"
+                    case .armed, .idle, nil:
+                        break
+                    }
+                }
+                announce(message)
+            }
+            lastNonIdlePiPPhase = engine.pipPhase != .idle
+                ? engine.pipPhase : nil
+        @unknown default:
+            // 未知 phase 一律當不在前景（fail-closed）：蓋遮罩停偵測。
+            sceneCoverReason = "App 不在前景"
+            sceneCoverVisible = true
+            coverAwaitingFreshSinceUptime = nil
+            foregroundCheckToken += 1
+            engine.suspendForBackground()
+        }
+        // 遮罩/停偵測先行，熱更新結算在後：inactive/background
+        // session 不套用不 discard，active 且未偵測才結算/檢查。
+        hot.onScenePhase(engine: engine, phase: phase)
+        syncIdleTimer()
+    }
+
+    /// 遮罩下啟動後是否已確認首個新鮮幀：相機串流驗證中 +
+    /// 狀態年齡 <1.2 秒，且狀態錨點在啟動之後（stateAgeMs
+    /// 不大於啟動後經過時間；啟動前殘留的 clear 錨點在啟動
+    /// 前，年齡必然大於經過時間，不冒充新幀）。非遮罩啟動
+    /// 路徑（awaiting 為 nil）只查串流與年齡。
+    private var coverFreshFrameConfirmed: Bool {
+        guard engine.isRunning, engine.cameraReady,
+              engine.stateAgeMs < 1200 else { return false }
+        guard let since = coverAwaitingFreshSinceUptime
+        else { return true }
+        let elapsedMs = Int((ProcessInfo.processInfo.systemUptime
+            - since) * 1000)
+        return engine.stateAgeMs <= elapsedMs
+    }
+
+    /// 只有「偵測仍在跑 + 首個新鮮幀已確認 + 閘門開」才自動
+    /// 解除遮罩（授權對話框/短暫 inactive 未被 suspend、或
+    /// 遮罩下按啟動後新幀到達的情況）。已停偵測者永遠等
+    /// 使用者明確選擇，不自動露出可能過期的 WebUI 畫面；
+    /// 偵測中但閘門未開（傾角無效等）新鮮幀確認後可由
+    /// 「顯示介面」手動解除（橫幅誠實顯示暫停，非綠色）。
+    /// 狀態年齡用 engine.stateAgeMs（幀擷取時刻起算，
+    /// 心跳重送不洗白）。
+    private func dismissSceneCoverWhenFresh() async {
+        guard sceneCoverVisible, scenePhase == .active else { return }
+        while !Task.isCancelled {
+            if coverFreshFrameConfirmed, engine.state.gateReady {
+                coverAwaitingFreshSinceUptime = nil
+                sceneCoverVisible = false
+                syncIdleTimer()
+                return
+            }
+            if !engine.isRunning {
+                return   // 已暫停：等使用者按啟動/顯示介面
+            }
+            try? await Task.sleep(for: .milliseconds(200))
+        }
+    }
+
+    /// idle timer 跟隨偵測狀態：前景偵測中停用自動熄屏（走路看
+    /// 警告不可被系統熄屏中斷），其餘一律恢復。
+    private func syncIdleTimer() {
+        UIApplication.shared.isIdleTimerDisabled =
+            engine.isRunning && scenePhase == .active
+    }
+
+    private func announce(_ message: String) {
+        UIAccessibility.post(notification: .announcement,
+                             argument: message)
+    }
+
+    // MARK: - 即時推導狀態（設定/靜音變更當下反映，不等 publish）
+
+    private var dualChannelOff: Bool {
+        !engine.soundOn && !engine.vibrationOn
+    }
+
+    /// 降級理由完整清單（原生 @Published 直接推導，關鍵項排前、
+    /// 不截斷）：engine banner 只列前 3 項＋「等N項」，原生條/
+    /// 備援/遮罩列全部。聲音/震動可用性讀 channelReady（開關
+    /// ＋實際 isReady），雙關/靜音/關閉當下即出現，不顯示過期綠。
+    /// 幀內理由（深度新鮮度/畫面品質/FOV 不符等）讀 engine
+    /// 暴露的完整 degradedReasons 陣列（單一真相）；下方即時
+    /// 推導補設定/靜音變更當下、下一幀 publish 前的空窗，合併
+    /// 去重後回傳，任一來源有理由都不顯示過期綠。
+    private var degradedReasons: [String] {
+        let engineReasons = engine.degradedReasons
+        return engineReasons + instantDegradedReasons.filter {
+            !engineReasons.contains($0)
+        }
+    }
+
+    private var instantDegradedReasons: [String] {
+        var reasons: [String] = []
+        if dualChannelOff {
+            reasons.append("警告聲音與震動皆已關閉，不會有聲震警告")
+        } else {
+            if engine.muted {
+                reasons.append("靜音中（剩\(engine.muteRemaining)秒）")
+            }
+            if !engine.soundOn {
+                reasons.append("警告聲音已關閉")
+            } else if !engine.soundChannelReady {
+                reasons.append("警告聲音不可用")
+            }
+            if !engine.vibrationOn {
+                reasons.append("震動已關閉")
+            } else if !engine.vibrationChannelReady {
+                reasons.append("震動不可用")
+            }
+        }
+        if !engine.detectorReady {
+            reasons.append("辨識模型尚未就緒（載入中或載入失敗）")
+        }
+        if engine.isRunning, stateStale {
+            reasons.append("偵測結果已超過1.2秒未更新（狀態凍結），"
+                + "畫面不可視為安全")
+        }
+        if engine.isRunning, !engine.cameraReady {
+            reasons.append("相機串流尚未驗證")
+        }
+        if engine.isRunning, !engine.gyroFresh {
+            reasons.append("陀螺儀無新資料")
+        } else if engine.isRunning, !engine.tiltValid {
+            reasons.append("手機傾角不在50–90°，警告暫停")
+        }
+        if !engine.depthOn {
+            reasons.append("深度輔助已關閉")
+        } else if !engine.depthReady {
+            reasons.append("深度模型尚未就緒，未知障礙層停用")
+        }
+        if engine.isRunning, engine.state.gateReady, engine.fps < 3 {
+            reasons.append("辨識速度過慢")
+        }
+        if engine.blindZoneM > 1.2 {
+            reasons.append("近距離盲區約\(String(format: "%.1f", engine.blindZoneM))公尺")
+        }
+        switch ProcessInfo.processInfo.thermalState {
+        case .serious, .critical:
+            reasons.append("裝置過熱，辨識已降速")
+        default:
+            break
+        }
+        if !engine.geometryCalibrated {
+            reasons.append("地面幾何未捲尺校準，距離僅供參考")
+        }
+        if engine.depthOn, !engine.depthScaleCalibrated {
+            reasons.append("深度尺度未捲尺校準，深度距離可能偏差")
+        }
+        return reasons
+    }
+
+    /// 相機權限誠實文案（每次 render 讀系統狀態，cameraAuthRefresh
+    /// 遞增強制重讀；不把「尚未詢問」寫成已授權）。
+    private var cameraAuthText: String {
+        _ = cameraAuthRefresh
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            return "相機權限：已授權"
+        case .notDetermined:
+            return "相機權限：尚未授權（啟動鏡頭時會詢問）"
+        case .denied, .restricted:
+            return "相機權限：未授權，無法偵測（請到系統設定開啟）"
+        @unknown default:
+            return "相機權限：狀態不明，無法確認能偵測"
+        }
+    }
+
+    private var modelText: String {
+        let detector = engine.detectorReady
+            ? "辨識模型：已載入" : "辨識模型：尚未就緒（載入中或載入失敗）"
+        let depth = !engine.depthOn
+            ? "深度輔助：已關閉"
+            : (engine.depthReady ? "深度模型：已載入"
+                                 : "深度模型：尚未就緒")
+        return "\(detector) · \(depth)"
+    }
+
+    /// 認不出的障礙永遠明示，不因狀態綠色就消失。
+    private let capabilityLimitText =
+        "樓梯、坑洞、三角錐、玻璃門認不出；柱子靠深度補，細桿遠距可能漏"
+
+    /// 原生狀態條顯示條件：未開始（啟動誠實）必顯示；偵測中只在
+    /// banner 會截斷（理由 >3）、雙通道關閉、或狀態仍是 clear
+    /// 但已有降級理由（過期綠）時顯示完整理由，不常駐遮 BEV。
+    /// sheet 開啟時一般不顯示（不蓋 sheet 內容/停止鈕），唯雙
+    /// 通道關閉是關鍵降級、必須即時明示，例外顯示。
+    private var showNativeStatusStrip: Bool {
+        guard !webUILoadFailed, !sceneCoverVisible,
+              scenePhase == .active else { return false }
+        if engine.webSettingsOpen {
+            // 雙通道關閉、PiP 武裝失敗與狀態凍結皆關鍵降級，
+            // sheet 開啟時亦即時明示（不靜默、不假稱已開啟）。
+            return engine.isRunning
+                && (dualChannelOff || stateStale
+                    || (engine.pipEnabled
+                        && engine.pipPhase == .failed))
+        }
+        if !engine.isRunning { return true }
+        // 狀態凍結（watchdog 判定）狀態條強制顯示降級，
+        // 不讓殘留綠色畫面無限冒充保護中。
+        if stateStale { return true }
+        // 武裝失敗偵測中不可靜默：狀態條明示未能浮起。
+        if engine.pipEnabled, engine.pipPhase == .failed {
+            return true
+        }
+        return dualChannelOff
+            || degradedReasons.count > 3
+            || (engine.state.level == .clear && !degradedReasons.isEmpty)
+            || (!engine.state.gateReady && engine.state.level == .clear)
+    }
+
+    private var nativeStatusText: String {
+        if !engine.isRunning {
+            return "⚠ 尚未開始偵測，不會保護你。\(modelText)。\(cameraAuthText)。\(hot.statusText)。\(capabilityLimitText)。"
+        }
+        let stale = engine.state.level == .clear
+            ? "目前畫面狀態可能過期，不可視為安全。" : ""
+        return "⚠ 降級：\(degradedReasons.joined(separator: "；"))。\(stale)仍請自己看路。"
+    }
+
+    /// 固定在設定鈕＋控制列上方：WebUI body 下 padding 90px、
+    /// 控制列 52px、設定鈕 46px（style.css），直向 bottom
+    /// padding 168（safe area 起算）才不蓋停止鈕；橫向 compact
+    /// 版面下 padding 較小，用 116。global banner 在頂部、
+    /// 原生條在底部，兩者都不蓋停止鈕；不攔截觸控（視覺亦
+    /// 不遮），文字完整換行不截斷。
+    @ViewBuilder
+    private var nativeStatusStrip: some View {
+        // 未偵測時狀態條含 PiP 開關列（可操作、VoiceOver 可達），
+        // 高度上限 + 可捲動，不蓋 BEV 過多；偵測中狀態條純
+        // 顯示不攔觸控、完整呈現降級理由（不捲動截斷安全
+        // 文案），PiP 切換走左上 pill 面板（正常畫面可達）。
+        if engine.isRunning {
+            nativeStatusStripLayout {
+                nativeStatusStripCard
+            }
+            .allowsHitTesting(false)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(runningStripAccessibilityLabel)
+            .accessibilityAddTraits(.updatesFrequently)
+        } else {
+            nativeStatusStripLayout {
+                ScrollView {
+                    nativeStatusStripCard
+                }
+                .frame(maxHeight: verticalSizeClass == .compact
+                       ? 150 : 230)
+                .scrollBounceBehavior(.basedOnSize)
+            }
+            .accessibilityElement(children: .contain)
+        }
+    }
+
+    private func nativeStatusStripLayout<Content: View>(
+        @ViewBuilder content: () -> Content) -> some View {
+        VStack {
+            Spacer()
+            content()
+                .padding(.horizontal, 10)
+                .padding(.bottom,
+                         verticalSizeClass == .compact ? 116 : 168)
+        }
+    }
+
+    /// 偵測中狀態條 VO：降級文案 + PiP 失敗結果（單一真相
+    /// pipStatusText，不另造矛盾文案）。
+    private var runningStripAccessibilityLabel: String {
+        if engine.pipEnabled, engine.pipPhase == .failed {
+            return nativeStatusText + "。" + engine.pipStatusText
+        }
+        return nativeStatusText
+    }
+
+    private var nativeStatusStripCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(nativeStatusText)
+                .font(.footnote.weight(.bold))
+                .foregroundStyle(Color(red: 1, green: 0.9, blue: 0.7))
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if engine.isRunning, engine.pipEnabled,
+               engine.pipPhase == .failed {
+                // 武裝失敗偵測中可見提示（pill 亦標未能浮起，
+                // 點 pill 可關閉或重試切換）。
+                Text(engine.pipStatusText)
+                    .font(.footnote.weight(.bold))
+                    .foregroundStyle(Color(red: 1, green: 0.55,
+                                           blue: 0.45))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if !engine.isRunning {
+                Divider()
+                    .background(Color(red: 1, green: 0.77,
+                                      blue: 0.19).opacity(0.4))
+                pipToggleRow
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(Color(red: 0.16, green: 0.11, blue: 0.02)
+            .opacity(0.96))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(
+                    Color(red: 1, green: 0.77, blue: 0.19)
+                        .opacity(0.7),
+                    lineWidth: 1))
+    }
+
+    // MARK: - PiP 暫停提示開關（原生層，不進 WebUI/熱更新包）
+
+    /// PiP 開關綁定走引擎 setPiPEnabled 方法（不直接綁
+    /// $engine.pipEnabled，避免 @MainActor 隔離警告；引擎
+    /// 內部持久化 + 立即武裝/解除）。
+    private var pipEnabledBinding: Binding<Bool> {
+        Binding(get: { engine.pipEnabled },
+                set: { engine.setPiPEnabled($0) })
+    }
+
+    /// PiP 開關列：未偵測狀態條、偵測中 pill 面板、備援/
+    /// 遮罩明細共用同一綁定（engine 單一真相）。文案誠實：
+    /// 裝置支援時嘗試浮起、不保證；切背景偵測暫停、浮窗
+    /// 只是暫停卡片、回前景手動恢復。字體跟隨動態字體，
+    /// Toggle 觸控目標 >=44pt。
+    private var pipToggleRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle(isOn: pipEnabledBinding) {
+                Text("PiP 暫停提示浮窗")
+                    .font(.headline)
+                    .foregroundStyle(.white)
+            }
+            .tint(Color(red: 1, green: 0.77, blue: 0.19))
+            .frame(minHeight: 44)
+            .accessibilityHint(engine.pipEnabled
+                ? "關閉後立即解除浮窗，切背景偵測暫停且無浮窗"
+                : "開啟後裝置支援時偵測中切背景會嘗試浮起暫停卡片，不保證浮起；偵測仍會暫停，不會在背景保護你。浮窗靠 voip 背景保活維持，長時間可能增加耗電與發熱，未真機量測")
+            // 狀態文案單一真相 = engine.pipStatusText，
+            // UI 不另造（phase 變化即時反映，failed 明示
+            // 未能浮起、armed 只稱嘗試浮起）。
+            Text(engine.pipStatusText)
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(engine.pipPhase == .failed
+                    && engine.pipEnabled
+                    ? Color(red: 1, green: 0.55, blue: 0.45)
+                    : Color(red: 1, green: 0.9, blue: 0.7))
+                .fixedSize(horizontal: false, vertical: true)
+            Text("開啟後：偵測中切到背景，偵測與相機仍會暫停、不會在背景繼續保護你；裝置支援時 PiP 嘗試浮起「偵測已暫停」卡片提醒你，不保證浮起。回 App 不會自動恢復偵測，須手動重新啟動鏡頭。偵測中可點左上 PiP 按鈕切換，立即生效於下次切背景，關閉會立即解除並收起浮窗。耗電揭露：開啟 PiP 後 voip 背景模式使程序在背景保活以維持浮窗（非通話、不保相機），長時間浮窗可能增加耗電/發熱，尚未真機量測；不需要浮窗時請關閉。")
+                .font(.footnote)
+                .foregroundStyle(Color(red: 0.82, green: 0.88,
+                                       blue: 0.93))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// 偵測中正常畫面的 PiP 入口 pill：WebUI 設定 sheet 無
+    /// 此開關，故原生 pill 常駐左上（chip 下方，無 chip 時
+    /// 佔 chip 位），不遮底部停止鈕、不攔 BEV 中央關鍵區、
+    /// 不與右上預覽重疊（寬上限 150，窄寬 320 亦容得下
+    /// 150+預覽124+邊距）。半透明小 pill 仍遮左上小塊
+    /// BEV 遠區，取捨換偵測中可達性；sheet/遮罩/備援開啟
+    /// 時隱藏（那些畫面已有開關列或緊急停止優先）。
+    private var showPiPRunningPill: Bool {
+        engine.isRunning && scenePhase == .active
+            && !webUILoadFailed && !sceneCoverVisible
+            && !engine.webSettingsOpen && !pipSheetOpen
+    }
+
+    /// pill 短文案依 phase（failed 不假稱已開啟、armed 只
+    /// 稱嘗試浮起不保證）。
+    private var pipPillText: String {
+        guard engine.pipEnabled else { return "PiP 關" }
+        switch engine.pipPhase {
+        case .idle: return "PiP 未武裝"
+        case .armed: return "PiP 嘗試浮起"
+        case .active: return "PiP 顯示中"
+        case .failed: return "PiP 未能浮起"
+        case .dismissed: return "PiP 已收起"
+        }
+    }
+
+    private var pipRunningPill: some View {
+        VStack {
+            HStack {
+                Button {
+                    pipSheetOpen = true
+                } label: {
+                    Text(pipPillText)
+                        .font(.footnote.weight(.bold))
+                        .lineLimit(2)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 10)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .frame(maxWidth: 150)
+                }
+                .background(Color.black.opacity(0.62))
+                .foregroundStyle(engine.pipEnabled
+                    && engine.pipPhase == .failed
+                    ? Color(red: 1, green: 0.55, blue: 0.45)
+                    : Color(red: 1, green: 0.9, blue: 0.7))
+                .clipShape(Capsule())
+                .overlay(Capsule().strokeBorder(
+                    Color.white.opacity(0.35), lineWidth: 1))
+                .accessibilityLabel(
+                    "PiP 暫停提示設定，\(engine.pipStatusText)")
+                .accessibilityHint(
+                    "開啟 PiP 開關面板；偵測中切換立即生效於下次切背景，關閉立即收窗")
+                Spacer()
+            }
+            Spacer()
+        }
+        .padding(.leading, 10)
+        // chip 在時 pill 排其下，否則佔 chip 位（top 69 與
+        // 預覽同高、不蓋 banner）。
+        .padding(.top, showPiPAnchor ? 69 + pipChipHeight + 8 : 69)
+    }
+
+    /// 偵測中 PiP 面板（原生 sheet，VO 模態由系統處理，
+    /// chip 已 VO 隱藏不洩漏）：開關列 + 緊急停止 + 關閉。
+    /// 面板開啟期間 BEV 被遮，明示先停下；聲震警告不受
+    /// 面板影響（偵測續跑），停止永遠可達。
+    private var pipControlSheet: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("此面板開啟期間畫面被遮，請先停下再操作；警告聲音與震動不受影響。")
+                        .font(.footnote)
+                        .foregroundStyle(Color(red: 0.82, green: 0.88,
+                                               blue: 0.93))
+                        .fixedSize(horizontal: false, vertical: true)
+                    pipToggleRow
+                    if engine.isRunning {
+                        Button {
+                            lastFallbackRunTapAt = Date()
+                            engine.stop()
+                            pipSheetOpen = false
+                        } label: {
+                            Text("■ 緊急停止")
+                                .font(.headline)
+                                .frame(maxWidth: .infinity,
+                                       minHeight: 48)
+                        }
+                        .background(Color(red: 0.55, green: 0.08,
+                                          blue: 0.06).opacity(0.96))
+                        .foregroundStyle(.white)
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                        .accessibilityLabel("緊急停止偵測")
+                    }
+                }
+                .padding(20)
+            }
+            .background(Color(red: 0.04, green: 0.07, blue: 0.10))
+            .navigationTitle("PiP 暫停提示")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { pipSheetOpen = false }
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .preferredColorScheme(.dark)
+    }
+
+    /// anchor chip 顯示條件：開關開且偵測中，或已武裝/浮起中
+    /// （切背景 suspend 後 isRunning=false，source view 仍須
+    /// 留在階層供系統浮起/還原）。關閉開關即消失。
+    private var showPiPAnchor: Bool {
+        engine.pipEnabled
+            && (engine.isRunning || engine.pipArmedOrActive)
+    }
+
+    /// sheet/遮罩/備援開啟時 chip 視覺壓制（降 alpha 保留
+    /// 階層與非零可見度供武裝，VO 隱藏不洩漏到模態外）。
+    private var pipChipSuppressed: Bool {
+        engine.webSettingsOpen || sceneCoverVisible
+            || webUILoadFailed || pipSheetOpen
+    }
+
+    /// chip 短文案依 phase（與 pipStatusText 同向不矛盾：
+    /// armed 只稱嘗試浮起、failed 明示未能浮起）。
+    private var pipChipText: String {
+        switch engine.pipPhase {
+        case .idle:
+            return "PiP 尚未武裝\n切背景可能無浮窗"
+        case .armed:
+            return "PiP 嘗試浮起\n切背景偵測暫停"
+        case .active:
+            return engine.isRunning
+                ? "PiP 浮窗顯示中\n偵測進行中"
+                : "PiP 浮窗顯示中\n偵測已暫停"
+        case .failed:
+            return "PiP 未能浮起\n切背景偵測暫停·無浮窗"
+        case .dismissed:
+            return "PiP 已收起\n偵測仍暫停"
+        }
+    }
+
+    private var pipAnchorChip: some View {
+        VStack {
+            HStack {
+                PiPAnchorHost(anchorView: engine.pipAnchorView,
+                              chipText: pipChipText,
+                              accessibilityText: engine.pipStatusText)
+                    // 寬上限 160 收斂左上遮擋：窄寬 320 下
+                    // 10+160+預覽124+20=314 不重疊；高跟隨
+                    // 動態字體。壓制時整體降 alpha（見
+                    // pipChipSuppressed），保留階層供武裝。
+                    .frame(width: min(pipChipWidth, 160),
+                           height: pipChipHeight)
+                    .onAppear { engine.pipAnchorHosted() }
+                Spacer()
+            }
+            Spacer()
+        }
+        .padding(.leading, 10)
+        // 與預覽小窗同高（safe area 起算 69），左上不蓋右上
+        // 預覽、不蓋底部停止鈕。
+        .padding(.top, 69)
+        .opacity(pipChipSuppressed ? 0.18 : 0.92)
+        .allowsHitTesting(false)
+        .accessibilityHidden(pipChipSuppressed)
+    }
+
+    // MARK: - 設定 sheet 緊急停止
+
+    /// sheet 開啟且偵測中：原生停止 pill（JS 凍結時 sheet 內與
+    /// 控制列的停止鈕都按不到，凍結偵測在 WebBridge 觸發備援前
+    /// 仍要有停止路徑）。位置在控制列上方左側，不蓋 global
+    /// banner（頂部）也不蓋控制列停止鈕；sheet 內容可捲動，
+    /// pill 下方控制仍可由捲動露出。
+    private var showSheetStopPill: Bool {
+        engine.webSettingsOpen && engine.isRunning
+            && !webUILoadFailed && !sceneCoverVisible
+            && scenePhase == .active
+    }
+
+    private var sheetStopPill: some View {
+        VStack {
+            Spacer()
+            HStack {
+                Button {
+                    // 停止永遠優先、不防連按擋；stop 內清
+                    // webSettingsOpen，sheet 由快照同步收起。
+                    lastFallbackRunTapAt = Date()
+                    engine.stop()
+                } label: {
+                    Text("■ 緊急停止")
+                        .font(.system(size: 16, weight: .heavy))
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 48)
+                }
+                .background(Color(red: 0.55, green: 0.08, blue: 0.06)
+                    .opacity(0.96))
+                .foregroundStyle(.white)
+                .clipShape(Capsule())
+                .overlay(Capsule().strokeBorder(
+                    Color(red: 1, green: 0.45, blue: 0.4), lineWidth: 1.5))
+                .accessibilityLabel("緊急停止偵測")
+                .accessibilityHint("設定開啟中也可立即停止偵測")
+                Spacer()
+            }
+            .padding(.leading, 12)
+            .padding(.bottom, 132)
+        }
+    }
+
+    // MARK: - 共用狀態明細（備援/遮罩）
+
+    /// 完整降級理由＋模型/權限＋能力上限，逐行完整顯示不截斷。
+    private var statusDetailLines: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            // PiP 開關上移明細頂部可發現（同一綁定）：遮罩中
+            // 開啟於下次啟動偵測武裝，偵測中（備援）開啟立即
+            // 武裝、裝置支援時下次切背景嘗試浮起，關閉立即收窗。
+            pipToggleRow
+            Divider()
+                .background(Color.white.opacity(0.2))
+            if !degradedReasons.isEmpty {
+                Text("降級理由（全部）：")
+                    .font(.system(size: 14, weight: .heavy))
+                ForEach(degradedReasons, id: \.self) { reason in
+                    Text("• \(reason)")
+                        .font(.system(size: 14))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Text(modelText)
+                .font(.system(size: 14))
+                .fixedSize(horizontal: false, vertical: true)
+            Text(hot.statusText)
+                .font(.system(size: 14))
+                .fixedSize(horizontal: false, vertical: true)
+            Text(cameraAuthText)
+                .font(.system(size: 14))
+                .fixedSize(horizontal: false, vertical: true)
+            Text(capabilityLimitText)
+                .font(.system(size: 14))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .foregroundStyle(Color(red: 0.82, green: 0.88, blue: 0.93))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(Color.white.opacity(0.07))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    /// 關閉的警告通道在原生畫面可直接重開：didSet 會 prepare
+    /// 通道並補發未送達的暫停/恢復訊號（WarningEngine 內），
+    /// 雙通道關閉不需回 WebUI 設定才能解除降級。
+    @ViewBuilder
+    private var channelReopenButtons: some View {
+        if !engine.soundOn || !engine.vibrationOn {
+            HStack(spacing: 12) {
+                if !engine.soundOn {
+                    Button {
+                        engine.soundOn = true
+                    } label: {
+                        Text("開啟警告聲音")
+                            .font(.system(size: 16, weight: .bold))
+                            .frame(maxWidth: .infinity, minHeight: 50)
+                    }
+                    .background(Color(red: 0.04, green: 0.36, blue: 0.68))
+                    .foregroundStyle(.white)
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                    .accessibilityHint("開啟後未送達的暫停或恢復訊號會補發")
+                }
+                if !engine.vibrationOn {
+                    Button {
+                        engine.vibrationOn = true
+                    } label: {
+                        Text("開啟震動")
+                            .font(.system(size: 16, weight: .bold))
+                            .frame(maxWidth: .infinity, minHeight: 50)
+                    }
+                    .background(Color(red: 0.04, green: 0.36, blue: 0.68))
+                    .foregroundStyle(.white)
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                    .accessibilityHint("開啟後未送達的暫停或恢復訊號會補發")
+                }
+            }
+        }
+    }
+
+    /// 啟動/停止主按鈕（備援與遮罩共用）：停止永遠不受防連按擋，
+    /// 啟動防連按。遮罩下啟動絕不先撤遮罩：先記啟動時刻並
+    /// 重跑新鮮度檢查，首個新鮮幀確認（且閘門開）才由
+    /// dismissSceneCoverWhenFresh 撤遮罩，不露出切出前殘留的
+    /// 綠色畫面；等待期間遮罩文案明示無法確認安全、停止鈕
+    /// 仍可按。備援（遮罩未顯示）啟動不另蓋遮罩。
+    private var runStopButton: some View {
+        Button {
+            if engine.isRunning {
+                lastFallbackRunTapAt = Date()
+                coverAwaitingFreshSinceUptime = nil
+                engine.stop()
+            } else if Date().timeIntervalSince(lastFallbackRunTapAt) >= 0.5 {
+                lastFallbackRunTapAt = Date()
+                // 介面/參數未成對（啟動消費驗證中、discard
+                // 後參數未 reset 等）擋下啟動並觸發結算，
+                // 不讓 split 狀態進偵測；遮罩保持顯示。
+                guard hot.canStartDetection(engine: engine)
+                else { return }
+                if sceneCoverVisible {
+                    coverAwaitingFreshSinceUptime =
+                        ProcessInfo.processInfo.systemUptime
+                }
+                engine.start()
+                if sceneCoverVisible {
+                    // 重跑新鮮度檢查（先前 task 可能因未偵測
+                    // 已返回）；遮罩保持到新鮮幀確認才撤。
+                    foregroundCheckToken += 1
+                }
+                syncIdleTimer()
+            }
+        } label: {
+            Text(engine.isRunning ? "■ 停止" : "▶ 啟動鏡頭")
+                .font(.system(size: 20, weight: .heavy))
+                .frame(maxWidth: .infinity, minHeight: 60)
+        }
+        .background(engine.isRunning
+            ? Color(red: 1, green: 0.32, blue: 0.28).opacity(0.35)
+            : Color(red: 0.04, green: 0.36, blue: 0.68))
+        .foregroundStyle(.white)
+        .clipShape(RoundedRectangle(cornerRadius: 17))
+        .accessibilityLabel(engine.isRunning ? "停止偵測" : "啟動鏡頭開始偵測")
+        .accessibilityHint(engine.isRunning
+            ? "立即停止相機與警告"
+            : "啟動後等待第一幀結果前無法確認前方是否安全")
+    }
+
+    // MARK: - 切出前景遮罩
+
+    /// 不透明全屏遮罩：切出期間與回前景未確認前，WebUI 畫面
+    /// （可能殘留綠色）一點都看不到也點不到；明示偵測已暫停/
+    /// 未在保護，不自動恢復。操作按鈕固定在捲動區外，停止/
+    /// 啟動/顯示介面永遠可見可按。
+    private var sceneCover: some View {
+        ZStack {
+            Color(red: 0.027, green: 0.043, blue: 0.063)
+                .ignoresSafeArea()
+            VStack(spacing: 0) {
+              ScrollView {
+                VStack(spacing: 16) {
+                    Text(engine.isRunning
+                         ? "⚠ 無法確認前方是否安全"
+                         : "⚠ 偵測已暫停")
+                        .font(.system(size: 26, weight: .heavy))
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(engine.state.bannerText)
+                        .font(.system(size: 20, weight: .bold))
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity)
+                        .background(fallbackBannerColor.opacity(0.28))
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                        .accessibilityLabel("目前狀態：\(engine.state.bannerText)")
+                    Text(engine.isRunning
+                         ? "\(sceneCoverReason)期間畫面不可信；偵測尚未驗證新鮮結果前，請先停下，不要靠畫面判斷前方是否安全。"
+                         : "\(sceneCoverReason)，偵測已停止且不會自動恢復，目前沒有在保護你。回到 App 後請重新啟動鏡頭，啟動後等待第一幀結果前同樣無法確認前方是否安全。")
+                        .font(.system(size: 15))
+                        .foregroundStyle(Color(red: 0.65, green: 0.72, blue: 0.78))
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                    statusDetailLines
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 24)
+                .padding(.top, 24)
+              }
+              VStack(spacing: 12) {
+                    channelReopenButtons
+                    runStopButton
+                    Button {
+                        // 未偵測時明確選擇看介面才解除（橫幅誠實
+                        // 顯示尚未開始、原生狀態條常駐）；偵測中
+                        // 只有首個新鮮幀已確認才可解除，未確認前
+                        // 按鈕停用，不露出切出前殘留的綠色畫面。
+                        coverAwaitingFreshSinceUptime = nil
+                        sceneCoverVisible = false
+                        syncIdleTimer()
+                    } label: {
+                        Text(engine.isRunning
+                             ? (coverFreshFrameConfirmed
+                                ? "顯示介面"
+                                : "等待新鮮偵測結果…")
+                             : "顯示介面（尚未開始偵測）")
+                            .font(.system(size: 17, weight: .bold))
+                            .frame(maxWidth: .infinity, minHeight: 54)
+                    }
+                    .background(Color.white.opacity(0.12))
+                    .foregroundStyle(.white)
+                    .clipShape(RoundedRectangle(cornerRadius: 15))
+                    .disabled(engine.isRunning
+                              && !coverFreshFrameConfirmed)
+                    .opacity(engine.isRunning
+                             && !coverFreshFrameConfirmed ? 0.45 : 1)
+                    .accessibilityHint(engine.isRunning
+                        ? (coverFreshFrameConfirmed
+                           ? "回到主介面，狀態以橫幅為準"
+                           : "新鮮偵測結果確認前不可顯示介面，"
+                             + "以免露出過期畫面；可先停止偵測")
+                        : "回到主介面，目前沒有在偵測保護")
+              }
+              .foregroundStyle(.white)
+              .padding(.horizontal, 24)
+              .padding(.top, 12)
+              .padding(.bottom, 24)
+            }
+        }
+        .accessibilityElement(children: .contain)
+    }
+
+    // MARK: - WebUI 備援
+
+    /// WebUI 載入失敗/凍結備援（P0-2 全屏遮罩）：不透明全屏覆蓋，
+    /// 凍結的 WebView 畫面（可能殘留綠色 clear）一點都看不到、也
+    /// 點不到；即時顯示原生 banner 與最近障礙，啟動/停止/靜音/
+    /// 重新載入介面都在原生完成。恢復成功（ready）後自動消失。
+    private var fallback: some View {
+        ZStack {
+            Color(red: 0.027, green: 0.043, blue: 0.063)
+                .ignoresSafeArea()
+            VStack(spacing: 0) {
+              ScrollView {
+                VStack(spacing: 16) {
+                    Text("⚠ 介面未就緒")
+                        .font(.system(size: 26, weight: .heavy))
+                    Text(engine.state.bannerText)
+                        .font(.system(size: 20, weight: .bold))
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity)
+                        .background(fallbackBannerColor.opacity(0.28))
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                        .accessibilityLabel("目前狀態：\(engine.state.bannerText)")
+                    if !engine.state.nearestTitle.isEmpty {
+                        VStack(spacing: 4) {
+                            Text(engine.state.nearestTitle)
+                                .font(.system(size: 30, weight: .heavy))
+                                .multilineTextAlignment(.center)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if !engine.state.nearestDistance.isEmpty {
+                                Text(engine.state.nearestDistance)
+                                    .font(.system(size: 26, weight: .bold))
+                                    .fixedSize(horizontal: false,
+                                               vertical: true)
+                            }
+                            if !engine.state.nearestSub.isEmpty {
+                                Text(engine.state.nearestSub)
+                                    .font(.system(size: 15))
+                                    .foregroundStyle(
+                                        Color(red: 0.65, green: 0.72, blue: 0.78))
+                                    .multilineTextAlignment(.center)
+                                    .fixedSize(horizontal: false,
+                                               vertical: true)
+                            }
+                        }
+                        .accessibilityElement(children: .combine)
+                    }
+                    Text("顯示層（WebUI）未能載入或已凍結，無法靠畫面確認前方是否安全。原生警告聲音與震動不受影響；請先停下，再重新載入介面或重新開啟 App。")
+                        .font(.system(size: 15))
+                        .foregroundStyle(Color(red: 0.65, green: 0.72, blue: 0.78))
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                    statusDetailLines
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 24)
+                .padding(.top, 24)
+              }
+              /* 操作按鈕固定在捲動區外：橫幅/巨字再長、小螢幕/橫向時
+                 停止與重新載入永遠可見可按，不必先捲動找按鈕。 */
+              VStack(spacing: 12) {
+                    channelReopenButtons
+                    runStopButton
+                    HStack(spacing: 12) {
+                        Button {
+                            if Date().timeIntervalSince(lastFallbackRetryTapAt) >= 0.5 {
+                                lastFallbackRetryTapAt = Date()
+                                // pending+偵測中 session 擋下重載
+                                // 防 split-brain（文案說明）。
+                                hot.manualReload(engine: engine,
+                                                 phase: scenePhase)
+                            }
+                        } label: {
+                            Text("重新載入介面")
+                                .font(.system(size: 17, weight: .bold))
+                                .frame(maxWidth: .infinity, minHeight: 54)
+                        }
+                        .background(Color.white.opacity(0.12))
+                        .foregroundStyle(.white)
+                        .clipShape(RoundedRectangle(cornerRadius: 15))
+                        .accessibilityHint("重新載入顯示層，偵測不受影響")
+                        Button {
+                            if Date().timeIntervalSince(lastFallbackMuteTapAt) >= 0.5 {
+                                lastFallbackMuteTapAt = Date()
+                                engine.toggleMute()
+                            }
+                        } label: {
+                            Text(engine.muted
+                                 ? "靜音中 \(engine.muteRemaining)秒"
+                                 : "靜音30秒")
+                                .font(.system(size: 17, weight: .bold))
+                                .frame(maxWidth: .infinity, minHeight: 54)
+                        }
+                        .background(Color.white.opacity(0.12))
+                        .foregroundStyle(.white)
+                        .clipShape(RoundedRectangle(cornerRadius: 15))
+                        .accessibilityLabel(engine.muted
+                            ? "取消靜音，剩\(engine.muteRemaining)秒"
+                            : "靜音30秒")
+                        .accessibilityHint("靜音只擋警告聲音，震動不受影響")
+                        .accessibilityAddTraits(engine.muted
+                            ? .isSelected : [])
+                    }
+              }
+              .foregroundStyle(.white)
+              .padding(.horizontal, 24)
+              .padding(.top, 12)
+              .padding(.bottom, 24)
+            }
+        }
+        .accessibilityElement(children: .contain)
+    }
+
+    /// 備援橫幅色只由原生等級決定；clear 且閘門未開不給綠（fail-closed）。
+    /// clear 但已有即時降級理由（設定剛關通道/靜音等、publish 未跟上）
+    /// 亦不給綠，避免過期綠。
+    private var fallbackBannerColor: Color {
+        switch engine.state.level {
+        case .danger: return Color(red: 1, green: 0.32, blue: 0.28)
+        case .caution, .degraded: return Color(red: 1, green: 0.77, blue: 0.19)
+        case .clear:
+            // stateStale 明示不給綠（degradedReasons 亦含凍結
+            // 理由，雙重把關，watchdog 翻旗標即降級）。
+            return engine.state.gateReady && !stateStale
+                && degradedReasons.isEmpty
+                ? Color(red: 0.18, green: 0.9, blue: 0.42)
+                : Color(red: 0.49, green: 0.64, blue: 0.72)
+        case .notReady: return Color(red: 0.49, green: 0.64, blue: 0.72)
+        }
+    }
+}
+
+/// PiP source view 的 SwiftUI 掛載：anchor view 本體由
+/// PiPController 持有（強引用），本包裝只把它放進畫面階層；
+/// 移除時 SwiftUI 將其移出階層，controller 仍持有，下次
+/// 武裝/顯示再掛回。dismantle 不解除武裝——切背景 suspend
+/// 期間 chip 依 pipArmedOrActive 留在階層，解除武裝只由
+/// engine 的停止/關開關/回前景路徑決定。
+/// chip 文案/VO label 由呼叫端依 phase 傳入（VO 用
+/// pipStatusText 單一真相），updateUIView 同步到 label
+/// 本體；字體跟隨動態字體（caption1 縮放）。
+@MainActor
+private struct PiPAnchorHost: UIViewRepresentable {
+    let anchorView: UIView
+    let chipText: String
+    let accessibilityText: String
+
+    func makeUIView(context: Context) -> UIView {
+        applyText()
+        return anchorView
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        applyText()
+    }
+
+    private func applyText() {
+        guard let label = anchorView as? UILabel else {
+            anchorView.accessibilityLabel = accessibilityText
+            return
+        }
+        if label.text != chipText { label.text = chipText }
+        label.accessibilityLabel = accessibilityText
+        label.numberOfLines = 2
+        label.adjustsFontForContentSizeCategory = true
+        label.font = UIFontMetrics(forTextStyle: .caption1)
+            .scaledFont(for: .systemFont(ofSize: 12, weight: .bold))
+        label.adjustsFontSizeToFitWidth = true
+        label.minimumScaleFactor = 0.75
     }
 }

@@ -1,205 +1,6436 @@
 import SwiftUI
 import UIKit
 import AVFoundation
+import CoreMedia
 import CoreMotion
 import CoreVideo
 import Foundation
+import os
 
-/// 警告等級。綠色 clear 只在「全齊備」時出現（相機/模型/傾角/聲音就緒、
-/// 未降級、未靜音）；任何一項缺失 → degraded 黃色，禁止假安全。
+/// 警告等級。綠色 clear 只在「全齊備」時出現（相機/模型/傾角就緒、
+/// 未降級）；任何一項缺失 → degraded 黃色，禁止假安全。
 enum WarningLevel: Int, Comparable {
-    case notReady = 0   // 未啟動/相機中斷/模型未載入
-    case degraded = 1   // 能跑但不可靠（夜間反光、盲區過大、深度未校準…）
-    case clear = 2      // 全齊備且無立即警告
-    case caution = 3    // 注意
-    case danger = 4     // 危險（僅 TTC<1.8s 或距離<1.2m 或 tooClose）
+    case notReady = 0
+    case degraded = 1
+    case clear = 2
+    case caution = 3
+    case danger = 4
     static func < (a: WarningLevel, b: WarningLevel) -> Bool { a.rawValue < b.rawValue }
+}
+
+/// BEV 與巨字共用的障礙物（對齊網頁版 state.obstacles）。
+struct Obstacle: Identifiable {
+    var id: String
+    var label: String
+    var superClass: SuperClass
+    var dist: Double?          // 公尺，nil = 距離未知
+    var lat: Double?           // 橫向公尺，左負右正
+    var bearing: Double        // 度，左負右正
+    var level: WarningLevel    // clear / caution / danger
+    var inCorridor: Bool
+    var tooClose: Bool
+    var depthUnknown: Bool
+    var distText: String
+    var distRangeText: String
+    var ttcText: String
+    var srcText: String
+    /// 橫向半寬（公尺）：走廊判定看區間 [lat−halfWidth, lat+halfWidth]
+    /// 與走廊 [−0.6, 0.6] 是否重疊，不只看中心點——寬車中心在走廊外、
+    /// 車身已侵入走廊時不可漏。未知障礙無寬度資訊，給保守預設。
+    var halfWidth: Double = 0.35
+    /// 數值 TTC（秒）：實測接近速率算出者優先；無實測時以
+    /// dist/walkSpeed 先驗供目標挑選排序（不進等級判定、不顯示文字，
+    /// 避免把假設冒充實測倒數）。
+    var ttc: Double? = nil
+    /// ttc 是否實測（排序不可把先驗與實測混比，P0-6）。
+    var ttcIsMeasured: Bool = false
+    /// 寬度被畫面/掃描邊緣截斷（已知框貼左右緣、未知區塊
+    /// touchesScanEdge）：halfWidth 已含餘裕但真實寬度仍未知。
+    /// 必須一路貫穿到 avoidDirection 再加餘裕，不可在未知層
+    /// 轉 Obstacle 時丟棄，否則閃避車道貼著低估的區間邊緣導
+    /// （第3輪整合）。
+    var widthTruncated: Bool = false
+    /// 第5輪：未確認障礙（已知新框第1幀／未知單圖）。必須進
+    /// all 供 laneBlocked 擋車道，不可等確認後才存在，否則
+    /// 方向先承諾進它站的車道。publish 對走廊內 caution
+    /// 以上 provisional 一律當警告目標給聲震，遠距方向
+    /// 保守 stop，不有等級卻沉默。
+    var provisional: Bool = false
+    /// dist 是上限而非實測平面（框底裁切/貼臉：真實距離
+    /// ≤ dist）。車道可見性不可只驗 dist 平面，須驗更近平面。
+    var distIsUpperBound: Bool = false
+    /// lat 1σ 式不確定性（公尺，未校準時放大）：車道間隙
+    /// 須含此量，不可用固定 0.1m 假裝精確。
+    var latUncertainty: Double = 0.15
+    /// 第5輪整合：前方寬塊阻擋（DepthEstimator blocksAhead）：
+    /// publish 強制 stop，不給閃避方向。
+    var blocksAhead: Bool = false
+    /// 橫向裁切側（Detector clippedLeft/Right）：lat 是界
+    /// 不是中心真值，走廊/車道區間往裁切側延伸。
+    var clippedLeft: Bool = false
+    var clippedRight: Bool = false
+    /// weak 未知（maxCautionOnly）：等級封頂 caution，
+    /// 近距 provisional 亦然，不可重算時洗成 danger。
+    var maxCautionOnly: Bool = false
+    /// 無實測接近速率的 coasting 沿用（已知漏偵測／未知
+    /// 短窗沿用且 rate 未實測）：位置是舊實測、非本幀確認，
+    /// 可警告、不可單獨產生閃避方向（publish/avoidDirection
+    /// 強制 stop，fail-closed）；作為車道障礙仍照常擋車道。
+    var coastUncertain: Bool = false
+}
+
+/// 深度圖擷取當下的姿態/幾何設定（第3輪整合）：深度圖可被
+/// 後續 1.2 秒內的幀重用，median/未知掃描的 z→水平、預期
+/// 地面、橫向倍率必須以擷取姿態算，不可用當下幀姿態——
+/// 手機在圖齡期間轉動時，當下 tilt/roll 會把舊圖的地面
+/// 預期與橫向位置全算錯。高度/FOV/串流尺寸同理一併保存，
+/// 設定在圖齡期間被改也不污染舊圖換算。
+private struct DepthCapturePose {
+    var tiltDeg: Double
+    var rollDeg: Double
+    var phoneHeightM: Double
+    var longEdgeFovDeg: Double
+    var streamWidth: Double
+    var streamHeight: Double
+    /// 擷取當下 heading（度，attitude yaw；nil=未量測）。
+    /// 未知快取 lat 是擷取座標系，發出時須以 heading 差
+    /// 旋轉補償轉向，不可原樣當當下 lat（第5輪P1）。
+    var yawDeg: Double? = nil
+    var tiltBiasDeg: Double = 0
+    /// 擷取當下 FOV 知識/校準紀錄（第5輪整合）：舊圖換算
+    /// 不可用後來才確認的 FOV 狀態洗白。
+    var fovKnowledge: FOVKnowledge = .assumed
+    var calibration: GeometryCalibration? = nil
+    var geometryCalibrated: Bool = false
+    /// 擷取當下硬體 FOV：已知時焦距以此算（設定值僅
+    /// fallback 未驗證），舊圖換算不可用後來的值洗白。
+    var hardwareFovDeg: Double? = nil
+
+    var geometry: GroundGeometry {
+        var geo = GroundGeometry(config: GeometryConfig(
+            phoneHeightM: phoneHeightM,
+            longEdgeFovDeg: longEdgeFovDeg,
+            tiltBiasDeg: tiltBiasDeg,
+            calibrated: geometryCalibrated,
+            calibration: calibration,
+            fovKnowledge: fovKnowledge,
+            hardwareLongEdgeFovDeg: hardwareFovDeg))
+        geo.streamWidth = streamWidth
+        geo.streamHeight = streamHeight
+        return geo
+    }
+}
+
+/// 深度圖＋擷取姿態成對保存（depthLock 保護），不可只存圖
+/// 再拿當下姿態湊。
+private struct DepthMapSnapshot {
+    var map: DepthEstimator.DepthMap
+    var pose: DepthCapturePose
 }
 
 /// 單一警告狀態：橫幅、巨字、BEV、聲音、震動全部讀這一份，同幀同源。
 struct WarningState {
     var level: WarningLevel = .notReady
-    var bannerText: String = "尚未開始"
-    var nearestTitle: String = "—"
+    var bannerText: String = "⚠ 尚未開始偵測，無法確認前方是否安全"
+    var nearestArrow: String = "—"
+    var nearestTitle: String = "尚未開始"
     var nearestDistance: String = ""
-    var nearestSub: String = ""
+    var nearestSub: String = "樓梯、坑洞、三角錐、玻璃門認不出；柱子靠深度補，細桿遠距可能漏"
+    var gateReady: Bool = false
+    var modeLabel: String = "待機"
 
     var bannerColor: Color {
         switch level {
-        case .notReady: return .gray
-        case .degraded: return .orange
-        case .clear: return .green
-        case .caution: return .yellow
-        case .danger: return .red
+        case .notReady: return Color(red: 0.49, green: 0.58, blue: 0.66)
+        case .degraded, .caution: return Color(red: 1.0, green: 0.77, blue: 0.19)
+        case .clear: return Color(red: 0.20, green: 0.88, blue: 0.48)
+        case .danger: return Color(red: 1.0, green: 0.32, blue: 0.28)
         }
     }
 }
 
-/// 警告引擎：相機幀 → 偵測 → 追蹤/平滑 → 幾何距離 → 單一狀態機 → 聲音/震動。
-///
-/// 狀態機紀律（網頁版影片教訓）：
-/// - 升級快、降級慢：危險確認 2 幀、降級連續 3 幀且危險至少停留 1 秒；
-///   禁止紅直跳綠，必須經過黃色過渡/冷卻。
-/// - 方向鎖定：閃避方向發出後鎖 1.5 秒；lat 在 ±0.3m 內只說「請停下」，
-///   不給左右指令；翻轉需連續 3 幀越過對側 ±0.45m 遲滯帶。
-/// - TTC > 6 秒不顯示秒數；TTC 與等級必須一致。
-/// - 深度衝突只升到 caution 並顯示距離未知，不得單獨觸發 danger、不得改方向。
-/// - fail-closed：相機中斷/PiP 收起/模型失敗/傾角超範圍 → notReady/degraded，
-///   永遠不顯示綠色 clear。
+/// P0 #5 多目標追蹤參數：進場門檻高（新 track 見
+/// Detection.enterThreshold）、續命門檻低（已建立 track 以 IoU 關聯到即可，
+/// 信心掉到 0.44 的行人不再立即消失）；漏偵測 coasting 顯示
+/// 0.9 秒，但已確認 track 保留 2.5 秒供遮擋重現繼承歷史
+/// （對齊網頁 v24 trackRetainMs=2500；顯示 coasting 不隨之拉長，
+/// 保留窗內不發出舊障礙，見 coasting 迴圈年齡把關）。
+private enum TrackingConfig {
+    static let sustainScore: Float = 0.30
+    static let iouThreshold: Double = 0.25
+    static let coastSeconds: TimeInterval = 0.9
+    static let retainSeconds: TimeInterval = 2.5
+    /// 候選最遠保留距離（對齊 v24 distMax=10）：7–10m 目標先
+    /// 建 track 累積歷史，接近時不冷啟動；警告門檻不因此放寬。
+    static let maxDistanceM: Double = 10.0
+    static let maxTracks = 32
+}
+
+/// 單一障礙物的追蹤狀態：平滑/歷史只屬於這個 track，
+/// 同側兩物各有自己的 track，不再共用「超類別＋左/中/右」平滑鍵互相污染。
+private struct ObstacleTrack {
+    var id: Int
+    var superClass: SuperClass
+    var fineLabel: String = ""
+    var bbox: CGRect
+    var smoothedDist: Double?
+    var smoothedLat: Double?
+    var bearing: Double
+    var distHistory: [(t: TimeInterval, dist: Double)] = []
+    var lastSeen: TimeInterval
+    var lastObstacle: Obstacle?
+    /// 框中心速度（正規化座標/秒），IoU 關聯先做運動預測。
+    var velX: Double = 0
+    var velY: Double = 0
+    /// 框尺寸對數變化率（/秒）：接近時框變大，IoU 預測須含尺寸
+    /// 變化，否則快速接近的框與舊框 IoU 驟降而斷軌（第2輪A P1-15）。
+    var scaleRate: Double = 0
+    /// 最近實測接近速率（m/s，0 = 無實測/未接近）：coasting 外推
+    /// 用此值而非一律步速（第2輪A P0-4）。
+    var lastClosingRate: Double = 0
+    /// 最近等級折減係數與區間校準旗標：coasting 重算等級/區間
+    /// 沿用原值，不可固定 0.85＋窄區間冒充（第2輪A P0-4）。
+    var lastLevelFactor: Double = 0.85
+    var lastRangeCalibrated: Bool = false
+    /// 接近噪聲棘輪防護（第2輪A P1-11）：單幀大幅跳近先只採信
+    /// 物理合理部分，跳近目標值存此待下一幀確認；未確認前
+    /// 不讓噪聲把平滑距離棘輪式壓近。
+    var pendingNearDist: Double?
+    var pendingNearT: TimeInterval = 0
+    /// 快速接近確認材料：原始（未平滑）距離逐幀 closing 樣本
+    /// （最近 5 個）。平滑/closing 封頂分級放寬只認此中位數＋
+    /// 連續幀確認，單幀跳近噪聲不放寬（見 processFrame 平滑段）。
+    var lastRawDist: Double?
+    var lastRawT: TimeInterval = 0
+    var rawClosingSamples: [Double] = []
+    /// 冷啟動（cold）判定材料（對齊 v24 gradeObstacle）：
+    /// hits = 已關聯幀數（含 pending 進場確認的幀）、
+    /// firstSeen/firstArea = 首次見到時刻與框面積（面積成長
+    /// growing 判定）。無歷史時等級走 cold 分支以距離本身
+    /// 給 provisional 等級，不等 closing/TTC 成熟才警告。
+    var hits: Int = 0
+    var firstSeen: TimeInterval = 0
+    var firstArea: Double = 0
+    /// 最後實測當下 heading：coasting lat 是該座標系，
+    /// 發出時須以 Δyaw 旋轉，不可原樣沿用（轉向 P0）。
+    var lastYawDeg: Double? = nil
+}
+
+/// 本幀候選偵測（原始距離，未平滑），待 IoU 關聯後才進 track。
+private struct TrackCandidate {
+    var det: Detection
+    var dist: Double?
+    var lat: Double?
+    var bearing: Double
+    var src: String
+    /// P0 #6：框底裁切（真實距離 ≤ 盲區），平滑後仍須壓上限與等級下限。
+    var bottomClipped: Bool
+    /// 顯示區間是否可用窄區間：距離含未校準深度成分時 false，
+    /// 區間放寬到未校準誤差上界（Geometry.displayRange）。
+    var rangeCalibrated: Bool
+    /// 等級判定用的不確定性折減係數（未校準距離不可直接定等級）。
+    /// 已扣除幾何接觸折減/融合偏近等先行保守量，總折減不疊加
+    /// （第2輪A P1-16，見 processFrame 計算處）。
+    var levelDistFactor: Double = 0.85
+    /// 圖齡補償重算材料（第2輪A P0-1）：關聯到 track 後依運動
+    /// 證據決定補償量，靜止時不以步速×圖齡把距離棘輪壓近。
+    var geoDist: Double?
+    var rawDepthDist: Double?
+    var depthAge: TimeInterval = 0
+    /// 框底可能非接地（遮擋）：距離標不確定、等級已以
+    /// 保守下界折減（levelDistFactor），不可支撐綠燈。
+    var possiblyNonGround: Bool = false
+    /// roll 補償後接觸線中心列 v 與斜率 dv/du：框緣 lat
+    /// 沿接觸線取樣，與距離同源（見 bottomEdgeEstimate）。
+    var contactV: Double? = nil
+    var contactSlopeDvDu: Double = 0
+}
+
+/// P0 #7 幀戳：每幀帶 PTS 與 generation 一路跟到 publish 重驗。
+/// generation 在 start/stop/相機中斷起訖時 bump，推論期間發生任何
+/// 一件，舊幀結果直接丟棄，不可把 clear 蓋回 notReady/新 session。
+private struct FrameStamp {
+    /// 發布時允許的最大幀齡；超過代表畫面已不是「現在」，fail-closed
+    /// 丟棄且不更新擷取錨點，交 watchdog 降級。
+    static let maxAge: TimeInterval = 0.7
+    var ptsSeconds: Double        // CMSampleBuffer PTS（host clock）
+    var receivedUptime: TimeInterval  // handleFrame 收到時刻（monotonic）
+    /// PTS 到收到之間的佇列延遲（秒，收到當下量測，夾 0–2）。
+    /// 深度 captureT 須扣此量才是擷取時刻；舊版以推論/收到
+    /// 時刻蓋章，年齡低估可達 0.7 秒（第5輪P0-5）。
+    var ptsDelay: TimeInterval = 0
+    var generation: Int
+    /// CameraSession 世代/launch epoch（第5輪整合）：同引擎
+    /// generation 內相機重啟換 epoch，舊 epoch 幀 publish
+    /// 時丟棄，不可把重啟前 clear 蓋回來。
+    var cameraGeneration: Int = -1
+    var launchEpoch: Int = -1
+
+    /// 幀齡：PTS 年齡（含進 delegate 前的佇列）與收到後年齡取大者，
+    /// 任一邊顯示過舊都算過舊；PTS 異常（無效/未來/離譜）退回收到年齡。
+    func age() -> TimeInterval {
+        let receivedAge = ProcessInfo.processInfo.systemUptime - receivedUptime
+        guard ptsSeconds.isFinite else { return receivedAge }
+        let hostNow = CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()))
+        let ptsAge = hostNow - ptsSeconds
+        guard ptsAge >= 0, ptsAge < 60 else { return receivedAge }
+        return max(receivedAge, ptsAge)
+    }
+}
+
+/// 警告引擎：camera.onFrame → YOLO26n 偵測 + YOLO26n-depth（降頻）
+/// → 地面幾何/深度融合 → 未知障礙層 → 單一狀態機 → 聲音/震動。
+/// 版面與文案對齊網頁版原型 v24（狀態帶/BEV/巨字/三按鈕/預覽小窗）。
 @MainActor
 final class WarningEngine: ObservableObject {
-    @Published private(set) var state = WarningState()
+    @Published private(set) var state = WarningState() {
+        didSet {
+            stateAnchorUptime = pendingStateAnchorUptime
+                ?? ProcessInfo.processInfo.systemUptime
+        }
+    }
+    /// state 年齡錨點（單調時鐘 systemUptime，非牆鐘）：publish
+    /// 寫入時錨定該幀擷取時刻（pendingStateAnchorUptime，見
+    /// publish），非發布當下——0.7 秒舊幀的 clear 年齡從擷取
+    /// 起算，不可被發布/送出時刻洗白；其餘寫入（applyNotReady/
+    /// start/stop）錨定寫入當下。bridge payload 帶此年齡給 JS
+    /// 判 stale，心跳重送舊 clear 時年齡持續長大。
+    private(set) var stateAnchorUptime: TimeInterval =
+        ProcessInfo.processInfo.systemUptime
+    /// publish 期間的擷取時刻錨點（同步寫入期間有效，defer 清除）。
+    private var pendingStateAnchorUptime: TimeInterval?
+    var stateAgeMs: Int {
+        max(0, Int((ProcessInfo.processInfo.systemUptime
+            - stateAnchorUptime) * 1000))
+    }
+    @Published private(set) var obstacles: [Obstacle] = []
     @Published private(set) var isRunning = false
+    @Published private(set) var tiltDeg: Double = 0   // 無資料前不假設 90°（P0-12）
+    @Published private(set) var motionReady = false
+    @Published private(set) var blindZoneM: Double = 0
+    @Published private(set) var detectorReady = false
+    @Published private(set) var depthReady = false
+    @Published private(set) var muted = false
+    @Published private(set) var muteRemaining = 0
+    @Published private(set) var rollDeg: Double = 0
+    @Published private(set) var fps: Double = 0
+    /// 網頁設定 sheet 開啟中（bridge 回報）；原生預覽小窗須壓掉，
+    /// 否則浮在 sheet 之上蓋住設定且誤導即時狀態。
+    @Published var webSettingsOpen = false
+    /// 預覽凍結（CameraSession.onPreviewInterrupted）：true = 預覽可能
+    /// 凍結在最後一幀（中斷/錯誤/啟動中/已停止），PreviewOverlay 必須
+    /// 遮罩壓暗，不可冒充即時畫面。初始 true，先遮罩、串流驗證後才解除。
+    @Published private(set) var previewFrozen = true
+    /// 完整降級原因清單（第5輪整合，單一真相）：publish/
+    /// applyNotReady/傾角暫停同步寫入，ContentView/WebBridge
+    /// 只讀此陣列，不再各自從 banner/sub 反推。空 = 本幀
+    /// 無降級（仍須看 level/gateReady，不單獨支撐 clear）。
+    @Published private(set) var degradedReasons: [String] = []
+    /// 擋閃避方向的降級子集（publish 寫入）。
+    @Published private(set) var directionBlockedReasons: [String] = []
+    /// 本幀警告目標/最近障礙 id（publish 寫入；未評估/
+    /// 無目標為 nil，誠實不沿用上一幀）。
+    @Published private(set) var warnTargetId: String?
+    @Published private(set) var nearestId: String?
+    /// 最近深度圖擷取時刻（epoch 秒，publish 寫入）；
+    /// depthFresh/depthAgeMs 以當下時間即時算，不存假值。
+    @Published private(set) var lastDepthCaptureT: TimeInterval?
+    var depthAgeMs: Int? {
+        guard let t = lastDepthCaptureT else { return nil }
+        let age = Date().timeIntervalSince1970 - t
+        guard age >= -0.1 else { return nil }
+        return max(0, Int(age * 1000))
+    }
+    var depthFresh: Bool {
+        depthOn && (depthAgeMs.map { $0 <= 1200 } ?? false)
+    }
+    /// 螢幕喚醒鎖是否持有：相機運行期間停用 idle timer。
+    /// 以系統實際值＋運行狀態誠實回報，不假造。
+    var wakeLockHeld: Bool {
+        isRunning && UIApplication.shared.isIdleTimerDisabled
+    }
+    /// 校準旗標彙總（WebBridge snapshot 用，唯讀誠實值）。
+    var depthScaleCalibratedEffective: Bool {
+        depthScaleCalibrated
+            && depthScaleCalibratedModelVersion == depth.modelVersion
+            && depth.modelVersion != "none"
+    }
+    /// 相機 session 真的在跑且未中斷（非使用者意圖 isRunning）。
+    /// WebUI 權限列誠實狀態（bridge 讀取）。
+    var gyroFresh: Bool {
+        isRunning && motionReady
+            && Date().timeIntervalSince(lastMotionAt) < 1
+    }
+    var soundChannelReady: Bool { soundOn && sound.isReady }
+    var vibrationChannelReady: Bool { vibrationOn && haptics.isReady }
+    var cameraReady: Bool {
+        // 第5輪整合：併入 CameraSession readiness（合格首幀
+        // 驗證）與 isReady，不只看 session.isRunning。
+        isRunning && !cameraInterrupted && !previewFrozen
+            && cameraReadyState && camera.isReady
+    }
+    /// onReadinessChanged 最近回報（合格首幀才 true）。
+    @Published private(set) var cameraReadyState = false
+    private(set) var cameraNotReadyReason: String?
 
-    let camera = CameraSession()
-    #if FEATURE_PIP
-    private let pip = PiPController()
-    #endif
-    private let detector = Detector()
-    private let depth = DepthEstimator()
-    private let haptics = Haptics()
-    private let motion = CMMotionManager()
-    private var geometry = GroundGeometry(config: GeometryConfig())
+    // MARK: - 設定（對齊網頁版設定頁，存 UserDefaults）
+    // 設定驗證（第2輪A P1-17）：NaN/inf/越界值（損壞的
+    // UserDefaults、bridge 未擋的傳入）一律回預設/夾範圍，
+    // 不可進幾何與等級判定——NaN 比較恆 false 會靜默失效。
+    // didSet 內賦值不重觸 didSet，無遞迴。
+    static func sanitizedSetting(_ v: Double, _ range: ClosedRange<Double>,
+                                 fallback: Double) -> Double {
+        v.isFinite ? min(max(v, range.lowerBound), range.upperBound) : fallback
+    }
+    @Published var phoneHeightM: Double = 1.10 {
+        didSet {
+            let s = Self.sanitizedSetting(phoneHeightM, 0.8...1.4, fallback: 1.10)
+            if s != phoneHeightM { phoneHeightM = s }
+            // 手動改高度撤銷幾何校準宣稱（GeometryConfig
+            // calibrated 約定：改任一擬合輸入不可沿用舊宣稱；
+            // 同值重寫不撤銷）。
+            if s != oldValue, geometryCalibrated {
+                geometryCalibrated = false
+                geometryCalibrationRecord = nil
+            }
+            saveSettings()
+        }
+    }
+    @Published var longEdgeFovDeg: Double = 60 {
+        didSet {
+            let s = Self.sanitizedSetting(longEdgeFovDeg, 40...85, fallback: 60)
+            if s != longEdgeFovDeg { longEdgeFovDeg = s }
+            if s != oldValue, geometryCalibrated {
+                geometryCalibrated = false
+                geometryCalibrationRecord = nil
+            }
+            saveSettings()
+        }
+    }
+    /// 傾角零偏（校準擬合值，度）：接通 GeometryConfig
+    /// .tiltBiasDeg（第5輪P1 死碼修復）。手動改值撤銷幾何
+    /// 校準宣稱，同高度/FOV。
+    @Published var tiltBiasDeg: Double = 0 {
+        didSet {
+            let s = Self.sanitizedSetting(tiltBiasDeg, -10...10, fallback: 0)
+            if s != tiltBiasDeg { tiltBiasDeg = s }
+            if s != oldValue, geometryCalibrated {
+                geometryCalibrated = false
+                geometryCalibrationRecord = nil
+            }
+            saveSettings()
+        }
+    }
+    /// 地面幾何是否完成捲尺擬合＋holdout 驗證（持久化）。
+    /// 只能由校準流程經 markGeometryCalibrated 宣稱；手動改
+    /// phoneHeightM/longEdgeFovDeg 自動撤銷。未校準時
+    /// GeometryConfig.degradedReason 非 nil、永不給綠。
+    @Published private(set) var geometryCalibrated: Bool = false {
+        didSet { saveSettings() }
+    }
+    @Published var depthScale: Double = 1.0 {
+        didSet {
+            let s = Self.sanitizedSetting(depthScale, 0.5...2.0, fallback: 1.0)
+            if s != depthScale { depthScale = s }
+            // 手動改值撤銷校準（第3輪整合）：改了倍率就不是
+            // 捲尺驗過的那個值，校準旗標與綁定模型版本一併
+            // 撤銷並持久化；同值重寫（bridge 同步設定）不撤銷，
+            // 否則每次同步都把校準洗掉。
+            if s != oldValue,
+               depthScaleCalibrated || depthScaleCalibratedModelVersion != nil {
+                depthScaleCalibrated = false
+                depthScaleCalibratedModelVersion = nil
+            }
+            saveSettings()
+        }
+    }
+    /// 深度尺度是否經捲尺校準＋校準當下的模型版本（持久化，
+    /// 第3輪整合）。只能由校準流程經 markDepthScaleCalibrated
+    /// 宣稱，禁止由 depthScale 數值反推（scale=1 也可能校準
+    /// 過、scale≠1 也可能只是手動亂填）。排深度時連同倍率經
+    /// DepthEstimator.applyScaleSetting 寫入，版本與目前載入
+    /// 模型不符（換模型/熱更新）宣稱自動不成立。
+    @Published private(set) var depthScaleCalibrated: Bool = false {
+        didSet { saveSettings() }
+    }
+    @Published private(set) var depthScaleCalibratedModelVersion: String? {
+        didSet { saveSettings() }
+    }
+    /// 深度尺度校準證據（擬合點數＋holdout 誤差，與宣稱及
+    /// 模型 identity 成對持久化）：無證據的舊宣稱（只有旗標
+    /// ＋版本）重啟後不復活，見 init 載入與
+    /// markDepthScaleCalibrated(證據版)。
+    private var depthScaleCalibrationEvidence:
+        (holdoutMaxErrorM: Double, holdoutDistanceM: Double,
+         fitPointCount: Int)?
+    @Published var walkSpeed: Double = 1.4 {
+        didSet {
+            let s = Self.sanitizedSetting(walkSpeed, 0.6...2.2, fallback: 1.4)
+            if s != walkSpeed { walkSpeed = s }
+            saveSettings()
+        }
+    }
+    @Published var previewOn: Bool = true { didSet { saveSettings() } }
+    @Published var soundOn: Bool = true {
+        didSet {
+            saveSettings()
+            // 運行中切換即時生效：開啟要啟動 session（否則 degradationReason
+            // 永遠「未啟動」），關閉要釋放 session 讓音樂恢復。
+            guard isRunning, soundOn != oldValue else { return }
+            if soundOn {
+                sound.prepare()
+                // 通道重開：未送達暫停/恢復訊號立即補發，
+                // 不被先前嘗試的 2 秒節流擋住（第4輪C P1）。
+                lastPausedSignalAttemptAt = .distantPast
+                lastResumeSignalAttemptAt = .distantPast
+                retryPendingPauseResumeSignals()
+            } else { sound.stop(immediately: true) }  // 使用者關通道立即截斷（第5輪整合）
+        }
+    }
+    @Published var vibrationOn: Bool = true {
+        didSet {
+            saveSettings()
+            // 運行中切換即時生效（第4輪C P0-1，比照 soundOn）：
+            // 開啟立即 prepare（舊版等 watchdog 10 秒重試才
+            // 啟動，期間震動假不可用）；關閉立即 stop 停
+            // engine 與自癒（舊版從未接線 haptics.stop，
+            // 關閉後 engine 仍在背景自癒重建）。stop 對在播
+            // 暫停訊號延遲 teardown，不截斷（Haptics 內把關）。
+            guard isRunning, vibrationOn != oldValue else { return }
+            if vibrationOn {
+                haptics.prepare()
+                lastPausedSignalAttemptAt = .distantPast
+                lastResumeSignalAttemptAt = .distantPast
+                retryPendingPauseResumeSignals()
+            } else { haptics.stop(immediately: true) }  // 使用者關通道立即截斷（第5輪整合）
+        }
+    }
+    @Published var depthOn: Bool = true { didSet { saveSettings() } }
+    /// PiP 暫停提示浮窗開關（預設關、UserDefaults 持久化）。
+    /// 誠實邊界：開啟只代表偵測中切背景時浮起「偵測已暫停」
+    /// 卡片提醒，偵測/相機/警告照樣暫停、回前景不自動恢復，
+    /// 不是背景偵測。切換立即生效：偵測中開啟立即武裝（下次
+    /// 切背景浮起）、關閉立即解除武裝並收起浮窗；未偵測時
+    /// 開啟於下次啟動偵測時武裝。didSet 不走 saveSettings 的
+    /// invalidatePublishedState——PiP 開關不影響偵測判定，
+    /// 不可因切換浮窗把已發布 clear 打成降級/觸發暫停訊號；
+    /// 亦不 bump generation、不觸發熱更新 UI/參數切換。
+    @Published var pipEnabled: Bool = false {
+        didSet {
+            UserDefaults.standard.set(pipEnabled, forKey: "pipEnabled")
+            guard pipEnabled != oldValue else { return }
+            handlePiPEnabledChanged()
+        }
+    }
+    /// UI 綁定隔離入口：UI 以 Binding(get: pipEnabled,
+    /// set: setPiPEnabled) 對接，不直接寫 $engine.pipEnabled
+    /// （避免 SwiftUI 綁定寫入繞過同值殘留清理/重試武裝）。
+    /// 同值呼叫亦處理殘留：關閉同值清 armed/active/failed/
+    /// dismissed 殘留 phase；開啟同值且偵測中、phase idle
+    /// 時補武裝（anchor 晚掛/先前延後）。
+    func setPiPEnabled(_ enabled: Bool) {
+        if enabled == pipEnabled {
+            if enabled {
+                if isRunning, pipPhase == .idle { armPiPIfEnabled() }
+            } else if pipPhase != .idle || pipFailureReason != nil {
+                forceClearPiPState()
+            }
+            return
+        }
+        pipEnabled = enabled   // didSet 持久化＋武裝/解除
+    }
+    /// PiP 浮窗階段（UI 狀態文案與 anchor chip 顯示的單一真相）：
+    /// idle 未武裝、armed 已武裝待切背景、active 浮窗顯示中
+    /// （偵測已暫停）、failed 浮起失敗、dismissed 使用者收起。
+    /// failed/dismissed 保留到下次啟動/切換開關，讓使用者回
+    /// 前景看得到降級結果，不被回前景自動洗成正常。
+    enum PiPPhase: Equatable {
+        case idle, armed, active, failed, dismissed
+    }
+    @Published private(set) var pipPhase: PiPPhase = .idle
+    @Published private(set) var pipFailureReason: String?
+    /// 系統 isPictureInPicturePossible 最近回報（possibleChanged
+    /// 事件，generation 驗證後才寫入）；nil = 尚未回報，
+    /// 文案不可宣稱一定浮得起。false 只標待驗證（初值可能
+    /// 先 false 後 true），不立即 failed；背景 silent
+    /// no-start 由 watchdog 期限後才判 failed。
+    @Published private(set) var pipPossible: Bool?
+    /// 現行武裝的 PiP generation 身分：事件 generation 不符
+    /// 一律忽略，舊事件不殺新武裝、不偽造 active。
+    private var pipGeneration: Int?
+    /// disarm 非同步收尾中（stopping/released 待 disarmed
+    /// 事件）的舊 generation：事件驗證接受此號的
+    /// stopped/failed/disarmed，舊於此號者一律丟棄。
+    private var pipRetiringGeneration: Int?
+    /// disarming 期間排隊的補武裝意圖：arm/anchorHosted 回
+    /// .disarming 時記下，收到 disarmed 且開關仍開、偵測
+    /// 仍在跑、非背景時才重 arm；關開關/手動停止/回前景
+    /// 未偵測/failed/dismissed 降級時清除，不自動重浮。
+    private var pipPendingRearm = false
+    /// 本次 armed 是 suspend 切背景專用（偵測已暫停、等系統
+    /// 浮起）；false 的 armed＋未偵測＝洩漏，切背景前清理，
+    /// 未偵測不浮窗。
+    private var pipArmedForBackgroundSuspend = false
+    /// silent no-start watchdog：進背景後期限內無 started
+    /// 事件標 failed（系統靜默不浮也要誠實降級）。
+    private var pipNoStartWork: DispatchWorkItem?
+    /// anchor chip 是否須留在畫面階層（武裝/浮起中）：切背景
+    /// suspend 後 isRunning=false，但 source view 不可在此時
+    /// 被移除，否則系統無從浮起/還原 PiP。
+    var pipArmedOrActive: Bool {
+        pipPhase == .armed || pipPhase == .active
+    }
+    /// PiP 狀態誠實文案（開關 UI 與狀態區共用，永遠明示
+    /// 切背景偵測暫停，不宣稱背景保護）。
+    var pipStatusText: String {
+        guard pipEnabled else {
+            return "PiP 暫停提示：關閉（切背景偵測暫停，無浮窗）"
+        }
+        // 全分支依 isRunning/phase 誠實：偵測中不寫已暫停、
+        // armed 未浮不宣稱卡片顯示中、idle 不假承諾準備中、
+        // armed 只說嘗試浮起（系統可能不浮）。
+        switch pipPhase {
+        case .active:
+            return isRunning
+                ? "PiP 浮窗顯示中：偵測進行中；切背景偵測將暫停，浮窗只顯示暫停卡片"
+                : "PiP 浮窗顯示中：偵測已暫停，沒有在保護你；回 App 後須手動重新啟動鏡頭"
+        case .armed:
+            if pipPossible == false {
+                return isRunning
+                    ? "PiP 暫停提示：已武裝，但系統目前可能不浮起浮窗（待驗證）；切背景偵測同時暫停"
+                    : "PiP 暫停提示：已武裝但浮窗尚未顯示，系統可能不浮起（待驗證）；偵測已暫停"
+            }
+            return isRunning
+                ? "PiP 暫停提示：已開啟，切背景時嘗試浮起暫停卡片（系統可能不浮），偵測同時暫停"
+                : "PiP 暫停提示：已武裝但浮窗尚未顯示，系統可能不浮起；偵測已暫停，沒有在保護你"
+        case .failed:
+            let reason = pipFailureReason.map { "（\($0)）" } ?? ""
+            return isRunning
+                ? "PiP 浮窗未能浮起\(reason)：偵測進行中，切背景將暫停且無浮窗提示"
+                : "PiP 浮窗未能浮起\(reason)：偵測已暫停，無浮窗提示"
+        case .dismissed:
+            return isRunning
+                ? "PiP 浮窗已收起：偵測進行中，切背景將暫停且無浮窗提示"
+                : "PiP 浮窗已收起：偵測仍暫停，沒有在保護你"
+        case .idle:
+            return isRunning
+                ? "PiP 暫停提示：已開啟但浮窗尚未武裝，切背景偵測將暫停且可能無浮窗"
+                : "PiP 暫停提示：已開啟，下次啟動偵測後切背景時嘗試浮起暫停卡片（系統可能不浮）；偵測切背景仍暫停"
+        }
+    }
+    /// PiP source view（ContentView anchor chip 掛載點）。
+    /// 預設關時只回 placeholder、不建 PiPController（lazy）；
+    /// 開啟後回 controller 的 anchorView，UI 因 pipEnabled
+    /// Published 變化重繪時即換上真 anchor，再經
+    /// pipAnchorHosted 重驗/重建武裝。
+    var pipAnchorView: UIView {
+        pipEnabled ? pipController().anchorView
+            : pipPlaceholderAnchorView
+    }
+    private let pipPlaceholderAnchorView = UIView()
 
-    private var tiltDeg: Double = 90
-    private var cameraInterrupted = false
-    private var pipActive = false
-    private var mutedUntil: Date = .distantPast
-    private var levelSince: Date = .distantPast
-    private var lockedDirection: String?       // "left" / "right" / "stop"
-    private var directionLockUntil: Date = .distantPast
+    // MARK: - 熱更新參數消費（整組取代，見 HotUpdate.swift 檔頭）
+    /// 已驗證熱更新包的參數快照。預設值單一來源 =
+    /// HotUpdater.parameterDefaults（vehicle 0.55／person 0.45／
+    /// dangerTTC 1.8／cautionTTC 3.0；與 hotupdate.py
+    /// PARAMETER_DEFAULTS、Detection.enterThreshold 內建值同步，
+    /// 改預設須三處同改）；表缺鍵時字面值僅作防呆。包內缺席
+    /// 參數回預設，絕不沿用上一包。processFrame 經 snap.hot 讀取。
+    /// 消費落差（誠實註明，呼叫端文案同步揭露）：
+    /// - vehicleNightThreshold 無日夜訊號：車輛（bicycle 除外
+    ///   維持 0.40）進場門檻全天生效，不是只在夜間。
+    /// - personThreshold 套 person 與 static（兩者內建同為
+    ///   0.45）；unknown 超類別 Detector 不發出、未知障礙層不讀
+    ///   此值，維持內建，不假裝全覆蓋。
+    /// - Detector 標籤挑選（bicycle/motorcycle 近分挑選）仍用
+    ///   內建門檻（Detector.swift 不在本接線範圍）：調低進場
+    ///   門檻可能被標籤挑選下限吃掉部分效果，調高完全生效。
+    /// - 續命門檻固定 0.30、立即進場/寬扁放行固定「進場門檻
+    ///   +0.15」：調高進場門檻會連帶抬高立即進場線（效果被
+    ///   放大），調低不改變續命線。
+    struct HotParameters: Equatable {
+        var vehicleNightThreshold: Double =
+            HotUpdater.parameterDefaults["vehicleNightThreshold"] ?? 0.55
+        var personThreshold: Double =
+            HotUpdater.parameterDefaults["personThreshold"] ?? 0.45
+        var dangerTtcSeconds: Double =
+            HotUpdater.parameterDefaults["dangerTtcSeconds"] ?? 1.8
+        var cautionTtcSeconds: Double =
+            HotUpdater.parameterDefaults["cautionTtcSeconds"] ?? 3.0
+    }
+    @Published private(set) var hotParameters = HotParameters()
+    /// 目前參數來源版號；nil = 殼預設（bundled／未啟用／已退回）。
+    @Published private(set) var hotParameterVersion: String?
+    /// 最近一次整組被拒的參數鍵（未知鍵／越界／TTC 倒置）；
+    /// 非空代表整組已退殼預設、無一鍵半套（all-or-nothing，
+    /// 與 HotUpdater.effectiveParameters 語意一致）。
+    @Published private(set) var hotParameterIgnoredKeys: [String] = []
 
-    private var prepared = false
+    /// 偵測中絕不切換參數的引擎端把關（呼叫端把關的縱深防禦）：
+    /// isRunning 或非前景時回 nil 且不動任何參數/狀態，呼叫端
+    /// 須記 pending、停止且回前景後再套。健康退回亦同——偵測中
+    /// 不換參數，UI/參數維持同一舊版對，停止後才同步退回。
+    /// 內部 applyHotUpdateParameters 的 ["<running>"]/
+    /// ["<notForeground>"] 是同義哨兵（非參數被拒鍵）：呼叫端
+    /// 若收到須同 nil 記 pending，不可當整組被拒退殼預設、
+    /// 不可把版號宣稱為生效版（參數根本未動）。
+    @discardableResult
+    func applyHotUpdateParametersIfIdle(
+        _ parameters: HotUpdateParameters) -> [String]? {
+        // 背景/inactive 不套參數（voip 保活下熱更新排隊訊息
+        // 不可在背景切換）；呼叫端記 pending，回前景且停止
+        // 後由使用者流程再套，不自動執行。
+        guard !isRunning,
+              UIApplication.shared.applicationState == .active
+        else { return nil }
+        let version = parameters.sourceVersion == "bundled"
+            ? nil : parameters.sourceVersion
+        return applyHotUpdateParameters(
+            ["vehicleNightThreshold": parameters.vehicleNightThreshold,
+             "personThreshold": parameters.personThreshold,
+             "dangerTtcSeconds": parameters.dangerTtcSeconds,
+             "cautionTtcSeconds": parameters.cautionTtcSeconds],
+            version: version)
+    }
 
-    func prepare() {
-        guard !prepared else { return }   // onAppear 會重複觸發，模型只載一次
-        prepared = true
-        // 先設回呼再 prepare，否則 prepare 內同步回報的錯誤會被丟掉
-        camera.onInterruption = { [weak self] interrupted, reason in
-            Task { @MainActor in
-                self?.cameraInterrupted = interrupted
-                if interrupted { self?.applyNotReady(reason ?? "相機中斷") }
+    /// 退回殼預設（discard/未啟用/舊包不套時）。偵測中回
+    /// false 不動參數，呼叫端記待同步、停止後重試。
+    @discardableResult
+    func resetHotUpdateParametersIfIdle() -> Bool {
+        guard !isRunning,
+              UIApplication.shared.applicationState == .active
+        else { return false }
+        applyHotUpdateParameters([:], version: nil)
+        return true
+    }
+
+    /// 套用已驗證 parameters（呼叫端須先經 HotUpdater
+    /// activeParameters(bundledVersion:) 驗簽鏈+bundle 版號
+    /// 比較；本函式不自行驗簽）。偵測中呼叫一律 no-op 回
+    /// ["<running>"] 不切換（舊入口亦受把關，防呼叫端漏擋）。
+    /// 整組取代且 all-or-nothing：任一未知鍵、非有限、超
+    /// bounds、或有效值 danger>=caution，整組退殼預設、
+    /// 版號清 nil，不逐鍵半套冒充簽包意圖；被拒鍵排序回傳。
+    /// 同值同版重套為 no-op（不 invalidate、不 bump）。
+    /// 真的切換時 bumpGeneration 使在途舊參數幀 publish 時
+    /// 失效（舊 clear 不可蓋過切換），並完整清已發布狀態。
+    @discardableResult
+    func applyHotUpdateParameters(_ parameters: [String: Double],
+                                  version: String?) -> [String] {
+        guard !isRunning else { return ["<running>"] }
+        guard UIApplication.shared.applicationState == .active
+        else { return ["<notForeground>"] }
+        var next = HotParameters()
+        var rejected: [String] = []
+        for (key, value) in parameters {
+            guard let bounds = HotUpdater.parameterBounds[key],
+                  value.isFinite, bounds.contains(value) else {
+                rejected.append(key)
+                continue
+            }
+            switch key {
+            case "vehicleNightThreshold":
+                next.vehicleNightThreshold = value
+            case "personThreshold":
+                next.personThreshold = value
+            case "dangerTtcSeconds":
+                next.dangerTtcSeconds = value
+            case "cautionTtcSeconds":
+                next.cautionTtcSeconds = value
+            default:
+                // parameterBounds 新增鍵但本檔未接消費端：整組拒，
+                // 不可默默存下假裝生效。
+                rejected.append(key)
             }
         }
-        camera.prepare()
-        #if FEATURE_PIP
-        pip.onPiPActive = { [weak self] active in
+        if next.dangerTtcSeconds >= next.cautionTtcSeconds {
+            // 以有效值判定（含缺席鍵的預設）：只給 caution 低於
+            // 預設 danger 亦倒置，整組拒。
+            if parameters["dangerTtcSeconds"] != nil {
+                rejected.append("dangerTtcSeconds")
+            }
+            if parameters["cautionTtcSeconds"] != nil {
+                rejected.append("cautionTtcSeconds")
+            }
+            if rejected.isEmpty {
+                rejected = ["dangerTtcSeconds", "cautionTtcSeconds"]
+            }
+        }
+        rejected = Array(Set(rejected)).sorted()
+        let effectiveVersion: String?
+        if rejected.isEmpty {
+            effectiveVersion = version
+        } else {
+            next = HotParameters()
+            effectiveVersion = nil
+        }
+        guard next != hotParameters
+                || effectiveVersion != hotParameterVersion
+                || rejected != hotParameterIgnoredKeys else {
+            return rejected   // 同值重套：不無謂 invalidate
+        }
+        hotParameters = next
+        hotParameterVersion = effectiveVersion
+        hotParameterIgnoredKeys = rejected
+        if !rejected.isEmpty {
+            Self.log.notice(
+                "hot parameters rejected as a whole: \(rejected.joined(separator: ","), privacy: .public)")
+        }
+        invalidateForHotParameterChange()
+        return rejected
+    }
+
+    /// 參數切換的完整失效：在途幀以 generation 丟棄；已發布
+    /// obstacles/degradedReasons/方向/warn/nearest 全清，
+    /// 舊參數算出的 clear/障礙/降級理由不可繼續顯示。未偵測
+    /// 時亦清（殘留舊結果不可在下次啟動前冒充現況），但不
+    /// 覆寫 stop 的 notReady 文案語意——只降級不清警告等級：
+    /// caution/danger 保留等級、附重新確認理由（fail-closed）。
+    private func invalidateForHotParameterChange() {
+        bumpGeneration()
+        clearDirectionLock()
+        obstacles = []
+        warnTargetId = nil
+        nearestId = nil
+        // 套用只在未偵測時發生：已發布結果全清、回到未開始
+        // 語意，不留「重新確認中」假裝有確認進行中；下次啟動
+        // 以新參數從第一幀重新判定。
+        let reason = "熱更新參數已切換，尚未開始偵測"
+        degradedReasons = [reason]
+        directionBlockedReasons = [reason]
+        if state.level == .clear || state.level == .degraded {
+            state = WarningState(
+                level: .degraded,
+                bannerText: "⚠ \(reason)，無法確認前方是否安全",
+                nearestArrow: "—", nearestTitle: "尚未開始",
+                nearestDistance: "", nearestSub: reason,
+                gateReady: false, modeLabel: "待機")
+        } else if state.level >= .caution,
+                  !state.nearestSub.contains(reason) {
+            state.nearestSub = [state.nearestSub, reason]
+                .filter { !$0.isEmpty }.joined(separator: " · ")
+        }
+    }
+
+    /// 舊入口保留相容：同受偵測中把關（偵測中 no-op）。
+    func resetHotUpdateParameters() {
+        _ = resetHotUpdateParametersIfIdle()
+    }
+
+    /// 進場門檻的熱更新覆寫：bicycle 維持 0.40（細車架信心
+    /// 系統性偏低，見 Detection.enterThreshold），vehicle 讀
+    /// vehicleNightThreshold（全天生效，見上），person 與
+    /// static 讀 personThreshold（內建同值 0.45，一併覆寫才
+    /// 不漏靜物），unknown 維持內建（Detector 不發出此類，
+    /// 未知障礙層另有判準）。
+    nonisolated static func effectiveEnterThreshold(
+        _ det: Detection, hot: HotParameters) -> Float {
+        if det.fineLabel.lowercased() == "bicycle" { return 0.40 }
+        switch det.superClass {
+        case .vehicle: return Float(hot.vehicleNightThreshold)
+        case .person, .static: return Float(hot.personThreshold)
+        case .unknown: return det.enterThreshold
+        }
+    }
+
+
+    let camera = CameraSession()
+    /// PiP 暫停提示浮窗（程式碼編入正式 build，運行時開關
+    /// pipEnabled 預設關；關閉時不建 controller、不武裝、
+    /// 不浮起，行為與無 PiP 時完全一致）。lazy：首次開啟/
+    /// 武裝/取 anchorView 才經 pipController() 建立。
+    private var pip: PiPController?
+    private func pipController() -> PiPController {
+        if let pip { return pip }
+        let controller = PiPController()
+        controller.onEvent = { [weak self] event in
+            self?.handlePiPEvent(event)
+        }
+        pip = controller
+        return controller
+    }
+    nonisolated private let detector = Detector()
+    nonisolated private let depth = DepthEstimator()
+    private let haptics = Haptics()
+    /// 警告聲音通道（.playback session＋方向 pan＋退避節奏），
+    /// 取代舊系統音效與合成雙聲（兩者會被靜音開關吃掉且無降級提示）。
+    private let sound = WarningSound()
+    private let motion = CMMotionManager()
+
+    private var cameraInterrupted = false
+    private var mutedUntil: Date = .distantPast
+    /// 最後一次 danger 幀時刻：danger 停留階梯降級的起算點。
+    /// 舊版以「進入 danger 的時刻」起算，danger 持續越久、解除時
+    /// 反而越能直跳綠色；改以最後 danger 幀起算才擋得住。
+    private var lastDangerAt: Date = .distantPast
+    /// 陀螺儀 Published 節流（30Hz 全量寫入會讓 SwiftUI/bridge 空轉）。
+    private var lastGyroPublishAt: Date = .distantPast
+    /// 方向鎖：承諾方向後固定鎖 1.5 秒、不續期（見 resolveAvoidDirection）。
+    private static let directionLockDuration: TimeInterval = 1.5
+    /// 換向遲滯：新側向須連續出現這麼多幀才可承諾。
+    private static let directionChangeConfirmFrames = 3
+    private var lockedDirection: String?
+    private var directionLockUntil: Date = .distantPast
+    private var pendingDirection: String?
+    private var pendingDirectionCount = 0
+    private var pendingDirectionAt: Date = .distantPast
+    /// 反向過渡（P0）：blocked/stop 打斷側向承諾時保留原側與
+    /// stop 起始時刻，不可一幀清鎖讓次幀立即反向——使用者
+    /// 正往原側執行中。反向須 stop 停留達此秒數且新側連續
+    /// 確認滿幀數（urgent 2、一般 3）才可承諾。
+    private static let directionReversalStopDwell: TimeInterval = 0.3
+    private var directionBeforeStop: String?
+    private var directionStopSince: Date?
+    private var prepared = false
+    private var lastMotionAt: Date = .distantPast
+    /// motion handler 世代（整合接線）：CMMotionManager 以
+    /// .main queue 派送，stop 前已排隊的舊樣本 handler 會在
+    /// stop/start 後才執行，舊版無守衛直接寫入新 session 的
+    /// lastMotionAt/tilt/樣本環，停止前姿態冒充新姿態通過
+    /// 同步/傾角閘門。每次 startMotion 註冊與每次
+    /// clearPostureForSessionChange（stop/start 清理）都遞增，
+    /// handler 捕獲註冊世代、不符即丟棄。主執行緒存取
+    /// （handler 經 MainActor.assumeIsolated 執行）。
+    private var motionSessionGeneration = 0
+    /// 最後一次 publish 所依據幀的擷取時刻（單調時鐘）：
+    /// watchdog 以擷取時刻 +1.2 秒降級，舊幀不再替自己續命。
+    private var lastPublishCaptureUptime: TimeInterval = -.infinity
+    private var watchdog: Timer?
+    private var muteTimer: Timer?
+    private var tiltInRange = true
+    /// P0 #9 暫停/恢復非視覺訊號：true = 已發過暫停訊號、尚未發恢復
+    /// 訊號。同狀態重複 applyNotReady/傾角幀/watchdog 不重發，
+    /// 沉默才不會與安全混淆、也不轟炸。
+    private var pausedSignalActive = false
+    /// 恢復須 gateReady 連續穩定 0.8 秒才發（見 signalResumedIfStable）；
+    /// 穩定期間再轉入暫停則取消待發恢復，暫停訊號不重發。
+    private var resumePendingSince: Date?
+    /// 暫停訊號未成功送達（靜音/雙通道關/播放失敗）：不 latch，
+    /// 後續幀重試；恢復時仍要補發恢復訊號（P0-11）。
+    private var pausedUndelivered = false
+    /// 暫停/恢復訊號逐通道送達紀錄（第4輪C P0-2）：排程
+    /// 成功先記送達，送達確認失敗（completion 錯誤/看門狗
+    /// 逾時/中斷截斷）經通道回報撤銷該通道紀錄，只重播
+    /// 失敗通道，不把已送達的另一通道一起重發。通道關閉/
+    /// 靜音期間不算送達，開啟/取消靜音後補發該通道。
+    private var pausedHapticDelivered = false
+    private var pausedSoundDelivered = false
+    private var resumeHapticDelivered = false
+    private var resumeSoundDelivered = false
+    /// 鏡頭硬體長邊 FOV（CameraSession verified 回報），
+    /// 與設定不符時降級；unknown 時為 nil。
+    private(set) var hardwareFovDeg: Double?
+    /// FOV 驗證狀態是否 unknown（第5輪整合）：unknown 降級
+    /// 擋方向，不可當相符；無回報時 geometry 用 .assumed。
+    private(set) var fovStatusUnknown = true
+    private(set) var fovUnknownReason: String? = "相機尚未組裝"
+    /// 捲尺校準紀錄（markGeometryCalibrated 帶證據時建立，
+    /// 持久化）；無紀錄時 geometry 不可宣稱校準。
+    private(set) var geometryCalibrationRecord: GeometryCalibration?
+    /// 切背景前暫停訊號 latch 快照（第5輪整合）：背景 stop
+    /// 後送達失敗回報更新此快照，回前景 start 還原，
+    /// publish 穩定後補發恢復，不 latch 假送達。
+    private var backgroundPendingSignal:
+        (active: Bool, undelivered: Bool,
+         pausedHaptic: Bool, pausedSound: Bool,
+         resumeHaptic: Bool, resumeSound: Bool)?
+    /// 最近 heading 與其變化率（度/秒）：yaw 未量測/快速轉向
+    /// 時降級且不給方向（第5輪P1）。nil = attitude 不可用。
+    private(set) var yawDeg: Double?
+    private var yawRateDegPerSec: Double = 0
+    private var lastYawSample: (t: Date, yaw: Double)?
+    /// 障礙飽和（未知達上限/候選被 maxTracks 拒絕）由
+    /// processFrame 隨 publish 傳入，不在此存。
+    private var lastCameraRestartAt: Date = .distantPast
+    /// 陀螺儀重啟節流獨立計（第4輪A P1-4）：舊版與相機共用
+    /// lastCameraRestartAt，兩者互相吃掉對方的重試名額。
+    private var lastMotionRestartAt: Date = .distantPast
+    /// 模型背景重載進行中旗標（watchdog 用，主執行緒存取）。
+    private var modelRetryInFlight = false
+    /// watchdog 重試節流（第2輪A P1-19）：模型/通道載入失敗
+    /// 定期重試，不是一次失敗永久降級。
+    private var lastModelRetryAt: Date = .distantPast
+    private var lastPausedSignalAttemptAt: Date = .distantPast
+    /// 恢復訊號未送達重試節流（latch 語意，見
+    /// signalResumedIfStable）：送達才清 latch，未送達保留
+    /// 待補發，重試間隔至少 2 秒不轟炸通道。
+    private var lastResumeSignalAttemptAt: Date = .distantPast
+
+    nonisolated private static let log = Logger(subsystem: "pedestrian.native", category: "WarningEngine")
+    // 推論管線（背景 serial queue，忙碌時丟幀）。P0 #4：深度拆到
+    // 獨立低優先 queue 非同步跑，偵測先行且發布不等深度；舊版深度
+    // 排在偵測前同 queue，深度慢/失敗重試直接餓死偵測。
+    // var：推論卡死自癒時整條 serial queue 換新（舊 queue 連同
+    // 卡死任務一起放棄，見 healInferenceIfStalled）；busyLock
+    // 保護讀寫，取用者先在鎖內快照再 dispatch。
+    nonisolated(unsafe) private var inferenceQueue = DispatchQueue(label: "pedestrian.inference", qos: .userInitiated)
+    // concurrent 僅為不讓卡死任務堵住 completion 記帳；同時
+    // 實際在飛的深度 prediction 由 depthPhysicalInFlight 硬上限
+    // 1 張把關（見 scheduleDepthIfDue），逾時只作廢結果、不疊加。
+    nonisolated private let depthQueue = DispatchQueue(
+        label: "pedestrian.depth", qos: .utility,
+        attributes: .concurrent)
+    nonisolated private let busyLock = NSLock()
+    nonisolated(unsafe) private var inferenceBusy = false
+    /// 推論卡死自癒（busyLock 保護）：busy 起始時刻（uptime）、
+    /// 嘗試序號與管線 epoch。舊版 inferenceBusy 永真時所有新幀
+    /// 被丟、watchdog 只降級＋重啟相機，推論永久沉默無自癒。
+    /// 逾時門檻 3 秒：幀齡上限 0.7 秒、publish 降級 1.2 秒，
+    /// 正常推論遠低於此；超過即視為卡死（ANE/模型/Vision 或
+    /// main.sync 死等），watchdog 誠實降級後重建管線。
+    nonisolated private static let inferenceStallTimeout: TimeInterval = 3.0
+    /// 已放棄但尚未返回的卡死任務上限：每個持一張相機 buffer
+    /// （約 3.7MB）＋推論啟動記憶體。達上限不再放棄新任務
+    /// 疊加，維持誠實降級等舊任務返回（或使用者重啟 session
+    /// 亦受此上限，物理執行緒不可無界累積）。
+    nonisolated private static let maxAbandonedInferenceTasks = 2
+    nonisolated(unsafe) private var inferenceBusySince: TimeInterval = 0
+    nonisolated(unsafe) private var inferenceAttemptID = 0
+    nonisolated(unsafe) private var inferenceEpoch = 0
+    nonisolated(unsafe) private var abandonedInferenceTasks = 0
+    /// 連續自癒次數與下次自癒最早時刻（uptime）：退避
+    /// 5→10→20→30 秒上限，避免重建風暴；任一現行嘗試正常
+    /// 完成即歸零。
+    nonisolated(unsafe) private var consecutiveInferenceHeals = 0
+    nonisolated(unsafe) private var nextInferenceHealAt: TimeInterval = 0
+    // generation：相機 queue 蓋章、主執行緒 bump，鎖保護跨執行緒存取。
+    nonisolated private let generationLock = NSLock()
+    nonisolated(unsafe) private var generationValue = 0
+    nonisolated func currentGeneration() -> Int {
+        generationLock.lock(); defer { generationLock.unlock() }
+        return generationValue
+    }
+    @discardableResult
+    nonisolated func bumpGeneration() -> Int {
+        generationLock.lock(); defer { generationLock.unlock() }
+        generationValue += 1
+        return generationValue
+    }
+    // 深度狀態：inferenceQueue 讀、depthQueue 寫，depthLock 保護。
+    // 新鮮度以 DepthMap.captureT/isFresh 判定；失敗不更新圖，
+    // 改推 nextDepthAttemptAt 指數退避（P0 #4：舊版失敗每幀在
+    // 偵測前重試，永久失敗時偵測被餓死）。
+    nonisolated private let depthLock = NSLock()
+    nonisolated(unsafe) private var lastDepthSnapshot: DepthMapSnapshot?
+    nonisolated(unsafe) private var nextDepthAttemptAt: TimeInterval = 0
+    nonisolated(unsafe) private var depthFailures = 0
+    nonisolated(unsafe) private var depthInFlight = false
+    /// 在途深度推論起始時刻與序號（第4輪A P1-12）：推論卡死
+    /// 超過 10 秒視為失效、結果作廢；舊嘗試晚完成時以序號
+    /// 擋下，不覆寫新圖。
+    nonisolated(unsafe) private var depthInFlightSince: TimeInterval = 0
+    nonisolated(unsafe) private var depthAttemptID = 0
+    /// 實際執行中（尚未返回）的深度 prediction 數（depthLock
+    /// 保護）：硬上限 1。舊版逾時只清邏輯旗標就放行新嘗試，
+    /// concurrent queue 上每 10 秒疊一張卡死 prediction（各持
+    /// 約 3.7MB buffer），無界累積。CoreML prediction 無法
+    /// 取消，逾時只能作廢結果；新嘗試須等舊的物理返回後
+    /// 才可派工，永不返回時深度維持誠實降級、偵測照常。
+    nonisolated(unsafe) private var depthPhysicalInFlight = 0
+    // 以下只在 inferenceQueue 上存取
+    nonisolated(unsafe) private var tracks: [ObstacleTrack] = []
+    nonisolated(unsafe) private var nextTrackID = 1
+    /// 未知障礙逐區塊確認軌跡（P0 #3 最多 3 塊，各自計 2 張確認；
+    /// 舊版單一計數器只認最近一塊，其他塊永遠報不出來）。
+    /// rate = 逐圖實測接近速率（圖齡補償的運動證據，P0-1）；
+    /// levelRaw = 上次等級（遲滯，P1-12）；halfWidth/bearing 供
+    /// coasting 沿用（P1-13）。
+    nonisolated(unsafe) private var unknownTracks: [(lat: Double, dist: Double, count: Int, t: TimeInterval, rate: Double, levelRaw: Int, halfWidth: Double, bearing: Double, widthTruncated: Bool, blocksAhead: Bool, maxCautionOnly: Bool, yaw: Double?)] = []
+    /// 未知障礙 coasting（第2輪A P1-13）：已確認未知物在新圖
+    /// 掃不到/深度短暫過期時，短窗外推沿用，不一幀消失。
+    nonisolated(unsafe) private var unknownCoast: [(lat: Double, dist: Double, t: TimeInterval, rate: Double, levelRaw: Int, halfWidth: Double, bearing: Double, until: TimeInterval, widthTruncated: Bool, yaw: Double?, blocksAhead: Bool, maxCautionOnly: Bool)] = []
+    /// 已掃描過的深度圖 captureT：同一張圖只掃一次、只計一次確認，
+    /// 結果快取到下一張圖（深度非同步後同圖會被多幀偵測重用，
+    /// 不可每幀重掃把「2 張確認」灌成 1 張圖確認）。
+    nonisolated(unsafe) private var unknownScannedCaptureT: TimeInterval = -1
+    /// 最近一張判定 unevaluable 的圖：同圖後續幀不可因
+    /// captureT 已登記就誤報已掃描可評估（第5輪P0-4）。
+    nonisolated(unsafe) private var unknownUnevaluableCaptureT: TimeInterval = -1
+    nonisolated(unsafe) private var unknownCached: [(dist: Double, lat: Double, bearing: Double, captureT: TimeInterval, halfWidth: Double, rate: Double, levelRaw: Int, widthTruncated: Bool, provisional: Bool, blocksAhead: Bool, maxCautionOnly: Bool, yaw: Double?)] = []
+    /// 未知掃描飽和（truncated/達上限）隨快取保存至下一張
+    /// 可評估新掃描：同圖後續幀不重掃，局部旗標只擋掃描幀
+    /// 一幀、次幀假淨空（P0）。深度過期/unevaluable 不清，
+    /// 只有新掃描可評估且未飽和才清。
+    nonisolated(unsafe) private var unknownScanSaturated = false
+    /// 分車道不可評估（整合接線）：左/右車道深度覆蓋不足
+    /// 只擋該側閃避方向，不再以 truncated 全擋保守處理
+    /// （另一側可評估且車道淨空時仍可給該側方向，降級
+    /// 文案明示不足側）。與 unknownScanSaturated 同生命
+    /// 週期：可評估新掃描才更新/清除，unevaluable 不清，
+    /// 同圖後續幀沿用至下一張可評估掃描。
+    nonisolated(unsafe) private var unknownLaneUnevaluableLeft = false
+    nonisolated(unsafe) private var unknownLaneUnevaluableRight = false
+    /// 落差層不可評估（整合接線）：地面比值 k 估不出時
+    /// dropOffEvaluable=false、落差候選整層缺席，舊版
+    /// truncated 不含此因而完全沉默。存在即降級＋擋
+    /// 方向（落差可能在任一側漏檢），同上生命週期。
+    nonisolated(unsafe) private var unknownDropOffUnevaluable = false
+    nonisolated(unsafe) private var frameTimes: [TimeInterval] = []
+    /// 傾角樣本環（主執行緒寫、推論讀）：以幀 PTS 取最近樣本，
+    /// 傾角與幀同步（P0-12），不用推論開始時的最新值冒充幀時刻。
+    nonisolated private let motionLock = NSLock()
+    nonisolated(unsafe) private var motionSamples:
+        [(t: TimeInterval, tilt: Double, roll: Double,
+          yaw: Double?)] = []
+    /// 待確認新目標（進場時間累積，P0-13）：inferenceQueue 存取。
+    nonisolated(unsafe) private var pendingEntries:
+        [(superClass: SuperClass, bbox: CGRect, count: Int,
+          t: TimeInterval, firstT: TimeInterval,
+          firstArea: Double)] = []
+    /// fps 上限節流（busyLock 保護）：推論再快也不超過上限，
+    /// 省電/降熱；過熱時上限再降（見 handleFrame）。
+    nonisolated(unsafe) private var lastAcceptedFrameUptime: TimeInterval = 0
+
+    init() {
+        let d = UserDefaults.standard
+        // init 賦值不觸發 didSet，載入值在此驗證（P1-17）。
+        phoneHeightM = Self.sanitizedSetting(
+            d.object(forKey: "phoneHeightM") as? Double ?? 1.10,
+            0.8...1.4, fallback: 1.10)
+        longEdgeFovDeg = Self.sanitizedSetting(
+            d.object(forKey: "longEdgeFovDeg") as? Double ?? 60,
+            40...85, fallback: 60)
+        depthScale = Self.sanitizedSetting(
+            d.object(forKey: "depthScale") as? Double ?? 1.0,
+            0.5...2.0, fallback: 1.0)
+        walkSpeed = Self.sanitizedSetting(
+            d.object(forKey: "walkSpeed") as? Double ?? 1.4,
+            0.6...2.2, fallback: 1.4)
+        // 校準旗標＋模型版本持久化載入：旗標為真但版本缺失/
+        // 為 "none"（未載入模型時的哨兵）視為未校準，不讓
+        // 損壞的 UserDefaults 冒充捲尺宣稱；未校準時不保留
+        // 舊版本，避免日後旗標被誤開時舊宣稱復活。
+        let savedCalibratedVersion =
+            d.object(forKey: "depthScaleCalibratedModelVersion") as? String
+        // 證據綁定：宣稱須同時有模型 identity 與合理證據
+        // （fit≥3、holdout 誤差 ≤0.35m 且 ≤15%）才復活；
+        // 無證據舊宣稱一律降為未校準（fail-closed）。
+        let savedEvidence: (Double, Double, Int)? = {
+            guard let err = d.object(
+                    forKey: "depthCalHoldoutMaxErrorM") as? Double,
+                  let dist = d.object(
+                    forKey: "depthCalHoldoutDistanceM") as? Double,
+                  let fit = d.object(
+                    forKey: "depthCalFitPointCount") as? Int,
+                  err.isFinite, err >= 0, err <= 0.35,
+                  dist.isFinite, dist > 0, err / dist <= 0.15,
+                  fit >= 3 else { return nil }
+            return (err, dist, fit)
+        }()
+        if (d.object(forKey: "depthScaleCalibrated") as? Bool ?? false),
+           let v = savedCalibratedVersion, !v.isEmpty, v != "none",
+           let ev = savedEvidence {
+            depthScaleCalibrated = true
+            depthScaleCalibratedModelVersion = v
+            depthScaleCalibrationEvidence = ev
+        } else {
+            depthScaleCalibrated = false
+            depthScaleCalibratedModelVersion = nil
+            depthScaleCalibrationEvidence = nil
+        }
+        tiltBiasDeg = Self.sanitizedSetting(
+            d.object(forKey: "tiltBiasDeg") as? Double ?? 0,
+            -10...10, fallback: 0)
+        geometryCalibrated =
+            d.object(forKey: "geometryCalibrated") as? Bool ?? false
+        // 校準紀錄載入（第5輪整合）：欄位缺失/未宣稱時不
+        // 造紀錄，geometry 維持未校準降級（fail-closed）。
+        if geometryCalibrated,
+           let recBias = d.object(forKey: "geoCalTiltBiasDeg") as? Double,
+           let recFov = d.object(forKey: "geoCalLongEdgeFovDeg") as? Double,
+           let recHeight = d.object(forKey: "geoCalPhoneHeightM") as? Double,
+           let recHoldout = d.object(forKey: "geoCalHoldoutRelErr") as? Double {
+            geometryCalibrationRecord = GeometryCalibration(
+                tiltBiasDeg: recBias, longEdgeFovDeg: recFov,
+                phoneHeightM: recHeight,
+                holdoutMaxRelativeError: recHoldout,
+                holdoutSampleCount: 1)
+        }
+        previewOn = d.object(forKey: "previewOn") as? Bool ?? true
+        soundOn = d.object(forKey: "soundOn") as? Bool ?? true
+        vibrationOn = d.object(forKey: "vibrationOn") as? Bool ?? true
+        depthOn = d.object(forKey: "depthOn") as? Bool ?? true
+        // PiP 開關預設關：無紀錄/損壞值一律關，不自動浮窗。
+        pipEnabled = d.object(forKey: "pipEnabled") as? Bool ?? false
+        // 生命週期 fail-closed 觀察者在 init 就裝（不依賴
+        // ContentView 掛載/scenePhase）：inactive 暫停、
+        // 背景暫停＋armed 洩漏清理＋no-start watchdog、
+        // 回前景（willEnterForeground 與 inactive→active 的
+        // didBecomeActive 兩路徑）收窗。queue=.main 保證主
+        // 執行緒，assumeIsolated 安全；observer 隨 engine
+        // 存活不重複註冊。各 handler 皆冪等，與 ContentView
+        // scenePhase 重複呼叫無害。
+        let center = NotificationCenter.default
+        _ = center.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.suspendForInactive() }
+        }
+        _ = center.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleDidEnterBackground() }
+        }
+        _ = center.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleReturnToForeground() }
+        }
+        _ = center.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleReturnToForeground() }
+        }
+    }
+
+    /// 設定/靜音變更使已發布狀態失效（第5輪P1）：舊 clear
+    /// 是以舊設定算的，變更後下一幀前不可繼續顯示綠/方向。
+    /// 只降級不清警告等級（caution/danger 保留，fail-closed），
+    /// 方向鎖轉 stop 過渡（保留原側，反向須停留＋連續確認，
+    /// 見 transitionDirectionLockToStop），待新幀重新承諾。
+    func invalidatePublishedState(reason: String = "設定已變更，重新確認中") {
+        guard isRunning else { return }
+        transitionDirectionLockToStop()
+        if state.level == .clear || state.level == .degraded {
+            state = WarningState(
+                level: .degraded,
+                bannerText: "⚠ \(reason)，無法確認前方是否安全",
+                nearestArrow: "—", nearestTitle: "尚未開始",
+                nearestDistance: "", nearestSub: reason,
+                gateReady: false, modeLabel: "待機")
+        } else if state.level >= .caution,
+                  !state.nearestSub.contains(reason) {
+            state.nearestSub = [state.nearestSub, reason]
+                .filter { !$0.isEmpty }.joined(separator: " · ")
+        }
+    }
+
+    private func saveSettings() {
+        // didSet 路徑才進得來（init 賦值不觸發）：設定變更
+        // 當下舊發布狀態失效，不等下一幀（第5輪P1）。
+        // markGeometryCalibrated 內部寫入亦同，保守降級一幀。
+        // P0 設定 generation：變更先 bump，在途舊幀（推論中/
+        // 深度中）publish 與深度完成時 generation 不符直接
+        // 丟棄，不可以新舊混合幾何發布或重新承諾方向；已存
+        // 深度快照/track 亦是舊設定幾何，一併清掉，新設定幀
+        // 在新深度到達前 depthFresh=false 擋方向、不給綠。
+        bumpGeneration()
+        clearTrackingState(resetTrackIDs: false)
+        invalidatePublishedState()
+        let d = UserDefaults.standard
+        d.set(phoneHeightM, forKey: "phoneHeightM")
+        d.set(geometryCalibrated, forKey: "geometryCalibrated")
+        d.set(longEdgeFovDeg, forKey: "longEdgeFovDeg")
+        d.set(tiltBiasDeg, forKey: "tiltBiasDeg")
+        d.set(depthScale, forKey: "depthScale")
+        d.set(depthScaleCalibrated, forKey: "depthScaleCalibrated")
+        if let v = depthScaleCalibratedModelVersion {
+            d.set(v, forKey: "depthScaleCalibratedModelVersion")
+        } else {
+            d.removeObject(forKey: "depthScaleCalibratedModelVersion")
+        }
+        // 證據只與成立中的宣稱成對保存；宣稱撤銷（手動改
+        // 倍率/清設定/無證據入口）時證據鍵一併清除，不留
+        // 可被日後誤開旗標復活的半套紀錄。
+        if depthScaleCalibrated, let ev = depthScaleCalibrationEvidence {
+            d.set(ev.holdoutMaxErrorM,
+                  forKey: "depthCalHoldoutMaxErrorM")
+            d.set(ev.holdoutDistanceM,
+                  forKey: "depthCalHoldoutDistanceM")
+            d.set(ev.fitPointCount, forKey: "depthCalFitPointCount")
+        } else {
+            d.removeObject(forKey: "depthCalHoldoutMaxErrorM")
+            d.removeObject(forKey: "depthCalHoldoutDistanceM")
+            d.removeObject(forKey: "depthCalFitPointCount")
+        }
+        if let rec = geometryCalibrationRecord {
+            d.set(rec.tiltBiasDeg, forKey: "geoCalTiltBiasDeg")
+            d.set(rec.longEdgeFovDeg, forKey: "geoCalLongEdgeFovDeg")
+            d.set(rec.phoneHeightM, forKey: "geoCalPhoneHeightM")
+            d.set(rec.holdoutMaxRelativeError ?? -1,
+                  forKey: "geoCalHoldoutRelErr")
+        } else {
+            d.removeObject(forKey: "geoCalTiltBiasDeg")
+            d.removeObject(forKey: "geoCalLongEdgeFovDeg")
+            d.removeObject(forKey: "geoCalPhoneHeightM")
+            d.removeObject(forKey: "geoCalHoldoutRelErr")
+        }
+        d.set(walkSpeed, forKey: "walkSpeed")
+        d.set(previewOn, forKey: "previewOn")
+        d.set(soundOn, forKey: "soundOn")
+        d.set(vibrationOn, forKey: "vibrationOn")
+        d.set(depthOn, forKey: "depthOn")
+        d.set(pipEnabled, forKey: "pipEnabled")
+    }
+
+    func clearSettings() {
+        // 背景/inactive 一律拒（引擎層縱深防禦，handler 亦擋）：
+        // voip 保活下排隊的 JS clearSettings 不可在背景整包
+        // 重置校準/通道/PiP；回前景由使用者重新操作。
+        guard UIApplication.shared.applicationState == .active
+        else { return }
+        // pipEnabled 先設：先解除武裝/收窗，再動其他設定，
+        // 避免其他設定 didSet 期間浮窗仍武裝；同值（本來就
+        // 關）didSet 不觸發，殘留 phase 在此強制清理。
+        pipEnabled = false
+        forceClearPiPState()
+        // 清設定含撤銷校準宣稱：depthScale 本來就是 1.0 時
+        // didSet 同值不撤銷，須在此明示（第3輪整合）。
+        depthScaleCalibrated = false
+        depthScaleCalibratedModelVersion = nil
+        geometryCalibrated = false
+        geometryCalibrationRecord = nil
+        phoneHeightM = 1.10; longEdgeFovDeg = 60; tiltBiasDeg = 0
+        depthScale = 1.0
+        walkSpeed = 1.4; previewOn = true; soundOn = true
+        vibrationOn = true; depthOn = true
+        // pipEnabled 已於函式開頭先設並清理殘留 phase。
+    }
+
+    /// 舊無參數入口保持不可宣稱（同 markGeometryCalibrated）：
+    /// 無擬合/holdout 證據的呼叫不可把 depthScaleCalibrated
+    /// 打開冒充捲尺驗證。校準流程須改用下方帶證據的入口
+    /// （接線：校準 UI 完成擬合＋holdout 後，以擬合倍率、
+    /// holdout 誤差/距離、擬合點數與校準當下
+    /// depth.modelVersion（內容 identity）呼叫）。
+    func markDepthScaleCalibrated() {
+        depthScaleCalibrated = false
+        depthScaleCalibratedModelVersion = nil
+        depthScaleCalibrationEvidence = nil
+        depth.setScale(depthScale, calibrated: false)
+    }
+
+    /// 深度尺度校準宣稱（帶證據驗證）：須同時給擬合倍率、
+    /// holdout（未參與擬合的距離）最大誤差、擬合點數與
+    /// 校準當下的模型 identity。證據不合理（倍率非有限/
+    /// 超 0.5–2.0、holdout 誤差 >0.35m 或 >15%、點數 <3）
+    /// 或 identity 與目前載入模型不符（換模型後拿舊證據
+    /// 宣稱）一律不宣稱。成立時證據＋identity＋倍率成對
+    /// 持久化；換模型後 effective/applyScaleSetting 皆
+    /// 失效，且舊倍率不再套用到新模型（scheduleDepthIfDue
+    /// 以 1.0 未校準排程），須對新模型重新校準。
+    /// - Returns: 是否接受宣稱。
+    @discardableResult
+    func markDepthScaleCalibrated(fittedScale: Double,
+                                  holdoutMaxErrorM: Double,
+                                  holdoutDistanceM: Double,
+                                  fitPointCount: Int,
+                                  modelIdentity: String) -> Bool {
+        let version = depth.modelVersion
+        guard depth.isReady, fittedScale.isFinite,
+              (0.5...2.0).contains(fittedScale),
+              holdoutMaxErrorM.isFinite, holdoutMaxErrorM >= 0,
+              holdoutMaxErrorM <= 0.35,
+              holdoutDistanceM.isFinite, holdoutDistanceM > 0,
+              holdoutMaxErrorM / holdoutDistanceM <= 0.15,
+              fitPointCount >= 3,
+              !modelIdentity.isEmpty, modelIdentity != "none",
+              modelIdentity == version else {
+            depthScaleCalibrated = false
+            depthScaleCalibratedModelVersion = nil
+            depthScaleCalibrationEvidence = nil
+            depth.setScale(depthScale, calibrated: false)
+            return false
+        }
+        // 先撤銷再寫倍率/證據/identity，最後才開宣稱，避免
+        // depthScale didSet 撤銷邏輯洗掉新宣稱；saveSettings
+        // 只在宣稱成立時保存證據鍵（中途儲存會清鍵、最終
+        // didSet 再成對寫回）。
+        depthScaleCalibrated = false
+        depthScaleCalibratedModelVersion = nil
+        depthScale = fittedScale
+        depthScaleCalibrationEvidence = (holdoutMaxErrorM,
+                                         holdoutDistanceM,
+                                         fitPointCount)
+        depthScaleCalibratedModelVersion = version
+        depthScaleCalibrated = true
+        depth.setScale(fittedScale, calibrated: true)
+        saveSettings()
+        return true
+    }
+
+    /// 舊無參數入口保持不可宣稱（第5輪P1）：無擬合證據的
+    /// 呼叫不可把 geometryCalibrated 打開冒充捲尺驗證。
+    /// 校準流程須改用下方帶證據的入口（跨檔整合見報告）。
+    func markGeometryCalibrated() {
+        geometryCalibrated = false
+        geometryCalibrationRecord = nil
+    }
+
+    /// 幾何校準宣稱（帶證據驗證）：須同時給擬合出的
+    /// tiltBias、holdout（未參與擬合的距離）最大誤差與
+    /// 擬合點數；證據不合理（NaN、holdout 誤差 >0.35m 或
+    /// >15%、點數 <3、bias 超出 ±10°）一律不宣稱。
+    /// 通過才寫入 tiltBiasDeg 並宣稱；寫入 bias 時先撤銷
+    /// 再宣稱，避免 didSet 撤銷邏輯把新宣稱洗掉。
+    /// - Returns: 是否接受宣稱。
+    @discardableResult
+    func markGeometryCalibrated(tiltBiasDeg fittedBias: Double,
+                                holdoutMaxErrorM: Double,
+                                holdoutDistanceM: Double,
+                                fitPointCount: Int) -> Bool {
+        guard fittedBias.isFinite, abs(fittedBias) <= 10,
+              holdoutMaxErrorM.isFinite, holdoutMaxErrorM >= 0,
+              holdoutDistanceM.isFinite, holdoutDistanceM > 0,
+              holdoutMaxErrorM <= 0.35,
+              holdoutMaxErrorM / holdoutDistanceM <= 0.15,
+              fitPointCount >= 3 else {
+            geometryCalibrated = false
+            return false
+        }
+        geometryCalibrated = false
+        geometryCalibrationRecord = nil
+        tiltBiasDeg = fittedBias
+        // 紀錄以當下 FOV/高度為擬合基準；holdout 至少一個
+        // 距離（holdoutDistanceM）已驗，sampleCount 記 1，
+        // 不把 fitPointCount 冒充 holdout 點數。
+        geometryCalibrationRecord = GeometryCalibration(
+            tiltBiasDeg: fittedBias,
+            longEdgeFovDeg: longEdgeFovDeg,
+            phoneHeightM: phoneHeightM,
+            holdoutMaxRelativeError:
+                holdoutMaxErrorM / holdoutDistanceM,
+            holdoutSampleCount: 1)
+        geometryCalibrated = true
+        saveSettings()
+        return true
+    }
+
+    /// 明示撤銷深度校準宣稱（手動改倍率/清設定亦自動撤銷）。
+    func revokeDepthScaleCalibration() {
+        depthScaleCalibrated = false
+        depthScaleCalibratedModelVersion = nil
+        depthScaleCalibrationEvidence = nil
+        depth.setScale(depthScale, calibrated: false)
+    }
+
+    /// FOV 知識狀態（P0 修復）：硬體 verified 值已知時焦距
+    /// 直接以硬體值計算（GeometryConfig.hardwareLongEdgeFovDeg），
+    /// 與設定值差多少都不影響計算，標 .hardwareVerified；
+    /// 無硬體回報才用設定值 fallback，標 .assumed（未驗證、
+    /// 降級＋不確定性加寬，publish 另擋方向）。舊版只比對
+    /// 差 ≤5° 就標 verified、計算仍用設定 60°，標籤脫鉤。
+    nonisolated static func fovKnowledge(
+        hardwareFovDeg: Double?, configuredFovDeg: Double
+    ) -> FOVKnowledge {
+        _ = configuredFovDeg  // 設定值不進計算，僅無硬體時 fallback
+        guard let hw = hardwareFovDeg, hw.isFinite,
+              (30...100).contains(hw) else { return .assumed }
+        return .hardwareVerified
+    }
+    var currentFovKnowledge: FOVKnowledge {
+        Self.fovKnowledge(
+            hardwareFovDeg: hardwareFovDeg,
+            configuredFovDeg: geometryCalibrationRecord?
+                .longEdgeFovDeg ?? longEdgeFovDeg)
+    }
+
+    /// 幾何快照：串流為直向緩衝 720×1280（1280×720 preset 旋轉 90°）。
+    private func geometrySnapshot(width: Double = 720, height: Double = 1280) -> GroundGeometry {
+        var g = GroundGeometry(config: GeometryConfig(
+            phoneHeightM: phoneHeightM, longEdgeFovDeg: longEdgeFovDeg,
+            tiltBiasDeg: tiltBiasDeg,
+            calibrated: geometryCalibrated,
+            calibration: geometryCalibrationRecord,
+            fovKnowledge: currentFovKnowledge,
+            hardwareLongEdgeFovDeg: hardwareFovDeg))
+        g.streamWidth = width
+        g.streamHeight = height
+        return g
+    }
+
+    var hfovDeg: Double { geometrySnapshot().hfovDeg }
+    var tiltValid: Bool {
+        motionReady
+            && geometrySnapshot().isTiltAccepted(rawTiltDeg: tiltDeg)
+            && abs(rollDeg) <= GroundGeometry.maxRollDegForWarning
+    }
+
+    func prepare() {
+        guard !prepared else { return }
+        prepared = true
+        camera.onInterruption = { [weak self] interrupted, reason in
             Task { @MainActor in
-                self?.pipActive = active
-                // 在背景且 PiP 收起 → 無法保證相機還在看，誠實降級。
-                if !active, UIApplication.shared.applicationState == .background {
-                    self?.applyNotReady("PiP 已收起，偵測暫停")
+                guard let self else { return }
+                // P0 #7：中斷起訖都 bump，在途舊幀 publish 時 generation
+                // 不符直接丟棄，不可蓋掉下面的 notReady。
+                self.bumpGeneration()
+                self.cameraInterrupted = interrupted
+                if interrupted {
+                    // 中斷清軌跡（第3輪整合）：中斷前的 track/
+                    // 未知確認/深度圖屬舊場景，恢復後不可沿用
+                    // coasting 或湊確認——中斷期間人/物都可能
+                    // 已移動，舊距離沿用是假警告或假安全。
+                    // 清理排在 inferenceQueue 上，與在途
+                    // processFrame 串行，不與推論競寫。
+                    self.clearTrackingState(resetTrackIDs: false)
+                    if self.isRunning {
+                        self.applyNotReady(reason ?? "相機中斷")
+                    }
                 }
             }
         }
-        #endif
-        // 載入 bundle 保底模型（YOLO26n + depth），熱更新驗證通過才覆蓋。
-        // 載入失敗維持 not-ready（fail-closed），不假裝安全。
-        _ = detector.loadBundled()
-        _ = depth.loadBundled()
-        haptics.prepare()
+        // 預覽凍結接線：中斷/錯誤/啟動中/停止皆 true，launch 驗證
+        // 串流真的在跑才 false。PreviewOverlay 讀 previewFrozen 遮罩，
+        // 凍結幀不可冒充即時畫面（與 onInterruption 分開：啟動中
+        // 預覽凍結但不該觸發暫停訊號）。
+        camera.onPreviewInterrupted = { [weak self] frozen, _ in
+            Task { @MainActor in self?.previewFrozen = frozen }
+        }
+        // 接上偵測管線（第5輪整合）：帶 PTS/generation/
+        // launchEpoch 的 stamped 幀 → 推論 queue（節流/丟幀
+        // 在 handleFrame）；設定 onFrameStamped 後舊 onFrame
+        // 不再交付，不重複推論。
+        camera.onFrameStamped = { [weak self] buffer, info in
+            self?.handleFrame(buffer, info: info)
+        }
+        // FOV 改讀驗證狀態：verified 才有硬體值可比對，
+        // unknown 清舊值＋降級擋方向（publish 把關），
+        // 不可把 nil 當相符。
+        camera.onFieldOfViewStatus = { [weak self] status in
+            Task { @MainActor in
+                guard let self else { return }
+                switch status {
+                case .verified(let fov):
+                    self.hardwareFovDeg = fov
+                    self.fovStatusUnknown = false
+                    self.fovUnknownReason = nil
+                case .unknown(let reason):
+                    self.hardwareFovDeg = nil
+                    self.fovStatusUnknown = true
+                    self.fovUnknownReason = reason
+                }
+            }
+        }
+        // readiness（合格首幀驗證）併入 cameraReady；
+        // ready→not-ready 且運行中立即降級，不等 watchdog。
+        // 啟動中初始 false 不觸發暫停訊號（尚未 ready 過）。
+        camera.onReadinessChanged = { [weak self] ready, reason, _, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                let wasReady = self.cameraReadyState
+                self.cameraReadyState = ready
+                self.cameraNotReadyReason = ready ? nil : reason
+                if ready {
+                    self.previewFrozen = false
+                } else {
+                    self.previewFrozen = true
+                    if wasReady, self.isRunning {
+                        self.bumpGeneration()
+                        self.applyNotReady(reason ?? "相機未就緒")
+                    }
+                }
+            }
+        }
+        // 回呼設完、start 前補收現況（勿運行中途呼叫，
+        // 會清去重鍵重發中斷）。prepare 只執行一次，
+        // 此處即 start 前的唯一補收點。
+        camera.replayState()
+        camera.prepare()
+        // PiP 事件接線在 pipController() lazy 建立時完成
+        // （預設關不建 controller）；生命週期觀察者在 init
+        // 已裝，不依賴 prepare/ContentView 掛載。
+        // loadBundled 失敗保留舊模型（第4輪A P1-2）：ready 須
+        // 反映「有可用模型」，不可因重載失敗把能用的偵測/深度
+        // 宣稱未載入（start 誤報、watchdog 每 10 秒重載）。
+        detectorReady = detector.loadBundled() || detector.isReady
+        depthReady = depth.loadBundled() || depth.isReady
+        // P0 #10：震動運行中失效（被系統停掉/播放失敗）立即回報降級，
+        // 不等下一幀 publish 才撤綠；每幀 degraded 清單另持續呈現。
+        haptics.setFailureHandler { [weak self] in
+            Task { @MainActor in
+                guard let self, self.isRunning, self.vibrationOn,
+                      !self.haptics.isReady else { return }
+                if self.state.level == .clear {
+                    self.state.level = .degraded
+                    self.state.bannerText = "⚠ 偵測中，但震動不可用，仍請自己看路"
+                }
+                if self.state.level >= .degraded,
+                   !self.state.nearestSub.contains("震動不可用") {
+                    self.state.nearestSub = [self.state.nearestSub,
+                        "震動不可用，請靠聲音與畫面"]
+                        .filter { !$0.isEmpty }.joined(separator: " · ")
+                }
+            }
+        }
+        // 送達確認失敗回報（第4輪C P0-2）：排程成功但實際
+        // 沒響/被截斷時撤銷該通道送達紀錄，後續幀/watchdog
+        // 只重播失敗通道；恢復訊號失敗則恢復 latch 待補發，
+        // 不可 latch 已通知卻實際沒收到。
+        haptics.setSignalFailureHandler { [weak self] kind in
+            Task { @MainActor in
+                self?.signalDeliveryFailed(kind, haptic: true)
+            }
+        }
+        sound.onSignalDeliveryFailure = { [weak self] kind in
+            Task { @MainActor in
+                self?.signalDeliveryFailed(kind, haptic: false)
+            }
+        }
+        if vibrationOn { haptics.prepare() }
+        // 聲音運行中失效（音量歸零/來電中斷/路由變化）立即回報降級，
+        // 不等下一幀 publish 才撤綠；每幀 degraded 清單另持續呈現。
+        // 靜音/關閉警告聲音是使用者選擇，已有各自降級文案，不重複疊。
+        sound.onDegradationChange = { [weak self] in
+            Task { @MainActor in
+                guard let self, self.isRunning, self.soundOn,
+                      Date() >= self.mutedUntil,
+                      let reason = self.sound.degradationReason else { return }
+                if self.state.level == .clear {
+                    self.state.level = .degraded
+                    self.state.bannerText = "⚠ 偵測中，但警告聲音不可用，仍請自己看路"
+                }
+                if self.state.level >= .degraded,
+                   !self.state.nearestSub.contains("警告聲音") {
+                    self.state.nearestSub = [self.state.nearestSub, reason]
+                        .filter { !$0.isEmpty }.joined(separator: " · ")
+                }
+            }
+        }
+        if !detectorReady {
+            state.bannerText = "⚠ 辨識模型未載入，無法確認前方是否安全"
+            state.nearestSub = "模型載入失敗，不會假裝能偵測"
+        }
+    }
+
+    /// stop/start 姿態清理（P0）：舊 session 的樣本環與
+    /// tilt/roll/yaw/轉速一律作廢。快速重啟時首幀 PTS 與
+    /// 舊樣本相距可 <0.3 秒、lastMotionAt 亦 <1 秒，若不清
+    /// 會以停止前姿態通過同步/傾角閘門發布 clear/方向。
+    /// 清後 motionSamples 空（首幀走陀螺儀不同步降級）、
+    /// tilt=0 不過傾角閘門、blindZone=99 fail-closed，
+    /// 新姿態樣本到達前不給綠/方向；lastGyroPublishAt
+    /// 歸零使首筆新樣本立即發布不被節流擋下。
+    private func clearPostureForSessionChange() {
+        // 世代遞增作廢已排隊的舊 handler（整合接線）：
+        // stop 後排隊樣本不得在清理後又寫回姿態，快速
+        // restart 後亦不得寫入新 session（新註冊另遞增）。
+        motionSessionGeneration += 1
+        motionLock.lock()
+        motionSamples = []
+        motionLock.unlock()
+        tiltDeg = 0
+        rollDeg = 0
+        yawDeg = nil
+        yawRateDegPerSec = 0
+        lastYawSample = nil
+        tiltInRange = false
+        motionReady = false
+        blindZoneM = 99
+        lastMotionAt = .distantPast
+        lastGyroPublishAt = .distantPast
     }
 
     func start() {
-        // 同一使用者手勢內同步啟動：陀螺儀、相機、音訊。（PiP 先不做）
+        // 引擎層前景把關（P0-1）：applicationState 非 .active
+        // 一律拒絕啟動——suspend 後背景排隊的 JS start 在
+        // voip 保活下真送達，也不可在背景重啟相機/偵測，
+        // 回前景形同自動恢復。拒絕時誠實標未啟動、不排隊
+        // 到回前景自動執行，須使用者回前景手動重新啟動。
+        guard UIApplication.shared.applicationState == .active else {
+            if isRunning {
+                // 偵測竟在非前景運行（suspend 漏接）：立即
+                // suspend；授權未決定期間的 inactive 例外，
+                // 不誤殺授權對話框啟動流程。
+                if UIApplication.shared.applicationState == .background
+                    || AVCaptureDevice.authorizationStatus(for: .video)
+                        != .notDetermined {
+                    suspendForBackground()
+                }
+            } else {
+                degradedReasons = ["App 不在前景，偵測未啟動"]
+                directionBlockedReasons = ["App 不在前景，偵測未啟動"]
+                state = WarningState(
+                    level: .notReady,
+                    bannerText: "⚠ App 不在前景，偵測未啟動，無法確認前方是否安全",
+                    nearestArrow: "?", nearestTitle: "偵測未啟動",
+                    nearestDistance: "",
+                    nearestSub: "回到 App 後請手動重新啟動鏡頭",
+                    gateReady: false, modeLabel: "已暫停")
+            }
+            return
+        }
+        // 引擎層冪等：已在跑重複 start 不重啟相機/watchdog/
+        // generation（handler 檢查之外的縱深防禦）。
+        guard !isRunning else { return }
+        prepare()
+        camera.prepare()   // 授權後重試組裝（prepare 成功才 latch）
+        // P0 #10：prepare latch 後震動偶發失敗永不重試是假通道；
+        // 每次 start 重試重建（健康時 no-op），仍失敗由 degraded 呈現。
+        // 通道依開關啟停（第4輪C P0-1）：關閉的通道明確
+        // stop，不在背景自癒/duck；開啟者 prepare 重試
+        // （中斷結束/偶發失敗後恢復，健康時 no-op）。
+        // prepare 會取消延遲 stop（切背景暫停訊號未播完
+        // 就回前景重啟，不截斷也不誤停）。
+        if vibrationOn { haptics.prepare() } else { haptics.stop() }
+        if soundOn { sound.prepare() } else { sound.stop() }
+        previewFrozen = true   // 串流驗證前預覽先遮罩，不沿用上次的即時宣稱
+        lastDangerAt = .distantPast
+        // P0 #7：新 session 新 generation，stop 前在途的舊幀即使在
+        // restart 後才推論完，也不可把舊 clear 發布進新 session。
+        bumpGeneration()
+        // 在途（可能卡死）推論放棄換新 queue，不堵新 session。
+        abandonInferenceForSessionChange()
+        // 首筆新傾角樣本前不沿用舊姿態（見 helper）：樣本環/
+        // tilt/roll/yaw 全清，新姿態到達前不給綠/方向。
+        // 之後 lastMotionAt 寬限只供 watchdog 不誤重啟陀螺儀，
+        // 發布仍被空樣本環與 tilt=0 閘門擋下。
+        clearPostureForSessionChange()
+        // P0 #9：新 session 重新武裝暫停訊號；正常啟動（等待第一幀）
+        // 不發聲，只有真的轉入暫停/未就緒才發，恢復才有對應訊號。
+        // 切背景未送達 latch 還原（第5輪整合）：背景暫停
+        // 訊號被截斷/失敗者，回前景不假裝已送達；還原後
+        // 由 publish gateReady 穩定補發恢復訊號（不在此
+        // 發暫停訊號——使用者已回來重啟）。無背景 pending
+        // 才全新武裝。
+        if let pending = backgroundPendingSignal {
+            pausedSignalActive = pending.active
+            pausedUndelivered = pending.undelivered
+            pausedHapticDelivered = pending.pausedHaptic
+            pausedSoundDelivered = pending.pausedSound
+            resumeHapticDelivered = pending.resumeHaptic
+            resumeSoundDelivered = pending.resumeSound
+            backgroundPendingSignal = nil
+        } else {
+            pausedSignalActive = false
+            pausedUndelivered = false
+            pausedHapticDelivered = false
+            pausedSoundDelivered = false
+            resumeHapticDelivered = false
+            resumeSoundDelivered = false
+        }
+        resumePendingSince = nil
+        // 新 session 訊號節流歸零：上一 session 的嘗試時刻
+        // 不可讓本 session 第一次暫停訊號被節流吞掉。
+        lastPausedSignalAttemptAt = .distantPast
+        lastResumeSignalAttemptAt = .distantPast
+        degradedReasons = ["偵測啟動中，等待第一幀結果"]
+        directionBlockedReasons = ["偵測啟動中"]
+        warnTargetId = nil; nearestId = nil
         startMotion()
         camera.start()
         isRunning = true
-        #if FEATURE_PIP
-        // 施工：previewView 就緒後 pip.setup(previewView:previewLayer:)，
-        // canStartPictureInPictureAutomaticallyFromInline 已在 PiPController 開啟。
-        #endif
-    }
-
-    func stop() {
-        camera.stop()
-        #if FEATURE_PIP
-        pip.stop()
-        #endif
-        motion.stopDeviceMotionUpdates()
-        isRunning = false
-        state = WarningState()   // 回 notReady，不留舊警告黏著
-        lockedDirection = nil
-    }
-
-    func mute(seconds: TimeInterval) {
-        mutedUntil = Date().addingTimeInterval(seconds)
-    }
-
-    // MARK: - 傾角（陀螺儀修正視角；高度由使用者輸入，見 GeometryConfig）
-    private func startMotion() {
-        guard motion.isDeviceMotionAvailable else { return }
-        motion.deviceMotionUpdateInterval = 1.0 / 30
-        motion.startDeviceMotionUpdates(to: .main) { [weak self] data, _ in
-            guard let gravity = data?.gravity else { return }
-            // 直立握持 gravity.y ≈ -1 → tilt 90°；前傾俯視變小。
-            // queue 是 .main，用 assumeIsolated 寫 @MainActor 屬性（Swift 6 安全）。
+        // PiP 開關開啟才武裝浮窗（關閉時完全不建 controller）；
+        // 武裝不影響偵測啟動流程，失敗只降級 PiP 文案。
+        // 上次的 failed/dismissed 在此清除重試。
+        if pipEnabled {
+            pipPhase = .idle
+            pipFailureReason = nil
+            pipArmedForBackgroundSuspend = false
+            cancelPiPNoStartWatchdog()
+            armPiPIfEnabled()
+        } else if pipPhase != .idle || pipFailureReason != nil {
+            forceClearPiPState()   // 關閉狀態下不留 armed 洩漏
+        }
+        // 首幀寬限起算點（此時 state 為啟動中 degraded，非綠）。
+        lastPublishCaptureUptime = ProcessInfo.processInfo.systemUptime
+        lastMotionAt = Date()   // 陀螺儀首筆資料的寬限，之後靠 watchdog
+        watchdog?.invalidate()
+        // P0 #7：0.25 秒檢查、最後幀擷取後 1.2 秒無新幀即降級
+        // （舊版以發布時刻起算，0.7 秒舊幀再續命 1.2–1.45 秒，
+        // 舊 clear 殘留約 2–2.15 秒）。已是 notReady 不重複
+        // apply，否則 state 年齡錨點一直刷新、payload 年齡被洗白。
+        watchdog = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.tiltDeg = atan2(-gravity.y, -gravity.z) * 180 / .pi
+                guard let self, self.isRunning else { return }
+                // fail-closed 週期性重查（不只 PiP 事件當下）：
+                // 非前景（inactive+background）且偵測在跑立即
+                // suspend；唯一例外是相機授權未決定期間的
+                // inactive（授權對話框），此時亦不做相機/
+                // 陀螺儀重啟，避免 inactive 重啟相機空窗。
+                if UIApplication.shared.applicationState != .active {
+                    if UIApplication.shared.applicationState == .background
+                        || AVCaptureDevice.authorizationStatus(for: .video)
+                            != .notDetermined {
+                        self.suspendForBackground()
+                    }
+                    return
+                }
+                let now = Date()
+                // 推論卡死自癒：busy 逾時先降級再重建管線
+                // （退避/放棄上限在 healInferenceIfStalled 內），
+                // 不再只降級＋重啟相機等永久沉默。
+                self.healInferenceIfStalled()
+                // 重試不可因已降級就停（第2輪A P1-19）：舊版
+                // level == .notReady 直接 return，相機只重啟一次、
+                // 模型載入失敗永不重試，暫時性故障變永久降級。
+                // applyNotReady 同文案不重寫 state，年齡不被洗白。
+                // 獨立分支（第5輪P1）：舊 else-if 使 publish
+                // 停擺時陀螺儀重啟永遠不可達（兩者常同時停）。
+                // 相機/陀螺儀各自節流重試，互不吃名額。
+                if ProcessInfo.processInfo.systemUptime
+                    - self.lastPublishCaptureUptime > 1.2 {
+                    if self.state.level != .notReady {
+                        self.applyNotReady("偵測中斷，等待新結果")
+                    }
+                    if now.timeIntervalSince(self.lastCameraRestartAt) > 5 {
+                        self.lastCameraRestartAt = now
+                        self.camera.restartIfStalled()
+                    }
+                }
+                if now.timeIntervalSince(self.lastMotionAt) > 1 {
+                    if self.state.level != .notReady {
+                        self.applyNotReady("陀螺儀無資料，警告暫停")
+                    }
+                    if now.timeIntervalSince(self.lastMotionRestartAt) > 5 {
+                        self.lastMotionRestartAt = now
+                        self.startMotion()
+                    }
+                }
+                // watchdog 無重試修復：即使 publish 還新鮮，
+                // 深度長時間無新圖（退避/卡死）也主動檢查——
+                // 深度排程靠新幀驅動，幀停時此處至少把狀態
+                // 誠實降級（applyNotReady 上方已做）並重試
+                // 相機；模型/通道重試在下方 10 秒節流段。
+                // 未送達暫停訊號重試（第4輪C P1）：notReady 且
+                // 無新幀時 applyNotReady 不再被呼叫（同文案不
+                // 重寫），舊版未送達訊號永不重試——使用者取消
+                // 靜音/開啟通道後仍沉默。watchdog 每 0.25 秒
+                // 檢查，實際重試受 signalPausedIfNeeded 的
+                // 2 秒節流與逐通道送達紀錄把關，不轟炸。
+                if self.pausedUndelivered, !self.state.gateReady {
+                    self.signalPausedIfNeeded()
+                }
+                // 模型/通道載入失敗定期重試（10 秒節流）：
+                // prepare 的 latch 不可讓偶發失敗永久化。
+                if (!self.detectorReady || (self.depthOn && !self.depthReady)
+                    || (self.vibrationOn && !self.haptics.isReady)
+                    || (self.soundOn && !self.sound.isReady)),
+                   now.timeIntervalSince(self.lastModelRetryAt) > 10 {
+                    self.lastModelRetryAt = now
+                    // 模型重載（compileModel 可能數秒）不可在主
+                    // 執行緒跑（第4輪A P1-4）：背景載入、完成回
+                    // 主執行緒更新 ready；進行中不重複派工。
+                    if (!self.detectorReady
+                        || (self.depthOn && !self.depthReady)),
+                       !self.modelRetryInFlight {
+                        self.modelRetryInFlight = true
+                        let needDetector = !self.detectorReady
+                        let needDepth = self.depthOn && !self.depthReady
+                        DispatchQueue.global(qos: .utility).async {
+                            [weak self] in
+                            guard let self else { return }
+                            let detOK = needDetector
+                                ? (self.detector.loadBundled()
+                                   || self.detector.isReady)
+                                : nil
+                            let depOK = needDepth
+                                ? (self.depth.loadBundled()
+                                   || self.depth.isReady)
+                                : nil
+                            Task { @MainActor in
+                                self.modelRetryInFlight = false
+                                if let detOK { self.detectorReady = detOK }
+                                if let depOK { self.depthReady = depOK }
+                            }
+                        }
+                    }
+                    if self.vibrationOn, !self.haptics.isReady {
+                        self.haptics.prepare()
+                    }
+                    if self.soundOn, !self.sound.isReady,
+                       now >= self.mutedUntil {
+                        self.sound.prepare()
+                    }
+                }
             }
+        }
+        if !detectorReady {
+            applyNotReady("辨識模型未載入")
+        } else {
+            state = WarningState(level: .degraded,
+                                 bannerText: "⚠ 偵測啟動中，等待第一幀結果",
+                                 nearestArrow: "?", nearestTitle: "無法確認前方",
+                                 nearestDistance: "", nearestSub: "等待偵測結果",
+                                 gateReady: false, modeLabel: "啟動中")
         }
     }
 
-    // MARK: - 幀處理（施工：接 camera.onFrame，節流至偵測 fps；
-    //        追蹤 coasting 0.8–1.2s、框 EMA、距離倒數域濾波+變化率限幅、
-    //        框合理性過濾、夜間品質閘門看分佈不看平均亮度）
-    func processFrame(pixelBuffer: CVPixelBuffer) {
-        guard isRunning, !cameraInterrupted, detector.isReady else {
-            if isRunning { applyNotReady(detector.isReady ? "相機中斷" : "模型未載入") }
+    /// 停止偵測。`preservePiPForBackground` 只供切背景 suspend
+    /// 路徑：偵測/相機/聲震照停，但 PiP 武裝/浮窗保留，讓系統
+    /// 浮起暫停卡片；手動停止（預設）一律解除武裝並收窗，
+    /// 之後切背景不浮起。兩條路徑的偵測 fail-closed 語意相同，
+    /// PiP 不延續、不恢復偵測。
+    func stop(preservePiPForBackground: Bool = false) {
+        // 引擎層冪等：未在跑重複 stop 不 bump generation/
+        // 不洗狀態文案；只做 PiP 收尾（手動停止解除武裝
+        // 清 armed 洩漏、背景保留路徑 refresh 暫停卡片），
+        // failed/dismissed 文案保留。
+        guard isRunning else {
+            // 未在跑重複 stop 亦清姿態：殘留樣本/tilt 不可
+            // 在下次快速 start 冒充新姿態（start 另再清一次）。
+            clearPostureForSessionChange()
+            if preservePiPForBackground {
+                if pipPhase == .armed || pipPhase == .active {
+                    pip?.refreshPausedCard()
+                }
+            } else {
+                disarmPiP()
+            }
             return
         }
-        let detections = detector.detect(pixelBuffer: pixelBuffer)
-        // TODO(施工): 追蹤/平滑/最近目標選擇後，算距離與 TTC，
-        // 再經 applyLevel(_:nearest:) 套遲滯與方向鎖定。
-        _ = detections
-    }
-
-    // MARK: - 狀態套用（遲滯 + 方向鎖定 + 震動/聲音）
-    private func applyNotReady(_ reason: String) {
-        state = WarningState(level: .notReady, bannerText: reason,
-                             nearestTitle: "—", nearestDistance: "", nearestSub: "")
-        lockedDirection = nil
-    }
-
-    /// 施工時由 processFrame 呼叫：desired 為本幀判定等級。
-    func applyLevel(_ desired: WarningLevel, banner: String,
-                    title: String, distance: String, direction: String?) {
-        let now = Date()
-        var level = desired
-        // 降級遲滯：危險至少停留 1 秒；禁止紅直跳綠。
-        if state.level == .danger, desired < .danger,
-           now.timeIntervalSince(levelSince) < 1.0 {
-            level = .danger
-        } else if state.level == .danger, desired == .clear {
-            level = .caution
+        bumpGeneration()   // P0 #7：在途舊幀不可在 stop/restart 後發布
+        abandonInferenceForSessionChange()   // 在途推論放棄換新 queue
+        camera.stop()
+        if preservePiPForBackground {
+            // 浮窗內容定版為當下暫停卡片（非凍結幀）；lazy
+            // controller 未建立時不為 refresh 而建立。
+            pip?.refreshPausedCard()
+        } else {
+            disarmPiP()
         }
-        if level != state.level { levelSince = now }
+        motion.stopDeviceMotionUpdates()
+        watchdog?.invalidate(); watchdog = nil
+        // 停聲震（第4輪C P0-1）：聲音停 engine/釋放 session
+        // （音樂恢復）；震動停 engine/自癒，之後不自行復活。
+        // 切背景路徑先發暫停訊號再進此處，兩通道 stop 都對
+        // 在播訊號延遲 teardown，不截斷背景暫停訊號。
+        sound.stop()
+        haptics.stop()
+        previewFrozen = true   // 串流已停，預覽是凍結幀，維持遮罩
+        lastDangerAt = .distantPast
+        isRunning = false
+        // 使用者主動停止/切背景（suspendForBackground 走 stop）不發
+        // 暫停或恢復訊號：停止是使用者自己的動作，不是警告失效。
+        pausedSignalActive = false
+        pausedUndelivered = false
+        pausedHapticDelivered = false
+        pausedSoundDelivered = false
+        resumeHapticDelivered = false
+        resumeSoundDelivered = false
+        resumePendingSince = nil
+        lastPausedSignalAttemptAt = .distantPast
+        lastResumeSignalAttemptAt = .distantPast
+        // 姿態全清（樣本環/tilt/roll/yaw/轉速）：快速重啟
+        // 首幀不可用停止前姿態發布 clear/方向。
+        clearPostureForSessionChange()
+        webSettingsOpen = false
+        obstacles = []
+        degradedReasons = ["尚未開始偵測"]
+        directionBlockedReasons = ["尚未開始偵測"]
+        warnTargetId = nil; nearestId = nil
+        lastDepthCaptureT = nil
+        cameraReadyState = false
+        // 使用者主動停止不補發訊號；切背景路徑在 stop()
+        // 之後另存 backgroundPendingSignal，不受此清影響。
+        backgroundPendingSignal = nil
+        state = WarningState()
+        clearDirectionLock()
+        clearTrackingState(resetTrackIDs: true)
+    }
 
-        // 方向鎖定 1.5 秒，鎖定期內不翻轉左右指令。
-        var sub = ""
-        if let direction {
-            if lockedDirection == nil || now > directionLockUntil
-                || direction == lockedDirection {
-                lockedDirection = direction
-                directionLockUntil = now.addingTimeInterval(1.5)
+    /// 清全部追蹤/深度快取狀態（stop 與相機中斷共用）。
+    /// 深度快照（圖＋擷取姿態）/退避一併清，舊圖不可帶進
+    /// 下次啟動或中斷恢復後；在途深度推論由 generation
+    /// 把關，完成時發現已 bump 就丟棄（但仍清 depthInFlight，
+    /// 見 scheduleDepthIfDue）。軌跡清理排 inferenceQueue
+    /// 與 processFrame 串行；中斷時不重置 nextTrackID，
+    /// 避免恢復後新 track 與中斷前 id 重用混淆。
+    private func clearTrackingState(resetTrackIDs: Bool) {
+        depthLock.lock()
+        lastDepthSnapshot = nil
+        depthFailures = 0; nextDepthAttemptAt = 0
+        // 在途嘗試作廢（P1-12）：序號遞增使其晚完成被擋，
+        // inFlight 清除；但 depthPhysicalInFlight 不清——舊
+        // prediction 物理返回前新 session 不可再疊一張。
+        depthAttemptID += 1
+        depthInFlight = false
+        depthLock.unlock()
+        // queue 可能已被自癒換新：鎖內快照現行 queue 再派工。
+        busyLock.lock()
+        let queue = inferenceQueue
+        busyLock.unlock()
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.tracks = []
+            if resetTrackIDs { self.nextTrackID = 1 }
+            self.unknownTracks = []
+            self.unknownCoast = []
+            self.unknownCached = []
+            self.unknownScanSaturated = false
+            self.unknownLaneUnevaluableLeft = false
+            self.unknownLaneUnevaluableRight = false
+            self.unknownDropOffUnevaluable = false
+            self.unknownScannedCaptureT = -1
+            self.pendingEntries = []
+            self.frameTimes = []   // fps 不跨 session 沿用（P1-5）
+        }
+    }
+
+    /// P0：切到背景必須停偵測並清掉殘留等級，否則回前景/鎖屏前
+    /// 畫面殘留綠色 clear 是假安全。不自動恢復，回前景由使用者
+    /// 重新啟動，誠實標示。PiP 開關開啟時僅保留浮窗武裝浮起
+    /// 暫停卡片，不改變本路徑的暫停訊號/清等級/不自動恢復語意；
+    /// PiP 不開多工相機、不延續偵測。
+    /// 切 inactive（鎖屏/來電/控制中心）：已在偵測中才暫停，
+    /// 授權對話框期間的 inactive 不誤殺啟動流程（P0-10）。
+    func suspendForInactive() {
+        // inactive 一律暫停（鎖屏/來電/控制中心/啟動中皆然，
+        // 不再以 gateReady/previewFrozen 放行啟動中空窗）；
+        // 唯一例外收斂為相機授權未決定期間（授權對話框
+        // 本身造成 inactive），授權已決（同意/拒絕）即暫停。
+        guard isRunning else { return }
+        guard AVCaptureDevice.authorizationStatus(for: .video)
+            != .notDetermined else { return }
+        suspendForBackground()
+    }
+
+    /// 進背景（init 觀察者，不依賴 ContentView）：偵測在跑
+    /// 立即 suspend；未偵測但 armed 且非 suspend 專用武裝
+    /// ＝洩漏，清理不浮窗；suspend 專用 armed 排 no-start
+    /// watchdog，系統靜默不浮也要標 failed。
+    private func handleDidEnterBackground() {
+        if isRunning {
+            // 真背景不適用授權對話框例外（對話框只造成
+            // inactive）：授權未決定也 suspend。
+            suspendForBackground()
+            return
+        }
+        if pipPhase == .armed {
+            if pipArmedForBackgroundSuspend {
+                schedulePiPNoStartWatchdog()
+            } else {
+                disarmPiP()   // armed 洩漏：未偵測切背景不浮窗
             }
-            switch lockedDirection {
-            case "left": sub = "請往左閃避"
-            case "right": sub = "請往右閃避"
-            default: sub = "請停下"
+        }
+    }
+
+    func suspendForBackground() {
+        guard isRunning else { return }
+        // 先訊號、後 PiP 工作：暫停訊號不可被武裝/refresh
+        // 擋在前面（背景轉換窗短，訊號送達優先）。
+        // 切背景/鎖屏不可靜默停偵測（P0-10）：先發暫停訊號再停。
+        // 聲音可能被背景切換截斷，震動為主要送達通道，誠實標示。
+        // 已在暫停且啟用通道都已送達者不重發（第4輪C P1：
+        // 舊版無條件重發，inactive→background 或已未就緒時
+        // 切背景會收到第二組暫停訊號）；未送達通道繞過
+        // 2 秒節流做最後一次嘗試（背景後無重試機會），
+        // 通道內 0.8 秒失敗節流仍把關。stop() 的聲震停止
+        // 對在播訊號延遲 teardown，不截斷（P0-1）。
+        if vibrationOn, !pausedHapticDelivered {
+            pausedHapticDelivered = haptics.signalPaused()
+        }
+        if soundOn, Date() >= mutedUntil, !pausedSoundDelivered {
+            pausedSoundDelivered = sound.signalPaused()
+        }
+        // 暫停訊號送達紀錄快照（第5輪整合）：stop() 會清
+        // latch，先存、stop 後還原到 backgroundPendingSignal，
+        // 背景期間送達失敗回報更新它，回前景 start 還原
+        // 補發恢復——不可因 isRunning=false 丟棄失敗回報
+        // 造成 latch 假送達。
+        let pendingSnapshot = (
+            active: pausedSignalActive
+                || pausedHapticDelivered || pausedSoundDelivered
+                || !pausedUndelivered,
+            undelivered: pausedUndelivered
+                || (vibrationOn && !pausedHapticDelivered)
+                || (soundOn && Date() >= mutedUntil
+                    && !pausedSoundDelivered),
+            pausedHaptic: pausedHapticDelivered,
+            pausedSound: pausedSoundDelivered,
+            resumeHaptic: resumeHapticDelivered,
+            resumeSound: resumeSoundDelivered)
+        // 訊號已發，才做 PiP 工作：已開啟但尚未武裝
+        // （anchor 晚掛/武裝延後）補武裝一次；failed/
+        // dismissed 不在此重試，避免背景轉換當下反覆浮起
+        // 失敗/違背使用者收起。武裝成功標記 suspend 專用，
+        // 與 armed 洩漏區分。
+        if pipEnabled, pipPhase == .idle {
+            armPiPIfEnabled()
+            if pipPhase == .idle {
+                // 已進背景才 suspend、武裝來不及：誠實標失敗，
+                // 回前景看得到，不假裝浮窗有浮起。
+                pipPhase = .failed
+                pipFailureReason = "切背景前浮窗未武裝完成"
+            }
+        }
+        if pipEnabled, pipPhase == .armed || pipPhase == .active {
+            pipArmedForBackgroundSuspend = true
+        }
+        // 偵測照停；PiP 開啟時保留武裝/浮窗顯示暫停卡片
+        // （stop 內 refresh 在訊號之後），關閉時 stop 內
+        // 解除武裝（本來就未武裝，行為不變）。
+        stop(preservePiPForBackground: pipEnabled)
+        if pipPhase == .armed {
+            schedulePiPNoStartWatchdog()
+        }
+        backgroundPendingSignal = pendingSnapshot
+        degradedReasons = ["已切出 App，偵測暫停"]
+        directionBlockedReasons = ["已切出 App，偵測暫停"]
+        state = WarningState(level: .notReady,
+                             bannerText: "⚠ 已切出 App，偵測暫停，無法確認前方是否安全",
+                             nearestArrow: "?", nearestTitle: "偵測已暫停",
+                             nearestDistance: "", nearestSub: "回到 App 後請重新啟動鏡頭",
+                             gateReady: false, modeLabel: "已暫停")
+    }
+
+    // MARK: - PiP 暫停提示浮窗（開關/武裝/事件）
+    //
+    // 交互不退步原則：本段不改 isRunning/等級/參數、不觸發
+    // 熱更新 UI/參數切換、不開多工相機。切背景偵測暫停、
+    // 背景遮罩、暫停訊號、熱更新偵測閘門（scenePhase 驅動）
+    // 全部維持既有路徑；PiP 浮起不代表 App 回前景，閘門
+    // 不因浮窗開啟。唯一例外是 fail-closed 補強：PiP 事件
+    // 發現偵測竟在背景運行（suspend 路徑漏接）時，立即走
+    // suspendForBackground 停偵測，絕不讓浮窗掩護背景偵測。
+
+    /// 開關切換（didSet 呼叫，值已持久化）：開啟且偵測中
+    /// 立即武裝（下次切背景浮起，不中斷偵測）；開啟未偵測
+    /// 等下次 start 武裝；關閉立即解除武裝並收起浮窗。
+    /// 開啟當下 anchor chip 尚未掛上時 arm 回 anchorNotReady
+    /// 保持 idle，chip 掛上後 pipAnchorHosted 補武裝。
+    private func handlePiPEnabledChanged() {
+        if pipEnabled {
+            pipPhase = .idle
+            pipFailureReason = nil
+            pipPossible = nil
+            pipGeneration = nil
+            pipPendingRearm = false
+            pipArmedForBackgroundSuspend = false
+            cancelPiPNoStartWatchdog()
+            if isRunning { armPiPIfEnabled() }
+        } else {
+            forceClearPiPState()
+        }
+    }
+
+    /// 強制清理 PiP 殘留（關開關/clearSettings/同值關閉）：
+    /// 解除武裝收窗、phase 回 idle、失敗文案與 generation/
+    /// possible/suspend 標記/排隊補武裝/watchdog 全清，
+    /// 不留 armed 洩漏。disarm 非同步收尾的 retiring
+    /// generation 保留供 disarmed 事件驗證（收到後只清
+    /// 殘留，不重 arm——意圖已清除）。
+    private func forceClearPiPState() {
+        cancelPiPNoStartWatchdog()
+        requestPiPDisarm()
+        pipGeneration = nil
+        pipPossible = nil
+        pipPendingRearm = false
+        pipArmedForBackgroundSuspend = false
+        pipPhase = .idle
+        pipFailureReason = nil
+    }
+
+    /// 向 controller 解除武裝並登記 retiring generation，
+    /// 使非同步 stopped/failed/disarmed 事件能通過驗證
+    /// （舊於 retiring 者丟棄）。released 的 disarmed 亦
+    /// 非同步送達，同樣登記；notArmed 且無排隊意圖時清
+    /// retiring（無事件可等），有排隊意圖時保留等 disarmed。
+    @discardableResult
+    private func requestPiPDisarm() -> PiPController.DisarmResult? {
+        guard let pip else {
+            pipRetiringGeneration = nil
+            return nil
+        }
+        let result = pip.disarm()
+        switch result {
+        case .released:
+            pipRetiringGeneration = pipGeneration
+        case .stopping(let generation):
+            pipRetiringGeneration = generation
+        case .notArmed:
+            if !pipPendingRearm { pipRetiringGeneration = nil }
+        }
+        return result
+    }
+
+    /// 武裝浮窗（開關開 + 偵測中 + 不在背景才武裝；inactive
+    /// 轉換窗允許補武裝，偵測啟動本身仍受 start 前景把關）。
+    /// failed/dismissed 降級保留期不重試（下次 start/切換
+    /// 開關才重試），不洗掉使用者該看到的降級文案。
+    private func armPiPIfEnabled() {
+        guard pipEnabled, isRunning,
+              pipPhase != .failed, pipPhase != .dismissed,
+              UIApplication.shared.applicationState != .background
+        else { return }
+        applyPiPArmResult(pipController().arm())
+    }
+
+    /// arm()/anchorHosted() 結果結算（實際 API 見
+    /// PiPController.swift，六種結果全處理）：
+    /// - armed/alreadyArmed：武裝完成（armed 只代表
+    ///   controller 已建立，不保證浮起，possibleChanged
+    ///   與 watchdog 負責誠實降級）。新 generation 重置
+    ///   possible 待 KVO 初值，不沿用上一輪判定。
+    /// - alreadyActive：浮起/收起進行中，不覆蓋 active
+    ///   phase；armed 保持 armed 等 started，idle/降級
+    ///   殘留與 controller 現況不一致時以浮窗存在為準
+    ///   標 active（stopped 事件隨後會結算）。
+    /// - anchorNotReady：anchor 未掛上，保持 idle 待
+    ///   pipAnchorHosted 補武裝，不標 failed；先前 armed
+    ///   者 controller 已拆除舊組，phase 同步回 idle。
+    /// - disarming：上一輪非同步 stop 未完成，排隊補
+    ///   武裝意圖，收到 disarmed 後才重 arm；active
+    ///   phase 保留（窗收起中），其餘回 idle 不假 armed。
+    /// - unsupported：誠實標 failed，不假裝已開啟可用。
+    private func applyPiPArmResult(_ result: PiPController.ArmResult) {
+        switch result {
+        case .armed(let generation):
+            pipGeneration = generation
+            pipRetiringGeneration = nil
+            pipPendingRearm = false
+            pipPossible = nil
+            pipPhase = .armed
+            pipFailureReason = nil
+            if isRunning { pipArmedForBackgroundSuspend = false }
+        case .alreadyArmed(let generation):
+            if generation != pipGeneration { pipPossible = nil }
+            pipGeneration = generation
+            pipRetiringGeneration = nil
+            pipPendingRearm = false
+            pipPhase = .armed
+            pipFailureReason = nil
+            if isRunning { pipArmedForBackgroundSuspend = false }
+        case .alreadyActive(let generation):
+            pipGeneration = generation
+            pipRetiringGeneration = nil
+            pipPendingRearm = false
+            pipFailureReason = nil
+            if pipPhase != .active, pipPhase != .armed {
+                pipPhase = .active
+            }
+        case .anchorNotReady:
+            cancelPiPNoStartWatchdog()
+            pipGeneration = nil
+            pipPossible = nil
+            pipPendingRearm = false
+            pipArmedForBackgroundSuspend = false
+            pipPhase = .idle
+            pipFailureReason = nil
+        case .disarming(let generation):
+            cancelPiPNoStartWatchdog()
+            pipRetiringGeneration = generation
+            pipGeneration = nil
+            pipPossible = nil
+            pipPendingRearm = true
+            pipArmedForBackgroundSuspend = false
+            pipFailureReason = nil
+            if pipPhase != .active { pipPhase = .idle }
+        case .unsupported:
+            cancelPiPNoStartWatchdog()
+            pipGeneration = nil
+            pipPossible = false
+            pipPendingRearm = false
+            pipArmedForBackgroundSuspend = false
+            pipPhase = .failed
+            pipFailureReason = "此裝置不支援 PiP"
+        }
+    }
+
+    /// 解除武裝並收窗，armed/active phase 回 idle；
+    /// failed/dismissed 降級文案保留（回前景不洗掉），
+    /// generation 清除使遲到事件只剩 retiring 號可驗證。
+    /// clearPendingRearm=false 只供 stopped 結算：舊窗
+    /// 收起完成中、排隊補武裝意圖保留等 disarmed 重 arm。
+    private func disarmPiP(clearPendingRearm: Bool = true) {
+        cancelPiPNoStartWatchdog()
+        requestPiPDisarm()
+        pipGeneration = nil
+        pipPossible = nil
+        if clearPendingRearm { pipPendingRearm = false }
+        pipArmedForBackgroundSuspend = false
+        if pipPhase == .armed || pipPhase == .active {
+            pipPhase = .idle
+        }
+    }
+
+    private func cancelPiPNoStartWatchdog() {
+        pipNoStartWork?.cancel()
+        pipNoStartWork = nil
+    }
+
+    /// silent no-start watchdog：進背景/suspend 後期限內
+    /// 無 started 事件（系統靜默不浮）標 failed 保留文案；
+    /// willStart 到達時以較短期限重排（等 started 跟上）。
+    /// 回前景已收窗（phase 非 armed）或 generation 已換
+    /// 時不作用；failed 標記後回前景不洗掉。possibleChanged
+    /// (false) 本身不判 failed（初值可能先 false 後 true），
+    /// 背景期限屆滿仍未浮起才在此誠實降級。
+    private func schedulePiPNoStartWatchdog(delay: TimeInterval = 3) {
+        cancelPiPNoStartWatchdog()
+        guard pipEnabled, pipPhase == .armed,
+              let generation = pipGeneration else { return }
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.pipEnabled,
+                      self.pipPhase == .armed,
+                      self.pipGeneration == generation,
+                      // 只在真背景判定 no-start：inactive
+                      // （來電/控制中心）PiP 本來就不浮，
+                      // 不可誤標 failed；進背景時會重排。
+                      UIApplication.shared.applicationState == .background
+                else { return }
+                self.pipPhase = .failed
+                self.pipFailureReason = "切背景後浮窗未浮起（系統未啟動 PiP）"
+                self.pipPossible = false
+                self.pipPendingRearm = false
+                self.requestPiPDisarm()
+                self.pipGeneration = nil
+                self.pipArmedForBackgroundSuspend = false
+                self.pipNoStartWork = nil
+            }
+        }
+        pipNoStartWork = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + delay, execute: work)
+    }
+
+    /// anchor chip 已掛上畫面（ContentView onAppear）：
+    /// 不分 phase 呼叫 controller.anchorHosted()——idle
+    /// 補武裝、armed 重驗 anchor（被移除回 anchorNotReady
+    /// 回 idle、換 window 重建新 generation）、active 回
+    /// alreadyActive 不覆蓋、disarming 排隊補武裝。
+    /// 引擎把關：開關關閉、failed/dismissed 降級保留期
+    /// 不呼叫（不洗文案、不違背使用者收起）；未偵測不
+    /// 武裝（不製造 armed 洩漏）、背景不重建 controller。
+    /// 延到下一輪主執行緒，不在 SwiftUI view update
+    /// 期間改 @Published。
+    func pipAnchorHosted() {
+        Task { @MainActor [weak self] in
+            guard let self, self.pipEnabled, self.isRunning,
+                  self.pipPhase != .failed,
+                  self.pipPhase != .dismissed,
+                  UIApplication.shared.applicationState != .background
+            else { return }
+            self.applyPiPArmResult(
+                self.pipController().anchorHosted())
+        }
+    }
+
+    /// 回前景（willEnterForeground / didBecomeActive 兩路徑，
+    /// init 觀察者驅動，不依賴 ContentView 掛載；scenePhase
+    /// 重複呼叫冪等）：收起浮窗/解除武裝，偵測維持暫停
+    /// 不自動恢復。failed/dismissed 文案保留給使用者看，
+    /// 不在此洗掉；偵測仍在跑（授權對話框等短暫 inactive
+    /// 未被 suspend）時不解除武裝，phase idle 者補武裝
+    /// （disarming 時排隊，disarmed 後重 arm），下次切
+    /// 背景仍可嘗試浮起。
+    func handleReturnToForeground() {
+        if isRunning {
+            if pipEnabled, pipPhase == .idle,
+               UIApplication.shared.applicationState == .active {
+                armPiPIfEnabled()
+            }
+            return
+        }
+        cancelPiPNoStartWatchdog()
+        pipArmedForBackgroundSuspend = false
+        disarmPiP()
+    }
+
+    /// PiP 事件（主執行緒，PiPController 經 serial queue
+    /// 保序轉送；struct 帶 generation + kind，見
+    /// PiPControllerEvent）。generation 驗證：只接受現行
+    /// 武裝或 retiring（disarm 收尾中）號，舊 generation
+    /// 事件一律丟棄——不殺新武裝、不偽造 active/failed/
+    /// dismissed、不觸發補武裝。唯一先行的是 fail-closed：
+    /// 非前景且偵測在跑（授權未決定期間 inactive 除外）
+    /// 立即 suspend，不因事件過期放行背景偵測（suspend
+    /// 保留 PiP 武裝，不殺新武裝）。
+    private func handlePiPEvent(_ event: PiPController.Event) {
+        if isRunning,
+           UIApplication.shared.applicationState != .active,
+           UIApplication.shared.applicationState == .background
+            || AVCaptureDevice.authorizationStatus(for: .video)
+                != .notDetermined {
+            suspendForBackground()
+        }
+        let isCurrent = event.generation == pipGeneration
+        let isRetiring = event.generation == pipRetiringGeneration
+        guard isCurrent || isRetiring else { return }
+        switch event.kind {
+        case .willStart:
+            // 最早暫停訊號：浮窗即將浮起、卡片宣告偵測已
+            // 暫停，偵測還在跑就立即 suspend 使宣告為真
+            // （不等 started、不等切背景通知；suspend 保留
+            // 武裝並排 watchdog，下方以較短期限重排）。
+            if isRunning { suspendForBackground() }
+            // armed 洩漏（未偵測、非 suspend 專用）竟要浮起：
+            // 立即解除，未偵測切背景不浮窗；failed/dismissed
+            // 文案由 disarmPiP 保留。
+            if !isRunning, !pipArmedForBackgroundSuspend {
+                disarmPiP()
+                return
+            }
+            if pipPhase == .armed {
+                schedulePiPNoStartWatchdog(delay: 2)
+            }
+        case .started:
+            guard pipPhase == .armed || pipPhase == .active else {
+                // retiring 舊窗竟浮起而偵測在跑：卡片宣告
+                // 暫停必須為真，立即 suspend，不因 phase
+                // 已回 idle 就放行背景/浮窗下偵測。
+                if isRunning { suspendForBackground() }
+                return
+            }
+            // willStart 漏接而窗已浮起、偵測竟在跑：卡片
+            // 宣告暫停必須為真，立即 suspend（保留浮窗）。
+            if isRunning { suspendForBackground() }
+            if !isRunning, !pipArmedForBackgroundSuspend {
+                disarmPiP()
+                return
+            }
+            cancelPiPNoStartWatchdog()
+            pipPhase = .active
+            pipFailureReason = nil
+            pipPossible = true
+        case .stopped:
+            cancelPiPNoStartWatchdog()
+            // 舊窗收起、排隊補武裝意圖仍有效：保留意圖等
+            // disarmed 才重 arm（controller 釋放前 arm 只會
+            // 回 disarming），phase 回 idle 不假裝顯示中。
+            if pipPendingRearm, pipEnabled, isRunning {
+                requestPiPDisarm()
+                pipGeneration = nil
+                pipPossible = nil
+                pipArmedForBackgroundSuspend = false
+                pipPhase = .idle
+                pipFailureReason = nil
+                return
+            }
+            guard pipPhase == .active || pipPhase == .armed
+            else { return }
+            // 背景中被使用者收起/系統停止標 dismissed 誠實
+            // 降級，不自動重浮；前景停止（回前景/手動）回 idle。
+            if UIApplication.shared.applicationState != .active {
+                pipPendingRearm = false
+                requestPiPDisarm()
+                pipGeneration = nil
+                pipPossible = nil
+                pipArmedForBackgroundSuspend = false
+                pipPhase = .dismissed
+            } else {
+                disarmPiP(clearPendingRearm: false)
+            }
+        case .failed(let reason):
+            cancelPiPNoStartWatchdog()
+            // retiring 舊輪浮起失敗而新一輪意圖已排隊：
+            // 不標 failed 洗掉排隊意圖，等 disarmed 重 arm
+            // 由新一輪結果結算；無排隊意圖才誠實標 failed
+            // 保留文案，不自動重浮。
+            if isRetiring, !isCurrent,
+               pipPendingRearm, pipEnabled, isRunning {
+                requestPiPDisarm()
+                pipGeneration = nil
+                pipPossible = nil
+                pipArmedForBackgroundSuspend = false
+                pipPhase = .idle
+                pipFailureReason = nil
+                return
+            }
+            pipPendingRearm = false
+            requestPiPDisarm()
+            pipGeneration = nil
+            pipPossible = false
+            pipArmedForBackgroundSuspend = false
+            pipPhase = .failed
+            pipFailureReason = reason
+        case .possibleChanged(let isPossible):
+            // 只認現行武裝的判定，retiring 舊輪不污染新輪。
+            // false 只標待驗證（pipStatusText armed 分支），
+            // 不立即 failed：arm 初值可能先 false 後 true，
+            // 真背景未浮起由 watchdog 期限後判 failed。
+            guard isCurrent else { return }
+            pipPossible = isPossible
+        case .disarmed:
+            // controller 已釋放，現在才可安全重新 arm。
+            cancelPiPNoStartWatchdog()
+            pipRetiringGeneration = nil
+            if isCurrent { pipGeneration = nil }
+            let shouldRearm = pipPendingRearm
+            pipPendingRearm = false
+            if shouldRearm, pipEnabled, isRunning,
+               UIApplication.shared.applicationState != .background {
+                if pipPhase == .armed || pipPhase == .active {
+                    pipPhase = .idle
+                }
+                pipFailureReason = nil
+                armPiPIfEnabled()
+                return
+            }
+            // 無排隊意圖或意圖已失效（關開關/停偵測/背景）：
+            // 不重 arm；failed/dismissed 文案保留，armed/
+            // active 殘留回 idle，不假裝武裝/顯示中。
+            if pipPhase == .armed || pipPhase == .active {
+                pipPhase = .idle
+            }
+            if pipGeneration == nil {
+                pipPossible = nil
+                pipArmedForBackgroundSuspend = false
+            }
+        }
+    }
+
+    /// 靜音只擋聲音，不擋震動（對齊網頁版）；再按取消。
+    func toggleMute() {
+        // 靜音變更使已發布 clear 失效（第5輪P1）：靜音中
+        // 不可繼續顯示舊綠；取消靜音同理待新幀確認。
+        invalidatePublishedState(reason: "靜音狀態已變更，重新確認中")
+        if muted {
+            muted = false; muteRemaining = 0
+            mutedUntil = .distantPast
+            muteTimer?.invalidate(); muteTimer = nil
+            // 取消靜音：未送達暫停/恢復訊號立即補發，
+            // 不被先前嘗試節流擋住（第4輪C P1）。
+            lastPausedSignalAttemptAt = .distantPast
+            lastResumeSignalAttemptAt = .distantPast
+            retryPendingPauseResumeSignals()
+            return
+        }
+        // 按靜音當下截斷正在播的警告聲（P1），不只擋之後的。
+        sound.muteCurrentPlayback()
+        mutedUntil = Date().addingTimeInterval(30)
+        muted = true; muteRemaining = 30
+        muteTimer?.invalidate()
+        muteTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let remain = Int(ceil(self.mutedUntil.timeIntervalSinceNow))
+                if remain <= 0 {
+                    self.muted = false; self.muteRemaining = 0
+                    self.muteTimer?.invalidate(); self.muteTimer = nil
+                    // 靜音到期同取消靜音：未送達訊號立即補發。
+                    self.lastPausedSignalAttemptAt = .distantPast
+                    self.lastResumeSignalAttemptAt = .distantPast
+                    self.retryPendingPauseResumeSignals()
+                } else {
+                    self.muteRemaining = remain
+                }
+            }
+        }
+    }
+
+    private func startMotion() {
+        guard motion.isDeviceMotionAvailable else { return }
+        motion.deviceMotionUpdateInterval = 1.0 / 15   // P1：30fps 無必要，15Hz 足夠傾角閘門
+        // 新註冊新世代（整合接線）：watchdog 重啟陀螺儀時
+        // 舊註冊排隊樣本一併作廢，只認本註冊的 handler。
+        motionSessionGeneration += 1
+        let motionGeneration = motionSessionGeneration
+        motion.startDeviceMotionUpdates(to: .main) { [weak self] data, _ in
+            guard let data else { return }
+            let gravity = data.gravity
+            // heading（第5輪P1 yaw）：attitude yaw 相對任意
+            // 參考系，只用差值（轉向補償/轉速），不當絕對方位。
+            let yaw = data.attitude.yaw * 180 / .pi
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                // 世代守衛（整合接線）：stop/start 前排隊的
+                // 舊樣本世代已遞增作廢，不得寫入新 session
+                // 的 lastMotionAt/tilt/roll/yaw/樣本環。
+                guard motionGeneration
+                        == self.motionSessionGeneration
+                else { return }
+                // watchdog 餵食不節流：每筆資料都更新 lastMotionAt，
+                // 節流只擋 Published 寫入（30Hz 全量寫入讓
+                // SwiftUI/bridge 空轉耗電）。
+                self.lastMotionAt = Date()
+                // 正確姿態分解（第5輪P1）：Geometry.ray 的
+                // tilt 是光軸俯角的補角、roll 是繞光軸旋轉。
+                // 舊 atan2(-gy,-gz) 在有 roll 時把光軸俯角與
+                // 螢幕長軸俯角混在一起（真60/25 估57.5）。
+                // 光軸 = -z：tilt = atan2(|g 的 xy 投影|, -gz)
+                // 恰為光軸與重力夾角的補角，與 roll 無關；
+                // roll = 重力 xy 投影角 atan2(gx,-gy)，恰為
+                // 繞光軸旋轉，與 tilt 無關。兩者不再互相污染
+                // （Python 旋轉矩陣複算見報告）。
+                let tilt = atan2(hypot(gravity.x, gravity.y),
+                                 -gravity.z) * 180 / .pi
+                let roll = atan2(gravity.x, -gravity.y) * 180 / .pi
+                // yaw 轉速（環繞 ±180 展開後差分，EMA 平滑）：
+                // 快速轉向時畫面座標系與障礙 lat 快速失效。
+                if yaw.isFinite {
+                    let nowD = Date()
+                    if let last = self.lastYawSample {
+                        var dy = yaw - last.yaw
+                        while dy > 180 { dy -= 360 }
+                        while dy < -180 { dy += 360 }
+                        let dt = nowD.timeIntervalSince(last.t)
+                        if dt > 0.01 {
+                            let rate = dy / dt
+                            self.yawRateDegPerSec =
+                                self.yawRateDegPerSec * 0.6 + rate * 0.4
+                        }
+                    }
+                    self.lastYawSample = (nowD, yaw)
+                    self.yawDeg = yaw
+                }
+                self.motionReady = true
+                // 樣本環供推論以幀時刻取樣（每筆都記，不受 Published 節流）
+                self.motionLock.lock()
+                // 以 data.timestamp 蓋章（host clock，與幀
+                // PTS 同基準，第5輪整合）：processFrame 以
+                // ptsSeconds 取樣同步，不用接收時刻冒充。
+                self.motionSamples.append(
+                    (t: data.timestamp.isFinite && data.timestamp > 0
+                        ? data.timestamp
+                        : ProcessInfo.processInfo.systemUptime,
+                     tilt: tilt, roll: roll,
+                     yaw: yaw.isFinite ? yaw : nil))
+                if self.motionSamples.count > 40 {
+                    self.motionSamples.removeFirst(
+                        self.motionSamples.count - 40)
+                }
+                self.motionLock.unlock()
+                let now = Date()
+                // 10Hz 上限；傾角快速變化（≥2°）立即發布，傾角閘門
+                // 不因節流遲到超過一筆資料。
+                guard now.timeIntervalSince(self.lastGyroPublishAt) >= 0.1
+                        || abs(tilt - self.tiltDeg) >= 2 else { return }
+                self.lastGyroPublishAt = now
+                if abs(tilt - self.tiltDeg) >= 0.5 { self.tiltDeg = tilt }
+                if abs(roll - self.rollDeg) >= 0.5 { self.rollDeg = roll }
+                // 盲區算不出（nil）不可當 0：以 99 觸發降級，fail-closed。
+                // 含 roll、中央欄（走廊中心盲區，P1-18）：舊版
+                // 不傳 roll，側傾時顯示/降級盲區與實際不一致。
+                self.blindZoneM = self.geometrySnapshot()
+                    .blindZoneM(tiltDeg: tilt, rollDeg: roll,
+                                uCenter: 0.5) ?? 99
+            }
+        }
+    }
+
+    // MARK: - 幀處理（camera queue 呼叫，轉推論 queue，忙碌丟幀）
+
+    private nonisolated func handleFrame(
+        _ buffer: CVPixelBuffer, info: CameraSession.FrameInfo) {
+        // P0 #7＋第5輪整合：PTS/generation/launchEpoch/
+        // receivedUptime 全取 CameraSession 蓋章，publish
+        // 綁 (generation, launchEpoch) 重驗。
+        let ptsSec = info.ptsSeconds
+        let hostNow = CMTimeGetSeconds(
+            CMClockGetTime(CMClockGetHostTimeClock()))
+        let rawDelay = hostNow - ptsSec
+        let stamp = FrameStamp(
+            ptsSeconds: ptsSec,
+            receivedUptime: info.receivedUptime,
+            ptsDelay: (rawDelay.isFinite && rawDelay >= 0)
+                ? min(rawDelay, 2.0) : 0,
+            generation: currentGeneration(),
+            cameraGeneration: info.generation,
+            launchEpoch: info.launchEpoch)
+        busyLock.lock()
+        if inferenceBusy { busyLock.unlock(); return }
+        // fps 上限：推論再快也不超過 12fps（步行警告不需要更高，
+        // 省電降熱）；裝置過熱時主動降載，publish 以 thermal 降級
+        // 明示，不默默變慢還給綠。丟的是新幀不是舊幀，幀齡不受影響。
+        let minInterval: TimeInterval
+        switch ProcessInfo.processInfo.thermalState {
+        case .critical: minInterval = 1.0 / 4
+        case .serious: minInterval = 1.0 / 6
+        case .fair: minInterval = 1.0 / 10
+        default: minInterval = 1.0 / 12
+        }
+        let uptime = ProcessInfo.processInfo.systemUptime
+        if uptime - lastAcceptedFrameUptime < minInterval {
+            busyLock.unlock(); return
+        }
+        lastAcceptedFrameUptime = uptime
+        inferenceBusy = true
+        inferenceBusySince = uptime
+        inferenceAttemptID += 1
+        let attemptID = inferenceAttemptID
+        let epoch = inferenceEpoch
+        let queue = inferenceQueue
+        busyLock.unlock()
+        queue.async { [weak self] in
+            guard let self else { return }
+            // P0：舊幀（排隊塞車使幀齡 >0.7 秒）不進推論，watchdog
+            // 會降級；用舊畫面算出的 clear 是假安全。推論後 publish
+            // 還會再驗一次幀齡（推論本身也耗時）。
+            if stamp.age() <= FrameStamp.maxAge {
+                self.processFrame(buffer, frame: stamp, epoch: epoch)
+            }
+            self.busyLock.lock()
+            if attemptID == self.inferenceAttemptID {
+                // 現行嘗試完成：釋放 busy、自癒退避歸零。
+                self.inferenceBusy = false
+                self.inferenceBusySince = 0
+                self.consecutiveInferenceHeals = 0
+                self.nextInferenceHealAt = 0
+            } else if self.abandonedInferenceTasks > 0 {
+                // 已被自癒/session 切換放棄的舊任務晚返回：
+                // 只回收放棄計數，不可清掉新嘗試的 busy。
+                self.abandonedInferenceTasks -= 1
+            }
+            self.busyLock.unlock()
+        }
+    }
+
+    /// 現行推論 epoch 核對（busyLock）：自癒換 epoch 後，舊
+    /// 任務即使從卡死返回，也在下一個核對點中止，不與新
+    /// queue 並行改 tracks/publish。
+    private nonisolated func isCurrentInferenceEpoch(_ epoch: Int) -> Bool {
+        busyLock.lock(); defer { busyLock.unlock() }
+        return epoch == inferenceEpoch
+    }
+
+    /// 推論卡死自癒（watchdog 每 0.25 秒呼叫，主執行緒）：
+    /// busy 超過門檻先誠實降級（applyNotReady＋暫停訊號，
+    /// 不假裝偵測中），再放棄卡死任務、換新 serial queue、
+    /// 強制釋放 busy，讓下一幀在新管線推論；同時背景重載
+    /// bundle 偵測模型（新 MLModel 實例，ANE/模型楔死時舊
+    /// 實例可能持續卡死；僅限 bundle 版，熱更新模型不被
+    /// 降級取代；重載失敗保留舊模型）。退避與放棄上限把關，
+    /// 不重建風暴、不無界疊加卡死任務。退避/上限期間維持
+    /// 降級文案，不沉默也不假裝恢復。
+    private func healInferenceIfStalled() {
+        let uptime = ProcessInfo.processInfo.systemUptime
+        busyLock.lock()
+        let stalledAttempt = inferenceBusy
+            && uptime - inferenceBusySince > Self.inferenceStallTimeout
+            ? inferenceAttemptID : nil
+        busyLock.unlock()
+        guard let stalledAttempt else { return }
+        // 自癒前誠實降級：先轉 notReady 再動管線。已是此
+        // 降級文案時不重複 apply（退避期間每 0.25 秒重套
+        // 只會讓 Published 空轉；暫停訊號節流在
+        // applyNotReady/signalPausedIfNeeded 內）。
+        if degradedReasons != ["推論卡死，正在重建偵測"] {
+            applyNotReady("推論卡死，正在重建偵測")
+        }
+        busyLock.lock()
+        // 降級期間舊任務可能已返回或已被 session 切換放棄：
+        // 序號不符就不重複放棄。
+        guard inferenceBusy,
+              inferenceAttemptID == stalledAttempt,
+              uptime - inferenceBusySince > Self.inferenceStallTimeout
+        else { busyLock.unlock(); return }
+        guard uptime >= nextInferenceHealAt,
+              abandonedInferenceTasks < Self.maxAbandonedInferenceTasks
+        else {
+            // 退避中或放棄額度用盡：維持上方降級，watchdog
+            // 後續 tick 再試，不疊加、不洗版。
+            busyLock.unlock(); return
+        }
+        abandonedInferenceTasks += 1
+        inferenceAttemptID += 1   // 作廢舊任務的完成記帳
+        inferenceEpoch += 1       // 舊任務返回後在核對點中止
+        inferenceBusy = false
+        inferenceBusySince = 0
+        lastAcceptedFrameUptime = 0   // 下一幀立即進新管線
+        inferenceQueue = DispatchQueue(
+            label: "pedestrian.inference", qos: .userInitiated)
+        consecutiveInferenceHeals += 1
+        let heals = consecutiveInferenceHeals
+        nextInferenceHealAt = uptime
+            + min(30.0, 5.0 * pow(2.0, Double(min(heals - 1, 3))))
+        busyLock.unlock()
+        Self.log.error("inference stalled over \(Self.inferenceStallTimeout) s; abandoned task (\(heals) consecutive heals), rebuilt inference queue")
+        // 背景重載 bundle 模型換新實例（compile/smoke 可能
+        // 數秒，不可堵主執行緒）；與 watchdog 模型重試共用
+        // modelRetryInFlight 防重複派工。smoke 若也卡死，該
+        // 背景執行緒與旗標被佔用，後續重載不再疊加，狀態
+        // 維持降級（殘留風險，見報告）。
+        if !modelRetryInFlight,
+           detector.modelVersion == "bundled-yolo26n" {
+            modelRetryInFlight = true
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                guard let self else { return }
+                let ok = self.detector.loadBundled()
+                    || self.detector.isReady
+                Task { @MainActor in
+                    self.modelRetryInFlight = false
+                    self.detectorReady = ok
+                }
+            }
+        }
+    }
+
+    /// session 切換（start/stop）時放棄在途推論：舊 session
+    /// 卡死任務不可堵住新 session 的 serial queue。busy 時
+    /// 換 epoch＋新 queue 並計入放棄額度（物理上限跨
+    /// session 不變）；退避歸零，使用者重啟是明確恢復動作，
+    /// 不被上一 session 的自癒退避拖住。
+    private func abandonInferenceForSessionChange() {
+        busyLock.lock()
+        // 放棄額度用盡時不放棄：保留 busy/舊 queue，新
+        // session 幀被丟、watchdog 誠實降級，等舊任務返回
+        // 回收額度——反覆 start/stop 不可無界疊加卡死任務。
+        if inferenceBusy,
+           abandonedInferenceTasks < Self.maxAbandonedInferenceTasks {
+            abandonedInferenceTasks += 1
+            inferenceAttemptID += 1
+            inferenceEpoch += 1
+            inferenceBusy = false
+            inferenceBusySince = 0
+            inferenceQueue = DispatchQueue(
+                label: "pedestrian.inference", qos: .userInitiated)
+        }
+        consecutiveInferenceHeals = 0
+        nextInferenceHealAt = 0
+        busyLock.unlock()
+    }
+
+    /// 在 inferenceQueue 上執行：偵測先行 → 融合（用上一張新鮮深度圖）
+    /// → 發布主執行緒；深度在 depthQueue 非同步降頻更新，不擋本幀。
+    private nonisolated func processFrame(_ buffer: CVPixelBuffer, frame: FrameStamp, epoch: Int) {
+        // 已被自癒/session 切換放棄的舊 epoch 任務：入口即
+        // 中止，不碰 tracks（新 queue 可能已在並行處理）。
+        guard isCurrentInferenceEpoch(epoch) else { return }
+        // 幀時刻而非推論開始時刻（第4輪A P0-1）：舊版以
+        // processFrame 開始的 Date() 當 now，排隊/推論耗時
+        // 被算成「剛擷取」——深度圖 captureT 晚蓋章使舊圖
+        // 冒充新圖、圖齡補償少算、track lastSeen/coasting
+        // 年齡全被低估。以幀接收 uptime 換算 epoch 為全幀
+        // 唯一時間基準（publish 另以幀齡把關新鮮度）。
+        let now = Date().timeIntervalSince1970
+            - max(0, ProcessInfo.processInfo.systemUptime
+                  - frame.receivedUptime)
+        // 真擷取時刻（第5輪P0-5）：再扣 PTS 佇列延遲。
+        // 深度 captureT 用此值；track 時間仍用 now（收到
+        // 時刻）保持幀間一致，圖齡 = now - captureT 因此
+        // 含佇列延遲，不再低估可達 0.7 秒。
+        let captureNow = now - frame.ptsDelay
+        // 設定快照（主執行緒讀取後傳入，避免跨執行緒讀 @Published）
+        // 傾角/roll 取幀接收時刻最近樣本（P0-12 同步）；樣本距幀
+        // >0.3 秒視為無同步傾角，fail-closed 不發布。
+        motionLock.lock()
+        // 以幀 PTS 取樣（第5輪整合）：motion 樣本以
+        // data.timestamp 蓋章與 PTS 同基準；PTS 異常時
+        // 退回接收時刻比對（樣本 t 亦可能為 uptime 退回值）。
+        let motionRefT = frame.ptsSeconds.isFinite
+            && frame.ptsSeconds > 0
+            ? frame.ptsSeconds : frame.receivedUptime
+        let motionSample = motionSamples.min {
+            abs($0.t - motionRefT) < abs($1.t - motionRefT)
+        }
+        motionLock.unlock()
+        guard let motionSample,
+              abs(motionSample.t - motionRefT) <= 0.3 else {
+            Task { @MainActor in
+                guard self.currentGeneration() == frame.generation,
+                      self.isRunning else { return }
+                self.applyNotReady("陀螺儀與畫面不同步，警告暫停")
+            }
+            return
+        }
+        let snap = DispatchQueue.main.sync { () -> (running: Bool, interrupted: Bool,
+            generation: Int, tilt: Double, roll: Double, height: Double, fov: Double,
+            scale: Double, scaleCalibrated: Bool,
+            scaleCalibratedModelVersion: String?,
+            geometryCalibrated: Bool, tiltBias: Double,
+            yaw: Double?, yawRate: Double,
+            walk: Double, depthOn: Bool,
+            hot: HotParameters,
+            fovKnowledge: FOVKnowledge,
+            calibration: GeometryCalibration?,
+            hardwareFov: Double?) in
+            MainActor.assumeIsolated {
+                (isRunning, cameraInterrupted, currentGeneration(),
+                 motionSample.tilt, motionSample.roll,
+                 phoneHeightM, longEdgeFovDeg, depthScale,
+                 depthScaleCalibrated, depthScaleCalibratedModelVersion,
+                 geometryCalibrated, tiltBiasDeg,
+                 motionSample.yaw, yawRateDegPerSec,
+                 walkSpeed, depthOn, hotParameters,
+                 currentFovKnowledge, geometryCalibrationRecord,
+                 hardwareFovDeg)
+            }
+        }
+        // main.sync 是潛在卡死點：返回後先核 epoch，期間被
+        // 自癒放棄者中止，不進偵測/融合與新 queue 並行。
+        guard isCurrentInferenceEpoch(epoch) else { return }
+        guard snap.running, !snap.interrupted,
+              snap.generation == frame.generation else { return }
+        // NaN 設定 fail-closed（第5輪P1）：任一幾何輸入
+        // 非有限值不進運算（NaN 比較恆 false 會靜默放行）。
+        guard snap.tilt.isFinite, snap.roll.isFinite,
+              snap.height.isFinite, snap.fov.isFinite,
+              snap.scale.isFinite, snap.walk.isFinite,
+              snap.tiltBias.isFinite else {
+            Task { @MainActor in
+                guard self.currentGeneration() == frame.generation,
+                      self.isRunning else { return }
+                self.applyNotReady("感測或設定數值異常，警告暫停")
+            }
+            return
+        }
+        guard detector.isReady else {
+            Task { @MainActor in
+                guard self.currentGeneration() == frame.generation,
+                      self.isRunning else { return }
+                self.applyNotReady("辨識模型未載入")
+            }
+            return
+        }
+
+        let w = Double(CVPixelBufferGetWidth(buffer))
+        let h = Double(CVPixelBufferGetHeight(buffer))
+        var geo = GroundGeometry(config: GeometryConfig(
+            phoneHeightM: snap.height, longEdgeFovDeg: snap.fov,
+            tiltBiasDeg: snap.tiltBias,
+            calibrated: snap.geometryCalibrated,
+            calibration: snap.calibration,
+            fovKnowledge: snap.fovKnowledge,
+            hardwareLongEdgeFovDeg: snap.hardwareFov))
+        geo.streamWidth = w; geo.streamHeight = h
+
+        // P0 #4 偵測先行：先跑偵測，深度排到獨立 depthQueue 非同步
+        // 執行（見 scheduleDepthIfDue），本幀融合用上一張新鮮深度圖
+        // （1.2 秒內，DepthMap.isFresh）。舊版深度同步排在偵測前同 serial queue，
+        // 失敗又每幀重試，深度一壞偵測全停。
+        // detectBatch 原子取得飽和旗標（整合接線）：候選因
+        // prefix/kept 上限截斷或近距候選被丟棄時
+        // batch.saturated=true，下方初始化 obstacleSaturated
+        // 降級＋擋方向，不把截斷清單當完整場景給閃避方向。
+        let detectedBatch = detector.detectBatch(pixelBuffer: buffer)
+        // detect 是主要卡死點（ANE/模型楔死）：返回後核
+        // epoch，被自癒放棄者丟棄結果、不排深度、不改
+        // tracks、不 publish，新管線已接手。
+        guard isCurrentInferenceEpoch(epoch) else { return }
+        guard let detectedBatch else {
+            // P0：推論失敗 != 前方無障礙，fail-closed。舊 generation 的
+            // 失敗也不可打掉新 session 的狀態。
+            Task { @MainActor in
+                guard self.currentGeneration() == frame.generation,
+                      self.isRunning else { return }
+                self.applyNotReady("辨識推論失敗")
+            }
+            return
+        }
+        // 深度快照（上一張成功圖，1.2 秒內才算新鮮；退避期間圖過期
+        // → depthFresh=false → publish 降級，不假裝深度還在）＋
+        // 到期就非同步排下一張（640 成功 nominal 約 1.4Hz、過熱降載，
+        // 失敗指數退避；見 scheduleDepthIfDue）。
+        // 深度圖與擷取姿態成對取（第3輪整合）：本幀融合/未知
+        // 掃描用擷取姿態換算舊圖，不用當下 snap.tilt/roll。
+        let depthSnapshot = snap.depthOn ? freshDepthSnapshot(now: now) : nil
+        let depthMap = depthSnapshot?.map
+        let depthPose = depthSnapshot?.pose
+        let depthGeo = depthPose?.geometry
+        // 姿態閘門（舊圖套新框）：深度圖是擷取當下視角的
+        // 像素陣列，本幀 bbox 是當下視角座標；兩者之間無
+        // 重投影，轉頭 15° 時拿新框在舊圖取樣會落到背景
+        // 報遠，wideFlat 真障礙更會因「深度無近物證據」被
+        // 當地面紋理丟棄。Δyaw/Δtilt/Δroll 任一 >6°（或
+        // yaw 任一邊未量測、無法證明對齊）舊圖不套新框：
+        // 距離退回純幾何並標不確定（見 src 註記），wideFlat
+        // 把關亦不可用缺席的深度證據丟框。未知層是擷取
+        // 座標系區塊、發出時有 heading 旋轉補償，不受此
+        // 閘門（Δyaw>40° 旋轉不可信時另標不確定，見下）。
+        let depthPoseGated: Bool = {
+            guard let depthPose else { return false }
+            guard let curYaw = snap.yaw,
+                  let capYaw = depthPose.yawDeg,
+                  curYaw.isFinite, capYaw.isFinite else {
+                return true
+            }
+            var dYaw = curYaw - capYaw
+            while dYaw > 180 { dYaw -= 360 }
+            while dYaw < -180 { dYaw += 360 }
+            return abs(dYaw) > 6
+                || abs(snap.tilt - depthPose.tiltDeg) > 6
+                || abs(snap.roll - depthPose.rollDeg) > 6
+        }()
+        if snap.depthOn, depth.isReady {
+            scheduleDepthIfDue(
+                buffer: buffer, now: captureNow,
+                scale: snap.scale,
+                scaleCalibrated: snap.scaleCalibrated,
+                scaleCalibratedModelVersion: snap.scaleCalibratedModelVersion,
+                pose: DepthCapturePose(
+                    tiltDeg: snap.tilt, rollDeg: snap.roll,
+                    phoneHeightM: snap.height,
+                    longEdgeFovDeg: snap.fov,
+                    streamWidth: w, streamHeight: h,
+                    yawDeg: snap.yaw, tiltBiasDeg: snap.tiltBias,
+                    fovKnowledge: snap.fovKnowledge,
+                    calibration: snap.calibration,
+                    geometryCalibrated: snap.geometryCalibrated,
+                    hardwareFovDeg: snap.hardwareFov),
+                generation: frame.generation)
+        }
+        // P0 #5 多目標追蹤：候選（續命門檻粗篩）→ IoU 一對一關聯 →
+        // 已關聯 track 以低門檻續命、未關聯者須過高門檻才建新 track →
+        // 未關聯 track 逐一 coasting。平滑/歷史只在各自 track 內，
+        // 同側兩物（5m＋2m）不再共用平滑鍵互相污染造假 TTC。
+        var result: [Obstacle] = []
+        // 類別白名單單一來源在 Detector.superClass(of:)：偵測器只發出
+        // 障礙相關類別，此處不再維護第二份清單（舊清單漏 train/couch/
+        // 動物等，偵測器認得卻在警告層被丟棄，是系統性漏檢）。
+        var candidates: [TrackCandidate] = []
+        let detections = detectedBatch.detections
+        // 飽和旗標（第5輪P1＋整合接線）：以 Detector 本幀
+        // batch.saturated 初始化，未知達上限/maxTracks 拒絕/
+        // 候選過多截斷再 OR 進來，不可沉默，隨 publish
+        // 降級+擋方向。
+        var obstacleSaturated = detectedBatch.saturated
+        // P0 #6：盲區與傾角感知過濾下限同源於本幀 geo，迴圈外算一次。
+        // 最遠保留 10m（v24 distMax）：7–10m 先建歷史，
+        // 快速接近目標進警告區時已有 track，不冷啟動遲到。
+        // 中央欄盲區供降級判定（走廊中心）；框底裁切上限另用
+        // 框所在欄（columnBlindM）。
+        let blindM = geo.blindZoneM(tiltDeg: snap.tilt,
+                                    rollDeg: snap.roll, uCenter: 0.5)
+        // 逐框 minVBottom（第5輪整合，Geometry 新 API）：
+        // 框 u 範圍內最寬鬆欄的 10m 地面 v 為下限；nil =
+        // 幾何不可評估，該框不進候選（fail-closed，
+        // 不退回中央欄舊門檻）。
+        func minVBottomFor(det: Detection) -> Double? {
+            geo.minVBottom(uLeft: Double(det.bbox.minX),
+                           uRight: Double(det.bbox.maxX),
+                           tiltDeg: snap.tilt, rollDeg: snap.roll,
+                           maxDistanceM: TrackingConfig.maxDistanceM)
+        }
+        for det in detections {
+            // 只以續命門檻粗篩；進場門檻在關聯後判斷（新物體才需要）
+            guard det.score >= TrackingConfig.sustainScore else { continue }
+            // 框合理性：太扁/太寬多半是地面紋理。框底邊下限改傾角感知
+            // （P0 #6）：舊寫死 maxY > 0.25 在 tilt=58° 把最遠警告截在
+            // 約 3.6m，4.5m 接近警告永遠等不到框；反推下限後 58° 看到
+            // 10m、角度越直自動收緊，地平線假框仍被擋。
+            let bw = det.bbox.width, bh = det.bbox.height
+            // 長寬比以像素計：串流 720×1280，正規化座標的 bw/bh 把
+            // 直向拉長 1280/720≈1.78 倍，舊門檻 <4 實際只允許像素比
+            // <2.25，寬扁的真障礙（橫停機車/長椅）被誤殺。像素比 <4
+            // 才是原意。det.tooClose（框寬飽和貼臉）豁免寬度上限，
+            // 貼臉大障礙不可因太寬被丟棄。
+            let pixelAspect = (Double(bw) * w) / max(Double(bh) * h, 1)
+            // 寬扁障礙不可一刀切（第2輪A P0-5）：長椅、橫停機車、
+            // 躺臥的人、車側面像素比可達 4–8，舊門檻 <4 全數誤殺。
+            // 寬扁框先放行到融合後，再以深度確認/高信心把關
+            // （見下方 wideFlat 檢查），地面紋理假框多半低信心
+            // 且深度無近物證據。極端扁（≥10）仍直接擋。
+            let wideFlat = pixelAspect >= 4
+            // tooClose 寬扁豁免（第3輪整合）：貼臉框寬飽和、
+            // 高只剩一條時像素比可 ≥10、bh 可 <0.025，舊 guard
+            // 在 wideFlat 豁免之前就把貼臉障礙丟掉。tooClose
+            // 已由 Detector 以「底邊裁切＋寬/高飽和」把關，
+            // 寬扁形狀不再帶資訊，不可再以形狀丟棄。
+            // bw 下限同樣豁免 tooClose（第4輪A P1-1）：高飽和
+            // 貼臉窄物（柱子/門框寬 <0.02）舊版在此被丟棄，
+            // 第3輪只豁免了 bh/bw 上限/寬扁比、漏了寬下限。
+            guard det.tooClose || bw >= 0.02,
+                  det.tooClose || bh >= 0.025,
+                  det.tooClose || bw < 0.98,
+                  det.tooClose || pixelAspect < 10,
+                  let minV = minVBottomFor(det: det),
+                  Double(det.bbox.maxY) >= minV else { continue }
+
+            // 框底接觸估計（P0 修復 bottomEdgeEstimate）：
+            // roll 接觸線斜率補償＋同點取樣——舊版沿軸對齊
+            // 框底邊取最近點，roll 25° 寬牆真距 3m 取到空角
+            // 約 1.5–1.9m 假 danger，lat 又取框中心不同點。
+            // 框底可能非接地（0.8m 樹籬遮行人真距 2m、接地
+            // 假設計算 7.33m）由反推框頂高度/高寬比判定，
+            // 標不確定且等級改用保守下界（見 levelFactor），
+            // 不再只折減 12%/8% 就當量測值。
+            let contact = Self.bottomContactParams(det)
+            let geoEst = geo.bottomEdgeEstimate(
+                uLeft: Double(det.bbox.minX),
+                uRight: Double(det.bbox.maxX),
+                vTop: Double(det.bbox.minY),
+                vBottom: Double(det.bbox.maxY),
+                tiltDeg: snap.tilt, rollDeg: snap.roll,
+                contactSpanFraction: contact.span,
+                maxPlausibleHeightM: contact.maxHeightM,
+                minHeightWidthRatio: contact.minRatio)
+            let geoRaw: Double? = geoEst?.forwardM
+            let geoDist = geoRaw.map {
+                $0 * (det.superClass == .static ? 0.92 : 0.88)
+            }
+            var depthDist: Double?
+            var rawDepthDist: Double?
+            var depthAge: TimeInterval = 0
+            if let depthMap, let depthGeo, let depthPose,
+               !depthPoseGated {
+                // 深度 z 先逐樣本換算水平距離，與 geoDist 同定義
+                // 才可比較衝突/取平均（混用時近處系統性偏遠）。
+                // 新介面 closure 為 (u, v)——參數順序不可寫反，
+                // u 供 roll 補償的 ray mix、v 供俯角；姿態用
+                // 深度圖擷取當下者（depthPose），不用當下幀
+                // snap.tilt/roll（第3輪整合）。
+                let rawDepth = depth.medianHorizontalDistance(
+                    in: depthMap, bbox: det.bbox, now: now,
+                    zToHorizontalFactor: { u, v in
+                        depthGeo.depthZToHorizontalFactor(
+                            v: v, tiltDeg: depthPose.tiltDeg,
+                            uCenter: u, rollDeg: depthPose.rollDeg)
+                    })
+                // 圖齡補償：擷取後已步行 walk×age（圖齡上限
+                // 1.2s、位移可達 ~1.68m），舊上限 0.35m/15%
+                // 遠小於位移、系統性報遠（走近 1.0m 仍只扣
+                // 0.35m）。改全額步速×圖齡保守扣減，只以
+                // 距離 60% 封頂防外推穿過物體；關聯到 track
+                // 後若歷史證明靜止/未接近，重算段會撤銷補償
+                // （靜止棘輪防護保留在有證據時，見重算段），
+                // 無歷史者維持全額、不假設靜止。
+                if let rawDepth {
+                    rawDepthDist = rawDepth
+                    depthAge = max(0, now - depthMap.captureT)
+                    let comp = min(snap.walk * depthAge,
+                                   rawDepth * 0.6)
+                    depthDist = max(0.2, rawDepth - comp)
+                }
+            }
+            var dist: Double?
+            var src = ""
+            switch (geoDist, depthDist) {
+            case let (g?, d?):
+                // 不取平均（P0-4）：未校準來源平均會稀釋較近值、
+                // 延後 danger。一律偏近：min + 差距 15%。
+                if abs(g - d) / max(g, d) > 0.4 {
+                    dist = min(g, d); src = "幾何與深度不一致，取較近"
+                } else {
+                    dist = min(g, d) + abs(g - d) * 0.15
+                    src = "幾何＋深度（偏近融合）"
+                }
+            case let (g?, nil): dist = g; src = "地面幾何"
+            case let (nil, d?): dist = d; src = "深度模型"
+            case (nil, nil): dist = nil; src = ""
+            }
+            // P0 #6 框底裁切：真實底邊在畫面外，真實距離 ≤ 盲區，
+            // 不是等於盲區。融合值（深度中位數可能量到較遠的身體）
+            // 一律壓到盲區為上限；tilt 偏直盲區 >1.2m 時舊版把裁切
+            // 當盲區距離，純幾何永遠產不出 danger。
+            // 框底裁切讀 Detector 旗標（第5輪整合）＋幾何
+            // 貼邊判定，任一成立即裁切（fail-closed）。
+            let bottomClipped = det.clippedBottom
+                || geo.isBottomClipped(vBottom: Double(det.bbox.maxY))
+            // 裁切上限用框所在欄的盲區（roll 時左右欄不同，
+            // 中央/最小盲區都會錯估該欄上限，第2輪A P1-18）。
+            let columnBlindM = geo.blindZoneM(
+                tiltDeg: snap.tilt, rollDeg: snap.roll,
+                uCenter: Double(det.bbox.midX)) ?? blindM
+            // 框頂裁切（第5輪整合讀 clippedTop）：物體高出
+            // 畫面上緣，高度不帶距離資訊，誠實標示來源；
+            // 距離仍以框底/深度為準，不另造假值。
+            if det.clippedTop {
+                src = src.isEmpty ? "框頂裁切，高度未知"
+                    : src + "；框頂裁切，高度未知"
+            }
+            if depthPoseGated, depthMap != nil {
+                src = src.isEmpty ? "深度圖姿態差過大未套用，距離不確定"
+                    : src + "；深度圖姿態差過大未套用，距離不確定"
+            }
+            if bottomClipped, let blindM = columnBlindM {
+                dist = min(dist ?? blindM, blindM)
+                src = src.isEmpty ? "框底裁切，距離不超過盲區"
+                    : src + "；框底裁切，距離不超過盲區"
+            }
+            // det.tooClose：框寬飽和整個畫面，物體貼臉、寬度不再帶
+            // 距離資訊。距離只知在盲區內（盲區算不出時以 danger 半徑
+            // 為上限），融合值一律壓到上限，等級下限在下方另行拉高；
+            // 舊版不讀此旗標，貼臉障礙靠幾何假裝量得到距離。
+            if det.tooClose {
+                let cap = columnBlindM ?? GroundGeometry.dangerDistM
+                dist = min(dist ?? cap, cap)
+                src = src.isEmpty ? "物體貼近，距離不超過盲區"
+                    : src + "；物體貼近，距離不超過盲區"
+            }
+            // 寬扁框把關（P0-5）：須有深度近物證據（深度距離
+            // 不遠於幾何 25% 以上）或信心遠超進場門檻，否則
+            // 視為地面紋理/陰影假框丟棄；貼臉框豁免。姿態
+            // 閘門擋下深度時證據是「不可得」不是「無近物」，
+            // 不可據此丟棄真障礙（轉頭時長椅/橫停機車被當
+            // 地面紋理），退回幾何距離＋不確定標註保留。
+            if wideFlat, !det.tooClose {
+                let depthConfirms = depthDist != nil
+                    && depthDist! <= (geoDist ?? depthDist!) * 1.25
+                let enterThreshold = Self.effectiveEnterThreshold(
+                    det, hot: snap.hot)
+                // 近距低信心寬扁框 provisional 放行（整合
+                // 接線）：融合/幾何距離（取較近者）≤2m、信心
+                // 在進場門檻−0.15 內（−0.151 容浮點邊界，
+                // 與下方近距低信心進場同慣例）、且無深度
+                // 確認時，舊版在此直接丟棄沉默——長椅/橫停
+                // 機車已在 2m 內仍無 provisional、無聲震。
+                // 改放行進候選，下方既有流程以 provisional
+                // 發出（≤danger/裁切 immediate 建 track，
+                // 其餘首幀 emitProvisional、次幀確認），
+                // src 明示暫定不冒充已確認。遠距或信心低於
+                // 門檻−0.15 維持丟棄，地面紋理假框不進場。
+                let nearEvidenceM = [dist, geoDist]
+                    .compactMap { $0 }.min()
+                let nearLowConfidenceWideFlat = !depthConfirms
+                    && det.score >= enterThreshold - 0.151
+                    && (nearEvidenceM.map { $0 <= 2.0 } ?? false)
+                if nearLowConfidenceWideFlat,
+                   det.score < enterThreshold + 0.15 {
+                    src = src.isEmpty
+                        ? "寬扁近距低信心，暫定障礙確認中"
+                        : src + "；寬扁近距低信心，暫定障礙確認中"
+                }
+                guard depthConfirms || depthPoseGated
+                        || det.score >= enterThreshold + 0.15
+                        || nearLowConfidenceWideFlat
+                else { continue }
+            }
+            // 區間精確度：距離含深度成分且該圖尺度未校準 → 顯示
+            // 區間放寬；純幾何距離不因深度未校準被放寬（幾何未校準
+            // 另由 degraded 呈現）。
+            // 框底可能非接地：距離標不確定（src 明示＋顯示
+            // 區間放寬），等級以保守下界判定擋綠（下方）。
+            let possiblyNonGround = geoEst?.possiblyNonGround ?? false
+            if possiblyNonGround {
+                src = src.isEmpty
+                    ? "框底可能被遮擋非接地，距離不確定"
+                    : src + "；框底可能被遮擋非接地，距離不確定"
+            }
+            let rangeCalibrated = !possiblyNonGround
+                && (depthDist == nil
+                    || (depthMap?.scaleCalibrated ?? true))
+            // lat/bearing 用 fail-closed 版（第5輪整合
+            // lateralIfEvaluable/lateralFactor）：不可評估
+            // 回 nil，不退回近似冒充中心；bearing 無法評估
+            // 時記 0（走廊判定保守、方向由 lat nil 擋 stop）。
+            // 橫向裁切時 lat 只是界，區間往裁切側延伸
+            // （見 halfWidth/inCorridor 與 avoidDirection）。
+            // lat/bearing 與距離同點（接觸點 u/vContact）：
+            // 舊版距離取底邊角、lat 取 (midX, vBottom)，
+            // roll 下是兩個不同地面點，方向跟著錯。融合
+            // 距離與幾何距離不同時 lat 沿同一接觸射線等比
+            // 縮放（lat/forward 恆定），不換取樣點。
+            let bearing: Double = {
+                if let geoEst, geoEst.forwardM > 0 {
+                    return atan2(geoEst.latM, geoEst.forwardM)
+                        * 180 / .pi
+                }
+                return geo.lateralFactor(
+                    u: Double(det.bbox.midX),
+                    v: Double(det.bbox.maxY),
+                    tiltDeg: snap.tilt, rollDeg: snap.roll)
+                    .map { atan($0) * 180 / .pi } ?? 0
+            }()
+            var lat: Double?
+            if let dist {
+                if let geoEst, geoEst.forwardM > 0 {
+                    lat = geoEst.latM * dist / geoEst.forwardM
+                } else {
+                    lat = geo.lateralIfEvaluable(
+                        uCenter: Double(det.bbox.midX),
+                        distanceM: dist,
+                        v: Double(det.bbox.maxY),
+                        tiltDeg: snap.tilt, rollDeg: snap.roll)
+                }
+            }
+            // 等級不確定性折減不疊加（第2輪A P1-16）：幾何距離
+            // 已含接觸折減（0.88/0.92）、融合已偏近（min+15%），
+            // 再乘完整 0.85/0.78 是重複保守、danger 門檻被
+            // 系統性提前。改定「總折減目標」再除以已施加量：
+            // 純幾何總 0.85、融合含未校準深度總 0.78、深度-only
+            // 未校準總 0.70（無先行折減）、含已校準深度總 0.88。
+            let contactFactor = det.superClass == .static ? 0.92 : 0.88
+            // 折減疊加精確化（第5輪P1）：已施加量以實算
+            // dist/min(來源) 計，不用猜的 0.93；總折減
+            // 目標不變。裁切/貼臉 dist 已是上限，總目標
+            // 放寬到 0.95 避免與等級下限三重疊加假 danger
+            // （下限本身已 fail-closed）。
+            // 保守下界折減（P0）：純幾何時等級距離改以
+            // conservativeForwardM 為準（非接地遮擋下界＋
+            // roll 接觸模型不確定），ratio 乘進 levelFactor
+            // 使 effDist = 保守下界×0.85。深度有值時融合已
+            // 取較近者，不重複折減。裁切/貼臉已有上限＋
+            // 等級下限，不再疊加。
+            let conservativeRatio: Double = {
+                guard depthDist == nil, !bottomClipped,
+                      !det.tooClose, let geoEst,
+                      geoEst.forwardM > 0 else { return 1.0 }
+                return min(1.0, geoEst.conservativeForwardM
+                           / geoEst.forwardM)
+            }()
+            let levelFactor: Double = {
+                let clipped = bottomClipped || det.tooClose
+                switch (geoDist != nil, depthDist != nil) {
+                case (true, true):
+                    let nearest = min(geoDist!, depthDist!)
+                    let applied = nearest > 0.05
+                        ? min(max((dist ?? nearest) / nearest, 0.7), 1.0)
+                        : 0.93
+                    let target = clipped ? 0.95
+                        : (rangeCalibrated ? 0.88 : 0.78)
+                    return target / applied
+                case (true, false):
+                    return (clipped ? 0.95 : 0.85)
+                        / contactFactor * conservativeRatio
+                case (false, true):
+                    return clipped ? 0.95
+                        : (rangeCalibrated ? 0.88 : 0.70)
+                case (false, false):
+                    return clipped ? 0.95 : 0.85
+                }
+            }()
+            candidates.append(TrackCandidate(
+                det: det, dist: dist, lat: lat,
+                bearing: bearing, src: src,
+                bottomClipped: bottomClipped,
+                rangeCalibrated: rangeCalibrated,
+                levelDistFactor: min(levelFactor, 1.0),
+                geoDist: geoDist, rawDepthDist: rawDepthDist,
+                depthAge: depthAge,
+                possiblyNonGround: possiblyNonGround,
+                contactV: geoEst?.vContact,
+                contactSlopeDvDu: geoEst?.contactSlopeDvDu ?? 0))
+        }
+
+        // Track 保留窗（v24 pruneTracks）：已確認（hits≥2）
+        // 保留 2.5 秒，遮擋重現繼承歷史而非冷啟動；未確認
+        // 者只留 coasting 窗。保留 ≠ 顯示：coasting 發出仍
+        // 以 coastSeconds 把關（下方迴圈），舊位置不冒充現況。
+        tracks.removeAll {
+            now - $0.lastSeen > ($0.hits >= 2
+                ? TrackingConfig.retainSeconds
+                : TrackingConfig.coastSeconds)
+        }
+
+        // IoU 關聯：同超類別、IoU ≥ 0.25，全域貪婪一對一（高 IoU 先配），
+        // 一個 track 一幀只吃一個候選、一個候選只進一個 track。
+        let iou: (CGRect, CGRect) -> Double = { a, b in
+            let inter = a.intersection(b)
+            guard !inter.isNull, inter.width > 0, inter.height > 0 else { return 0 }
+            let interArea = Double(inter.width * inter.height)
+            let union = Double(a.width * a.height + b.width * b.height) - interArea
+            return union > 0 ? interArea / union : 0
+        }
+        // IoU 尺寸/類別（第2輪A P1-15）：接近時框快速變大、
+        // 類別在超類別間閃爍（人↔靜態）都會讓舊關聯斷軌、
+        // 平滑/TTC 歷史遺失。預測含尺寸變化率；分數取 IoU 與
+        // IoS（交集/較小框）折減後的大者，框內含關係也算關聯；
+        // 跨超類別須強重疊或同 fineLabel 才准，防鄰近異物誤併。
+        let ios: (CGRect, CGRect) -> Double = { a, b in
+            let inter = a.intersection(b)
+            guard !inter.isNull, inter.width > 0, inter.height > 0
+            else { return 0 }
+            let interArea = Double(inter.width * inter.height)
+            let smaller = min(Double(a.width * a.height),
+                              Double(b.width * b.height))
+            return smaller > 0 ? interArea / smaller : 0
+        }
+        var pairs: [(iou: Double, track: Int, cand: Int)] = []
+        for (ti, track) in tracks.enumerated() {
+            // 運動預測（P1）：框中心速度＋尺寸變化率外推到本幀。
+            let dtPred = min(max(now - track.lastSeen, 0), 0.5)
+            let scale = exp(min(max(track.scaleRate, -1.5), 1.5) * dtPred)
+            let pw = Double(track.bbox.width) * scale
+            let ph = Double(track.bbox.height) * scale
+            let predicted = CGRect(
+                x: Double(track.bbox.midX) + track.velX * dtPred - pw / 2,
+                y: Double(track.bbox.midY) + track.velY * dtPred - ph / 2,
+                width: pw, height: ph)
+            for (ci, cand) in candidates.enumerated() {
+                let sameClass = cand.det.superClass == track.superClass
+                    || (!track.fineLabel.isEmpty
+                        && cand.det.fineLabel == track.fineLabel)
+                let centerDist = hypot(
+                    Double(cand.det.bbox.midX - predicted.midX),
+                    Double(cand.det.bbox.midY - predicted.midY))
+                var v = max(iou(predicted, cand.det.bbox),
+                            iou(track.bbox, cand.det.bbox) * 0.9)
+                // IoS 只在中心接近時計入，避免小框落在寬車框內
+                // 被誤併為同一物。
+                // IoU 尺寸/類別（第5輪P1）：中心門檻隨框
+                // 尺寸縮放（大框中心可移更多）；跨類別分數
+                // 折減，貪婪排序不讓異類強重疊搶走同類配對。
+                let centerTol = 0.2 + 0.5 * max(
+                    Double(predicted.width),
+                    Double(cand.det.bbox.width))
+                if centerDist <= centerTol {
+                    v = max(v, ios(predicted, cand.det.bbox) * 0.65)
+                }
+                if !sameClass { v *= 0.85 }
+                let threshold = sameClass
+                    ? TrackingConfig.iouThreshold : 0.45
+                if v >= threshold { pairs.append((v, ti, ci)) }
+            }
+        }
+        pairs.sort { $0.iou > $1.iou }
+        var candTrack: [Int: Int] = [:]   // 候選索引 → track 索引
+        var usedTracks = Set<Int>()
+        for pair in pairs where candTrack[pair.cand] == nil
+            && !usedTracks.contains(pair.track) {
+            candTrack[pair.cand] = pair.track
+            usedTracks.insert(pair.track)
+        }
+
+        // 先更新已關聯 track，再依信心高低處理未關聯者（新 track 進場）
+        let order = candidates.indices.sorted { a, b in
+            let aMatched = candTrack[a] != nil, bMatched = candTrack[b] != nil
+            if aMatched != bMatched { return aMatched }
+            return candidates[a].det.score > candidates[b].det.score
+        }
+        var emittedTrackIDs = Set<Int>()
+        var emittedBoxes: [(superClass: SuperClass, bbox: CGRect)] = []
+        for ci in order {
+            var cand = candidates[ci]
+            var track: ObstacleTrack
+            if let ti = candTrack[ci] {
+                track = tracks[ti]   // 續命：信心 ≥0.30 且 IoU 關聯到即可
+            } else {
+                // 新物體進場門檻單一來源在 Detection.enterThreshold
+                // （車輛 0.55、bicycle 0.40、其餘 0.45）；舊版在此重寫
+                // 一份，bicycle 被套 0.55，停放腳踏車永遠建不了 track。
+                // 近距低信心進場（P0）：未過門檻者舊版在此直接丟棄，
+                // 車 0.54／人 0.44 已在 1m 內仍無 provisional、無聲震，
+                // 是完全沉默的假安全。距離證據（融合距離或框底幾何
+                // 推估 geoDist，取較近者）≤2m、且信心只略低於門檻
+                // （門檻−0.15 內，−0.001 容浮點邊界）者放行進下方
+                // 既有流程，不另建機制：≤danger 距離/裁切/貼臉走
+                // immediate 建 track，其餘首幀 emitProvisional（等級
+                // 經 levelFor/coldLevel 取 max，≤2m 必 ≥caution，擋綠
+                // 且 publish 近距 provisional 資格 1.8+步速≥2.4m 必
+                // 含 2m，走廊內聲震、走廊外 sideTarget caution 聲震），
+                // 次幀 pending 確認後建 track。遠距或信心低於
+                // 門檻−0.15 維持原門檻丟棄，避免遠距誤報進場。
+                // tooClose 且距離算不出（融合/幾何皆 nil、盲區亦
+                // 不可算）時，框寬飽和本身即貼臉證據，同樣放行。
+                let enterThreshold = Self.effectiveEnterThreshold(
+                    cand.det, hot: snap.hot)
+                let nearEvidenceM = [cand.dist, cand.geoDist]
+                    .compactMap { $0 }.min()
+                let nearLowConfidence =
+                    cand.det.score >= enterThreshold - 0.151
+                    && (nearEvidenceM.map { $0 <= 2.0 }
+                        ?? cand.det.tooClose)
+                guard cand.det.score >= enterThreshold
+                        || nearLowConfidence else { continue }
+                // 進場時間累積（P0-13）：單幀高信心誤報不建 track
+                // （建了還會 coasting 0.9 秒假警告）。須 2 幀確認，
+                // 除非信心遠超門檻或已在 danger 距離（遲到更危險）。
+                // provisional 發出（第5輪P0-1）：2 幀確認前
+                // 新障礙也要進 all 擋車道/綠燈，不可不存在
+                // 讓方向先承諾進它站的車道。近距走廊內由
+                // publish 當警告目標（快速接近不等確認）。
+                func emitProvisional() {
+                    let hw = 0.35 + (cand.dist ?? 3) * 0.12
+                        + (cand.det.widthTruncated ? 0.4 : 0)
+                    // 橫向裁切 lat 是界：區間往裁切側延伸
+                    // 0.4m 再判走廊重疊（第5輪整合）。
+                    let corr = cand.lat.map {
+                        $0 - hw - (cand.det.clippedLeft ? 0.4 : 0) <= 0.6
+                            && $0 + hw
+                                + (cand.det.clippedRight ? 0.4 : 0) >= -0.6
+                    } ?? (abs(cand.bearing) <= 15)
+                    var lvl = Self.levelFor(
+                        dist: cand.dist.map { $0 * cand.levelDistFactor },
+                        inCorridor: corr, ttc: nil, closing: 0, hot: snap.hot)
+                    // 首見即 cold（無歷史）：以距離本身給
+                    // provisional 等級（走廊內 ≤4.5m caution、
+                    // 4.5–6.5m 依 growing/正前方/非靜態
+                    // caution，v24 cold 分支），不等 track
+                    // 成熟。與 levelFor 取 max，只升不降。
+                    // publish 對 caution 以上 provisional
+                    // 一律給聲震（遠距方向保守 stop，見
+                    // publish），不可有等級卻沉默到近距；
+                    // 次幀建 track 後即為正式警告目標。
+                    lvl = max(lvl, Self.coldLevel(
+                        dist: cand.dist, inCorridor: corr,
+                        bearing: cand.bearing,
+                        superClass: cand.det.superClass,
+                        areaGrowth: 0, growing: false,
+                        hot: snap.hot))
+                    if (cand.bottomClipped || cand.det.tooClose), corr {
+                        lvl = .danger
+                    }
+                    result.append(Obstacle(
+                        id: "provisional-\(ci)",
+                        label: Self.label(of: cand.det.superClass),
+                        superClass: cand.det.superClass,
+                        dist: cand.dist, lat: cand.lat,
+                        bearing: cand.bearing, level: lvl,
+                        inCorridor: corr,
+                        tooClose: cand.det.tooClose
+                            || (cand.dist ?? 99) < 0.8,
+                        depthUnknown: false,
+                        // cold 距離只給粗桶，不給假精確區間。
+                        distText: Self.fmtColdDist(
+                            cand.dist,
+                            tooClose: cand.det.tooClose),
+                        distRangeText: Self.fmtColdDist(
+                            cand.dist, tooClose: cand.det.tooClose),
+                        ttcText: "", srcText: "新障礙確認中",
+                        halfWidth: hw,
+                        ttc: cand.dist.map { $0 / max(snap.walk, 0.6) },
+                        ttcIsMeasured: false,
+                        widthTruncated: cand.det.widthTruncated,
+                        provisional: true,
+                        distIsUpperBound: cand.bottomClipped
+                            || cand.det.tooClose,
+                        latUncertainty: 0.15
+                            + (cand.dist ?? 3)
+                            * (snap.geometryCalibrated ? 0.06 : 0.16),
+                        clippedLeft: cand.det.clippedLeft,
+                        clippedRight: cand.det.clippedRight))
+                    emittedBoxes.append(
+                        (cand.det.superClass, cand.det.bbox))
+                }
+                // cold 材料種子：pending 確認進場者繼承首見
+                // 時刻/面積與已確認幀數，立即進場者自本幀起算。
+                var seedHits = 1
+                var seedFirstSeen = now
+                var seedFirstArea = Double(cand.det.bbox.width
+                                           * cand.det.bbox.height)
+                let immediate = cand.det.score >= Self.effectiveEnterThreshold(cand.det, hot: snap.hot) + 0.15
+                    || (cand.dist ?? 99) <= GroundGeometry.dangerDistM
+                    || cand.bottomClipped || cand.det.tooClose
+                // 與本幀已發出框重疊者是同一物重複偵測，不進
+                // pending 灌計數（第2輪A P1-10）。
+                guard !emittedBoxes.contains(where: {
+                    iou($0.bbox, cand.det.bbox) >= 0.5
+                }) else { continue }
+                if !immediate {
+                    pendingEntries.removeAll { now - $0.t > 0.6 }
+                    // 確認關聯容忍橫移/快速接近：只看 IoU≥0.25
+                    // 時，橫移約一個框寬或接近使框快速放大/
+                    // 中心外移即重置確認，4m cold caution 一直
+                    // 停在 provisional。同超類別且尺寸比合理
+                    // 時，改以中心位移橢圓門檻配對：容忍隨
+                    // dt（橫移速度）與面積成長（接近速度
+                    // 代理）放大；真 IoU 配對分數較高優先，
+                    // 多個 pending 取最佳者，不先到先搶。
+                    let candArea = Double(cand.det.bbox.width
+                                          * cand.det.bbox.height)
+                    func pendingScore(
+                        _ p: (superClass: SuperClass, bbox: CGRect,
+                              count: Int, t: TimeInterval,
+                              firstT: TimeInterval,
+                              firstArea: Double)) -> Double? {
+                        let v = iou(p.bbox, cand.det.bbox)
+                        if v >= 0.45
+                            || (p.superClass == cand.det.superClass
+                                && v >= 0.25) { return v }
+                        guard p.superClass == cand.det.superClass
+                        else { return nil }
+                        let pArea = Double(p.bbox.width
+                                           * p.bbox.height)
+                        guard pArea > 0, candArea > 0 else {
+                            return nil
+                        }
+                        let scale = sqrt(candArea / pArea)
+                        guard scale >= 0.55, scale <= 3.0 else {
+                            return nil
+                        }
+                        let dt = min(max(now - p.t, 0), 0.6)
+                        let growthTol = min(
+                            0.06, max(0, scale - 1) * 0.25)
+                        let tolX = min(0.22, max(
+                            0.11, 0.95 * Double(max(
+                                p.bbox.width,
+                                cand.det.bbox.width)))
+                            + 0.18 * dt + growthTol)
+                        let tolY = min(0.26, max(
+                            0.12, 0.65 * Double(max(
+                                p.bbox.height,
+                                cand.det.bbox.height)))
+                            + 0.18 * dt + growthTol)
+                        let dx = Double(cand.det.bbox.midX
+                                        - p.bbox.midX)
+                        let dy = Double(cand.det.bbox.midY
+                                        - p.bbox.midY)
+                        let norm = (dx / tolX) * (dx / tolX)
+                            + (dy / tolY) * (dy / tolY)
+                        guard norm <= 1 else { return nil }
+                        return 0.25 - 0.1 * norm
+                    }
+                    let matchIdx = pendingEntries.indices
+                        .compactMap { i in
+                            pendingScore(pendingEntries[i])
+                                .map { (i, $0) }
+                        }
+                        .max { $0.1 < $1.1 }?.0
+                    if let idx = matchIdx {
+                        // 同幀灌水防護（P1-10）：同一幀的第二個
+                        // 重疊候選不可把「2 幀確認」灌成 1 幀。
+                        // pending 的 t 與本幀 now 相同即同幀計過。
+                        guard pendingEntries[idx].t < now else { continue }
+                        pendingEntries[idx].count += 1
+                        pendingEntries[idx].bbox = cand.det.bbox
+                        pendingEntries[idx].t = now
+                        guard pendingEntries[idx].count >= 2 else {
+                            emitProvisional(); continue
+                        }
+                        seedHits = pendingEntries[idx].count
+                        seedFirstSeen = pendingEntries[idx].firstT
+                        seedFirstArea = pendingEntries[idx].firstArea
+                        pendingEntries.remove(at: idx)
+                    } else {
+                        pendingEntries.append((
+                            cand.det.superClass, cand.det.bbox, 1,
+                            now, now,
+                            Double(cand.det.bbox.width
+                                   * cand.det.bbox.height)))
+                        emitProvisional()
+                        continue
+                    }
+                }
+                // maxTracks 飽和以急迫度淘汰（第2輪A P1-14）：
+                // 只比距離會淘汰遠處快速接近的車、保留近處走廊
+                // 外靜物。急迫度 = 等級＋走廊＋實測 TTC＋距離。
+                if tracks.count >= TrackingConfig.maxTracks {
+                    func urgency(level: WarningLevel, dist: Double?,
+                                 corridor: Bool, ttc: Double?,
+                                 measured: Bool) -> Double {
+                        var s = Double(level.rawValue) * 100
+                            - min(dist ?? 10, 10) * 5
+                            + (corridor ? 20 : 0)
+                        if measured, let ttc {
+                            s += max(0, 30 - ttc * 10)
+                        }
+                        return s
+                    }
+                    let candCorridor = cand.lat.map { abs($0) <= 0.95 }
+                        ?? (abs(cand.bearing) <= 15)
+                    let candLevel = Self.levelFor(
+                        dist: cand.dist.map { $0 * cand.levelDistFactor },
+                        inCorridor: candCorridor, ttc: nil, closing: 0, hot: snap.hot)
+                    let candScore = urgency(
+                        level: candLevel, dist: cand.dist,
+                        corridor: candCorridor, ttc: nil, measured: false)
+                    // 保留窗內的陳舊 track（>coastSeconds 未見）
+                    // 優先淘汰，不佔名額擋新目標進場。
+                    let unemitted = tracks.indices.filter {
+                        !emittedTrackIDs.contains(tracks[$0].id)
+                    }
+                    let stalePool = unemitted.filter {
+                        now - tracks[$0].lastSeen
+                            > TrackingConfig.coastSeconds
+                    }
+                    // 32 軌全已發出時 unemitted 為空，舊版 victim
+                    // 為 nil、新近距 danger 直接被拒且不發出
+                    // （無 warnTarget/聲震/車道阻擋，P0）。
+                    // 已發出者若等級嚴格低於新候選，仍可淘汰
+                    // 其 track（本幀已發出的 obstacle 不撤回，
+                    // 只讓出名額給更急迫的新目標）；同級以上
+                    // 不淘汰，改走下方 provisional 發出。
+                    let emittedLowPool = tracks.indices.filter {
+                        emittedTrackIDs.contains(tracks[$0].id)
+                            && (tracks[$0].lastObstacle?.level
+                                ?? .clear) < candLevel
+                    }
+                    let victimPool = !stalePool.isEmpty ? stalePool
+                        : !unemitted.isEmpty ? unemitted
+                        : emittedLowPool
+                    let victim = victimPool
+                        .min { a, b in
+                            let oa = tracks[a].lastObstacle
+                            let ob = tracks[b].lastObstacle
+                            return urgency(
+                                level: oa?.level ?? .clear,
+                                dist: tracks[a].smoothedDist,
+                                corridor: oa?.inCorridor ?? false,
+                                ttc: oa?.ttc,
+                                measured: oa?.ttcIsMeasured ?? false)
+                                < urgency(
+                                level: ob?.level ?? .clear,
+                                dist: tracks[b].smoothedDist,
+                                corridor: ob?.inCorridor ?? false,
+                                ttc: ob?.ttc,
+                                measured: ob?.ttcIsMeasured ?? false)
+                        }
+                    // 淘汰失敗（無可淘汰者/急迫度未勝出）不可
+                    // 沉默丟棄已確認的新候選：標飽和降級＋擋
+                    // 方向，且 caution 以上/貼臉/底邊裁切者以
+                    // provisional 發出擋綠燈與車道；近距 danger
+                    // （dist ≤ dangerDistM 或 tooClose）符合
+                    // publish 的 provisional 警告資格，進
+                    // warnTarget 觸發聲震。次幀重偵測到仍會
+                    // 再次 provisional 或淘汰成功建 track，
+                    // 不因無 track 而整段消失（僅單幀閃爍且
+                    // 次幀漏檢時無 coasting，屬殘留）。
+                    func rejectSaturated() {
+                        obstacleSaturated = true
+                        if candLevel >= .caution
+                            || cand.det.tooClose
+                            || cand.bottomClipped {
+                            emitProvisional()
+                        }
+                    }
+                    if let victim {
+                        let vo = tracks[victim].lastObstacle
+                        let victimScore = urgency(
+                            level: vo?.level ?? .clear,
+                            dist: tracks[victim].smoothedDist,
+                            corridor: vo?.inCorridor ?? false,
+                            ttc: vo?.ttc,
+                            measured: vo?.ttcIsMeasured ?? false)
+                        guard candScore > victimScore + 5 else {
+                            rejectSaturated(); continue
+                        }
+                        tracks.remove(at: victim)
+                        // 已犧牲一軌換名額＝清單不完整，仍標
+                        // 飽和降級＋擋方向，不假裝場景完整。
+                        obstacleSaturated = true
+                        // candTrack 索引重映射（移除點之後遞減），
+                        // 不整批丟棄關聯。
+                        candTrack = candTrack
+                            .filter { $0.value != victim }
+                            .mapValues { $0 > victim ? $0 - 1 : $0 }
+                    } else {
+                        rejectSaturated(); continue
+                    }
+                }
+                track = ObstacleTrack(id: nextTrackID, superClass: cand.det.superClass,
+                                      fineLabel: cand.det.fineLabel,
+                                      bbox: cand.det.bbox, smoothedDist: nil,
+                                      smoothedLat: nil, bearing: cand.bearing,
+                                      lastSeen: now, lastObstacle: nil,
+                                      hits: seedHits,
+                                      firstSeen: seedFirstSeen,
+                                      firstArea: seedFirstArea)
+                nextTrackID += 1
+            }
+
+            // 圖齡補償依運動證據重算：預設全額步速×圖齡
+            // （無歷史的新 track 亦同，不假設靜止——舊半額
+            // ＋0.35m 上限遠小於圖齡位移、系統性報遠）。
+            // 歷史顯示接近中速率至少步速（實測可更高，封頂
+            // 步速+1.5）；只有歷史證明未接近（≥0.3s 窗斜率
+            // ≤0.1m/s）才撤銷補償，防站著不動逐幀棘輪進
+            // danger。補償以距離 60% 封頂，不外推穿物。
+            if let rawDepth = cand.rawDepthDist {
+                var compRate = snap.walk
+                if candTrack[ci] != nil,
+                   let prevDist = track.smoothedDist,
+                   let anchor = track.distHistory
+                       .filter({ now - $0.t >= 0.3 })
+                       .min(by: { abs(now - $0.t - 0.45)
+                                < abs(now - $1.t - 0.45) }) {
+                    let observed = (anchor.dist - prevDist)
+                        / max(now - anchor.t, 0.01)
+                    if observed > 0.3 {
+                        compRate = min(max(observed, snap.walk),
+                                       snap.walk + 1.5)
+                    } else if observed <= 0.1 {
+                        compRate = 0
+                    }
+                }
+                let comp = min(compRate * cand.depthAge,
+                               rawDepth * 0.6)
+                let depthNow = max(0.2, rawDepth - comp)
+                switch (cand.geoDist, depthNow) {
+                case let (g?, d):
+                    cand.dist = abs(g - d) / max(g, d) > 0.4
+                        ? min(g, d)
+                        : min(g, d) + abs(g - d) * 0.15
+                case (nil, let d):
+                    cand.dist = d
+                }
+                if cand.bottomClipped || cand.det.tooClose {
+                    let cap = geo.blindZoneM(
+                        tiltDeg: snap.tilt, rollDeg: snap.roll,
+                        uCenter: Double(cand.det.bbox.midX))
+                        ?? blindM ?? GroundGeometry.dangerDistM
+                    cand.dist = min(cand.dist ?? cap, cap)
+                }
+                if let d = cand.dist {
+                    cand.lat = geo.lateralIfEvaluable(
+                        uCenter: Double(cand.det.bbox.midX),
+                        distanceM: d, v: Double(cand.det.bbox.maxY),
+                        tiltDeg: snap.tilt, rollDeg: snap.roll)
+                }
+            }
+
+            // per-track 平滑：EMA＋跳變限幅，只跟自己的歷史比。
+            // dt 正規化：alpha 與限幅都隨幀間隔縮放，fps 變化（過熱
+            // 降載/推論變慢）不改變平滑的時間常數；舊版固定 alpha＋
+            // 固定 0.5m 限幅，fps 越低平滑越鈍、限幅相對越嚴。
+            // 不對稱限幅（fail-closed）：接近方向放寬（步行＋對向
+            // 行人，漏掉接近比誤報危險），遠離方向收緊（距離突然
+            // 跳遠多半是量測跳變，不可一幀就解除警告）。
+            var dist = cand.dist
+            var lat = cand.lat
+            var bearing = cand.bearing
+            let trackDt = candTrack[ci] != nil ? now - track.lastSeen : 0
+            let alpha = trackDt > 0
+                ? min(0.8, max(0.15, 1 - exp(-trackDt / 0.22))) : 1.0
+            if candTrack[ci] != nil {
+                bearing = track.bearing * (1 - alpha) + cand.bearing * alpha
+            }
+            var ttcText = ""
+            var ttc: Double?          // TTC（進等級判定）：實測優先，
+                                      // 新 track 首幀可為 provisional 先驗
+            var ttcIsMeasured = false // 先驗 TTC 不可冒充實測（排序/urgent）
+            var closingRate = 0.0
+            if let d = cand.dist, let l = cand.lat {
+                // 快速接近分級封頂（P0 雙重封頂修復）：舊版平滑
+                // 即時上限 walk+1.2、closing 上限 walk+2.5，8m/s
+                // 車在 10m 處真 TTC 1.25s、系統約 2.6–3.2s 只給
+                // caution，danger 遲到至約 7m 內（低 fps 更晚）。
+                // 改以原始距離逐幀 closing 的最近 3 樣本中位數
+                // ＋連續 2 幀確認放寬：中位數 >walk+2.5（任一
+                // 類別）或車輛類別中位數 >walk+1.2，且最近 2 幀
+                // 皆持續接近，才把封頂放寬至
+                // min(walk+12, max(walk+2.5, 中位數×1.25+0.5))
+                // （8m/s 車 → walk+8 以上，TTC 回到真實值）。
+                // 噪聲防護：單幀跳近只有 1 個大樣本，中位數與
+                // 連續幀條件皆不過、不放寬；跳近後反彈的負樣本
+                // 使連續條件立即失效；cap 隨中位數縮放，假確認
+                // 也造不出遠超實測的 closing。間隔 >0.5s 樣本作廢。
+                if let lastRaw = track.lastRawDist {
+                    let rawDt = now - track.lastRawT
+                    if rawDt > 0.5 {
+                        track.rawClosingSamples.removeAll()
+                    } else if rawDt >= 0.01 {
+                        track.rawClosingSamples.append(
+                            (lastRaw - d) / rawDt)
+                        if track.rawClosingSamples.count > 5 {
+                            track.rawClosingSamples.removeFirst(
+                                track.rawClosingSamples.count - 5)
+                        }
+                    }
+                }
+                track.lastRawDist = d
+                track.lastRawT = now
+                let recentRaw = Array(track.rawClosingSamples.suffix(3))
+                let rawMedian: Double? = recentRaw.count >= 2
+                    ? (recentRaw.count == 2
+                        ? (recentRaw[0] + recentRaw[1]) / 2
+                        : recentRaw.sorted()[1]) : nil
+                let sustainedFast = rawMedian.map {
+                    $0 > snap.walk + 2.5
+                        && track.rawClosingSamples.suffix(2)
+                            .allSatisfy { $0 > snap.walk + 1.2 }
+                } ?? false
+                let vehicleFast = cand.det.superClass == .vehicle
+                    && (rawMedian.map {
+                        $0 > snap.walk + 1.2
+                            && track.rawClosingSamples.suffix(2)
+                                .allSatisfy { $0 > snap.walk + 0.6 }
+                    } ?? false)
+                let closingCap = (sustainedFast || vehicleFast)
+                    ? min(snap.walk + 12,
+                          max(snap.walk + 2.5,
+                              (rawMedian ?? 0) * 1.25 + 0.5))
+                    : snap.walk + 2.5
+                if let prevDist = track.smoothedDist, let prevLat = track.smoothedLat,
+                   let lastT = track.distHistory.last?.t, now - lastT < 1.5 {
+                    let dt = max(now - lastT, 0.01)
+                    // P0-1：接近方向不經 EMA（EMA+限幅有效封頂低於
+                    // 步速、danger 系統性遲到）。只以物理上限
+                    // （步速+對向 2.5m/s）限幅後直接採用；
+                    // 遠離方向才 EMA+緊限幅，防量測跳遠解除警告。
+                    if d < prevDist {
+                        // 接近噪聲棘輪防護（第2輪A P1-11）：舊版
+                        // 接近方向全額採信（上限 (步速+2.5)·dt
+                        // 遠大於步行位移），單幀向下噪聲被鎖進
+                        // 平滑值、遠離又 EMA 慢回，距離棘輪壓近。
+                        // 改：即時採信至 (步速+1.2)·dt+0.03（仍
+                        // 高於步行接近速率，不遲到 danger）；
+                        // 超出部分存 pendingNear，下一幀原始值
+                        // 仍在該水準才確認採信（真快速接近兩幀
+                        // 內追上，單幀噪聲不入帳）。已確認快速
+                        // 接近（sustainedFast/vehicleFast）時即時
+                        // 上限改 closingCap·dt，平滑距離不再逐幀
+                        // 落後真距離、斜率不再被封頂壓低。
+                        let instantLimit = ((sustainedFast || vehicleFast)
+                            ? closingCap : snap.walk + 1.2) * dt + 0.03
+                        // 確認條件：原始值仍在跳近水準或更近
+                        // （快速接近時每幀再跳近，不可用 |差| 小
+                        // 當條件，否則永遠確認不了、距離系統性
+                        // 落後）；反彈回 pending 之上才算噪聲。
+                        if let pending = track.pendingNearDist,
+                           now - track.pendingNearT <= 0.35,
+                           d <= pending + max(0.18, pending * 0.12) {
+                            // 確認後物理上限用分級 closingCap
+                            // （未確認時即 walk+2.5，同舊版）。
+                            let physical = closingCap * dt * 2 + 0.05
+                            dist = max(d, prevDist - physical)
+                            track.pendingNearDist = nil
+                        } else if prevDist - d > instantLimit {
+                            dist = prevDist - instantLimit
+                            track.pendingNearDist = d
+                            track.pendingNearT = now
+                        } else {
+                            dist = d
+                            track.pendingNearDist = nil
+                        }
+                        lat = prevLat * (1 - max(alpha, 0.5))
+                            + l * max(alpha, 0.5)
+                    } else {
+                        track.pendingNearDist = nil
+                        let upLimit = max(0.15, 1.2 * dt)
+                        let clamped = min(d, prevDist + upLimit)
+                        dist = prevDist * (1 - alpha) + clamped * alpha
+                        lat = prevLat * (1 - alpha) + l * alpha
+                    }
+                }
+                track.smoothedDist = dist
+                track.smoothedLat = lat
+                track.distHistory.append((t: now, dist: dist!))
+                // hist 保留 1.6 秒（v24）：遮擋短暫重現時
+                // 跨度證據不因 1.0 秒窗被砍成冷啟動。
+                track.distHistory.removeAll { now - $0.t > 1.6 }
+                // 接近速率以約 0.45 秒窗的距離斜率計（取窗長最接近
+                // 0.45s 且 ≥0.3s 的歷史點，dt 正規化除以實際窗長）：
+                // 窗太短單幀跳變被放大成假 TTC，窗太長（舊版取最舊
+                // 1 秒點）加速接近被稀釋。新 track 尚無 ≥0.3s 主窗時
+                // 改用 ≥0.12s 早窗（位移/速率門檻更嚴）盡早給實測
+                // TTC，不等滿 0.3s 沉默（快速接近 0.3s 已逼近 ~2m）；
+                // 連早窗都沒有（首幀起 ~0.12s）給 provisional 先驗
+                // TTC（見下），實測窗一到即被實測取代或清除。
+                let primaryAnchor = track.distHistory
+                    .filter { now - $0.t >= 0.3 }
+                    .min { abs(now - $0.t - 0.45) < abs(now - $1.t - 0.45) }
+                let earlyAnchor = primaryAnchor == nil
+                    ? track.distHistory
+                        .filter { now - $0.t >= 0.12 }
+                        .min { $0.t < $1.t }
+                    : nil
+                if let anchor = primaryAnchor ?? earlyAnchor,
+                   let dNow = dist {
+                    let isEarly = primaryAnchor == nil
+                    let measured = (anchor.dist - dNow) / (now - anchor.t)
+                    // 假 TTC 防護（第5輪P1）：總位移須超過噪聲地板
+                    // （早窗更嚴，防短窗放大單幀跳變），否則單幀
+                    // 跳近被放大成假倒數/假 danger。速率超上限
+                    // 不再整段丟棄——舊版丟棄使 5m/s 車在 6m 處
+                    // 無 TTC 沉默、到 2.9m 才 caution；改封頂至
+                    // 分級上限 closingCap（未確認快速接近時
+                    // walk+2.5、已確認時隨實測中位數放寬，見
+                    // 上方平滑段）：快速接近得到接近真實的 TTC，
+                    // danger 門檻（1.8s）不再系統性遲到。
+                    let drop = anchor.dist - dNow
+                    if measured > (isEarly ? 0.6 : 0.3),
+                       drop > (isEarly ? max(0.22, dNow * 0.07)
+                                       : max(0.12, dNow * 0.05)) {
+                        // walkSpeed 先驗：平滑滯後使實測斜率系統性
+                        // 低估接近速率；已確認在接近時，接近速率
+                        // 至少以 0.6×步行速度計（靜止障礙的真實
+                        // 接近速率就是步行速度）。靜止/遠離
+                        // （measured ≤門檻）不套先驗，不假接近。
+                        closingRate = min(max(measured, 0.6 * snap.walk),
+                                          closingCap)
+                        ttc = dNow / closingRate
+                        ttcIsMeasured = true
+                        if let ttc, ttc <= 6 {
+                            ttcText = "約\(max(1, Int(ceil(ttc))))秒內"
+                        }
+                    }
+                } else if let dNow = dist, abs(l) <= 0.95 {
+                    // provisional 先驗 TTC：無任何歷史窗可實測時，
+                    // 走廊附近先以步速接近計（靜止障礙的真實接近
+                    // 速率），封底 danger 門檻——先驗只到 caution，
+                    // 不憑先驗造 danger、不顯示倒數、不冒充實測
+                    // （ttcIsMeasured=false、closingRate 不入帳，
+                    // coasting 不會拿先驗當實測速率）。~0.12s 後
+                    // 早窗實測接手：真接近升級、未接近即清除。
+                    ttc = max(dNow / max(snap.walk, 0.6),
+                              snap.hot.dangerTtcSeconds)
+                }
+            }
+            // P0 #6：平滑不可把裁切/貼臉框拉回盲區外。EMA 跟著較遠的歷史
+            // 時 dist 會 > 盲區、danger 被平滑吞掉；壓回上限並同步
+            // track 平滑值/歷史末點，下一幀不從舊遠值再拉一次。
+            // 橫向以壓後距離重算，避免舊 lat 把走廊內誤判成走廊外。
+            if cand.bottomClipped || cand.det.tooClose {
+                let cap = geo.blindZoneM(
+                    tiltDeg: snap.tilt, rollDeg: snap.roll,
+                    uCenter: Double(cand.det.bbox.midX))
+                    ?? blindM ?? GroundGeometry.dangerDistM
+                dist = min(dist ?? cap, cap)
+                if let d = dist {
+                    // lat 須含 v/tilt/roll（第2輪A P0-6）：舊版
+                    // 只傳 u 與距離，退回中央列線性近似，roll
+                    // 時裁切框橫向系統性偏，走廊判定跟著錯。
+                    lat = geo.lateralIfEvaluable(
+                        uCenter: Double(cand.det.bbox.midX),
+                        distanceM: d,
+                        v: Double(cand.det.bbox.maxY),
+                        tiltDeg: snap.tilt, rollDeg: snap.roll)
+                    track.smoothedDist = d
+                    track.smoothedLat = lat
+                    if track.distHistory.last?.t == now {
+                        track.distHistory[track.distHistory.count - 1] =
+                            (t: now, dist: d)
+                    }
+                }
+            }
+            // dist 未知時保留 track 既有平滑值供下幀用，本幀誠實報未知
+            if candTrack[ci] != nil, trackDt > 0.01 {
+                let vx = (Double(cand.det.bbox.midX)
+                          - Double(track.bbox.midX)) / trackDt
+                let vy = (Double(cand.det.bbox.midY)
+                          - Double(track.bbox.midY)) / trackDt
+                track.velX = track.velX * 0.5 + min(max(vx, -1), 1) * 0.5
+                track.velY = track.velY * 0.5 + min(max(vy, -1), 1) * 0.5
+                // 尺寸變化率（P1-15）：面積對數變化率的一半約為
+                // 線性尺寸變化率，供 IoU 預測框放大/縮小。
+                let oldArea = max(Double(track.bbox.width
+                                         * track.bbox.height), 1e-6)
+                let newArea = max(Double(cand.det.bbox.width
+                                         * cand.det.bbox.height), 1e-6)
+                let sr = 0.5 * log(newArea / oldArea) / trackDt
+                track.scaleRate = track.scaleRate * 0.5
+                    + min(max(sr, -1.5), 1.5) * 0.5
+            }
+            // 跨超類別關聯（P1-15）後類別跟隨最新偵測，標籤誠實。
+            track.superClass = cand.det.superClass
+            track.fineLabel = cand.det.fineLabel
+            track.lastClosingRate = closingRate
+            track.lastLevelFactor = cand.levelDistFactor
+            track.lastRangeCalibrated = cand.rangeCalibrated
+            track.bbox = cand.det.bbox
+            track.bearing = bearing
+            track.lastSeen = now
+            track.lastYawDeg = snap.yaw
+            if candTrack[ci] != nil { track.hits += 1 }
+
+            // 半寬：框左右緣在該距離的橫向跨度一半。走廊判定看
+            // 區間重疊（|lat| ≤ 0.6＋halfWidth），不只看中心點：
+            // 寬車中心在走廊外、車身已侵入走廊時舊判定漏掉。
+            // 距離未知時給保守半寬，方向仍以 bearing 判。
+            // 框貼左右緣 = 寬度被畫面截斷，旗標貫穿到
+            // Obstacle/avoidDirection（第3輪整合）。
+            // 寬度截斷讀 Detector 旗標（第5輪整合），
+            // 不再以 bbox 貼邊推估。
+            let widthTruncated = cand.det.widthTruncated
+            let halfWidth: Double
+            if let dist {
+                // 框緣 lat 用 fail-closed 版；任一緣不可評估
+                // 時跨度以保守值計，不退近似。
+                // 框緣 lat 沿 roll 接觸線取樣（與距離同源）：
+                // v(u) = contactV + slope·(u−midX)，夾回畫面；
+                // 舊版兩緣同用 vBottom，roll 下一緣是空角、
+                // 跨度系統性扭曲。無接觸估計時退回 vBottom。
+                func edgeV(_ u: Double) -> Double {
+                    guard let cv = cand.contactV else {
+                        return Double(cand.det.bbox.maxY)
+                    }
+                    return min(max(cv + cand.contactSlopeDvDu
+                        * (u - Double(cand.det.bbox.midX)), 0), 1)
+                }
+                let latR = geo.lateralIfEvaluable(
+                    uCenter: Double(cand.det.bbox.maxX),
+                    distanceM: dist,
+                    v: edgeV(Double(cand.det.bbox.maxX)),
+                    tiltDeg: snap.tilt, rollDeg: snap.roll)
+                let latL = geo.lateralIfEvaluable(
+                    uCenter: Double(cand.det.bbox.minX),
+                    distanceM: dist,
+                    v: edgeV(Double(cand.det.bbox.minX)),
+                    tiltDeg: snap.tilt, rollDeg: snap.roll)
+                let span = (latR != nil && latL != nil)
+                    ? abs(latR! - latL!) : 1.2
+                // 半寬吸收不確定性（第5輪整合 expandedHalfWidthM
+                // ＋既有距離比例項取大，不縮小既有保守量）：
+                // expanded 含校準/FOV 相對誤差；舊式含未校準
+                // 14%+0.1m。兩者取大避免接新 API 反而變窄。
+                let baseHalf = max(span / 2, 0.15)
+                    + (widthTruncated ? 0.4 : 0)
+                let expanded = geo.expandedHalfWidthM(
+                    halfWidthM: baseHalf, atForwardM: dist)
+                    ?? baseHalf * 1.25
+                let legacy = baseHalf
+                    + dist * (snap.geometryCalibrated ? 0.05 : 0.14)
+                    + (snap.geometryCalibrated ? 0 : 0.1)
+                halfWidth = min(max(expanded, legacy), 6.0)
+            } else {
+                halfWidth = 0.6
+            }
+            // 走廊判定：既有區間重疊 ∪ latInterval（含 yaw/
+            // 比例不確定性）重疊 ∪ 裁切側延伸，只放寬不收窄。
+            let inCorridor: Bool = {
+                guard let lat else { return abs(bearing) <= 15 }
+                let lo = lat - halfWidth
+                    - (cand.det.clippedLeft ? 0.4 : 0)
+                let hi = lat + halfWidth
+                    + (cand.det.clippedRight ? 0.4 : 0)
+                if lo <= 0.6 && hi >= -0.6 { return true }
+                if let dist,
+                   let interval = geo.latInterval(
+                       latM: lat, halfWidthM: halfWidth,
+                       atForwardM: dist) {
+                    return interval.left <= 0.6
+                        && interval.right >= -0.6
+                }
+                return false
+            }()
+            let tooClose = cand.det.tooClose || (dist ?? 99) < 0.8
+            let conflict = cand.src.hasPrefix("幾何與深度不一致")
+            var level = Self.levelFor(
+                dist: dist.map { $0 * cand.levelDistFactor },
+                inCorridor: inCorridor, ttc: ttc, closing: closingRate, hot: snap.hot)
+            // 冷啟動分支（v24 gradeObstacle cold）：hits<3
+            // 或 hist<4 或跨度<350ms 時 closing/TTC 尚不可信，
+            // 新出現/遮擋重現目標在 2.5–6.5m 不可因無實測
+            // closing 而不警告——以距離本身＋面積成長給
+            // provisional 等級。與 levelFor 取 max：cold
+            // 只補警告、不壓低既有實測判定（fail-closed；
+            // v24 cold 時丟棄 TTC，原生保留較高者）。
+            // 面積成長 dlnA/dt：v24 首幀面積端點比
+            // log(area/firstArea)/age 與既有 EMA 平滑的
+            // 2×scaleRate 取大（任一證據成立即計入，
+            // fail-closed）；growthTtc=2/growth。
+            let histSpan = track.distHistory.count >= 2
+                ? track.distHistory.last!.t
+                    - track.distHistory.first!.t
+                : 0
+            let isCold = track.hits < 3
+                || track.distHistory.count < 4
+                || histSpan < 0.35
+            if isCold {
+                let areaNow = Double(cand.det.bbox.width
+                                     * cand.det.bbox.height)
+                let growing = track.firstArea > 0
+                    && areaNow > track.firstArea * 1.25
+                let endpointGrowth = track.firstArea > 0
+                    ? log(max(0.2, areaNow / track.firstArea))
+                        / max(0.05, now - track.firstSeen)
+                    : 0
+                level = max(level, Self.coldLevel(
+                    dist: dist, inCorridor: inCorridor,
+                    bearing: bearing,
+                    superClass: cand.det.superClass,
+                    areaGrowth: max(2 * track.scaleRate,
+                                    endpointGrowth),
+                    growing: growing, hot: snap.hot))
+                // cold 不顯示精確 TTC 秒數（v24）：數值 TTC
+                // 仍供排序/urgent，不冒充實測倒數文字。
+                ttcText = ""
+            }
+            // 等級遲滯帶（P1）：退出門檻高於進入，邊界不閃爍
+            // （danger 進 1.2/出 1.5、caution 進 2.5/出 2.9，
+            // 以折減後距離計；走廊外不套用）。
+            if inCorridor, let prev = track.lastObstacle?.level,
+               let effDist = dist.map({ $0 * cand.levelDistFactor }) {
+                if prev == .danger, effDist < 1.5, level < .danger {
+                    level = .danger
+                } else if prev >= .caution, effDist < 2.9,
+                          level == .clear {
+                    level = .caution
+                }
+            }
+            if conflict, inCorridor, level == .clear { level = .caution }
+            // P0 #6 等級下限：裁切/貼臉框真實距離在 (0, 盲區] 內無法
+            // 分辨，接近時框底永遠貼齊下緣、幾何距離永遠停在盲區不
+            // 下降。走廊內可能已進 danger 半徑 → 直接 danger
+            // （fail-closed，否則 tilt 偏直時 danger 永遠不觸發）；
+            // 走廊外至少 caution。
+            if cand.bottomClipped || cand.det.tooClose {
+                if inCorridor { level = .danger }
+                else if level < .caution { level = .caution }
+            }
+            let obstacle = Obstacle(
+                id: "track-\(track.id)",
+                label: Self.label(of: cand.det.superClass),
+                superClass: cand.det.superClass, dist: dist, lat: lat,
+                bearing: bearing,
+                level: level, inCorridor: inCorridor, tooClose: tooClose,
+                depthUnknown: false,
+                // cold 距離粗桶呈現，不給假精確區間。
+                distText: isCold
+                    ? Self.fmtColdDist(dist, tooClose: tooClose)
+                    : Self.fmtDist(dist, tooClose: tooClose),
+                distRangeText: isCold
+                    ? Self.fmtColdDist(dist, tooClose: tooClose)
+                    : Self.fmtRange(dist, tooClose: tooClose,
+                                    geo: geo,
+                                    calibrated: cand.rangeCalibrated),
+                ttcText: ttcText,
+                srcText: isCold
+                    ? (cand.src.isEmpty ? "新目標，距離估計中"
+                       : cand.src + "；新目標，距離估計中")
+                    : cand.src,
+                halfWidth: halfWidth,
+                // 數值 TTC：實測優先；新 track 首幀可為 provisional
+                // 先驗（進等級至 caution、不顯示、不冒充實測）；
+                // 皆無時以 dist/walkSpeed 先驗供目標挑選。
+                ttc: ttc ?? dist.map { $0 / max(snap.walk, 0.6) },
+                ttcIsMeasured: ttcIsMeasured,
+                widthTruncated: widthTruncated,
+                provisional: false,
+                distIsUpperBound: cand.bottomClipped
+                    || cand.det.tooClose,
+                latUncertainty: max(
+                    0.12 + (dist ?? 3)
+                        * (snap.geometryCalibrated ? 0.06 : 0.16),
+                    dist.flatMap {
+                        geo.uncertainty(forwardM: $0,
+                                        latM: lat ?? 0)?.latM
+                    } ?? 0),
+                clippedLeft: cand.det.clippedLeft,
+                clippedRight: cand.det.clippedRight)
+            track.lastObstacle = obstacle
+            if let idx = tracks.firstIndex(where: { $0.id == track.id }) {
+                tracks[idx] = track
+            } else {
+                tracks.append(track)
+            }
+            emittedTrackIDs.insert(track.id)
+            emittedBoxes.append((cand.det.superClass, cand.det.bbox))
+            result.append(obstacle)
+        }
+
+        // heading 旋轉補償（已知 coast／未知快取・coast／
+        // 確認關聯共用）：擷取座標系 (dist,lat) → 目標
+        // heading 座標系。右轉 Δ>0 時靜止物 bearing 左移：
+        // lat' = lat·cosΔ − dist·sinΔ（yaw 符號須真機驗證）。
+        // 無法旋轉（任一 yaw 未量測、|Δ|>40°、旋轉後已在
+        // 身後）回 nil：呼叫端須作廢 lat／擋方向，不可回
+        // 未旋轉原值冒充當下座標（轉向 P0）。
+        func yawRotated(dist: Double, lat: Double,
+                        fromYaw: Double?,
+                        toYaw: Double?) -> (dist: Double, lat: Double)? {
+            guard let fromYaw, let toYaw,
+                  fromYaw.isFinite, toYaw.isFinite,
+                  dist.isFinite, lat.isFinite else { return nil }
+            var d = toYaw - fromYaw
+            while d > 180 { d -= 360 }
+            while d < -180 { d += 360 }
+            guard abs(d) <= 40 else { return nil }
+            let r = d * .pi / 180
+            let distNow = dist * cos(r) + lat * sin(r)
+            guard distNow > 0 else { return nil }
+            return (max(0.2, distNow),
+                    lat * cos(r) - dist * sin(r))
+        }
+        // 未知物被鄰近已知物覆蓋而移除時，區間併入該已知物
+        // （P0）：中心距 ≤0.6m 內、未知近至 0.49m 仍被吞，
+        // 舊版區間不併入，閃避車道可貼著未知柱子導。擴大
+        // 覆蓋者 halfWidth 至涵蓋未知區間聯集，車道阻擋與
+        // 走廊判定隨之生效。回 true = 已覆蓋併入、未知不發。
+        func mergeCoveredUnknown(latNow: Double,
+                                 halfWidth: Double,
+                                 distNow: Double) -> Bool {
+            guard let idx = result.firstIndex(where: { o in
+                guard let oLat = o.lat, let oDist = o.dist,
+                      !o.provisional else { return false }
+                let centerTol = (o.halfWidth > 1.0
+                                 || o.widthTruncated) ? 0.4 : 0.6
+                return abs(oLat - latNow) <= centerTol
+                    && abs(oDist - distNow)
+                        < max(0.5, distNow * 0.25)
+                    && distNow >= oDist - 0.5
+            }), let oLat = result[idx].lat else { return false }
+            result[idx].halfWidth = max(
+                result[idx].halfWidth,
+                oLat - (latNow - halfWidth),
+                (latNow + halfWidth) - oLat)
+            if abs(oLat) <= 0.6 + result[idx].halfWidth {
+                result[idx].inCorridor = true
+            }
+            return true
+        }
+
+        // Coasting：本幀未關聯、但 0.9 秒內見過的 track 逐一沿用上一幀
+        // （其他物體還在時漏偵測的那個也不消失）；等級保留、TTC 文字清掉
+        // 避免舊倒數冒充即時。超過窗口者已在上方移除。
+        for track in tracks where !emittedTrackIDs.contains(track.id) {
+            // 保留窗（2.5s）只供重現關聯；coasting 顯示
+            // 仍限 coastSeconds，陳舊保留 track 不發出。
+            guard now - track.lastSeen
+                    <= TrackingConfig.coastSeconds,
+                  var coasted = track.lastObstacle else { continue }
+            // Coasting 只以實測接近速率外推（P0-3/第2輪A
+            // P0-4）：快速接近者（對向行人/車輛）以
+            // lastClosingRate 外推。無實測（lastClosingRate
+            // ≤0.3，含靜止與無歷史，兩者在此不可分）不得以
+            // 步速先驗外推——站著不動也會被壓進 danger 並
+            // 產生假閃避方向。無實測時距離凍結在最後實測、
+            // 等級只保留不靠外推升級、標 coastUncertain
+            // 只警告不指方向（publish 強制 stop）；不確定性
+            // 仍隨年齡放大 halfWidth/latUncertainty。等級
+            // 折減與顯示區間沿用該 track 原值。
+            let coastMeasured = track.lastClosingRate > 0.3
+            let coastAge = max(0, now - track.lastSeen)
+            // lastClosingRate 寫入時已受分級 closingCap 封頂
+            // （含快速接近放寬），此處只留 walk+12 絕對天花板，
+            // 不可再壓回 walk+2.5 使 coasting danger 遲到。
+            let coastRate = coastMeasured
+                ? min(track.lastClosingRate, snap.walk + 12)
+                : 0
+            coasted.coastUncertain = !coastMeasured
+            // 轉向補償（P0）：coast 座標是 lastSeen 座標系，
+            // 依 Δyaw 旋轉；無法旋轉作廢 lat（nil 使車道
+            // 全擋、coastUncertain 使 publish 擋方向），
+            // inCorridor 保守為真只警告不指方向。
+            var coastYawInvalid = false
+            if let lat0 = coasted.lat {
+                if let dist0 = coasted.dist,
+                   let rotated = yawRotated(
+                       dist: dist0, lat: lat0,
+                       fromYaw: track.lastYawDeg,
+                       toYaw: snap.yaw) {
+                    coasted.dist = rotated.dist
+                    coasted.lat = rotated.lat
+                } else {
+                    coastYawInvalid = true
+                    coasted.lat = nil
+                    coasted.bearing = 0
+                    coasted.inCorridor = true
+                    coasted.coastUncertain = true
+                    coasted.halfWidth += 0.6
+                    coasted.latUncertainty += 0.6
+                }
+            }
+            if let d = coasted.dist {
+                let extrapolated = max(0.2, d - coastRate * coastAge)
+                // coasting lat 模型修正（第5輪P1）：直線步行
+                // 接近靜止障礙時 lat（橫向公尺）不變、變的
+                // 是 bearing；舊等比縮小把側邊障礙假裝移入
+                // 走廊中心。lat 保持、bearing 重算、不確定性
+                // 隨 coast 年齡放大進 halfWidth。
+                if let lat = coasted.lat {
+                    coasted.bearing = atan2(lat, extrapolated)
+                        * 180 / .pi
+                    coasted.halfWidth += coastAge * 0.3
+                    coasted.latUncertainty += coastAge * 0.3
+                }
+                // 走廊判定隨縮放後 lat 重算（第4輪A P0-2）：
+                // 舊版 lat 縮了、inCorridor 凍結，接近中由走廊
+                // 外移入走廊的 coasting 目標永遠不進 warnTarget，
+                // 等級還被走廊外規則壓頂。等級只升不降（下方），
+                // inCorridor 本身如實更新供目標挑選。
+                if let lat = coasted.lat {
+                    coasted.inCorridor = abs(lat)
+                        <= 0.6 + coasted.halfWidth
+                }
+                coasted.dist = extrapolated
+                coasted.tooClose = coasted.tooClose || extrapolated < 0.8
+                // 無實測時 ttc 只作排序先驗（dist/步速），
+                // ttcIsMeasured=false 且不進等級判定。
+                let coastTTC = coastMeasured
+                    ? extrapolated / max(coastRate, 0.6)
+                    : extrapolated / max(snap.walk, 0.6)
+                let newLevel = Self.levelFor(
+                    dist: extrapolated * track.lastLevelFactor,
+                    inCorridor: coasted.inCorridor,
+                    ttc: coastMeasured ? coastTTC : nil,
+                    closing: track.lastClosingRate, hot: snap.hot)
+                if newLevel > coasted.level { coasted.level = newLevel }
+                coasted.ttc = coastTTC
+                coasted.ttcIsMeasured = coastMeasured
+                coasted.distText = Self.fmtDist(
+                    extrapolated, tooClose: coasted.tooClose)
+                coasted.distRangeText = Self.fmtRange(
+                    extrapolated, tooClose: coasted.tooClose,
+                    geo: geo, calibrated: track.lastRangeCalibrated)
+            }
+            coasted.ttcText = ""
+            coasted.srcText = coastYawInvalid
+                ? "短暫漏偵測，轉向後橫向位置無法確認，不給閃避方向"
+                : coastMeasured
+                ? "短暫漏偵測，距離以實測接近速率外推"
+                : "短暫漏偵測，無實測接近速率，距離未外推，不給閃避方向"
+            result.append(coasted)
+        }
+
+        // 未知障礙層（柱子）：連通區塊掃描（P0 #3，最多 3 塊），
+        // 逐塊 2 張確認（≤1.8m 1 張）。方向/走廊依區塊中心 lat，
+        // 不再永遠正前方。
+        // P0 #4：深度非同步後同一張圖被多幀偵測重用——只在新圖到達
+        // 時掃描＋計確認，結果快取供同圖期間每幀沿用；否則同一張圖
+        // 每幀重掃會把 2 張確認灌水成瞬間確認。
+        // 深度掃描狀態拆分（第5輪P0-4）：有圖/未過期/已掃描
+        // 且可評估是三件事，混成 depthFresh 會支撐假綠。
+        let depthHasMap = depthMap != nil
+        var depthScanEvaluable = false
+        var depthScannedCaptureT: TimeInterval? = nil
+        // heading 旋轉補償見上方共用 yawRotated（無法旋轉
+        // 回 nil，呼叫端作廢 lat／擋方向，不回原值）。
+        // 已確認/近距 provisional 未知轉 coasting（第5輪
+        // P0-5）：深度過期/unevaluable 時消失改為短窗沿用。
+        func convertCachedToCoast() {
+            for c in unknownCached
+            where !c.provisional || c.dist <= 3.0 {
+                if unknownCoast.contains(where: {
+                    abs($0.lat - c.lat) < 0.5
+                        && abs($0.t - c.captureT) < 0.01
+                }) { continue }
+                unknownCoast.append(
+                    (c.lat, c.dist, c.captureT, c.rate,
+                     c.levelRaw, c.halfWidth, c.bearing,
+                     c.captureT + 1.6, c.widthTruncated,
+                     // 快取自存擷取 yaw：深度過期時 depthPose
+                     // 為 nil，舊版 yaw=nil 永不旋轉（P0）。
+                     c.yaw, c.blocksAhead,
+                     c.maxCautionOnly))
+            }
+            unknownCached = []
+        }
+        if let depthMap, let depthGeo, let depthPose {
+            // [] 語意（第3輪整合）：unknownObstacles 回 [] 可能
+            // 是「掃了、沒看到」，也可能是過期/結構異常/幾何
+            // 不可評估/閘門拒絕（同圖重掃）。後者不可當「沒
+            // 看到」清確認軌跡，否則姿態短暫出界就把已確認
+            // 未知物與確認計數全洗掉。呼叫前先預檢所有可預檢
+            // 的拒絕條件（新鮮度/結構/擷取姿態可評估比例/
+            // captureT 嚴格遞增）；預檢不過不掃、不消耗
+            // unknownScannedCaptureT、不清軌跡，已確認者由
+            // coasting 沿用。預檢通過後的 [] 才當真「沒看到」。
+            // session 傳 frame.generation：中斷/重啟後閘門自動
+            // 重置，新 session 的圖不被舊閘門擋成假 []。
+            let scanNow = Date().timeIntervalSince1970
+            var evaluableSamples = 0
+            var totalSamples = 0
+            if depthMap.captureT != unknownScannedCaptureT {
+                for iy in 0...20 {
+                    for ix in 0...20 {
+                        totalSamples += 1
+                        let u = Double(ix) / 20
+                        let v = Double(iy) / 20
+                        if let expected = depthGeo.expectedGroundZ(
+                               vBottom: v, tiltDeg: depthPose.tiltDeg,
+                               uCenter: u, rollDeg: depthPose.rollDeg),
+                           let factor = depthGeo.depthZToHorizontalFactor(
+                               v: v, tiltDeg: depthPose.tiltDeg,
+                               uCenter: u, rollDeg: depthPose.rollDeg),
+                           depthGeo.lateralFactor(
+                               u: u, v: v, tiltDeg: depthPose.tiltDeg,
+                               rollDeg: depthPose.rollDeg) != nil,
+                           expected * factor > 0.5 {
+                            evaluableSamples += 1
+                        }
+                    }
+                }
+            }
+            // 有效姿態（tilt 50–90、roll ≤25）可評估比例約
+            // 0.37–0.92（複算），門檻 0.20 遠高於 DepthEstimator
+            // 內部 1/20 釋放閘門線，預檢通過即內部不會因幾何
+            // 不可評估回假 []。
+            // validRect 像素區非空亦須預檢（第4輪A P1-6）：
+            // DepthEstimator 對空 valid 區在閘門前回 []，預檢
+            // 未含此項時該 [] 被當「掃了沒看到」清確認軌跡。
+            let validPixelNonEmpty =
+                Int(Double(depthMap.validRect.minX)
+                    * Double(depthMap.width))
+                    < Int(Double(depthMap.validRect.maxX)
+                          * Double(depthMap.width))
+                && Int(Double(depthMap.validRect.minY)
+                       * Double(depthMap.height))
+                    < Int(Double(depthMap.validRect.maxY)
+                          * Double(depthMap.height))
+            let scanEvaluable = depthMap.isFresh(now: scanNow)
+                && depthMap.isStructurallySane
+                && validPixelNonEmpty
+                && depthMap.captureT > unknownScannedCaptureT
+                && totalSamples > 0
+                && Double(evaluableSamples) / Double(totalSamples) >= 0.20
+            depthScanEvaluable = scanEvaluable
+                || (depthMap.captureT == unknownScannedCaptureT
+                    && depthMap.captureT
+                        != unknownUnevaluableCaptureT)
+            if depthMap.captureT == unknownScannedCaptureT,
+               depthMap.captureT != unknownUnevaluableCaptureT {
+                depthScannedCaptureT = depthMap.captureT
+            }
+            if depthMap.captureT != unknownScannedCaptureT,
+               !scanEvaluable {
+                // unevaluable 不消失（P0-5）：舊快取轉
+                // coasting；本圖未掃描狀態由 publish 降級，
+                // 不可支撐綠（P0-3）。
+                convertCachedToCoast()
+            }
+            if depthMap.captureT != unknownScannedCaptureT,
+               scanEvaluable {
+                unknownScannedCaptureT = depthMap.captureT
+                depthScannedCaptureT = depthMap.captureT
+                unknownCached = []
+                // 預期地面用 expectedGroundZ（光軸 z，與模型輸出
+                // 同定義）；三個 closure 皆 (u, v) 新介面，順序
+                // 不可寫反；姿態/幾何用擷取當下者。lateralFactor
+                // 回 Optional（不可評估 nil），不用 lateral()
+                // 的退回近似冒充。回傳距離已換算水平距離、lat
+                // 已是橫向公尺。未校準圖的自適應門檻 clamp 在
+                // DepthEstimator 內（0.50–0.85），校準宣稱經
+                // applyScaleSetting 正確進圖後才走固定 0.75。
+                // 掃描範圍涵蓋閃避車道（第5輪P0-1）：舊版
+                // 只回走廊內者、掃描半寬 1.5m < 車道外緣
+                // 2.15m，車道柱子被丟棄。DepthEstimator
+                // detailed 版內部 laneHalf=max(corridor+1.6,
+                // 2.2) 回車道相關者，corridorHalfM 維持 0.6
+                // 真走廊語意（牆面分類依此）；maxCount 3→8
+                // 防擠掉，truncated 標飽和。用 detailed 版
+                // 取得 evaluable/truncated，不再以 [] 猜語意。
+                let scan = depth.unknownObstaclesDetailed(
+                    in: depthMap,
+                    corridorHalfM: 0.6, maxCount: 8,
+                    session: frame.generation, now: scanNow,
+                    expectedTiltDeg: depthPose.tiltDeg,
+                    expectedRollDeg: depthPose.rollDeg,
+                    expectedGroundZ: { u, v in
+                        depthGeo.expectedGroundZ(
+                            vBottom: v, tiltDeg: depthPose.tiltDeg,
+                            uCenter: u, rollDeg: depthPose.rollDeg)
+                    },
+                    zToHorizontalFactor: { u, v in
+                        depthGeo.depthZToHorizontalFactor(
+                            v: v, tiltDeg: depthPose.tiltDeg,
+                            uCenter: u, rollDeg: depthPose.rollDeg)
+                    },
+                    lateralFactor: { u, v in
+                        depthGeo.lateralFactor(
+                            u: u, v: v, tiltDeg: depthPose.tiltDeg,
+                            rollDeg: depthPose.rollDeg)
+                    })
+                let unknowns = scan.evaluable ? scan.obstacles : []
+                if !scan.evaluable {
+                    // 內部判定 unevaluable（覆蓋率/姿態不符
+                    // 等）：不當「沒看到」，舊快取轉
+                    // coasting、publish 降級擋方向（P0-3/5）。
+                    depthScanEvaluable = false
+                    depthScannedCaptureT = nil
+                    unknownUnevaluableCaptureT = depthMap.captureT
+                    convertCachedToCoast()
+                    // 確認軌跡保留不清空，近者轉 coasting。
+                    for prev in unknownTracks
+                    where prev.count >= 2 || prev.dist <= 3.0 {
+                        if unknownCoast.contains(where: {
+                            abs($0.lat - prev.lat) < 0.5
+                                && abs($0.t - prev.t) < 0.01
+                        }) { continue }
+                        unknownCoast.append(
+                            (prev.lat, prev.dist, prev.t,
+                             prev.rate, prev.levelRaw,
+                             prev.halfWidth, prev.bearing,
+                             prev.t + 1.6, prev.widthTruncated,
+                             // prev 自存擷取 yaw，不可用本張
+                             // unevaluable 圖的 yaw（P0）。
+                             prev.yaw, prev.blocksAhead,
+                             prev.maxCautionOnly))
+                    }
+                }
+                // resultTruncated 降級已接（第5輪整合）：
+                // 掃描截斷（整體或逐塊旗標）標飽和，publish
+                // 降級＋擋方向，不把回傳清單當完整場景。
+                // 飽和隨快取保存至新掃描（P0）：同圖後續幀
+                // 不重掃，局部旗標只擋一幀、次幀假淨空。
+                // 可評估新掃描才更新（未飽和即清）；unevaluable
+                // 不清舊飽和，只可再標飽和。
+                // 分車道消費（整合接線）：truncated 成因拆分
+                // ——側車道覆蓋不足只擋不足側方向（下方
+                // lane 旗標隨 publish 傳入 avoidDirection），
+                // 不再全擋；其餘成因（落差候選存在、窄條
+                // 丟棄餘部、達 maxCount 上限、或 truncated
+                // 無法以側車道解釋者如寬塊被拒）維持保守
+                // fallback 全擋（unknownScanSaturated）。
+                // 殘留：寬塊被拒（rejectedWideLaneBlock）
+                // 未由 DepthEstimator 暴露旗標，若與側車道
+                // 不足同幀發生會被歸入分側處理，可評估側
+                // 方向仍可能導向被拒寬塊（已知偵測覆蓋與
+                // 車道淨空檢查為部分緩解）。
+                let sideLaneInsufficient = !scan.laneEvaluableLeft
+                    || !scan.laneEvaluableRight
+                let otherScanSaturated = scan.hasDropOffCandidate
+                    || scan.stripRemainderDiscarded
+                    || unknowns.count >= 8
+                    || (scan.truncated && !sideLaneInsufficient)
+                if scan.evaluable {
+                    unknownScanSaturated = otherScanSaturated
+                    unknownLaneUnevaluableLeft =
+                        !scan.laneEvaluableLeft
+                    unknownLaneUnevaluableRight =
+                        !scan.laneEvaluableRight
+                    // dropOffUnevaluable 降級（整合接線）：
+                    // k 估不出、落差層整層缺席，truncated
+                    // 不含此因，須獨立消費降級＋擋方向。
+                    unknownDropOffUnevaluable =
+                        !scan.dropOffEvaluable
+                } else if otherScanSaturated || scan.truncated {
+                    // unevaluable 不清舊旗標，只可再標飽和；
+                    // 本幀方向另由 depthScanEvaluable 全擋。
+                    unknownScanSaturated = true
+                }
+                if unknownScanSaturated {
+                    obstacleSaturated = true
+                }
+                // 逐塊與上一張圖的軌跡一對一關聯計確認；被已知偵測
+                // 覆蓋也照計，覆蓋只在發出時逐幀過濾，偵測消失後
+                // 不必重新確認。
+                // 關聯門檻配合步行位移：深度圖間隔約 1 秒、步行
+                // 1.4m/s，靜止柱子兩張圖距離差就約 1.4m，舊門檻
+                // 距離差 <0.6m 使 1.8m 外的未知障礙永遠湊不到
+                // 2 張確認。以預期接近修正：新距離應落在
+                // [舊距離 − 最大接近速率×dt − 0.6, 舊距離 + 0.6]。
+                // 最大接近速率不可只用步速：closing>約2m/s
+                // （對向人/車）兩圖距離差即超步速×dt+0.6，
+                // 關聯失敗重置 count、rate 永遠量不到。容忍
+                // 依 rate 放大——首轉以步速+2.5（與已知軌跡
+                // closing 上限一致）為物理上限，已有實測
+                // rate 者再依 rate×1.3+0.5 放寬加速；lat
+                // 門檻亦隨超步速的接近量放大。軌跡超過
+                // 2.5 秒未更新視為過期，不跨長間隔湊確認。
+                // 多個候選軌跡時取誤差最小者一對一配對。
+                if scan.evaluable {
+                var prevTracks = unknownTracks.filter {
+                    depthMap.captureT - $0.t <= 2.5
+                }
+                var nextTracks: [(lat: Double, dist: Double, count: Int,
+                                  t: TimeInterval, rate: Double,
+                                  levelRaw: Int, halfWidth: Double,
+                                  bearing: Double,
+                                  widthTruncated: Bool,
+                                  blocksAhead: Bool,
+                                  maxCautionOnly: Bool,
+                                  yaw: Double?)] = []
+                for unk in unknowns {
+                    var best: (index: Int, error: Double,
+                               prevDist: Double)?
+                    for (i, prev) in prevTracks.enumerated() {
+                        let dt = depthMap.captureT - prev.t
+                        guard dt > 0 else { continue }
+                        // 關聯前 yaw 補償（P0）：prev 是上一張
+                        // 圖座標系，3m 柱轉 15° lat 移 0.78m
+                        // 超容忍、確認湊不滿。先旋轉到本圖
+                        // heading 再比 lat/距離；無法旋轉不
+                        // 湊確認（count 重置、prev 轉 coast）。
+                        guard let prevRot = yawRotated(
+                            dist: prev.dist, lat: prev.lat,
+                            fromYaw: prev.yaw,
+                            toYaw: depthPose.yawDeg)
+                        else { continue }
+                        // 本配對隱含接近速率：首轉尚無 prev.rate
+                        // 時，快速接近只能由距離差本身辨認，
+                        // lat 容忍據此與 prev.rate 取大者放大。
+                        let impliedRate = max(
+                            0, (prevRot.dist - unk.distance) / dt)
+                        let fastExcess = max(
+                            0, max(prev.rate, impliedRate)
+                                - max(snap.walk, 0))
+                        let latTol = min(
+                            0.4 + 0.15 * dt + 0.15 * fastExcess * dt,
+                            1.0)
+                        let latDiff = abs(prevRot.lat - unk.latM)
+                        guard latDiff < latTol else { continue }
+                        let maxApproachRate = max(
+                            max(snap.walk, 0) + 2.5,
+                            prev.rate * 1.3 + 0.5)
+                        guard unk.distance <= prevRot.dist + 0.6,
+                              unk.distance >= prevRot.dist
+                                - maxApproachRate * dt - 0.6
+                        else { continue }
+                        // 誤差：lat 偏差＋距離偏離預期位置（有
+                        // 實測 rate 用 rate 外推，否則步速中點），
+                        // 寬容忍不讓鄰近異物搶走正確配對。
+                        let predictedApproach = prev.rate > 0.3
+                            ? prev.rate * dt
+                            : max(snap.walk, 0) * dt / 2
+                        let midDist = prevRot.dist - predictedApproach
+                        let error = latDiff + abs(unk.distance - midDist) * 0.5
+                        if best == nil || error < best!.error {
+                            best = (i, error, prevRot.dist)
+                        }
+                    }
+                    var count = 1
+                    // 實測接近速率：逐圖距離變化即運動證據，
+                    // 靜止時速率≈0、圖齡補償不以步速棘輪壓近。
+                    // 無前圖（首圖）無證據不可當靜止：rate 以
+                    // 負值編碼步速先驗（-walk），發出/coasting
+                    // 以 |rate|×圖齡全額補償（柱首圖 2.7m 走近
+                    // 1.0m 不可仍停 caution），但 rate>0.3 的
+                    // ttcIsMeasured/coastUncertain 判定不受先驗
+                    // 污染（負值恆非實測）。有前圖後 rate 改為
+                    // 實測值（≥0），靜止證據才撤銷補償。
+                    var rate = -max(snap.walk, 0)
+                    var prevLevelRaw = WarningLevel.clear.rawValue
+                    if let best {
+                        let prev = prevTracks[best.index]
+                        count = prev.count + 1
+                        let dt = max(depthMap.captureT - prev.t, 0.01)
+                        // 接近速率以 yaw 補償後 prev 前向距離
+                        // 計，轉向造成的 dist 變化不算接近。
+                        let observed = (best.prevDist - unk.distance) / dt
+                        // 上限與已知軌跡一致（步速+對向2.5）：
+                        // 舊步速+1.5 把 3.9m/s 接近壓成 2.9，
+                        // TTC 系統性高估、danger 遲到。
+                        rate = min(max(observed, 0), snap.walk + 2.5)
+                        prevLevelRaw = prev.levelRaw
+                        prevTracks.remove(at: best.index)
+                    }
+                    // 本圖等級（含遲滯，P1-12）先算好存回軌跡，
+                    // 下一張圖/沿用期間以此為遲滯基準，邊界不閃爍。
+                    let levelFactor = depthMap.scaleCalibrated ? 0.82 : 0.70
+                    let inCorridorNow = abs(unk.latM)
+                        <= 0.6 + unk.halfWidthM
+                    // 實測 rate/TTC 進等級（與已知軌跡同慣例：
+                    // TTC 以原始距離/rate 計，距離折減不重複
+                    // 折進 TTC）：4m、rate2.9 真 TTC1.38s 須
+                    // danger，不可因折減距離2.8m>2.5 又傳
+                    // ttc:nil 而 clear 沉默。rate≤0.3 無實測
+                    // 接近證據，不給 TTC 冒充。
+                    var lvl = Self.levelFor(
+                        dist: unk.distance * levelFactor,
+                        inCorridor: inCorridorNow,
+                        ttc: rate > 0.3 ? unk.distance / rate : nil,
+                        closing: rate, hot: snap.hot)
+                    let prevLevel = WarningLevel(
+                        rawValue: prevLevelRaw) ?? .clear
+                    if inCorridorNow {
+                        let eff = unk.distance * levelFactor
+                        if prevLevel == .danger, eff < 1.5,
+                           lvl < .danger { lvl = .danger }
+                        else if prevLevel >= .caution, eff < 2.9,
+                                lvl == .clear { lvl = .caution }
+                    }
+                    // strength/maxCautionOnly（第5輪整合）：
+                    // weak 封頂 caution 且須 3 圖確認，近距
+                    // provisional 亦維持封頂（快取/coasting
+                    // 重算時同樣套用，見下方）。
+                    let cautionOnly = unk.maxCautionOnly
+                        || unk.strength == .weak
+                    if cautionOnly, lvl > .caution {
+                        lvl = .caution
+                    }
+                    let requiredConfirmations = max(
+                        unk.requiredConfirmations,
+                        unk.strength == .weak ? 3 : 2)
+                    nextTracks.append((unk.latM, unk.distance, count,
+                                       depthMap.captureT, rate,
+                                       lvl.rawValue, unk.halfWidthM,
+                                       unk.bearingDeg,
+                                       unk.widthTruncated,
+                                       unk.blocksAhead, cautionOnly,
+                                       depthPose.yawDeg))
+                    // 快速接近不等 2 圖（第5輪P0-3）：深度
+                    // 間隔約 1 秒，3m 外單圖未知下一張圖前
+                    // 已走近 1.4m。單圖一律進快取標
+                    // provisional（擋車道/綠燈），caution
+                    // 以上由 publish 給聲震（遠距 stop）。
+                    // levelRaw 存本圖
+                    // lvl（舊存 prev，遲滯基準永遠慢一圖）。
+                    unknownCached.append(
+                        (unk.distance, unk.latM, unk.bearingDeg,
+                         depthMap.captureT, unk.halfWidthM,
+                         rate, lvl.rawValue, unk.widthTruncated,
+                         !(count >= requiredConfirmations
+                           || unk.distance <= 1.8),
+                         unk.blocksAhead, cautionOnly,
+                         depthPose.yawDeg))
+                }
+                // 未配對的已確認軌跡轉 coasting（第2輪A P1-13）：
+                // 新圖掃不到不代表物體消失（遮擋/掃描門檻抖動），
+                // 短窗（擷取後 1.6 秒內）外推沿用，過期自動丟。
+                for prev in prevTracks
+                where prev.count >= 2 || prev.dist <= 3.0 {
+                    unknownCoast.removeAll {
+                        abs($0.lat - prev.lat) < 0.5
+                    }
+                    unknownCoast.append(
+                        (prev.lat, prev.dist, prev.t, prev.rate,
+                         prev.levelRaw, prev.halfWidth, prev.bearing,
+                         prev.t + 1.6, prev.widthTruncated,
+                         // prev 自存擷取 yaw，不可用本圖 yaw。
+                         prev.yaw, prev.blocksAhead,
+                         prev.maxCautionOnly))
+                }
+                unknownTracks = nextTracks
+                }
+            }
+            // 快取沿用前查圖齡：以當下時間（非幀開始時刻）驗
+            // isFresh 1.2 秒，推論耗時期間圖過期就不再沿用舊未知
+            // 位置報警告（步行 1.2 秒已移動約 1.68m，舊距離高估
+            // 剩餘距離）；下一幀 freshDepthSnapshot 回 nil 會清快取。
+            let cacheFresh = depthMap.isFresh(
+                now: Date().timeIntervalSince1970)
+            for (i, cached) in unknownCached.enumerated()
+            where cacheFresh && cached.captureT == depthMap.captureT {
+                // 圖齡補償：rate≥0 為實測接近速率（靜止≈0
+                // 不壓近）；rate<0 為首圖無證據的步速先驗，
+                // 以 |rate|×圖齡全額補償（舊 0.8m/25% 上限
+                // 遠小於位移，柱走近 1.0m 仍報遠）。只以
+                // 距離 60% 封頂防外推穿物。
+                let age = max(0, Date().timeIntervalSince1970
+                                  - cached.captureT)
+                let comp = min(abs(cached.rate) * age,
+                               cached.dist * 0.6)
+                // lat 不等比縮小（靜止障礙 lat 不變）；先以
+                // heading 差旋轉擷取座標系，再扣接近量。
+                // 無法旋轉（yaw 未量測/|Δyaw|>40°）作廢 lat：
+                // nil＋coastUncertain 擋方向、inCorridor
+                // 保守為真，不回未旋轉原值（P0）。
+                let rotated = yawRotated(
+                    dist: cached.dist, lat: cached.lat,
+                    fromYaw: cached.yaw, toYaw: snap.yaw)
+                let distNow = max(0.2,
+                                  (rotated?.dist ?? cached.dist) - comp)
+                let latNow = rotated?.lat
+                let halfWidth = cached.halfWidth
+                    + distNow * (depthMap.scaleCalibrated
+                                 ? 0.05 : 0.14)
+                    + (rotated == nil ? 0.6 : 0)
+                // 覆蓋判斷用 distNow（第2輪A P0-7）；coverage
+                // 收緊（第5輪P0-3）：須中心接近、距離接近，
+                // 且未知不可明顯更近；寬/截斷已知物只認
+                // 中心距 <0.4m。被覆蓋移除時區間併入覆蓋者
+                // 車道阻擋（mergeCoveredUnknown，P0），不整根吞。
+                let coveredByDetection = latNow.map {
+                    mergeCoveredUnknown(latNow: $0,
+                                        halfWidth: halfWidth,
+                                        distNow: distNow)
+                } ?? false
+                if !coveredByDetection {
+                    let inCorridor = latNow.map {
+                        abs($0) <= 0.6 + halfWidth
+                    } ?? true
+                    let levelFactor = depthMap.scaleCalibrated ? 0.82 : 0.70
+                    // 已確認/快取未知同樣以實測 rate/TTC 定
+                    // 等級，不可掃描當下算 danger、發出時傳
+                    // ttc:nil 洗回 clear（4m rate2.9 沉默）。
+                    var level = Self.levelFor(
+                        dist: distNow * levelFactor,
+                        inCorridor: inCorridor,
+                        ttc: cached.rate > 0.3
+                            ? distNow / cached.rate : nil,
+                        closing: cached.rate, hot: snap.hot)
+                    // 遲滯（P1-12）：與已知障礙同帶寬。
+                    let prevLevel = WarningLevel(
+                        rawValue: cached.levelRaw) ?? .clear
+                    if inCorridor {
+                        let eff = distNow * levelFactor
+                        if prevLevel == .danger, eff < 1.5,
+                           level < .danger { level = .danger }
+                        else if prevLevel >= .caution, eff < 2.9,
+                                level == .clear { level = .caution }
+                    }
+                    // 未知 provisional 無 cold 分支，給與已知
+                    // cold 相同的走廊內 ≤4.5m caution 下限：
+                    // 單圖尚無 rate 時 4m 未知不可 clear 沉默
+                    // 到 3.2m，publish 以 stop 給聲震。
+                    if cached.provisional, inCorridor,
+                       distNow <= max(1.8 + snap.walk, 4.5),
+                       level < .caution { level = .caution }
+                    // weak 封頂維持（第5輪整合）：重算等級
+                    // 不可把 weak 洗成 danger。
+                    if cached.maxCautionOnly, level > .caution {
+                        level = .caution
+                    }
+                    result.append(Obstacle(
+                        id: "unknown-\(i)", label: "未知障礙",
+                        superClass: .unknown,
+                        dist: distNow, lat: latNow,
+                        bearing: latNow.map {
+                            atan2($0, distNow) * 180 / .pi
+                        } ?? 0,
+                        level: level, inCorridor: inCorridor,
+                        tooClose: distNow < 0.8, depthUnknown: true,
+                        distText: Self.fmtDist(distNow,
+                                               tooClose: distNow < 0.8),
+                        distRangeText: Self.fmtRange(
+                            distNow, tooClose: distNow < 0.8,
+                            geo: geo, calibrated: depthMap.scaleCalibrated),
+                        ttcText: "",
+                        srcText: rotated == nil
+                            ? "深度未知障礙層，轉向後橫向位置無法確認，不給閃避方向"
+                            : "深度未知障礙層（圖齡已補償）",
+                        halfWidth: halfWidth,
+                        ttc: distNow / max(abs(cached.rate), 0.6),
+                        ttcIsMeasured: cached.rate > 0.3,
+                        widthTruncated: cached.widthTruncated,
+                        provisional: cached.provisional,
+                        distIsUpperBound: false,
+                        latUncertainty: 0.15 + distNow
+                            * (depthMap.scaleCalibrated
+                               ? 0.06 : 0.18),
+                        blocksAhead: cached.blocksAhead,
+                        maxCautionOnly: cached.maxCautionOnly,
+                        coastUncertain: rotated == nil))
+                }
             }
         } else {
-            lockedDirection = nil
+            // 無新鮮深度圖（退避/過期/深度關閉）：快取清掉；
+            // 確認軌跡保留至年齡過濾（2.5 秒）自然過期，已確認
+            // 未知物由下方 coasting 短窗沿用，不一幀消失
+            // （P1-13）。注意：有圖但預檢不可評估時不進此分支
+            // （上方 if 條件含 depthGeo/depthPose，圖在但姿態
+            // 不可評估時快取/軌跡保留，見 [] 語意預檢）。
+            // 過期/無圖不消失（P0-5）：轉 coasting 短窗
+            // 沿用；unknownScannedCaptureT 不重置 -1，防
+            // 同圖日後重掃灌確認。
+            convertCachedToCoast()
+        }
+        // 未知 coasting 發出（P1-13）：未過期、未被已知偵測或
+        // 本圖未知覆蓋者，以實測速率外推、等級遲滯沿用。
+        let coastNow = Date().timeIntervalSince1970
+        unknownCoast.removeAll { coastNow > $0.until }
+        for (i, coast) in unknownCoast.enumerated() {
+            let age = max(0, coastNow - coast.t)
+            // 同快取段：rate<0 首圖先驗以 |rate|×圖齡補償，
+            // rate≥0 實測（靜止≈0 不壓近）；60% 封頂。
+            let comp = min(abs(coast.rate) * age,
+                           coast.dist * 0.6)
+            // 無法旋轉作廢 lat（nil＋coastUncertain 擋
+            // 方向），不回未旋轉原值（P0）；被已知覆蓋
+            // 移除時區間併入覆蓋者車道阻擋，不整根吞。
+            let rotated = yawRotated(dist: coast.dist,
+                                     lat: coast.lat,
+                                     fromYaw: coast.yaw,
+                                     toYaw: snap.yaw)
+            let distNow = max(0.2,
+                              (rotated?.dist ?? coast.dist) - comp)
+            let latNow = rotated?.lat
+            let coastHalfWidth = coast.halfWidth + age * 0.3
+                + distNow * 0.14 + (rotated == nil ? 0.6 : 0)
+            let duplicated = latNow.map {
+                mergeCoveredUnknown(latNow: $0,
+                                    halfWidth: coastHalfWidth,
+                                    distNow: distNow)
+            } ?? false
+            guard !duplicated else { continue }
+            let inCorridor = latNow.map {
+                abs($0) <= 0.6 + coast.halfWidth
+            } ?? true
+            // coasting 折減誠實：未知層恆以未校準深度折減計
+            // （無圖可查 scaleCalibrated 時不假設已校準）。
+            let levelFactor = 0.70
+            // coasting 沿用實測 rate/TTC 定等級：快速接近
+            // 者漏掃一圖不可因 ttc:nil 掉回 clear 沉默。
+            var level = Self.levelFor(
+                dist: distNow * levelFactor,
+                inCorridor: inCorridor,
+                ttc: coast.rate > 0.3
+                    ? distNow / coast.rate : nil,
+                closing: coast.rate, hot: snap.hot)
+            let prevLevel = WarningLevel(rawValue: coast.levelRaw)
+                ?? .clear
+            if inCorridor {
+                let eff = distNow * levelFactor
+                if prevLevel == .danger, eff < 1.5,
+                   level < .danger { level = .danger }
+                else if prevLevel >= .caution, eff < 2.9,
+                        level == .clear { level = .caution }
+                if prevLevel > level, age <= 0.9 { level = prevLevel }
+            }
+            if coast.maxCautionOnly, level > .caution {
+                level = .caution
+            }
+            result.append(Obstacle(
+                id: "unknown-coast-\(i)", label: "未知障礙",
+                superClass: .unknown,
+                dist: distNow, lat: latNow,
+                bearing: latNow.map {
+                    atan2($0, distNow) * 180 / .pi
+                } ?? 0,
+                level: level, inCorridor: inCorridor,
+                tooClose: distNow < 0.8, depthUnknown: true,
+                distText: Self.fmtDist(distNow,
+                                       tooClose: distNow < 0.8),
+                distRangeText: Self.fmtRange(
+                    distNow, tooClose: distNow < 0.8,
+                    geo: geo, calibrated: false),
+                ttcText: "",
+                srcText: rotated == nil
+                    ? "未知障礙短暫未更新，轉向後橫向位置無法確認，不給閃避方向"
+                    : coast.rate > 0.3
+                    ? "未知障礙短暫未更新，距離以實測速率外推"
+                    : "未知障礙短暫未更新，無實測接近速率，不給閃避方向",
+                halfWidth: coastHalfWidth,
+                ttc: distNow / max(abs(coast.rate), 0.6),
+                ttcIsMeasured: coast.rate > 0.3,
+                widthTruncated: coast.widthTruncated,
+                provisional: false, distIsUpperBound: false,
+                latUncertainty: 0.2 + age * 0.3
+                    + distNow * 0.18,
+                blocksAhead: coast.blocksAhead,
+                maxCautionOnly: coast.maxCautionOnly,
+                // 無實測接近速率、或轉向後無法旋轉的未知
+                // coasting 不可單獨產生閃避方向（只警告，
+                // publish 強制 stop）。
+                coastUncertain: coast.rate <= 0.3
+                    || rotated == nil))
         }
 
-        state = WarningState(level: level, bannerText: banner,
-                             nearestTitle: title, nearestDistance: distance,
-                             nearestSub: sub)
+        // 掃描飽和隨快取保存（P0）：未掃描新圖的幀（同圖
+        // 沿用快取/深度過期轉 coast）仍標飽和擋方向，
+        // 至可評估新掃描未飽和才清，不一幀後假淨空。
+        if unknownScanSaturated { obstacleSaturated = true }
 
-        if now >= mutedUntil, level >= .caution {
-            haptics.warn(level: level, direction: lockedDirection)
-            // 施工：語音/提示音（背景需 audio 背景模式 + AVAudioSession .playback；
-            // 靜音開關會吃掉聲音，震動是主要通道）。
+        frameTimes.append(now)
+        frameTimes.removeAll { now - $0 > 2 }
+        // fps 以實際時間跨度計（第4輪A P1-5）：舊版 count/2
+        // 在啟動首秒系統性低估（1 幀=0.5fps）誤觸「辨識速度
+        // 過慢」降級；跨度法首幀無資料給 0 由 publish 降級，
+        // 2 幀起即反映真實間隔。
+        let fpsNow: Double = {
+            guard frameTimes.count >= 2,
+                  let first = frameTimes.first,
+                  now > first else { return 0 }
+            return Double(frameTimes.count - 1) / (now - first)
+        }()
+        // depthFresh 語意拆分（P0-4）：有圖≠未過期≠已掃描
+        // 可評估。publish 以 captureT 當下重驗年齡、以
+        // scanEvaluable/scanned 判未知層是否真的看過。
+        let depthFresh = depthHasMap
+            && (depthMap?.isFresh(
+                now: Date().timeIntervalSince1970) ?? false)
+        let qualityIssue = Self.imageQualityIssue(buffer)
+        let blind = blindM ?? 99
+        // P0 #6：有效傾角上限由盲區反推（與本幀 geo 同源），供降級提示。
+        let maxTiltDeg = geo.maxTiltDeg(blindLimitM: GroundGeometry.dangerDistM)
+        // 未校準降級（幾何＋深度尺度）：任一未校準都不可支撐 clear。
+        // 目前無捲尺校準流程，兩者恆未校準 → 恆常 degraded、永不
+        // 給綠，這是誠實狀態不是 bug；只降級不擋警告，caution/
+        // danger 照常觸發（見 publish）。深度未啟用/無新鮮圖時
+        // 不疊深度校準原因（已有各自降級文案）。
+        var calibrationReasons: [String] = []
+        if let reason = geo.degradedReason { calibrationReasons.append(reason) }
+        if snap.depthOn, let reason = depthMap?.degradedReason {
+            calibrationReasons.append(reason)
+        }
+        let final = result
+        Task { @MainActor in
+            // 傾角/roll/gyro 不傳快照值：publish 以當下值重驗（P0 #7），
+            // 推論期間傾出範圍不可用舊傾角發布 clear。
+            self.publish(obstacles: final, frame: frame,
+                         depthFresh: depthFresh, blind: blind,
+                         maxTiltDeg: maxTiltDeg,
+                         fpsNow: fpsNow, qualityIssue: qualityIssue,
+                         calibrationReasons: calibrationReasons,
+                         depthCaptureT: depthMap?.captureT,
+                         depthScanEvaluable: depthScanEvaluable,
+                         depthScanned: depthScannedCaptureT != nil,
+                         obstacleSaturated: obstacleSaturated,
+                         laneBlockedLeft: unknownLaneUnevaluableLeft,
+                         laneBlockedRight: unknownLaneUnevaluableRight,
+                         dropOffUnevaluable: unknownDropOffUnevaluable,
+                         frameTilt: snap.tilt, frameRoll: snap.roll,
+                         frameYawRate: snap.yawRate,
+                         yawMeasured: snap.yaw != nil)
+        }
+    }
+
+    /// 上一張成功深度圖（擷取後 1.2 秒內才回傳，否則視為無深度）。
+    /// 以 DepthMap.isFresh 判定（captureT 圖齡，含未來時間戳防護）：
+    /// 舊版 2.5 秒，步行 1.4m/s 已移動 3.5m，舊圖距離進融合會
+    /// 系統性高估剩餘距離。推論耗時造成的短暫無深度空窗屬誠實
+    /// 降級，不放寬新鮮度掩蓋。
+    private nonisolated func freshDepthSnapshot(
+        now: TimeInterval) -> DepthMapSnapshot? {
+        depthLock.lock(); defer { depthLock.unlock() }
+        guard let snapshot = lastDepthSnapshot,
+              snapshot.map.isFresh(now: now) else { return nil }
+        return snapshot
+    }
+
+    /// P0 #4：深度到期才在 depthQueue 非同步跑一張，永遠不擋偵測。
+    /// 成功：640 像素量為 416 的約 2.37 倍，不可維持 416 的
+    /// 2.5Hz 背靠背節奏（推論佔空比/發熱不可持續）。下次擷取
+    /// 間隔依 thermalState 自適應——nominal 0.7s（約 1.4Hz，
+    /// 新鮮度窗 1.2s 內接上新圖）、fair 0.85s、serious 1.3s、
+    /// critical 2.0s（過熱降載保留，空窗誠實降級不放寬圖齡）；
+    /// 且以推論完成時間保底間隔（nominal 0.35s、fair 0.45s、
+    /// serious 0.7s、critical 1.0s）——推論本身變慢時實際
+    /// 週期自動拉長為「推論耗時＋保底」（自適應降頻），不可
+    /// 背靠背連跑把裝置燒得更熱；失敗計數歸零。
+    /// 失敗：指數退避 1.2→2.4→4.8→9.6→19.2→30 秒（上限），
+    /// 以推論完成時間起算；退避期間深度圖過期，publish 誠實降級。
+    /// 同時只允許一張實際在飛（depthPhysicalInFlight 硬上限
+    /// 1）；stop/restart（generation 變更）後在途結果丟棄，
+    /// 不把舊 session 的深度圖帶進新 session。
+    private nonisolated func scheduleDepthIfDue(
+        buffer: CVPixelBuffer, now: TimeInterval,
+        scale: Double, scaleCalibrated: Bool,
+        scaleCalibratedModelVersion: String?,
+        pose: DepthCapturePose, generation: Int) {
+        depthLock.lock()
+        // 在途逾時作廢（第4輪A P1-12 修訂）：推論卡死超過
+        // 10 秒，序號遞增作廢其結果（晚完成不覆寫快照/退避、
+        // 不清新嘗試旗標）。但 CoreML prediction 無法取消，
+        // 舊版此時直接放行新嘗試，concurrent queue 每 10 秒
+        // 疊一張卡死 prediction 無界累積（各持約 3.7MB
+        // buffer）。改為物理上限把關：舊的未返回前不派新
+        // 工，深度圖過期由 publish 誠實降級、偵測照常；舊
+        // 的一旦返回，下一幀即可重新排深度（自癒）。
+        let wallNow = Date().timeIntervalSince1970
+        if depthInFlight, wallNow - depthInFlightSince > 10 {
+            depthInFlight = false
+            depthAttemptID += 1   // 作廢卡死嘗試的晚完成結果
+            Self.log.error("depth estimate in flight over 10 s; result abandoned, waiting for it to return before next attempt (no stacking)")
+        }
+        guard !depthInFlight, depthPhysicalInFlight == 0,
+              now >= nextDepthAttemptAt else {
+            depthLock.unlock(); return
+        }
+        depthInFlight = true
+        depthInFlightSince = wallNow
+        depthPhysicalInFlight += 1
+        depthAttemptID += 1
+        let attemptID = depthAttemptID
+        depthLock.unlock()
+        depthQueue.async { [weak self] in
+            guard let self else { return }
+            // 設定快照經 applyScaleSetting 寫入：不可用
+            // depth.scale = scale，那條路帶不了校準宣稱。
+            // 換模型失效：宣稱綁的 identity 與目前模型不符
+            // 時，舊模型擬合的倍率本身也不套用到新模型
+            // （舊版只擋宣稱、倍率照套），以 1.0 未校準排
+            // 程，待對新模型重新校準。無宣稱的手動倍率
+            // 不受此閘門（使用者設定，仍標未校準）。
+            let modelMismatch = scaleCalibrated
+                && scaleCalibratedModelVersion
+                    != self.depth.modelVersion
+            self.depth.applyScaleSetting(
+                modelMismatch ? 1.0 : scale,
+                calibrated: scaleCalibrated && !modelMismatch,
+                calibratedModelVersion: scaleCalibratedModelVersion)
+            // 擷取姿態隨圖保存（第5輪整合）：poseMismatch
+            // 檢查以此核對，姿態配錯的圖回 unevaluable。
+            let map = self.depth.estimate(
+                pixelBuffer: buffer, captureT: now,
+                poseTiltDeg: pose.tiltDeg,
+                poseRollDeg: pose.rollDeg)
+            let finishedAt = Date().timeIntervalSince1970
+            self.depthLock.lock()
+            // 物理返回必回收計數（無論結果是否被作廢）：
+            // 這是下一張深度可派工的唯一放行條件。
+            if self.depthPhysicalInFlight > 0 {
+                self.depthPhysicalInFlight -= 1
+            }
+            // 序號裁決（P1-12）：已被逾時作廢/stop 作廢者，
+            // 晚完成直接丟棄，不清新嘗試的 inFlight、不覆寫
+            // 快照/退避（nextDepthAttemptAt 不被推遲，返回後
+            // 下一幀即可重排）。
+            guard attemptID == self.depthAttemptID else {
+                self.depthLock.unlock(); return
+            }
+            self.depthInFlight = false
+            guard generation == self.currentGeneration() else {
+                self.depthLock.unlock(); return
+            }
+            if let map {
+                self.lastDepthSnapshot = DepthMapSnapshot(
+                    map: map, pose: pose)
+                self.depthFailures = 0
+                let captureInterval: TimeInterval
+                let finishGap: TimeInterval
+                switch ProcessInfo.processInfo.thermalState {
+                case .critical: captureInterval = 2.0; finishGap = 1.0
+                case .serious: captureInterval = 1.3; finishGap = 0.7
+                case .fair: captureInterval = 0.85; finishGap = 0.45
+                default: captureInterval = 0.7; finishGap = 0.35
+                }
+                self.nextDepthAttemptAt = max(
+                    now + captureInterval, finishedAt + finishGap)
+                self.depthLock.unlock()
+            } else {
+                self.depthFailures += 1
+                let delay = min(30.0, 1.2 * pow(2.0, Double(min(self.depthFailures - 1, 5))))
+                self.nextDepthAttemptAt = finishedAt + delay
+                let failures = self.depthFailures
+                self.depthLock.unlock()
+                Self.log.error("depth estimate failed (\(failures) consecutive), backing off \(delay) s; detection continues without depth")
+            }
+        }
+    }
+
+    /// P0 畫面品質閘門：抽樣 BGRA 亮度，太暗/過曝回降級原因。
+    /// 夜間/遮鏡頭時偵測回空不代表前方安全。
+    private nonisolated static func imageQualityIssue(_ buffer: CVPixelBuffer) -> String? {
+        guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA else {
+            return "畫面格式異常"
+        }
+        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return "畫面讀取失敗" }
+        let w = CVPixelBufferGetWidth(buffer), h = CVPixelBufferGetHeight(buffer)
+        let rowBytes = CVPixelBufferGetBytesPerRow(buffer)
+        guard w > 0, h > 0 else { return "畫面讀取失敗" }
+        let ptr = base.assumingMemoryBound(to: UInt8.self)
+        var sum = 0.0, dark = 0, bright = 0, n = 0
+        var y = 0
+        while y < h {
+            var x = 0
+            while x < w {
+                let i = y * rowBytes + x * 4
+                let lum = 0.114 * Double(ptr[i]) + 0.587 * Double(ptr[i + 1])
+                    + 0.299 * Double(ptr[i + 2])
+                sum += lum; n += 1
+                if lum < 16 { dark += 1 }
+                if lum > 245 { bright += 1 }
+                x += 16
+            }
+            y += 16
+        }
+        guard n > 0 else { return "畫面讀取失敗" }
+        let mean = sum / Double(n)
+        // 局部遮擋（P1）：整體亮度正常但中央/下方區塊幾乎全黑
+        // 或全白（手指/口袋邊緣遮住走廊），偵測等於半盲。
+        // 以 3×3 分區重算暗/亮比例（沿用抽樣步距）。
+        var zoneDark = [Int](repeating: 0, count: 9)
+        var zoneBright = [Int](repeating: 0, count: 9)
+        var zoneN = [Int](repeating: 0, count: 9)
+        var yy = 0
+        while yy < h {
+            var xx = 0
+            while xx < w {
+                let i = yy * rowBytes + xx * 4
+                let lum = 0.114 * Double(ptr[i]) + 0.587 * Double(ptr[i + 1])
+                    + 0.299 * Double(ptr[i + 2])
+                let zone = min(yy * 3 / max(h, 1), 2) * 3
+                    + min(xx * 3 / max(w, 1), 2)
+                zoneN[zone] += 1
+                if lum < 16 { zoneDark[zone] += 1 }
+                if lum > 245 { zoneBright[zone] += 1 }
+                xx += 16
+            }
+            yy += 16
+        }
+        for zone in [4, 6, 7, 8] where zoneN[zone] > 20 {
+            if Double(zoneDark[zone]) / Double(zoneN[zone]) > 0.9 {
+                return "畫面局部被遮擋，辨識不可靠"
+            }
+            if Double(zoneBright[zone]) / Double(zoneN[zone]) > 0.9 {
+                return "畫面局部過曝，辨識不可靠"
+            }
+        }
+        if mean < 18 || Double(dark) / Double(n) > 0.85 { return "畫面太暗，辨識不可靠" }
+        if mean > 235 || Double(bright) / Double(n) > 0.7 { return "畫面過曝，辨識不可靠" }
+        return nil
+    }
+
+    /// danger：dist<dangerDistM（1.2m）或實測接近 TTC<1.8s（靜止不假接近）；
+    /// 框底裁切/貼臉的等級下限在 processFrame 另行套用（P0 #6）。
+    /// caution：dist≤2.5m 或 TTC<3s 或 4.5m 內實測接近中。
+    /// 未知障礙（深度層）與已知障礙同一套門檻、等級不壓頂：
+    /// 舊版把未知 danger 壓回 caution，柱子 <1.2m 也只給黃色，
+    /// 而柱子正是 COCO 認不出、只能靠深度層的那一類。
+    private nonisolated static func levelFor(dist: Double?, inCorridor: Bool,
+                                             ttc: Double?, closing: Double,
+                                             hot: HotParameters = HotParameters())
+        -> WarningLevel {
+        guard let dist, dist.isFinite else {
+            return inCorridor ? .caution : .clear
+        }
+        var level: WarningLevel = .clear
+        if dist < GroundGeometry.dangerDistM
+            || (ttc ?? 99) < hot.dangerTtcSeconds {
+            level = .danger
+        } else if dist <= 2.5 || (ttc ?? 99) < hot.cautionTtcSeconds
+                    || (dist <= 4.5 && closing > 0.3) {
+            level = .caution
+        }
+        if !inCorridor {
+            if level == .danger { level = .caution }
+            else if level == .caution, dist > 2,
+                    (ttc ?? 99) >= hot.cautionTtcSeconds { level = .clear }
+        }
+        return level
+    }
+
+    /// 冷啟動等級（網頁 v24 gradeObstacle cold 分支原語意）：
+    /// 無歷史時以距離本身判定——走廊內 ≤1.2m danger、≤4.5m
+    /// caution；面積成長推得 growthTtc=2/growth<dangerTtc
+    /// 且 ≤3.5m 時走廊內 danger；growth>0.35 且 ≤6.5m
+    /// caution；≤6.5m 且 growing/正前方（|bearing|<10°）/
+    /// 非靜態 caution。走廊外 danger 壓 caution，caution
+    /// 且 >2.5m 壓 clear（原生無 entering，側向切入待其
+    /// 進走廊或歷史成熟後由 levelFor 判定，不假警告）。
+    /// dist 用原始距離（v24 門檻語意）；不確定性折減已在
+    /// levelFor 的 effDist 計入，兩者取 max 不重複折減。
+    private nonisolated static func coldLevel(
+        dist: Double?, inCorridor: Bool, bearing: Double,
+        superClass: SuperClass, areaGrowth: Double,
+        growing: Bool, hot: HotParameters = HotParameters())
+        -> WarningLevel {
+        guard let dist, dist.isFinite else {
+            return inCorridor ? .caution : .clear
+        }
+        let growthTtc: Double? = areaGrowth > 0.2
+            ? 2 / areaGrowth : nil
+        var level: WarningLevel = .clear
+        if inCorridor, (dist <= GroundGeometry.dangerDistM
+            || (growthTtc != nil
+                && growthTtc! < hot.dangerTtcSeconds
+                && dist <= 3.5)) {
+            level = .danger
+        } else if inCorridor, dist <= 4.5 {
+            level = .caution
+        } else if areaGrowth > 0.35, dist <= 6.5 {
+            level = .caution
+        } else if dist <= 6.5,
+                  growing || abs(bearing) < 10
+                    || superClass != .static {
+            level = .caution
+        }
+        if !inCorridor {
+            if level == .danger { level = .caution }
+            else if level == .caution, dist > 2.5 {
+                level = .clear
+            }
+        }
+        return level
+    }
+
+    /// cold 距離粗桶（v24）：歷史不足以支撐精確數字時
+    /// 只給桶，不給假精確區間。
+    private nonisolated static func fmtColdDist(
+        _ d: Double?, tooClose: Bool) -> String {
+        if tooClose { return "太近" }
+        guard let d else { return "距離未知" }
+        if d < 1.5 { return "很近" }
+        if d < 3 { return "約2–3公尺" }
+        if d < 5 { return "約3–5公尺" }
+        return "較遠"
+    }
+
+    /// 框底接觸參數（類別先驗，供 bottomEdgeEstimate）：
+    /// span = 接觸段佔框寬比例（行人腳點 0.25、車輪/家具
+    /// 底邊線接觸 1.0）；maxH = 類別合理高度上限（反推
+    /// 框頂高度超過即框底可能非接地）；minRatio = 行人
+    /// 像素高寬比下限（下半身被遮變矮胖）。fineLabel
+    /// 不明時給寬鬆上限，不誤殺真高物。
+    private nonisolated static func bottomContactParams(
+        _ det: Detection
+    ) -> (span: Double, maxHeightM: Double?, minRatio: Double?) {
+        switch det.superClass {
+        case .person:
+            return (0.25, 2.15, 1.9)
+        case .vehicle:
+            switch det.fineLabel.lowercased() {
+            case "car": return (1.0, 1.95, nil)
+            case "motorcycle": return (1.0, 1.7, nil)
+            case "bicycle": return (1.0, 1.9, nil)
+            case "bus", "truck": return (1.0, 3.6, nil)
+            case "train": return (1.0, 4.0, nil)
+            default: return (1.0, 3.6, nil)
+            }
+        case .static:
+            switch det.fineLabel.lowercased() {
+            case "chair", "bench", "couch", "dining table",
+                 "bed", "toilet", "suitcase":
+                return (1.0, 1.4, nil)
+            case "fire hydrant", "parking meter", "dog", "cat":
+                return (1.0, 1.3, nil)
+            case "potted plant", "refrigerator", "horse",
+                 "cow", "zebra", "bear":
+                return (1.0, 2.4, nil)
+            case "elephant", "giraffe":
+                return (1.0, 5.5, nil)
+            default:
+                return (1.0, 2.6, nil)
+            }
+        case .unknown:
+            return (0.5, nil, nil)
+        }
+    }
+
+    private nonisolated static func label(of sc: SuperClass) -> String {
+        switch sc {
+        case .vehicle: return "車輛"
+        case .person: return "行人"
+        case .static: return "障礙物"
+        case .unknown: return "未知障礙"
+        }
+    }
+
+    private nonisolated static func fmtDist(_ d: Double?, tooClose: Bool) -> String {
+        if tooClose { return "太近" }
+        guard let d else { return "距離未知" }
+        if d > 6 { return "6公尺以上" }
+        if d >= 4 { return "約\(String(format: "%.1f", (d * 2).rounded() / 2))公尺" }
+        return "約\(String(format: "%.1f", d))公尺"
+    }
+
+    /// 顯示區間走 Geometry.displayRange（單一來源）：已校準
+    /// ±max(0.4m, 25%)，含未校準深度成分時放寬到未校準誤差
+    /// 上界（46%），不可用窄區間冒充未校準深度的精確度。
+    private nonisolated static func fmtRange(_ d: Double?, tooClose: Bool,
+                                             geo: GroundGeometry,
+                                             calibrated: Bool) -> String {
+        if tooClose { return "太近（盲區內）" }
+        guard let d else { return "距離未知" }
+        return geo.displayRange(distanceM: d,
+                                depthScaleCalibrated: calibrated)
+    }
+
+    nonisolated static func dirOf(lat: Double?, bearing: Double) -> String {
+        if let lat {
+            if lat < -0.45 { return "左前方" }
+            if lat > 0.45 { return "右前方" }
+            return "正前方"
+        }
+        if bearing < -12 { return "左前方" }
+        if bearing > 12 { return "右前方" }
+        return "正前方"
+    }
+
+    nonisolated static func arrowOf(lat: Double?, bearing: Double) -> String {
+        switch dirOf(lat: lat, bearing: bearing) {
+        case "左前方": return "↖"
+        case "右前方": return "↗"
+        default: return "↑"
+        }
+    }
+
+    // MARK: - 發布單一狀態（主執行緒）
+
+    private func publish(obstacles newObstacles: [Obstacle], frame: FrameStamp,
+                         depthFresh: Bool, blind: Double,
+                         maxTiltDeg: Double = 90,
+                         fpsNow: Double = 99, qualityIssue: String? = nil,
+                         calibrationReasons: [String] = [],
+                         depthCaptureT: TimeInterval? = nil,
+                         depthScanEvaluable: Bool = false,
+                         depthScanned: Bool = false,
+                         obstacleSaturated: Bool = false,
+                         laneBlockedLeft: Bool = false,
+                         laneBlockedRight: Bool = false,
+                         dropOffUnevaluable: Bool = false,
+                         frameTilt: Double? = nil,
+                         frameRoll: Double? = nil,
+                         frameYawRate: Double = 0,
+                         yawMeasured: Bool = false) {
+        // P0 #7 發布時重驗新鮮度（舊版只查 isRunning）：推論期間相機
+        // 中斷/傾出範圍/stop→restart，舊幀 clear 會蓋回 notReady 或
+        // 污染新 session。任一不過直接丟棄，且不更新擷取錨點，
+        // watchdog 才能如期降級（更新了等於替舊幀續命）。
+        // 年齡錨點一律幀擷取時刻（單調）：state 寫入（didSet）與
+        // watchdog 都從擷取起算，0.7 秒舊幀只剩 0.5 秒綠窗，
+        // 不再以發布當下時間續命 1.2 秒（舊殘留約 2–2.15 秒）。
+        let frameAge = frame.age()
+        let captureUptime = ProcessInfo.processInfo.systemUptime - frameAge
+        pendingStateAnchorUptime = captureUptime
+        defer { pendingStateAnchorUptime = nil }
+        guard isRunning, frame.generation == currentGeneration() else { return }
+        // 綁 CameraSession (generation, launchEpoch)
+        // （第5輪整合）：相機重啟換 epoch 後舊幀丟棄。
+        guard frame.cameraGeneration == camera.currentGeneration,
+              frame.launchEpoch == camera.currentLaunchEpoch
+        else { return }
+        guard frameAge <= FrameStamp.maxAge else { return }
+        if cameraInterrupted {
+            applyNotReady("相機中斷")
+            return
+        }
+        lastPublishCaptureUptime = captureUptime
+        fps = fpsNow
+        // 傾角/roll/gyro 用發布當下值，不用推論開始的快照。
+        let tilt = tiltDeg
+        let roll = rollDeg
+        guard Date().timeIntervalSince(lastMotionAt) < 1 else {
+            applyNotReady("陀螺儀無資料，警告暫停")
+            return
+        }
+        obstacles = newObstacles
+        lastDepthCaptureT = depthCaptureT
+        // 傾角閘門改 Geometry tiltGate（第5輪整合，含 bias
+        // 與遲滯帶）：accepted 才可評估/給 clear/方向；
+        // hysteresisHold 降級明示、不可 clear（幾何回 nil）；
+        // paused 暫停。roll 上限用單一真相常數。
+        let publishGeo = geometrySnapshot()
+        let gate = publishGeo.tiltGate(rawTiltDeg: tilt,
+                                       wasInRange: tiltInRange)
+        tiltInRange = gate != .paused
+        guard gate == .accepted,
+              abs(roll) <= GroundGeometry.maxRollDegForWarning else {
+            let effTilt = publishGeo.effectiveTiltDeg(
+                rawTiltDeg: tilt) ?? tilt
+            let reason = abs(roll)
+                    > GroundGeometry.maxRollDegForWarning
+                ? "手機側傾，請扶正，警告暫停"
+                : gate == .hysteresisHold
+                ? "角度在邊界，重新確認中，警告暫停"
+                : effTilt < 0
+                ? "手機後仰，後鏡頭沒有朝向路面，警告暫停"
+                : effTilt < 50 ? "角度太低，請把手機立起來，警告暫停"
+                : "角度太直，警告暫停"
+            degradedReasons = [reason]
+            directionBlockedReasons = [reason]
+            warnTargetId = nil; nearestId = nil
+            state = WarningState(level: .degraded,
+                                 bannerText: "⚠ \(reason)，無法確認前方是否安全",
+                                 nearestArrow: "?",
+                                 nearestTitle: "無法確認前方",
+                                 nearestDistance: "",
+                                 nearestSub: reason,
+                                 gateReady: false, modeLabel: "警告暫停")
+            // 方向鎖空窗防護（第2輪A P1-8）：暫停/掉幀不立即
+            // 清鎖，鎖保留至自然到期。
+            expireDirectionLockIfStale()
+            // P0 #9：轉入暫停發一次非視覺訊號（內把關不重發）。
+            signalPausedIfNeeded()
+            return
+        }
+
+        // 警告目標挑選：只挑走廊內（區間重疊）caution 以上者觸發
+        // 閃避方向/聲震；走廊外障礙不觸發閃避（往旁邊閃可能正好
+        // 撞上它），另以 sideTarget 呈現 caution 橫幅但無方向指令。
+        // 走廊內排序：等級高者先，同等級 TTC 小者先（接近中的
+        // 3m 比靜止的 2m 更急），再比距離。舊版只比等級＋距離，
+        // 快速接近的車輛排在靜止近物後面，方向對著錯的目標。
+        // provisional caution 以上一律進 warnTarget 給聲震：
+        // 舊版限 1.8+步速（約3.2m），4m 快速接近 cold 已
+        // caution 卻無聲震，確認關聯一斷軌就沉默到近距。
+        // 遠距 provisional 方向保守 stop（下方把關），
+        // 不憑單幀/單圖給閃避方向，但不可沉默。
+        let warnTarget = newObstacles
+            .filter { $0.level >= .caution && $0.inCorridor }
+            .sorted {
+                if $0.level != $1.level { return $0.level > $1.level }
+                // 實測 TTC 與先驗不混比（P0-6）：換算成等效距離
+                // （實測 ttc×步速、先驗即距離），小者先。
+                func urgency(_ o: Obstacle) -> Double {
+                    if o.ttcIsMeasured, let t = o.ttc {
+                        return min(o.dist ?? 99, t * max(walkSpeed, 0.6))
+                    }
+                    return o.dist ?? 99
+                }
+                let u0 = urgency($0), u1 = urgency($1)
+                if abs(u0 - u1) > 0.05 { return u0 < u1 }
+                return ($0.dist ?? 99) < ($1.dist ?? 99)
+            }.first
+        let sideTarget = warnTarget == nil ? newObstacles
+            .filter { $0.level >= .caution && !$0.inCorridor }
+            .min { ($0.dist ?? 99) < ($1.dist ?? 99) } : nil
+        // 顯示的最近物優先走廊內（與警告相關者），無才看走廊外。
+        let nearest = newObstacles.filter { $0.inCorridor }
+            .min { ($0.dist ?? 99) < ($1.dist ?? 99) }
+            ?? newObstacles.min { ($0.dist ?? 99) < ($1.dist ?? 99) }
+
+        warnTargetId = warnTarget?.id
+        nearestId = nearest?.id
+        var degraded: [String] = []
+        // 擋方向的降級（第5輪P1 degraded仍給方向）：幾何/
+        // 掃描/姿態不可信時方向一律 stop；未校準亦擋方向
+        // （見下方 calibrationReasons），靜音/單通道關閉
+        // 只降級不擋。
+        var directionBlocked: [String] = []
+        // depthFresh 發布當下重驗（P0-4）：推論期間圖齡
+        // 可能已越圖齡上限，processFrame 的旗標會過期。
+        let depthAgeNow = depthCaptureT.map {
+            Date().timeIntervalSince1970 - $0
+        }
+        let depthFreshNow = depthFresh
+            && (depthAgeNow.map {
+                $0 >= -0.1
+                    && $0 <= DepthEstimator.maxDepthAgeSeconds
+            } ?? false)
+        if depthOn, !depthReady {
+            degraded.append("深度模型未載入，未知障礙層停用")
+            directionBlocked.append("深度模型未載入")
+        } else if depthOn, !depthFreshNow {
+            degraded.append("深度資料更新中，未知障礙層未確認")
+            directionBlocked.append("深度資料未更新")
+        } else if depthOn, !depthScanEvaluable || !depthScanned {
+            // 有新鮮圖但未掃描/unevaluable（P0-3/4）：
+            // 未知層等於沒看過，不可綠、不可給方向。
+            degraded.append("未知障礙掃描無法評估，柱子可能漏檢")
+            directionBlocked.append("未知障礙掃描無法評估")
+        } else if !depthOn {
+            degraded.append("深度輔助已關閉")
+            directionBlocked.append("深度輔助已關閉")
+        }
+        if obstacleSaturated {
+            degraded.append("障礙物過多，部分可能未列入")
+            directionBlocked.append("障礙物過多")
+        }
+        // 分車道/落差降級（整合接線）：只在深度圖新鮮且
+        // 掃描可評估時呈現（過期/unevaluable 已由上方
+        // 分支全擋，舊旗標不重複呈現）。側車道不足只
+        // 降級＋擋該側（effective 旗標傳 avoidDirection
+        // 排除該側車道），另一側可評估仍可給方向；
+        // 落差不可評估可能任一側漏檢，降級＋全擋方向。
+        let laneScanUsable = depthOn && depthFreshNow
+            && depthScanEvaluable && depthScanned
+        let effectiveLaneBlockedLeft = laneScanUsable
+            && laneBlockedLeft
+        let effectiveLaneBlockedRight = laneScanUsable
+            && laneBlockedRight
+        if effectiveLaneBlockedLeft {
+            degraded.append("左側深度覆蓋不足，左側可能有未列入障礙物，不往左閃避")
+        }
+        if effectiveLaneBlockedRight {
+            degraded.append("右側深度覆蓋不足，右側可能有未列入障礙物，不往右閃避")
+        }
+        if laneScanUsable, dropOffUnevaluable {
+            degraded.append("落差偵測無法評估，路面落差可能漏檢")
+            directionBlocked.append("落差偵測無法評估")
+        }
+        if !yawMeasured {
+            degraded.append("轉向未量測，橫向位置可能偏差")
+            directionBlocked.append("轉向未量測")
+        } else if abs(frameYawRate) > 35 {
+            degraded.append("轉向中，橫向位置重新確認")
+            directionBlocked.append("轉向中")
+        }
+        // 幀姿態與發布姿態差過大：車道以幀姿態算已不
+        // 代表現在，擋方向（車道可見範圍用幀姿態，P1）。
+        if let frameTilt, abs(frameTilt - tilt) > 6 {
+            directionBlocked.append("姿態變化中")
+        }
+        if let frameRoll, abs(frameRoll - roll) > 6 {
+            directionBlocked.append("姿態變化中")
+        }
+        // P0 #6：降級門檻是 danger 半徑不是 1.4m。盲區 >1.2m 時
+        // danger 範圍整段看不見，舊門檻讓 tilt 約 77.5–81.8° 仍可
+        // 給綠；上限角度由盲區反推（maxTiltDeg），提示使用者傾斜。
+        // blind=99 是算不出（tilt 超出幾何範圍）的哨兵，不可當公尺顯示。
+        if blind > GroundGeometry.dangerDistM {
+            directionBlocked.append("近距離盲區過大")
+            degraded.append(blind < 90
+                ? "角度太直，近距離盲區約\(String(format: "%.1f", blind))公尺，請傾斜手機（上限約\(Int(maxTiltDeg.rounded()))°）"
+                : "角度太直，近距離盲區無法估算，請傾斜手機（上限約\(Int(maxTiltDeg.rounded()))°）")
+        }
+        // 近距離橫向盲區（P0-8）：danger 距離處可見橫向範圍
+        // （含 tilt/roll，第2輪A P0-2）任一側 < 走廊半寬時，
+        // 走廊兩側近處看不見，不可給綠。算不出範圍亦降級。
+        let dangerLatRange = geometrySnapshot().visibleLatRangeM(
+            atForwardM: GroundGeometry.dangerDistM,
+            tiltDeg: frameTilt ?? tilt,
+            rollDeg: frameRoll ?? roll)
+        // 逐側帶號檢查（第4輪A P0-3）：舊版 min(abs) 在
+        // roll 使可見範圍整段偏一側（left>0）時仍可能通過，
+        // 另一側走廊盲區被漏判。
+        if dangerLatRange == nil
+            || dangerLatRange!.left > -0.6
+            || dangerLatRange!.right < 0.6 {
+            degraded.append("近距離左右視野不足，走廊兩側可能有盲區")
+            directionBlocked.append("近距離左右視野不足")
+        }
+        // FOV（P0 修復）：硬體值已知時焦距直接以硬體值計算，
+        // 設定值差多少都不進計算、不再降級擋方向；只有校準
+        // 紀錄 FOV 與硬體差 >5° 時，bias（舊 FOV 下擬合）＋
+        // 硬體 FOV 組合未驗證，降級擋方向需重校。硬體值
+        // 未知時才退回設定值 fallback（未驗證），降級擋方向
+        // 不可當相符給綠。
+        let fovUnknown = fovStatusUnknown
+            || hardwareFovDeg == nil
+            || !(hardwareFovDeg?.isFinite ?? false)
+        let fovMismatch = !fovUnknown
+            && (geometryCalibrationRecord.map { cal in
+                hardwareFovDeg.map {
+                    abs($0 - cal.longEdgeFovDeg)
+                        > GroundGeometry.fovMismatchToleranceDeg
+                } ?? false
+            } ?? false)
+        if fovUnknown {
+            degraded.append(fovUnknownReason.map {
+                "鏡頭視野角未確認（\($0)），以設定值估算未驗證，距離可能偏差，不給閃避方向"
+            } ?? "鏡頭視野角未確認，以設定值估算未驗證，距離可能偏差，不給閃避方向")
+            directionBlocked.append("鏡頭視野角未確認")
+        } else if fovMismatch, let hw = hardwareFovDeg {
+            degraded.append("校準視野角與鏡頭規格不符（鏡頭約\(Int(hw.rounded()))°），需重新校準，不給閃避方向")
+            directionBlocked.append("校準視野角與鏡頭不符")
+        }
+        if !cameraReadyState || !camera.isReady {
+            degraded.append("相機串流未驗證就緒")
+            directionBlocked.append("相機串流未驗證就緒")
+        }
+        if muted { degraded.append("靜音中") }
+        if !soundOn { degraded.append("警告聲音已關閉") }
+        else if Date() >= mutedUntil,
+                let reason = sound.degradationReason {
+            // 音量 0/過低、session 未啟動、來電中斷：聲音通道
+            // 實際不可用，不可給綠、不可假裝聽得到。
+            degraded.append(reason)
+        }
+        // P0：震動是主要警告通道，關閉/不可用不可給綠。
+        if !vibrationOn { degraded.append("震動已關閉") }
+        else if !haptics.isReady { degraded.append("震動不可用") }
+        // 雙通道關閉不可繞過（第5輪P1）：聲音與震動都
+        // 不可用（關閉或靜音＋震動關）時方向指令無非視覺
+        // 送達管道，只給 stop＋明示，不假裝已警告。
+        let soundUsable = soundOn && Date() >= mutedUntil
+            && sound.degradationReason == nil
+        let hapticUsable = vibrationOn && haptics.isReady
+        if !soundUsable, !hapticUsable {
+            degraded.append("警告聲音與震動皆不可用")
+            directionBlocked.append("警告聲音與震動皆不可用")
+        }
+        // P0：辨識太慢時畫面狀態已過期（步行 1.4m/s），不可給綠。
+        if fpsNow < 3 {
+            degraded.append("辨識速度過慢")
+            directionBlocked.append("辨識速度過慢")
+        }
+        // P0：太暗/過曝時偵測器等於看不見，不可給綠。
+        if let qualityIssue {
+            degraded.append(qualityIssue)
+            directionBlocked.append(qualityIssue)
+        }
+        // 過熱降載（handleFrame 已降 fps 上限）：明示降級，
+        // 不默默變慢還給綠；fair 不降級、只降載。
+        switch ProcessInfo.processInfo.thermalState {
+        case .serious, .critical:
+            degraded.append("裝置過熱，辨識已降速")
+        default: break
+        }
+        // 未校準（幾何/深度任一）擋左右閃避方向（fail-closed）：
+        // 距離誤差上界達 46% 時，真距 1.8m 可報成 2.6m，車道
+        // 是在錯誤平面驗的；以最壞情況驗車道仍須信任該上界
+        // 與橫向誤差模型，故不採。只給 stop/警告＋誠實文案，
+        // caution/danger 照常觸發。排在清單尾端，讓可立即
+        // 處理的原因（靜音/過熱/盲區）先顯示。
+        if !calibrationReasons.isEmpty {
+            directionBlocked.append(
+                "距離未校準（幾何或深度尺度），車道平面不可信")
+        }
+        degraded.append(contentsOf: calibrationReasons)
+        // 走廊內 ≤6m 有障礙物（即使未達警告門檻）不給綠（clearBlocker）
+        // P0：距離未知或 6m 內任何障礙（含通道外）都擋綠；
+        // 舊版只看通道內，側邊近障礙/未知距離仍可綠色。
+        let corridorPresent = newObstacles.contains {
+            $0.dist == nil || ($0.dist ?? 99) <= 6
+        }
+
+        var level: WarningLevel
+        var banner: String
+        var arrow = "↑", title = "", distance = "", sub = ""
+        var direction: String?
+
+        if let target = warnTarget {
+            level = target.level
+            // 方向只經 resolveAvoidDirection 一處裁決，橫幅/文案與下方
+            // 聲音/震動讀同一結果；不可在此把新方向覆寫回舊鎖定方向
+            // 冒充 fresh——續鎖只准 fresh 實算同向時（P1-8）。
+            // urgent 定義（第2輪A P1-9）：舊版只認 dist≤1.2，
+            // TTC 觸發的 danger（遠處快速接近）、裁切/貼臉
+            // （dist=盲區上限或未知）換向都要等滿鎖＋3 幀。
+            // danger 且（近距/貼臉/實測 TTC≤2 秒/距離未知）
+            // 皆屬急迫，2 幀確認且不等鎖到期。
+            // urgent 漏類別補齊（第5輪P1）：caution 但
+            // TTC 極短/貼臉/距離未知/provisional 近距同樣
+            // 不可等滿鎖。
+            let urgent = (level == .danger
+                && ((target.dist ?? 99) <= 1.8
+                    || target.tooClose
+                    || target.dist == nil
+                    || (target.ttcIsMeasured
+                        && (target.ttc ?? 99) <= 2.0)))
+                || target.tooClose
+                || (target.dist ?? 99) <= 1.0
+                || (target.ttcIsMeasured
+                    && (target.ttc ?? 99) <= 1.5)
+                || (target.provisional
+                    && (target.dist ?? 99) <= 1.8)
+            // blocksAhead 前方阻擋（第5輪整合）：任一走廊內
+            // caution+ 寬塊阻擋者存在，方向強制 stop
+            // （前方阻擋請停下，不給閃避方向）。
+            let blocksAhead = newObstacles.contains {
+                $0.blocksAhead && $0.inCorridor
+                    && $0.level >= .caution
+            }
+            if blocksAhead {
+                directionBlocked.append("前方阻擋，請停下")
+                if !degraded.contains("前方阻擋，請停下") {
+                    degraded.append("前方阻擋，請停下")
+                }
+            }
+            // 無實測 coasting 目標不可單獨產生閃避方向：
+            // 位置未經本幀確認，方向可能是假的；只警告＋
+            // stop（fail-closed），等重新實測再給方向。
+            if target.coastUncertain {
+                directionBlocked.append(
+                    "目標短暫漏偵測且無實測接近速率")
+            }
+            // 遠距 provisional（未確認）只給聲震＋stop：
+            // 近距（≤1.8+步速）維持原方向流程，遠距不憑
+            // 單幀/單圖承諾閃避側，確認後再給方向。
+            if target.provisional, !target.tooClose,
+               (target.dist ?? 99) > 1.8 + walkSpeed {
+                directionBlocked.append(
+                    "新障礙確認中，保守停下")
+            }
+            direction = !directionBlocked.isEmpty ? "stop"
+                : resolveAvoidDirection(
+                    fresh: avoidDirection(
+                        target: target, all: newObstacles,
+                        frameTilt: frameTilt ?? tilt,
+                        frameRoll: frameRoll ?? roll,
+                        laneBlockedLeft: effectiveLaneBlockedLeft,
+                        laneBlockedRight: effectiveLaneBlockedRight),
+                    urgent: urgent)
+            if !directionBlocked.isEmpty {
+                // P0：一幀 blocked 不可清鎖——次幀立即反向會
+                // 與使用者正執行的原側閃避相衝。轉 stop 過渡
+                // 保留原側，反向須 stop 停留＋連續確認。
+                transitionDirectionLockToStop()
+            }
+            let avoid = avoidText(direction: direction)
+            banner = level == .danger ? "⚠ 危險 — \(avoid)" : "⚠ 注意 — \(avoid)"
+            arrow = Self.arrowOf(lat: target.lat, bearing: target.bearing)
+            title = "\(target.label) \(Self.dirOf(lat: target.lat, bearing: target.bearing))"
+            distance = target.distRangeText
+            // P0 #10：警告中 degraded 清單不顯示，震動失效須在此明示，
+            // 否則使用者以為震動通道還在、只剩聲音/畫面卻不自知。
+            var subParts = [target.ttcText, target.srcText, avoid]
+            if !directionBlocked.isEmpty {
+                subParts.append(
+                    directionBlocked.joined(separator: "、")
+                    + "，不給閃避方向")
+            }
+            // 警告中 degraded 理由不截斷（第5輪P1）。
+            subParts.append(contentsOf: degraded)
+            if vibrationOn, !haptics.isReady {
+                subParts.append("震動不可用，請靠聲音與畫面")
+            }
+            if soundOn, Date() >= mutedUntil,
+               let reason = sound.degradationReason {
+                subParts.append(reason)
+            }
+            sub = subParts.filter { !$0.isEmpty }.joined(separator: " · ")
+        } else if let side = sideTarget {
+            // 走廊外 caution：橫幅提醒但不給閃避方向、不發方向
+            // 聲震（direction 維持 nil，下方走 resetGate 分支）；
+            // 往旁邊閃可能正好撞上它，正確動作是自己看路。
+            level = .caution
+            banner = "⚠ 注意 — 側邊有障礙物，仍請自己看路"
+            arrow = Self.arrowOf(lat: side.lat, bearing: side.bearing)
+            title = "\(side.label) \(Self.dirOf(lat: side.lat, bearing: side.bearing))"
+            distance = side.distRangeText
+            sub = [side.ttcText, side.srcText, "不在正前方走廊，不給閃避方向"]
+                .filter { !$0.isEmpty }.joined(separator: " · ")
+        } else if let near = nearest {
+            level = (degraded.isEmpty && !corridorPresent) ? .clear : .degraded
+            banner = corridorPresent
+                ? "⚠ 偵測中，前方有障礙物，仍請自己看路"
+                : degraded.isEmpty
+                ? "✓ 偵測中，沒有立即警告，仍請自己看路"
+                : "⚠ 偵測中，但\(degraded.joined(separator: "、"))，仍請自己看路"
+            arrow = Self.arrowOf(lat: near.lat, bearing: near.bearing)
+            title = "\(near.label) \(Self.dirOf(lat: near.lat, bearing: near.bearing))"
+            distance = near.distRangeText
+            sub = ([near.ttcText, near.srcText] + degraded)
+                .filter { !$0.isEmpty }
+                .joined(separator: " · ")
+            if sub.isEmpty { sub = "仍請自己看路" }
+        } else {
+            level = degraded.isEmpty ? .clear : .degraded
+            banner = degraded.isEmpty
+                ? "✓ 偵測中，沒有立即警告，仍請自己看路"
+                : "⚠ 偵測中，但\(degraded.joined(separator: "、"))，仍請自己看路"
+            title = (depthFreshNow && depthScanned
+                     && depthScanEvaluable)
+                ? "沒有偵測到障礙物" : "沒有已知障礙物"
+            sub = degraded.isEmpty
+                ? "細桿遠距可能漏，仍請自己看路"
+                : "\(degraded.joined(separator: "、"))，仍請自己看路"
+        }
+
+        // danger 停留階梯降級，不直跳綠：以最後 danger 幀起算
+        // （舊版以進入 danger 起算，danger 持續越久解除時越能
+        // 直跳綠色）。0.9 秒內維持 danger（目標消失可能是漏
+        // 偵測，不可立刻宣稱安全）；之後 1.5 秒內 clear 先降為
+        // degraded 黃色過渡，確認前方再走，期滿才可給綠。
+        // caution 目標在停留期內照常給方向，但等級維持 danger。
+        let publishNow = Date()
+        if level == .danger {
+            lastDangerAt = publishNow
+        } else if publishNow.timeIntervalSince(lastDangerAt) < 0.9 {
+            level = .danger
+            if warnTarget == nil {
+                banner = "⚠ 危險 — 請停下，確認左右再走"
+                direction = "stop"
+                if nearest == nil {
+                    arrow = "↑"; title = "請停下確認"
+                    distance = ""; sub = "剛才前方有危險，確認左右再走"
+                }
+            }
+        } else if level == .clear,
+                  publishNow.timeIntervalSince(lastDangerAt) < 2.4 {
+            level = .degraded
+            banner = "⚠ 危險剛解除，仍請自己看路，確認前方再走"
+            sub = [sub, "危險剛解除"].filter { !$0.isEmpty }
+                .joined(separator: " · ")
+        }
+        degradedReasons = degraded
+        directionBlockedReasons = directionBlocked
+        state = WarningState(level: level, bannerText: banner,
+                             nearestArrow: arrow, nearestTitle: title,
+                             nearestDistance: distance, nearestSub: sub,
+                             gateReady: true, modeLabel: "偵測中")
+        // P0 #9：曾發暫停訊號且 gateReady 已連續穩定、且無任何
+        // degraded（深度過期/盲區/fps<3/未校準等）才發恢復訊號
+        // （上升雙聲+短震）；degraded 時沉默＋畫面降級，不宣稱
+        // 保護恢復。正有警告（含 danger 停留）時不疊加。
+        signalResumedIfStable(
+            warnTargetPresent: warnTarget != nil || level >= .caution,
+            degradedPresent: !degraded.isEmpty)
+
+        // 聲音/震動（靜音期間不發聲音、震動照發）。方向已在上方
+        // 裁決完畢，此處只讀結果、不再動鎖：同方向續鎖正是舊版
+        // 鎖永不過期的來源。節奏（退避/升級立即/換向立即）由
+        // WarningSound/Haptics 共用的 AlertRepeatGate 把關，
+        // 每幀呼叫 warn 即可，不在此另做冷卻計時。
+        if let direction, level >= .caution {
+            // P0 #10：warn 回 false = 確定沒響，當場標示降級，
+            // 不等下一幀；失效回報 handler 亦會補上，兩處皆冪等。
+            if vibrationOn, !haptics.warn(level: level, direction: direction),
+               !state.nearestSub.contains("震動不可用") {
+                state.nearestSub = [state.nearestSub, "震動不可用，請靠聲音與畫面"]
+                    .filter { !$0.isEmpty }.joined(separator: " · ")
+            }
+            if soundOn, Date() >= mutedUntil,
+               !sound.warn(level: level, direction: direction),
+               !state.nearestSub.contains("警告聲音") {
+                state.nearestSub = [state.nearestSub,
+                    sound.degradationReason ?? "警告聲音不可用，請靠震動與畫面"]
+                    .filter { !$0.isEmpty }.joined(separator: " · ")
+            }
+        } else if sideTarget != nil, level >= .caution,
+                  warnTarget == nil {
+            // 走廊外 caution 不再無聲（P1）：非方向性提醒
+            // （置中聲＋停下節奏），不給閃避方向；方向鎖保留
+            // 至到期（P1-8），走廊目標一幀掉出不重置換向保護。
+            expireDirectionLockIfStale()
+            if vibrationOn { haptics.warn(level: .caution, direction: "stop") }
+            if soundOn, Date() >= mutedUntil {
+                sound.warn(level: .caution, direction: "stop")
+            }
+        } else {
+            // 無警告目標（含 danger 階梯過渡期）：兩通道退避
+            // 歸零，下一集警告立即發聲；方向鎖保留至自然到期
+            // （P1-8 空窗防護：單幀漏偵測清鎖會讓下一幀可
+            // 立即反向承諾，與使用者正執行的閃避相衝突）。
+            expireDirectionLockIfStale()
+            sound.resetGate()
+            haptics.resetGate()
+        }
+    }
+
+    /// 方向鎖裁決（每幀只呼叫一次，顯示/聲音/震動共用回傳值）。
+    ///
+    /// - 無承諾方向：立即承諾 fresh，鎖固定 1.5 秒。
+    /// - fresh 與承諾相同：維持；鎖到期而 fresh 實算仍同向才
+    ///   續一期（P1-8 空窗防護）。fresh 每幀實算車道，堵住時
+    ///   不會同向，故不會永久鎖死在已堵側。
+    /// - fresh 為 stop（鎖定側被堵、兩側皆堵、或距離/橫向未知）：
+    ///   立即改 stop，不等鎖到期，並起 0.6 秒短鎖，之後換向
+    ///   仍受短鎖與下方遲滯把關（urgent 可不等鎖）。
+    /// - fresh 為不同側向：先輸出 stop（新方向意味原側可能已被堵，
+    ///   不可繼續叫往原側，也不可單幀翻向）；須連續
+    ///   `directionChangeConfirmFrames` 幀同為新方向、且原鎖已到期，
+    ///   才承諾新方向並起新的固定鎖。計數在鎖定期內照常累積，
+    ///   到期後第一幀同向即可換，不必再等滿 N 幀。
+    /// - blocked/stop 打斷側向承諾後（P0）：原側保留在
+    ///   directionBeforeStop。回原側可立即重新承諾（使用者
+    ///   本就往該側執行、車道已重算）；反向須 stop 停留
+    ///   ≥`directionReversalStopDwell` 且新側連續確認滿幀數
+    ///   （urgent 2、一般 3）才可承諾，期間一律輸出 stop。
+    ///   一幀 blocked 清鎖、次幀立即反向的舊路徑已移除。
+    private func resolveAvoidDirection(fresh: String, urgent: Bool = false,
+                                       now: Date = Date()) -> String {
+        guard let locked = lockedDirection else {
+            lockedDirection = fresh
+            directionLockUntil = now.addingTimeInterval(Self.directionLockDuration)
+            pendingDirection = nil
+            pendingDirectionCount = 0
+            directionBeforeStop = nil
+            directionStopSince = nil
+            return fresh
+        }
+        if fresh == locked {
+            pendingDirection = nil
+            pendingDirectionCount = 0
+            if locked != "stop" {
+                directionBeforeStop = nil
+                directionStopSince = nil
+            }
+            // 鎖到期而 fresh 仍同向：重新承諾一期（第2輪A
+            // P1-8）。舊版到期後不續鎖，長警告後段方向保護
+            // 消失（空窗），翻向只剩計數門檻。fresh 是本幀
+            // 車道實算結果，同向續鎖不會把人鎖在已堵側——
+            // 堵住時 fresh 會變 stop/反向，不進此分支。
+            if now > directionLockUntil {
+                directionLockUntil = now.addingTimeInterval(
+                    Self.directionLockDuration)
+            }
+            return locked
+        }
+        if fresh == "stop" {
+            // stop 也起短鎖並保留原側（P0）：stop 後反向
+            // 承諾須停留＋連續確認，不可次幀直接翻向。
+            transitionDirectionLockToStop(now: now)
+            return "stop"
+        }
+        if locked == "stop", fresh == directionBeforeStop {
+            // stop 過渡後回原側：車道已重算、使用者本就往
+            // 該側執行，立即重新承諾，不必等確認幀。
+            lockedDirection = fresh
+            directionLockUntil = now.addingTimeInterval(
+                Self.directionLockDuration)
+            pendingDirection = nil
+            pendingDirectionCount = 0
+            directionBeforeStop = nil
+            directionStopSince = nil
+            return fresh
+        }
+        if pendingDirection == fresh,
+           now.timeIntervalSince(pendingDirectionAt) <= 0.8 {
+            pendingDirectionCount += 1
+        } else {
+            pendingDirection = fresh
+            pendingDirectionCount = 1
+        }
+        pendingDirectionAt = now
+        // 急迫度分級（P1）：danger 近距離換向只需 2 幀確認且
+        // 不等鎖到期；一般 caution 維持 3 幀＋鎖到期。
+        // P0 例外：stop 過渡後反向（locked=stop 且 fresh 與
+        // 原側相反）不看鎖到期、urgent 也不豁免停留——須
+        // stop 已停留 ≥0.3 秒且連續確認滿幀數，期間輸出
+        // stop，讓使用者先停下再反向。
+        let needed = urgent ? 2 : Self.directionChangeConfirmFrames
+        let reversingAfterStop = locked == "stop"
+            && directionBeforeStop != nil
+            && fresh != directionBeforeStop
+        let stopDwellMet = directionStopSince.map {
+            now.timeIntervalSince($0)
+                >= Self.directionReversalStopDwell
+        } ?? false
+        if pendingDirectionCount >= needed,
+           reversingAfterStop
+               ? stopDwellMet
+               : (urgent || now > directionLockUntil) {
+            lockedDirection = fresh
+            directionLockUntil = now.addingTimeInterval(Self.directionLockDuration)
+            pendingDirection = nil
+            pendingDirectionCount = 0
+            directionBeforeStop = nil
+            directionStopSince = nil
+            return fresh
+        }
+        return "stop"
+    }
+
+    /// 方向鎖轉 stop 過渡（P0）：blocked/設定變更/fresh=stop
+    /// 打斷側向承諾時呼叫，取代舊 clearDirectionLock 清鎖。
+    /// 保留原側與最早 stop 起始時刻供反向停留判定；連續
+    /// blocked 只延長短鎖、不重置停留起算。無側向承諾時
+    /// 不製造 stop 鎖，首個可信方向仍可立即承諾。
+    private func transitionDirectionLockToStop(now: Date = Date()) {
+        if let locked = lockedDirection, locked != "stop" {
+            directionBeforeStop = locked
+            directionStopSince = now
+        } else if lockedDirection == nil {
+            directionBeforeStop = nil
+            directionStopSince = nil
+            pendingDirection = nil
+            pendingDirectionCount = 0
+            pendingDirectionAt = .distantPast
+            return
+        }
+        lockedDirection = "stop"
+        directionLockUntil = max(directionLockUntil,
+                                 now.addingTimeInterval(0.6))
+        pendingDirection = nil
+        pendingDirectionCount = 0
+        pendingDirectionAt = .distantPast
+    }
+
+    private func clearDirectionLock() {
+        lockedDirection = nil
+        directionLockUntil = .distantPast
+        pendingDirection = nil
+        pendingDirectionCount = 0
+        pendingDirectionAt = .distantPast
+        directionBeforeStop = nil
+        directionStopSince = nil
+    }
+
+    /// 方向鎖空窗防護（P1-8）：警告暫停/掉幀/走廊外期間只清
+    /// 待確認計數，鎖本身保留至到期才清；到期後才允許全新
+    /// 承諾。stop() 仍用 clearDirectionLock 全清；blocked/
+    /// 設定變更改走 transitionDirectionLockToStop（P0）。
+    private func expireDirectionLockIfStale(now: Date = Date()) {
+        // 1 幀間隙不清 pending（第5輪P1）：警告短暫掉幀
+        // 後換向確認進度保留 0.8 秒，逾時才清；鎖本身
+        // 保留至到期（原 P1-8 語意）。
+        if now.timeIntervalSince(pendingDirectionAt) > 0.8 {
+            pendingDirection = nil
+            pendingDirectionCount = 0
+        }
+        if now > directionLockUntil {
+            lockedDirection = nil
+            directionLockUntil = .distantPast
+            // 反向過渡紀錄隨鎖到期一併清（P0）：不可留
+            // beforeStop 在無鎖狀態，否則次幀全新承諾與
+            // 殘留紀錄語意不一致。
+            directionBeforeStop = nil
+            directionStopSince = nil
+        }
+    }
+
+    /// 閃避方向：以車道區間檢查，不把人導向另一障礙。
+    /// 閃避車道 = 目標區間 [lat−halfWidth, lat+halfWidth] 外側
+    /// 緊鄰的 0.7m 寬通道（人寬＋餘裕）；該通道與任何相關距離
+    /// 內障礙物的區間重疊即視為被堵。舊版只看其他障礙中心點
+    /// 在哪一側，寬車中心在左、車身已侵入右車道時仍叫人往右。
+    /// 車道中心超過 ±1.8m 不導（閃太遠可能進車道/未知區域），
+    /// 兩側皆堵或不可達 → stop。走廊外目標不觸發閃避
+    /// （publish 只對走廊內目標呼叫，此處再守一次）。
+    private func avoidDirection(target: Obstacle, all: [Obstacle],
+                                frameTilt: Double? = nil,
+                                frameRoll: Double? = nil,
+                                laneBlockedLeft: Bool = false,
+                                laneBlockedRight: Bool = false) -> String {
+        // blocksAhead 前方阻擋不給閃避方向（第5輪整合）；
+        // 無實測 coasting 目標同樣不給（假方向防護，publish
+        // 已擋，此處再守一次）。
+        guard !target.blocksAhead, !target.coastUncertain,
+              target.inCorridor,
+              let lat = target.lat, lat.isFinite else { return "stop" }
+        let laneHalf = 0.40
+        // 車道可見範圍用幀姿態（第5輪P1），不用 publish
+        // 當下姿態——障礙 lat 是幀座標系算的。
+        let useTilt = frameTilt ?? tiltDeg
+        let useRoll = frameRoll ?? rollDeg
+        guard useTilt.isFinite, useRoll.isFinite else { return "stop" }
+        let targetHalf = target.halfWidth
+            + (target.widthTruncated ? 0.4 : 0)
+            + target.latUncertainty
+        // 橫向裁切往裁切側延伸（第5輪整合）：lat 是界，
+        // 車道中心須離裁切側區間更遠。
+        let targetHalfLeft = targetHalf
+            + (target.clippedLeft ? 0.4 : 0)
+        let targetHalfRight = targetHalf
+            + (target.clippedRight ? 0.4 : 0)
+        let visibleMargin = target.widthTruncated ? 0.25 : 0.15
+        let targetDist = target.dist ?? 1.2
+        // 車道淨空評分（第5輪P1 二值判定/只查相鄰車道）：
+        // 在每側搜尋多個候選中心（間隙 0.25 起、步進
+        // 0.15、中心 ≤1.8m），以最小淨空（對障礙區間與
+        // 可見邊緣）評分，取最佳者；相鄰車道被堵但外側
+        // 車道淨空足夠時不再一律 stop（方向常為 stop 修復）。
+        // 可見性驗整條近身路徑（P0-2/3）：在多個前進距離
+        // 平面驗車道區間（近處側邊盲區擋方向），不只驗
+        // 目標距離平面；裁切目標 dist 是上限，驗到 0.6m
+        // 近平面且用完整車道寬（不內插縮小）。
+        func laneScore(center: Double) -> Double? {
+            guard abs(center) <= 1.8, center.isFinite else { return nil }
+            var planes: [Double] = [0.8, 1.2, 1.8, 2.5, 3.5]
+                .filter { $0 < targetDist }
+            planes.append(max(targetDist, 0.6))
+            planes.append(targetDist + 1.0)  // 穿越後仍須可見
+            var minClearance = Double.greatestFiniteMagnitude
+            for d in planes {
+                guard let range = geometrySnapshot()
+                    .visibleLatRangeM(atForwardM: d,
+                                      tiltDeg: useTilt,
+                                      rollDeg: useRoll)
+                else { return nil }
+                // 路徑內插：近處車道中心按比例靠近走廊；
+                // 裁切/貼臉目標實際距離未知，用完整中心。
+                let frac = (target.distIsUpperBound || target.tooClose)
+                    ? 1.0
+                    : min(1.0, d / max(targetDist, 0.6))
+                let c = center * frac
+                let lo = c - laneHalf, hi = c + laneHalf
+                if d < targetDist, !target.distIsUpperBound {
+                    // 近身路徑平面：車道中心線須可見（近處
+                    // 側邊盲區擋方向，P0-2）；全寬在此平面
+                    // 必然超出窄 hfov，要求全寬等於永遠
+                    // stop，改以中心線＋障礙淨空把關，殘留
+                    // 見報告。目標/穿越平面仍驗全寬。
+                    guard c >= range.left, c <= range.right
+                    else { return nil }
+                    minClearance = min(minClearance,
+                                       c - range.left,
+                                       range.right - c)
+                } else {
+                    guard lo >= range.left + visibleMargin,
+                          hi <= range.right - visibleMargin
+                    else { return nil }
+                    minClearance = min(minClearance,
+                                       lo - range.left,
+                                       range.right - hi)
+                }
+            }
+            // 障礙淨空：相關距離擴到 target+3m（P1 舊
+            // +1.5m 漏掉穿越後緊鄰的障礙）；位置未知者
+            // 保守堵全部車道；provisional 同樣擋（P0-1）。
+            // 淨空沿路徑依障礙距離內插驗證：車道中心由
+            // 0 線性移至 center（到達 targetDist 時完成），
+            // 在障礙所在平面以內插中心驗區間。舊版一律用
+            // 目標平面 center 驗所有障礙，近處障礙堵住
+            // 路徑入口時仍叫往該側（假方向）。
+            for o in all where o.id != target.id {
+                let relevant = o.tooClose || o.dist == nil
+                    || (o.dist ?? 99) <= targetDist + 3.0
+                guard relevant else { continue }
+                guard let oLat = o.lat, oLat.isFinite else {
+                    return nil
+                }
+                let oHalf = o.halfWidth
+                    + (o.widthTruncated ? 0.4 : 0)
+                    + o.latUncertainty
+                let oLo = oLat - oHalf - (o.clippedLeft ? 0.4 : 0)
+                let oHi = oLat + oHalf + (o.clippedRight ? 0.4 : 0)
+                // 路徑在障礙平面的車道區間 [pathLo, pathHi]：
+                // 已知距離依比例內插；障礙 dist 為上限
+                // （真實更近、位移更少）時取 0→內插中心的
+                // 掃掠區間；距離未知無法內插，取整條掃掠
+                // 區間保守驗證。目標 dist 為上限/貼臉時
+                // 位移須提前完成，frac=1（同可見性驗證）。
+                let pathLo: Double
+                let pathHi: Double
+                if let oDist = o.dist, oDist.isFinite {
+                    let frac = (target.distIsUpperBound
+                                || target.tooClose)
+                        ? 1.0
+                        : min(1.0, max(0, oDist)
+                              / max(targetDist, 0.6))
+                    let c = center * frac
+                    if o.distIsUpperBound {
+                        pathLo = min(0, c) - laneHalf
+                        pathHi = max(0, c) + laneHalf
+                    } else {
+                        pathLo = c - laneHalf
+                        pathHi = c + laneHalf
+                    }
+                } else {
+                    pathLo = min(0, center) - laneHalf
+                    pathHi = max(0, center) + laneHalf
+                }
+                let gap = max(pathLo - oHi, oLo - pathHi)
+                // 車道間隙至少 0.25m（舊 0.1 不足，P1）：
+                // gap<0.25 視為被堵，否則計入淨空評分。
+                guard gap >= 0.25 else { return nil }
+                minClearance = min(minClearance, gap)
+            }
+            // 離走廊越遠扣分（閃太遠進未知區域的風險）。
+            return minClearance - abs(center) * 0.10
+        }
+        func bestLane(side: Double) -> Double? {
+            var best: Double? = nil
+            var gap = 0.25
+            while gap <= 1.0 {
+                let sideHalf = side < 0
+                    ? targetHalfLeft : targetHalfRight
+                let center = lat + side
+                    * (sideHalf + laneHalf + gap)
+                if let score = laneScore(center: center) {
+                    if best == nil || score > best! { best = score }
+                }
+                gap += 0.15
+            }
+            return best
+        }
+        // 分車道覆蓋不足只擋該側（整合接線）：不足側
+        // 車道不可判淨空、評分直接 nil，另一側照常評分
+        // 給方向；兩側皆不足自然回 stop。
+        let leftScore = laneBlockedLeft ? nil : bestLane(side: -1)
+        let rightScore = laneBlockedRight ? nil : bestLane(side: 1)
+        if abs(lat) <= 0.15 {
+            switch (leftScore, rightScore) {
+            case let (l?, r?): return l >= r ? "left" : "right"
+            case (_?, nil): return "left"
+            case (nil, _?): return "right"
+            case (nil, nil): return "stop"
+            }
+        }
+        // 目標偏一側優先反側；反側全堵就停，不往目標側
+        // 擠（淨空評分再高也不穿越目標區間）。
+        if lat > 0.15 { return leftScore != nil ? "left" : "stop" }
+        return rightScore != nil ? "right" : "stop"
+    }
+
+    private func avoidText(direction: String?) -> String {
+        switch direction {
+        case "left": return "請往左閃避"
+        case "right": return "請往右閃避"
+        default: return "請停下，確認左右再走"
+        }
+    }
+
+    private func applyNotReady(_ reason: String) {
+        let next = WarningState(level: .notReady,
+                                bannerText: "⚠ \(reason)，無法確認前方是否安全",
+                                nearestArrow: "?", nearestTitle: "無法確認前方",
+                                nearestDistance: "", nearestSub: reason,
+                                gateReady: false, modeLabel: "未就緒")
+        // 同一 notReady 重複 apply 不重寫 state：否則 state 年齡
+        // 錨點一直刷新，payload 年齡被洗白（P0 #7）。
+        if state.level != .notReady || state.bannerText != next.bannerText {
+            state = next
+        }
+        degradedReasons = [reason]
+        directionBlockedReasons = [reason]
+        warnTargetId = nil; nearestId = nil
+        obstacles = []
+        expireDirectionLockIfStale()   // P1-8：未就緒不立即清鎖
+        // P0 #9：相機中斷/陀螺儀停/偵測中斷/推論失敗/模型未載入都經
+        // 此處轉入未就緒，發一次低音雙聲+長鈍震；watchdog 與推論
+        // 失敗重複呼叫不重發。使用者已停止後遲到的呼叫不發（內把關）。
+        signalPausedIfNeeded()
+    }
+
+    // MARK: - 暫停/恢復非視覺訊號（P0 #9）
+
+    /// 送達確認失敗回報（第4輪C P0-2）：通道排程成功但
+    /// 實際沒響/被截斷。撤銷該通道送達紀錄，後續幀/
+    /// watchdog 只重播失敗通道；已停止（切背景後）不重播，
+    /// 回前景重新啟動以橫幅呈現。恢復訊號失敗時恢復
+    /// latch 與待發時刻，下一幀補發，不假裝已通知恢復。
+    private func signalDeliveryFailed(_ kind: WarningSignalKind,
+                                      haptic: Bool) {
+        // 第5輪整合：移除 guard isRunning——背景 stop 後的
+        // 失敗回報不可丟棄，否則 latch 假送達。運行中清
+        // 該通道送達＋標 undelivered，後續幀/watchdog
+        // 補發；背景期間更新 backgroundPendingSignal，
+        // 回前景 start 還原後由 publish 穩定補發恢復，
+        // 通道重開/取消靜音時 retryPendingPauseResumeSignals
+        // 立即補發。使用者主動停止後無 pending，只清紀錄
+        // 不補發（停止是使用者自己的動作）。
+        switch kind {
+        case .paused:
+            if haptic { pausedHapticDelivered = false }
+            else { pausedSoundDelivered = false }
+            pausedUndelivered = true
+            lastPausedSignalAttemptAt = .distantPast
+            if var pending = backgroundPendingSignal {
+                if haptic { pending.pausedHaptic = false }
+                else { pending.pausedSound = false }
+                pending.undelivered = true
+                pending.active = true
+                backgroundPendingSignal = pending
+            }
+        case .resumed:
+            if haptic { resumeHapticDelivered = false }
+            else { resumeSoundDelivered = false }
+            pausedSignalActive = true
+            if resumePendingSince == nil {
+                resumePendingSince = Date().addingTimeInterval(-0.8)
+            }
+            lastResumeSignalAttemptAt = .distantPast
+            if var pending = backgroundPendingSignal {
+                if haptic { pending.resumeHaptic = false }
+                else { pending.resumeSound = false }
+                pending.active = true
+                pending.undelivered = true
+                backgroundPendingSignal = pending
+            }
+        }
+    }
+
+    /// 通道開啟/取消靜音當下立即補發未送達訊號（第4輪A
+    /// P1-3）：舊版只重置節流、等下一幀 publish/watchdog
+    /// 驅動，無幀（相機停擺）時補發永遠不來。仍暫停中補
+    /// 暫停訊號；已恢復（gateReady）走恢復穩定判定補恢復。
+    private func retryPendingPauseResumeSignals() {
+        guard isRunning,
+              pausedSignalActive || pausedUndelivered else { return }
+        if state.gateReady {
+            signalResumedIfStable(
+                warnTargetPresent: state.level >= .caution,
+                degradedPresent: !degradedReasons.isEmpty
+                    || state.level == .degraded)
+        } else {
+            signalPausedIfNeeded()
+        }
+    }
+
+    /// 轉入暫停/未就緒只發一次：低音雙聲（330→247 Hz）+ 兩下長鈍震。
+    /// 開關語意與警告通道一致：靜音/關警告聲音只擋聲音，關震動只擋
+    /// 震動；兩者皆關時沉默是使用者選擇，橫幅仍誠實標示降級原因。
+    /// 逐通道送達（P0-2）：啟用通道各自記送達，失敗/關閉/
+    /// 靜音的通道開啟後只補發該通道，已送達者不重發。
+    private func signalPausedIfNeeded() {
+        resumePendingSince = nil   // 待發恢復作廢，仍處於暫停
+        guard isRunning else { return }
+        let now = Date()
+        let needsHaptic = vibrationOn && !pausedHapticDelivered
+        let needsSound = soundOn && now >= mutedUntil
+            && !pausedSoundDelivered
+        guard needsHaptic || needsSound else {
+            // 啟用通道都已送達：latch 維持、undelivered 清除。
+            // 全關/靜音且從未送達：標 undelivered，通道開啟
+            // 後補發暫停、或恢復時補發恢復，不兩頭沉默。
+            pausedUndelivered = !pausedSignalActive
+            return
+        }
+        // 未送達重試節流（第2輪A P1-19）：watchdog/傾角幀可
+        // 0.25 秒呼叫一次，重試間隔至少 2 秒，不轟炸通道；
+        // 取消靜音/開啟通道/送達失敗回報會重置節流立即補發。
+        guard now.timeIntervalSince(lastPausedSignalAttemptAt) >= 2
+        else {
+            // 節流期間的暫停不可遺失（latch 語意）：標記未
+            // 送達，後續幀/watchdog 節流到期補發；若節流內
+            // 就恢復，恢復訊號亦會因 undelivered 而補發，
+            // 不會兩頭都沉默。
+            pausedUndelivered = true
+            return
+        }
+        lastPausedSignalAttemptAt = now
+        // P0-11：只有真的送達才 latch。靜音/雙通道關/播放失敗時
+        // 不 latch，後續幀（applyNotReady/傾角分支/watchdog）
+        // 重試，使用者取消靜音或開啟通道後補發，不假裝已通知。
+        if needsHaptic {
+            pausedHapticDelivered = haptics.signalPaused()
+        }
+        if needsSound {
+            pausedSoundDelivered = sound.signalPaused()
+        }
+        // 本通道已收到暫停：其恢復送達紀錄作廢，下次恢復
+        // 必須再發，不被上一輪紀錄吞掉（逐通道旗標互斥）。
+        if pausedHapticDelivered { resumeHapticDelivered = false }
+        if pausedSoundDelivered { resumeSoundDelivered = false }
+        sound.resetGate()
+        haptics.resetGate()
+        let anyDelivered = (vibrationOn && pausedHapticDelivered)
+            || (soundOn && pausedSoundDelivered)
+        let allEnabledDelivered = !needsHaptic || pausedHapticDelivered
+        let soundDone = !needsSound || pausedSoundDelivered
+        if anyDelivered {
+            pausedSignalActive = true
+            lastResumeSignalAttemptAt = .distantPast
+        }
+        pausedUndelivered = !(allEnabledDelivered && soundDone)
+            || !anyDelivered
+    }
+
+    /// 恢復只發一次：gateReady 連續穩定 0.8 秒後發上升雙聲
+    /// （440→660 Hz）+ 一下短震。穩定門檻防推論成敗交替/傾角邊界
+    /// 抖動時暫停↔恢復訊號轟炸；穩定期間再轉入暫停，
+    /// signalPausedIfNeeded 會取消待發恢復且不重發暫停訊號。
+    /// 穩定當下正有 caution/danger 目標時不疊加恢復訊號：警告聲震
+    /// 本身已證明偵測恢復，疊加只會遮蔽方向警告。
+    /// degraded（深度過期/盲區/fps<3/未校準等）時不發恢復訊號：
+    /// 保護未真正恢復，發上升雙聲+短震是假宣稱。改沉默＋畫面
+    /// 降級橫幅；latch 保留、穩定計時歸零，待 degraded 全清後
+    /// 重新連續穩定 0.8 秒才發，不被舊計時偷跑。
+    private func signalResumedIfStable(warnTargetPresent: Bool,
+                                       degradedPresent: Bool) {
+        guard pausedSignalActive || pausedUndelivered else { return }
+        if degradedPresent {
+            resumePendingSince = nil
+            return
+        }
+        let now = Date()
+        guard let since = resumePendingSince else {
+            resumePendingSince = now
+            return
+        }
+        guard now.timeIntervalSince(since) >= 0.8 else { return }
+        // 警告目標在場時不疊加、也不清 latch（P0-11）：警告解除
+        // 後下一幀補發恢復訊號，不被警告吞掉。
+        guard !warnTargetPresent else { return }
+        // latch 語意（第3輪整合＋第4輪C逐通道）：恢復訊號
+        // 啟用通道都送達才清 latch。未送達保留 latch 與
+        // resumePendingSince，節流 2 秒只重播失敗通道；
+        // 通道開啟/取消靜音/送達失敗回報重置節流補發。
+        // 重試期間再轉暫停，signalPausedIfNeeded 取消待發
+        // 恢復（latch 仍在，不重發暫停——使用者尚未收到
+        // 恢復，認知仍是暫停）。
+        let needsHaptic = vibrationOn && !resumeHapticDelivered
+        let needsSound = soundOn && now >= mutedUntil
+            && !resumeSoundDelivered
+        guard needsHaptic || needsSound else {
+            // 啟用通道都已送達（或全關/靜音）：清 latch。
+            // 關閉/靜音通道日後開啟不補發恢復——屆時狀態
+            // 已是偵測中，橫幅/警告聲震即為證明。
+            pausedSignalActive = false
+            pausedUndelivered = false
+            pausedHapticDelivered = false
+            pausedSoundDelivered = false
+            resumeHapticDelivered = false
+            resumeSoundDelivered = false
+            resumePendingSince = nil
+            lastPausedSignalAttemptAt = .distantPast
+            return
+        }
+        guard now.timeIntervalSince(lastResumeSignalAttemptAt) >= 2
+        else { return }
+        lastResumeSignalAttemptAt = now
+        if needsHaptic {
+            resumeHapticDelivered = haptics.signalResumed()
+        }
+        if needsSound {
+            resumeSoundDelivered = sound.signalResumed()
+        }
+        // 本通道已收到恢復：其暫停送達紀錄作廢，下次暫停
+        // 必須再發，不被上一輪紀錄吞掉。
+        if resumeHapticDelivered { pausedHapticDelivered = false }
+        if resumeSoundDelivered { pausedSoundDelivered = false }
+        let hapticDone = !needsHaptic || resumeHapticDelivered
+        let soundDone = !needsSound || resumeSoundDelivered
+        if hapticDone && soundDone {
+            pausedSignalActive = false
+            pausedUndelivered = false
+            pausedHapticDelivered = false
+            pausedSoundDelivered = false
+            resumeHapticDelivered = false
+            resumeSoundDelivered = false
+            resumePendingSince = nil
+            // 下一次暫停立即發，不被本次暫停的嘗試節流吞掉。
+            lastPausedSignalAttemptAt = .distantPast
         }
     }
 }

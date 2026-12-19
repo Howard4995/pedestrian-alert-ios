@@ -1,0 +1,390 @@
+// 模型 I/O 驗證（macOS runner 上以 CoreML 本體驗，不需 pip coremltools）。
+// 用法：swift ci/verify_model_io.swift Models/YOLO26n.mlpackage Models/YOLO26nDepth.mlpackage
+//       （.mlmodelc 路徑亦可，依檔名分派預期介面；兩顆都必須給、不得重複）
+// 斷言與 ci/verify_models.py 的 IO_EXPECT 一致、與 Swift 端
+// validateInterface 契約一致：
+//   YOLO26n      image 輸入 640x640（舊 416 拒載），輸出恰為 coordinates + confidence
+//                兩路 multiArray（nms 已烘入）；classLabels 恰為
+//                COCO 80 類且順序相符（與 Detector.validateInterface
+//                同一契約——Detector 載入時逐一比對、不符拒載，
+//                bundled 模型標籤若錯位/缺失真機會失明，必須在
+//                archive 前先在此擋下）
+//   YOLO26nDepth image 輸入 640x640（舊 416 拒載），輸出恰為一路 multiArray，
+//                名稱不限（bundled 實檔輸出名為 var_1249，ultralytics
+//                匯出不保證叫 depth；DepthEstimator 亦以「恰一路
+//                multiArray」辨識、不認名稱，寫死名稱會誤殺正常模型）
+// 另斷言：恰一路 image 輸入、無必填非 image 輸入（App 不會代填）、
+// 輸出浮點型別與形狀（-1 為彈性維度，見 DepthEstimator 形狀規則）。
+// 介面通過後再做合成推論（灰階圖、CPU only 求可重現）：輸出須存在、
+// 形狀與宣告相符（彈性維度以實際值驗）、數值全有限；深度另須有正值
+// （全零/NaN 深度圖介面再對也是壞模型）。只驗介面擋不住權重損壞到
+// 輸出 NaN 的模型，故推論檢查不可省。
+// .mlpackage/.mlmodel 必須先 MLModel.compileModel(at:) 編成 .mlmodelc
+// 才能 MLModel(contentsOf:)（與 Detector/DepthEstimator 載入路徑一致）；
+// 直接 contentsOf: .mlpackage 必失敗，archive 前 verify 會恆紅。
+// 任一不符 exit 1。防 imgsz 轉錯、兩顆模型互換、nms 未烘入等介面錯誤
+// 在 archive 前就擋下，而不是裝到手機才 fail-closed 停用偵測。
+import CoreML
+import CoreVideo
+import Foundation
+
+struct Expect {
+    let imageWidth: Int
+    let imageHeight: Int
+    /// 具名輸出（偵測模型）；深度模型為空，改驗 singleArrayOutput。
+    let namedOutputs: [String]
+    /// 恰一路 multiArray 輸出、名稱不限（深度模型）。
+    let singleArrayOutput: Bool
+    let isDepth: Bool
+}
+
+let expects: [String: Expect] = [
+    "YOLO26n": Expect(imageWidth: 640, imageHeight: 640,
+                      namedOutputs: ["coordinates", "confidence"],
+                      singleArrayOutput: false, isDepth: false),
+    "YOLO26nDepth": Expect(imageWidth: 640, imageHeight: 640,
+                           namedOutputs: [],
+                           singleArrayOutput: true, isDepth: true),
+]
+
+/// COCO 80 類順序契約，須與 Sources/Detector.swift 的
+/// expectedClassLabels 逐字一致（改一邊必須改另一邊，另有
+/// ci/verify_models.py 的 COCO_CLASS_LABELS 三處同步）。
+/// 比對方式亦鏡像 Detector：lowercased + trim whitespaces 後
+/// 逐一相等——CI 不得比真機嚴（誤殺正常模型）也不得鬆
+/// （放行真機拒載的模型）。
+let expectedClassLabels: [String] = [
+    "person", "bicycle", "car", "motorcycle", "airplane", "bus",
+    "train", "truck", "boat", "traffic light", "fire hydrant",
+    "stop sign", "parking meter", "bench", "bird", "cat", "dog",
+    "horse", "sheep", "cow", "elephant", "bear", "zebra",
+    "giraffe", "backpack", "umbrella", "handbag", "tie",
+    "suitcase", "frisbee", "skis", "snowboard", "sports ball",
+    "kite", "baseball bat", "baseball glove", "skateboard",
+    "surfboard", "tennis racket", "bottle", "wine glass", "cup",
+    "fork", "knife", "spoon", "bowl", "banana", "apple",
+    "sandwich", "orange", "broccoli", "carrot", "hot dog",
+    "pizza", "donut", "cake", "chair", "couch", "potted plant",
+    "bed", "dining table", "toilet", "tv", "laptop", "mouse",
+    "remote", "keyboard", "cell phone", "microwave", "oven",
+    "toaster", "sink", "refrigerator", "book", "clock", "vase",
+    "scissors", "teddy bear", "hair drier", "toothbrush",
+]
+
+var failures = 0
+func fail(_ message: String) {
+    print("::error::model I/O: \(message)")
+    failures += 1
+}
+
+func checkShape(base: String, name: String, shape: [Int], expect: Expect) {
+    if shape.isEmpty {
+        fail("\(base): output '\(name)' has empty shape")
+        return
+    }
+    if shape.contains(where: { $0 == 0 || $0 < -1 }) {
+        fail("\(base): output '\(name)' has invalid shape \(shape)")
+        return
+    }
+    if expect.isDepth {
+        guard (2...4).contains(shape.count) else {
+            fail("\(base): depth output '\(name)' rank \(shape.count) "
+                + "shape \(shape), expected [H,W]/[1,H,W]/[1,1,H,W]")
+            return
+        }
+        for dim in shape.dropLast(2) where dim != 1 && dim != -1 {
+            fail("\(base): depth output '\(name)' leading dims must be 1, "
+                + "shape \(shape)")
+        }
+        for dim in shape.suffix(2) where dim != 640 && dim != -1 {
+            fail("\(base): depth output '\(name)' spatial dims must be "
+                + "640, shape \(shape) (wrong imgsz?)")
+        }
+    } else if name == "coordinates" {
+        if shape.count != 2 || (shape.last != 4 && shape.last != -1) {
+            fail("\(base): 'coordinates' shape \(shape), expected [N,4]")
+        }
+    } else if name == "confidence" {
+        if shape.count != 2 || (shape.last != 80 && shape.last != -1) {
+            fail("\(base): 'confidence' shape \(shape), "
+                + "expected [N,80] (COCO 80 classes)")
+        }
+    }
+}
+
+/// 合成推論：灰階 pixel buffer 餵 image 輸入，驗輸出形狀/有限性。
+/// 深度輸出名不限（恰一路 multiArray，bundled 為 var_1249），
+/// 故以實際輸出集合逐路驗，不寫死名稱。
+func syntheticInference(base: String, model: MLModel, expect: Expect) {
+    var pixelBuffer: CVPixelBuffer?
+    let status = CVPixelBufferCreate(
+        nil, expect.imageWidth, expect.imageHeight,
+        kCVPixelFormatType_32BGRA, nil, &pixelBuffer)
+    guard status == kCVReturnSuccess, let buffer = pixelBuffer else {
+        fail("\(base): CVPixelBufferCreate failed (\(status))")
+        return
+    }
+    CVPixelBufferLockBaseAddress(buffer, [])
+    if let baseAddress = CVPixelBufferGetBaseAddress(buffer) {
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
+        let height = CVPixelBufferGetHeight(buffer)
+        // 中灰 + alpha=255；逐列填滿含 padding，內容確定性。
+        for row in 0..<height {
+            let rowPtr = baseAddress.advanced(by: row * bytesPerRow)
+                .assumingMemoryBound(to: UInt8.self)
+            for col in 0..<expect.imageWidth {
+                rowPtr[col * 4] = 128
+                rowPtr[col * 4 + 1] = 128
+                rowPtr[col * 4 + 2] = 128
+                rowPtr[col * 4 + 3] = 255
+            }
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(buffer, [])
+    let provider: MLDictionaryFeatureProvider
+    do {
+        provider = try MLDictionaryFeatureProvider(dictionary: [
+            "image": MLFeatureValue(pixelBuffer: buffer),
+        ])
+    } catch {
+        fail("\(base): feature provider failed: \(error)")
+        return
+    }
+    let result: MLFeatureProvider
+    do {
+        result = try model.prediction(from: provider)
+    } catch {
+        fail("\(base): synthetic prediction failed: \(error)")
+        return
+    }
+    let declared = model.modelDescription.outputDescriptionsByName
+    if Set(result.featureNames) != Set(declared.keys) {
+        fail("\(base): prediction outputs "
+            + "\(result.featureNames.sorted()) != declared "
+            + "\(declared.keys.sorted())")
+    }
+    for name in result.featureNames.sorted() {
+        guard let value = result.featureValue(for: name),
+              value.type == .multiArray,
+              let array = value.multiArrayValue else {
+            fail("\(base): prediction output '\(name)' is not multiArray")
+            continue
+        }
+        let shape = array.shape.map { $0.intValue }
+        checkShape(base: base, name: name, shape: shape, expect: expect)
+        // 實際形狀須與宣告相符（宣告 -1 的彈性維度以實際正值驗）。
+        if let constraint = declared[name]?.multiArrayConstraint {
+            let declaredShape = constraint.shape.map { $0.intValue }
+            if declaredShape.count != shape.count
+                || zip(declaredShape, shape).contains(where: {
+                    $0 != -1 && $0 != $1
+                }) {
+                fail("\(base): output '\(name)' actual shape \(shape) "
+                    + "!= declared \(declaredShape)")
+            }
+        }
+        if array.count == 0 {
+            // NMS 偵測在灰階圖上零偵測是合法的（[0,4]/[0,80]）；
+            // 深度圖零元素不合法（形狀檢查已擋，此處再明示）。
+            if expect.isDepth {
+                fail("\(base): depth output '\(name)' has 0 elements")
+            }
+            print("[infer] \(base).\(name): shape=\(shape) count=0")
+            continue
+        }
+        var nonFinite = 0
+        var positive = 0
+        var minValue = Double.greatestFiniteMagnitude
+        var maxValue = -Double.greatestFiniteMagnitude
+        for index in 0..<array.count {
+            let v = array[index].doubleValue
+            if !v.isFinite {
+                nonFinite += 1
+            } else {
+                if v > 0 { positive += 1 }
+                minValue = min(minValue, v)
+                maxValue = max(maxValue, v)
+            }
+        }
+        if nonFinite > 0 {
+            fail("\(base): output '\(name)' has \(nonFinite)/\(array.count) "
+                + "non-finite values (corrupt weights?)")
+        }
+        if expect.isDepth && positive == 0 {
+            fail("\(base): depth output '\(name)' has no positive values "
+                + "(min=\(minValue) max=\(maxValue)); not a depth map")
+        }
+        print("[infer] \(base).\(name): shape=\(shape) "
+            + "count=\(array.count) min=\(minValue) max=\(maxValue)")
+    }
+}
+
+let paths = Array(CommandLine.arguments.dropFirst())
+// 兩顆都必須驗、不得重複或缺席：只給一顆就放行等於另一顆沒驗。
+let bases = paths.map {
+    URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent
+}
+if Set(bases) != Set(expects.keys) || bases.count != expects.count {
+    fail("expected exactly one YOLO26n and one YOLO26nDepth path, "
+        + "got \(bases)")
+}
+
+for path in paths {
+    let url = URL(fileURLWithPath: path)
+    let base = url.deletingPathExtension().lastPathComponent
+    guard let expect = expects[base] else {
+        fail("unknown model '\(base)' (\(path)); no I/O expectation defined")
+        continue
+    }
+    let failuresBefore = failures
+    let model: MLModel
+    var compiledTempURL: URL?
+    do {
+        // .mlpackage/.mlmodel 必須先 compileModel 編成 .mlmodelc，
+        // MLModel(contentsOf:) 只接受編譯後產物（與 App 端
+        // Detector/DepthEstimator 載入路徑一致）；.mlmodelc 直接載入。
+        // CPU only：合成推論求可重現，且 macOS runner 無 ANE 保證。
+        let config = MLModelConfiguration()
+        config.computeUnits = .cpuOnly
+        let loadURL: URL
+        if ["mlpackage", "mlmodel"].contains(url.pathExtension) {
+            loadURL = try MLModel.compileModel(at: url)
+            compiledTempURL = loadURL
+        } else if url.pathExtension == "mlmodelc" {
+            loadURL = url
+        } else {
+            fail("\(base): unsupported model extension "
+                + "'\(url.pathExtension)' (\(path)); "
+                + "expected .mlpackage/.mlmodel/.mlmodelc")
+            continue
+        }
+        model = try MLModel(contentsOf: loadURL, configuration: config)
+    } catch {
+        fail("\(base): compile/load failed: \(error)")
+        if let compiledTempURL {
+            try? FileManager.default.removeItem(at: compiledTempURL)
+        }
+        continue
+    }
+    defer {
+        if let compiledTempURL {
+            try? FileManager.default.removeItem(at: compiledTempURL)
+        }
+    }
+    let desc = model.modelDescription
+    let inputs = desc.inputDescriptionsByName
+    let outputs = desc.outputDescriptionsByName
+    print("[io] \(base): inputs=\(inputs.keys.sorted()) "
+        + "outputs=\(outputs.keys.sorted())")
+    // 恰一路 image 輸入、無必填非 image 輸入（與 Swift 端一致）。
+    let imageInputs = inputs.filter { $0.value.type == .image }
+    if imageInputs.count != 1 {
+        fail("\(base): expected exactly 1 image input, "
+            + "found \(imageInputs.keys.sorted())")
+    }
+    for (name, input) in inputs
+    where input.type != .image && !input.isOptional {
+        fail("\(base): required non-image input '\(name)' "
+            + "would never be filled by the app")
+    }
+    if let image = inputs["image"], image.type == .image,
+       let constraint = image.imageConstraint {
+        if constraint.pixelsWide != expect.imageWidth
+            || constraint.pixelsHigh != expect.imageHeight {
+            fail("\(base): image input is "
+                + "\(constraint.pixelsWide)x\(constraint.pixelsHigh), "
+                + "expected \(expect.imageWidth)x\(expect.imageHeight) "
+                + "(wrong imgsz?)")
+        }
+    } else {
+        fail("\(base): image input 'image' missing "
+            + "(inputs: \(inputs.keys.sorted()))")
+    }
+    let arrayOutputs = outputs.filter { $0.value.type == .multiArray }
+    var check: [(String, MLFeatureDescription)] = []
+    if expect.singleArrayOutput {
+        // 深度：恰一路 multiArray、名稱不限（bundled 為 var_1249），
+        // 且不得有其他輸出（Swift 端多一路即拒載）。
+        if outputs.count != 1 || arrayOutputs.count != 1 {
+            fail("\(base): expected exactly 1 multiArray output "
+                + "(any name, e.g. var_1249), found outputs "
+                + "\(outputs.keys.sorted())")
+        }
+        check = arrayOutputs.map { ($0.key, $0.value) }
+    } else {
+        if Set(outputs.keys) != Set(expect.namedOutputs) {
+            fail("\(base): outputs \(outputs.keys.sorted()), expected "
+                + "exactly \(expect.namedOutputs.sorted())")
+        }
+        check = expect.namedOutputs.compactMap { name in
+            outputs[name].map { (name, $0) }
+        }
+        let rowCounts = Set(check.compactMap {
+            $0.1.multiArrayConstraint?.shape.first?.intValue
+        }.filter { $0 != -1 })
+        if rowCounts.count > 1 {
+            fail("\(base): coordinates/confidence row counts differ "
+                + "\(rowCounts.sorted()) (nms output contract broken)")
+        }
+    }
+    if !expect.isDepth {
+        // classLabels 恰為 COCO 80 順序（Detector 載入契約）：
+        // 缺失/非字串/數量或順序不符都在 archive 前擋下，
+        // 不等真機拒載失明。深度模型不驗標籤（無此契約）。
+        let labels = desc.classLabels?.compactMap { $0 as? String }
+        if let labels, labels.count == expectedClassLabels.count {
+            let normalized = labels.map {
+                $0.lowercased()
+                    .trimmingCharacters(in: .whitespaces)
+            }
+            if normalized != expectedClassLabels {
+                let firstDiff = zip(normalized, expectedClassLabels)
+                    .enumerated()
+                    .first { $0.element.0 != $0.element.1 }
+                fail("\(base): classLabels not COCO-80 in order "
+                    + "(first mismatch at index "
+                    + "\(firstDiff?.offset ?? -1): got "
+                    + "'\(firstDiff?.element.0 ?? "?")', expected "
+                    + "'\(firstDiff?.element.1 ?? "?")'); Detector "
+                    + "would reject this model on device")
+            } else {
+                print("[io] \(base): classLabels COCO-80 in order")
+            }
+        } else {
+            fail("\(base): classLabels missing/not strings/count "
+                + "\(desc.classLabels?.count ?? -1), expected COCO-80 "
+                + "in order; Detector would reject this model "
+                + "on device")
+        }
+    }
+    for (name, output) in check {
+        guard output.type == .multiArray,
+              let constraint = output.multiArrayConstraint else {
+            fail("\(base): output '\(name)' is \(output.type), "
+                + "expected multiArray")
+            continue
+        }
+        if ![.float16, .float32, .double].contains(constraint.dataType) {
+            fail("\(base): output '\(name)' dataType "
+                + "\(constraint.dataType.rawValue) is not float")
+        }
+        checkShape(base: base, name: name,
+                   shape: constraint.shape.map { $0.intValue },
+                   expect: expect)
+    }
+    // 介面全過才推論（介面已錯時推論結果無判讀意義，且可能因
+    // 輸入形狀不符丟例外掩蓋真正的介面錯誤）。
+    if failures == failuresBefore {
+        syntheticInference(base: base, model: model, expect: expect)
+    } else {
+        print("[infer] \(base): skipped, interface checks failed")
+    }
+}
+
+if failures > 0 {
+    print("::error::model I/O verification failed (\(failures) problem(s))")
+    exit(1)
+}
+print("Model I/O verified (interface + COCO-80 classLabels order + "
+    + "synthetic inference finite/shaped; depth output is the "
+    + "single multiArray, name-agnostic)")

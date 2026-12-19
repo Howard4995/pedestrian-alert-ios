@@ -1,0 +1,2257 @@
+#!/usr/bin/env python3
+"""CI 靜態契約檢查（test gate 的一半；另一半是 ci/test_ci_static.py）。
+
+用法：python3 ci/static_checks.py   （repo 根目錄或任意 cwd 皆可）
+
+不需 Xcode/macOS，ubuntu job 與 macOS job 都跑，archive 前先擋：
+- workflow：actions 全部釘 40-hex commit SHA、每 step 有
+  timeout-minutes 且總和 <= job timeout、concurrency/PR 不 upload/
+  build number 公式、nearly-matches + warnings + tee 失敗把關、
+  UIBackgroundModes 恰 [audio, voip] 斷言（Preflight 與產物）、
+  dSYM/provenance 產出、Xcode/XcodeGen
+  釘版斷言、模型分流（僅雙缺重轉）與 hash 失敗路徑
+- project.yml / App/Info.plist：SWIFT_VERSION 恰一處 "5.0"
+  （load-bearing，見檔內註解）、Bundle ID、minOS 18.0、
+  AppIcon/PrivacyInfo 引用、UIBackgroundModes 兩處恰
+  [audio, voip]（audio 警告音；voip 只供 PiP「偵測已暫停」
+  靜態卡片浮窗在背景存活、無相機畫面、非通話不保相機，
+  偵測切背景照樣暫停；PiP 編入正式 build、運行時開關
+  預設關。非通話宣告 voip 上架審核高風險，自用側載
+  前提，上架版須移除 voip 並停用浮窗）、
+  SWIFT_ACTIVE_COMPILATION_CONDITIONS 不得含 FEATURE_PIP
+  （閘門已移除，不得回歸）
+- ci/weights.lock.json：恰兩條、https github URL、sha256/size 合法
+- ci/requirements-coreml.txt：直接依賴全部 == 釘版（transitive
+  未釘/無 hash 是已知殘留，workflow 以 --only-binary=:all: 擋
+  sdist 並記錄 pip freeze；見該檔註解，不要假裝已鎖全）
+- ci/ExportOptions-*.plist：維持空佔位（簽名管線未啟用）
+- ci/PrivacyInfo.xcprivacy 與 AppIcon 1024 PNG 存在且內容正確
+- Sources/App 唯讀檢查（不改 Sources/App）：無
+  #if/#elseif FEATURE_PIP 閘門殘留（PiP 由運行時開關控制）、
+  pipEnabled 型別/預設值/載入預設恰 false（翻預設即紅）、
+  isMultitaskingCameraAccessEnabled 明示 false 且無 =true
+  （開多工相機即紅）、workflow 產物斷言 critical framework
+  必連結清單含 AVKit（只在 allowlist 允許不算，PiP 靠它）、
+  URLSession delegate
+  completionHandler 須帶 @Sendable（iOS 18 SDK 簽名；缺了會變
+  nearly-matches、delegate 永遠不被呼叫——archive log 把關之外
+  再加一層便宜的靜態檢查，錯誤訊息直接指出檔案）
+- 熱更新接通契約：WebUI/version.json bundle 標記存在且格式
+  正確（恰 {"version": "YYYY.MM.DD-<seq>"}，與包版號同格式、
+  seq >= 1，標記日期不得超未來、須嚴格小於 dist 版號）、
+  workflow static gate 實際 run 行含 hotupdate 測試與 canonical
+  向量驗證（python 自檢 + Swift harness；註解裡的字串不算數）、
+  repo 內無 seed/私鑰檔名且無 44 字元 base64 seed 形狀字串
+  （白名單僅殼內公鑰與已知測試公鑰）、hotupdate-dist/（若存在）
+  根佈局完整驗證（根 manifest 與 packs/<版號>/ 位元組相同、根
+  三檔 hash 相符、簽章以殼內公鑰驗證、版號 > bundle 標記且
+  >= minimumPackVersion、minShell <= 現行殼、參數白名單/範圍/
+  有效值 gap+ratio 跨參數規則）、dist↔WebUI 同步（根與
+  packs/<根版號>/ 三檔逐檔 sha256 等於現行 WebUI 三檔，
+  內容漂移即紅；關鍵契約 bridge 圖齡 1200ms、index 深度
+  640×640 文案，兩邊一起退回 900/416 亦紅）、
+  同步常數交叉比對（hotupdate.py / HotUpdate.swift / project.yml /
+  README 託管 URL 與殼版號）、verify_ipa WebUI allowlist 含
+  version.json
+- verify_model_io.swift：.mlpackage 走 compileModel、含合成推論、
+  偵測模型 classLabels 恰為 COCO 80 順序斷言（Detector 載入契約，
+  缺了 bundled 標籤錯位會到真機才拒載失明）；verify_models.py
+  亦須含等效 COCO_CLASS_LABELS 檢查
+
+任一不符印 ::error:: 並 exit 1。檢查本身以 test_ci_static.py
+的合成案例驗證不會 false-pass（mode==0、fat Mach-O 等）。
+"""
+import ast
+import base64
+import datetime
+import hashlib
+import importlib.util
+import io
+import json
+import math
+import plistlib
+import re
+import struct
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+errors = []
+warnings = []
+
+
+def err(msg):
+    errors.append(msg)
+
+
+def read(rel):
+    p = ROOT / rel
+    if not p.is_file():
+        err(f"missing file: {rel}")
+        return ""
+    return p.read_text(encoding="utf-8", errors="replace")
+
+
+def workflow_lines(yml: str):
+    """把 workflow 拆成 (run 執行行, 結構行)。
+
+    P1-6：把關不得是子字串自證——註解裡寫了指令名、或把執行行
+    註解掉，舊版 `needle in yml` 都照樣綠。這裡只認真的會被
+    GitHub Actions 執行的行：run: 區塊/inline run 的內容（shell
+    全行註解剔除）與 run 區塊外的非註解 YAML 行。"""
+    run_lines, structural = [], []
+    run_indent = None
+    for raw in yml.splitlines():
+        stripped = raw.strip()
+        indent = len(raw) - len(raw.lstrip())
+        if run_indent is not None:
+            if not stripped:
+                continue
+            if indent > run_indent:
+                if not stripped.startswith("#"):
+                    run_lines.append(stripped)
+                continue
+            run_indent = None
+        if stripped.startswith("#"):
+            continue
+        m = re.match(r"(?:- )?run:\s*(.*)$", stripped)
+        if m:
+            val = m.group(1).strip()
+            if re.fullmatch(r"[|>][+-]?\d*", val):
+                run_indent = indent
+            elif val:
+                run_lines.append(val)
+            structural.append(raw)
+            continue
+        structural.append(raw)
+    return run_lines, structural
+
+
+# ----------------------------------------------------------------
+# workflow 執行語意（P0）：光是 run 行出現把關字串不算數——
+# `echo "python3 ci/static_checks.py"`、`... || true`、step
+# 加 `if: false` 或 `continue-on-error: true`，舊版子字串
+# 計數全都照樣綠。以下黑名單這些繞過寫法，並只計「真的會
+# 執行且失敗會讓 job 紅」的出現：
+# - continue-on-error 非 false 一律紅（job/step 層皆然）；
+# - if: 恆假（false/0/no、&& false）一律紅，該 step/job 的
+#   run 行不計數；
+# - echo/printf 印出把關字串不計數（寫 $GITHUB_OUTPUT/ENV/
+#   STEP_SUMMARY 的 echo 是真執行，例外）；
+# - `把關 || true`（或 || : / || exit 0 / || echo）吞掉失敗
+#   不計數；`false && 把關`、`true || 把關` 永不執行不計數；
+# - 行尾註解裡的字串不計數；set +e 一律紅（後續失敗全吞）；
+# - 指令型把關須在指令位置（段首，或 python3/swiftc 的
+#   參數、$(...) 內），塞進引號字串/賦值不計數。
+_COMMAND_NEEDLES = {
+    "python3 ci/static_checks.py",
+    "python3 ci/test_ci_static.py",
+    "python3 hotupdate/test_hotupdate.py",
+    "python3 ci/verify_ipa.py",
+    "python3 ci/shell_changed.py",
+    "ci/verify_models.py",
+    "ci/verify_model_io.swift",
+    "ci/canonical_vector_check.swift",
+    "canonical_test_vectors()",
+}
+_SWALLOW_SEGMENTS = ("true", ":", "exit 0")
+
+
+def _is_constant_false(cond: str) -> bool:
+    value = cond.strip()
+    value = re.sub(r"^\$\{\{\s*|\s*\}\}$", "", value)
+    value = value.strip().strip("'\"").lower()
+    return value in ("false", "0", "no", "off", "")
+
+
+def _if_never_runs(cond: str) -> bool:
+    if not cond.strip():
+        return False
+    return _is_constant_false(cond) or bool(
+        re.search(r"(?:&&\s*false\b|^\s*false\s*&&)", cond))
+
+
+def _coe_neutralizes(value: str) -> bool:
+    return value.strip().strip("'\"").lower() not in (
+        "false", "no", "0", "off", "")
+
+
+def workflow_steps(yml: str):
+    """把 workflow 拆成 step 清單（含所屬 job 的 if/coe）。
+
+    回 (steps, bypass_errors)：step = {job, if, coe, run[]}。
+    只認本 repo workflow 的縮排形狀（job 2、step 6、key 8）；
+    解析不到的 run 行歸入無名 step 照樣計數，不放行。"""
+    steps, errs = [], []
+    job, job_if, job_coe = None, "", ""
+    cur, run_indent = None, None
+
+    def note_bypass(where, cond, coe):
+        if cond and _if_never_runs(cond):
+            errs.append(
+                f"workflow {where} has never-run if: {cond!r} "
+                "(gate step disabled by constant-false if)")
+        if coe and _coe_neutralizes(coe):
+            errs.append(
+                f"workflow {where} has continue-on-error: "
+                f"{coe!r} (gate failure would not fail the job)")
+
+    for raw in yml.splitlines():
+        stripped = raw.strip()
+        indent = len(raw) - len(raw.lstrip())
+        if run_indent is not None:
+            if not stripped:
+                continue
+            if indent > run_indent:
+                if not stripped.startswith("#") and cur is not None:
+                    cur["run"].append(stripped)
+                continue
+            run_indent = None
+        if stripped.startswith("#") or not stripped:
+            continue
+        m = re.match(r"^  ([a-z][a-z0-9-]*):\s*$", raw)
+        if m:
+            job, job_if, job_coe, cur = m.group(1), "", "", None
+            continue
+        m = re.match(r"^      - (.*)$", raw)
+        if m:
+            cur = {"job": job, "if": job_if, "coe": job_coe,
+                   "run": []}
+            steps.append(cur)
+            stripped = m.group(1).strip()
+            indent = 8
+            if not stripped:
+                continue
+        key = re.match(r"(if|continue-on-error):\s*(.*)$", stripped)
+        if key and indent == 4:
+            if key.group(1) == "if":
+                job_if = key.group(2)
+            else:
+                job_coe = key.group(2)
+            note_bypass(f"job {job}", job_if, job_coe)
+            continue
+        if key and indent == 8 and cur is not None:
+            if key.group(1) == "if":
+                cur["if"] = key.group(2)
+            else:
+                cur["coe"] = key.group(2)
+            note_bypass(f"step in job {job}",
+                        cur["if"], cur["coe"])
+            continue
+        m = re.match(r"(?:- )?run:\s*(.*)$", stripped)
+        if m:
+            if cur is None:
+                cur = {"job": job, "if": job_if, "coe": job_coe,
+                       "run": []}
+                steps.append(cur)
+            val = m.group(1).strip()
+            if re.fullmatch(r"[|>][+-]?\d*", val):
+                run_indent = indent
+            elif val:
+                cur["run"].append(val)
+    return steps, errs
+
+
+def _strip_shell_comment(line: str) -> str:
+    quote = None
+    for i, ch in enumerate(line):
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "#" and (i == 0 or line[i - 1] in " \t;"):
+            return line[:i]
+    return line
+
+
+def _shell_segments(line: str):
+    """切 shell 段：回 [(段, 前置運算子, 後置運算子), ...]。"""
+    parts, ops, buf, quote = [], [], [], None
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in "'\"":
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        two = line[i:i + 2]
+        if two in ("&&", "||"):
+            parts.append("".join(buf))
+            ops.append(two)
+            buf = []
+            i += 2
+            continue
+        if ch in ";|":
+            parts.append("".join(buf))
+            ops.append(ch)
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    parts.append("".join(buf))
+    return [(part.strip(),
+             ops[idx - 1] if idx else None,
+             ops[idx] if idx < len(ops) else None)
+            for idx, part in enumerate(parts)]
+
+
+def _segment_executes_needle(seg: str, needle: str) -> bool:
+    if needle not in seg:
+        return False
+    body = re.sub(r"^(?:if|then|else|elif|!|\()\s+", "", seg)
+    body = re.sub(r"^(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)+", "",
+                  body)
+    if re.match(r"(?:echo|printf)\b", body):
+        # 寫 GitHub 檔案的 echo 是真執行（shell_changed 輸出）；
+        # 純印出把關字串不是。
+        return bool(re.search(
+            r">>\s*\"?\$GITHUB_(OUTPUT|ENV|STEP_SUMMARY|PATH)",
+            seg)) and needle not in _COMMAND_NEEDLES
+    if needle in _COMMAND_NEEDLES:
+        if body.startswith(needle):
+            return True
+        if "$(" in body:
+            inner = body.split("$(", 1)[1].lstrip()
+            if inner.startswith(needle):
+                return True
+        # 完整指令型 needle 只能在段首（python3 -c "print(
+        # 'python3 ci/static_checks.py')" 是印字串不是執行）；
+        # 腳本路徑型 needle 可作 python3/swiftc 參數；
+        # canonical 向量可在 python3 -c 內呼叫。
+        # py_compile 只是編譯檢查，不算執行把關本身。
+        if " " in needle:
+            return False
+        if re.match(r"python3?\s+-m\s+py_compile\b", body):
+            return False
+        if needle.endswith("()"):
+            return bool(re.match(r"python3?\s+-c\s", body)) \
+                and needle in body
+        return bool(re.match(
+            r"(?:python3?|swiftc?|\"\$SWIFTC\"|\$SWIFTC|bash|sh)"
+            r"(?:\s|$)",
+            body)) and needle in body.split()
+    # 子字串型把關：賦值給引號字串（無指令代換）不算執行
+    if re.match(r"[A-Za-z_][A-Za-z0-9_]*=[\"']", body) \
+            and "$(" not in body and "$((" not in body:
+        return False
+    return True
+
+
+def line_executes_needle(line: str, needle: str) -> bool:
+    """run 行是否真的執行 needle 且失敗不被吞。"""
+    code = _strip_shell_comment(line)
+    if needle not in code:
+        return False
+    segments = _shell_segments(code)
+    for idx, (seg, op_before, op_after) in enumerate(segments):
+        if not _segment_executes_needle(seg, needle):
+            continue
+        prev = segments[idx - 1][0] if idx else ""
+        nxt = segments[idx + 1][0] if idx + 1 < len(segments) \
+            else ""
+        if op_before == "&&" and prev == "false":
+            continue
+        if op_before == "||" and prev == "true":
+            continue
+        if op_after == "||" and (
+                nxt in _SWALLOW_SEGMENTS
+                or re.match(r"(?:echo|printf)\b", nxt)):
+            continue
+        return True
+    return False
+
+
+def effective_run_lines(yml: str):
+    """會真的執行、失敗會紅的 run 行 + 繞過寫法錯誤。"""
+    steps, errs = workflow_steps(yml)
+    lines = []
+    for step in steps:
+        if _if_never_runs(step["if"]) \
+                or _coe_neutralizes(step["coe"]):
+            continue
+        lines.extend(step["run"])
+    for line in lines:
+        if re.match(r"set\s+\+(?:e\b|o\s+errexit)", line):
+            errs.append(
+                f"workflow run line disables errexit: {line!r} "
+                "(gate failures after it would be swallowed)")
+        if re.match(r"(?:if|while)\s+false\b", line) \
+                or re.match(r"false\s*&&", line):
+            errs.append(
+                f"workflow run line never executes its body: "
+                f"{line!r}")
+        if "SWIFT_SUPPRESS_WARNINGS" in line \
+                or "-suppress-warnings" in line:
+            errs.append(
+                "workflow run line suppresses Swift warnings; "
+                "the warning gate must stay fatal")
+    return lines, errs
+
+
+# 必須出現在實際 run 行的指令/把關（註解不算數）。
+WORKFLOW_RUN_REQUIRED = [
+    ("python3 ci/static_checks.py", "static checks step"),
+    ("python3 ci/test_ci_static.py", "unit test step"),
+    ("python3 hotupdate/test_hotupdate.py",
+     "hotupdate tests in static gate"),
+    ("canonical_test_vectors()", "python canonical vector check"),
+    ("ci/canonical_vector_check.swift",
+     "Swift canonical vector check"),
+    ("python3 ci/verify_ipa.py", "IPA structure step"),
+    ("ci/verify_models.py", "model hash verification step"),
+    ("ci/verify_model_io.swift", "model I/O + inference step"),
+    ("--only-binary=:all:", "pip sdist refusal"),
+    ("PIPESTATUS", "tee/pipe failure check"),
+    ("nearly matches", "nearly-matches warning gate"),
+    ("UIBackgroundModes",
+     "UIBackgroundModes [audio, voip] assertion"),
+    ("run_number }} * 100 +", "monotonic build number formula"),
+    ("run_attempt", "rerun build-number disambiguation"),
+    ("SWIFT_VERSION", "Swift version assertion"),
+    ("allowlist", "bundle/framework allowlist"),
+    ("dSYM", "dSYM preservation"),
+    ("provenance", "artifact provenance record"),
+    ("hotupdate-dist", "hotupdate-dist seed/private-key scan"),
+    ("WebUI/version.json", "bundled version marker assertion"),
+    ("python3 ci/shell_changed.py", "shell-change detection for "
+     "dist-only macOS-build skip"),
+    ("shell_changed", "shell-change gate output"),
+]
+# 必須出現在非註解結構行的宣告（錨定行首，行尾註解提及不算）。
+WORKFLOW_STRUCT_REQUIRED = [
+    (r"^\s*concurrency:\s*$", "concurrency guard"),
+    (r"^\s*cancel-in-progress:", "PR cancel-in-progress"),
+    (r"^\s*if:\s*github\.event_name != 'pull_request'",
+     "PR must not upload artifact"),
+    (r"^\s*exercise_reconvert:\s*$",
+     "reconvert fallback exercise path"),
+    (r'^\s*XCODE_VERSION:\s*"', "pinned Xcode"),
+    (r'^\s*XCODEGEN_SHA256:\s*"', "pinned XcodeGen hash"),
+    (r"^\s*fetch-depth:\s*0\s*$",
+     "static gate full-history checkout for change detection"),
+]
+
+
+def _job_block(structural, job):
+    """取 job 的結構行區塊（2 空格縮排的 job 名到下一個 job）。"""
+    out, inside = [], False
+    for line in structural:
+        m = re.match(r"^  ([a-z][a-z0-9-]*):\s*$", line)
+        if m:
+            inside = m.group(1) == job
+        if inside:
+            out.append(line)
+    return out
+
+
+def workflow_required_errors(yml: str) -> list:
+    """workflow 把關完整性（mutation 可測：註解掉執行行必紅）。"""
+    errs = []
+    _all_run, structural = workflow_lines(yml)
+    # 只計真的會執行且失敗會紅的 run 行（echo/|| true/
+    # if: false/continue-on-error 繞過寫法另行報錯，見
+    # effective_run_lines）。
+    run_lines, bypass_errs = effective_run_lines(yml)
+    errs.extend(bypass_errs)
+    # 部分把關在 static gate 與 macOS preflight 各跑一次：
+    # 只剩一處代表其中一層被註解/刪除，同樣要紅（mutation
+    # 測試實測：註解 static gate 的 static_checks 行曾被
+    # preflight 那行掩蓋）。
+    min_counts = {"python3 ci/static_checks.py": 2,
+                  "ci/verify_models.py": 2,
+                  "ci/verify_model_io.swift": 2}
+    for needle, label in WORKFLOW_RUN_REQUIRED:
+        found = sum(1 for line in run_lines
+                    if line_executes_needle(line, needle))
+        if found < min_counts.get(needle, 1):
+            errs.append(f"workflow run lines missing {label} "
+                        f"({needle!r} x{min_counts.get(needle, 1)}, "
+                        f"found {found}); a comment/echo mentioning "
+                        "it, or a failure-swallowing form, "
+                        "does not count")
+    struct_text = "\n".join(structural)
+    for pattern, label in WORKFLOW_STRUCT_REQUIRED:
+        if not re.search(pattern, struct_text, re.M):
+            errs.append(f"workflow missing {label} ({pattern!r})")
+    # static gate 必須永遠跑：trigger 不得加 paths filter，否則
+    # dist-only push 連 static gate 都跳過（required check 語意
+    # 見 ios.yml 註解：把關靠 static-checks，macOS build 才可跳）。
+    if re.search(r"^\s*paths(-ignore)?:", struct_text, re.M):
+        errs.append("workflow trigger has paths filter; the "
+                    "static gate must run on every push/PR "
+                    "(skip only the macOS build job, not the gate)")
+    # static-checks：獨立 ubuntu job、不依賴 macOS（P0-2：gate
+    # 提前且獨立）；unsigned-ipa needs 它且 dist-only 可跳過。
+    static_block = _job_block(structural, "static-checks")
+    if not static_block:
+        errs.append("workflow missing static-checks job")
+    else:
+        text = "\n".join(static_block)
+        if "runs-on: ubuntu" not in text:
+            errs.append("static-checks job must run on ubuntu "
+                        "(cheap gate before macOS minutes)")
+        if re.search(r"^\s*needs:", text, re.M):
+            errs.append("static-checks job must not need another "
+                        "job (it is the first gate)")
+        if "shell_changed:" not in text:
+            errs.append("static-checks job must export "
+                        "shell_changed output")
+    ipa_block = _job_block(structural, "unsigned-ipa")
+    if not ipa_block:
+        errs.append("workflow missing unsigned-ipa job")
+    else:
+        text = "\n".join(ipa_block)
+        if not re.search(r"^\s*needs:\s*static-checks\s*$",
+                         text, re.M):
+            errs.append("unsigned-ipa must need static-checks")
+        if "needs.static-checks.outputs.shell_changed" not in text:
+            errs.append("unsigned-ipa must be gated on "
+                        "shell_changed (dist-only push skips the "
+                        "macOS build, never the static gate)")
+    errs.extend(critical_framework_errors(yml))
+    return errs
+
+
+# 產物斷言必連結 framework（PiP 靠 AVKit：只在連結 allowlist
+# 允許、卻沒列入 critical 清單時，AVKit 沒連結上 CI 照樣綠，
+# PiP 會在真機才爆——故 critical 與 allowlist 兩處都要有）。
+CRITICAL_FRAMEWORKS = ["AVFoundation", "AVKit", "CoreML",
+                       "Vision", "CoreMotion", "CoreHaptics",
+                       "WebKit"]
+
+
+def critical_framework_errors(yml: str) -> list:
+    """workflow critical framework 清單檢查（mutation 可測）。
+
+    只認實際 run 行的 `for fw in ...; do` 清單與 allowlist
+    case 行，註解/echo 提及、if:false step 內都不算數。"""
+    run_lines, _ = effective_run_lines(yml)
+    run_lines = [line for line in run_lines
+                 if not re.match(r"(?:echo|printf)\b",
+                                 _strip_shell_comment(line))]
+    errs = []
+    listed = []
+    for line in run_lines:
+        m = re.match(r"for fw in ([A-Za-z0-9_ ]+); do$", line)
+        if m:
+            listed.extend(m.group(1).split())
+    for fw in CRITICAL_FRAMEWORKS:
+        if fw not in listed:
+            errs.append(
+                f"workflow critical framework list missing {fw} "
+                "(must-linked assertion; allowlist permission "
+                "alone does not prove it is linked)")
+        if not any(f"/{fw}.framework/" in line
+                   for line in run_lines):
+            errs.append(
+                f"workflow linked-library allowlist missing "
+                f"{fw}.framework")
+    return errs
+
+
+def check_workflow():
+    yml = read(".github/workflows/ios.yml")
+    if not yml:
+        return
+    _, structural = workflow_lines(yml)
+    # actions 釘 SHA（tag 可移動）；只看結構行，註解裡的
+    # uses: 不是真的 action。
+    for m in re.finditer(r"uses:\s*(\S+)", "\n".join(structural)):
+        ref = m.group(1)
+        if not re.search(r"@[0-9a-f]{40}$", ref):
+            err(f"workflow action not pinned to commit SHA: {ref}")
+    # timeout 總和 <= job timeout（step timeout 加總超過 job 上限
+    # 代表後段 step 永遠等不到自己的 timeout，job 先被砍、
+    # 錯誤訊息誤導）。static-checks job 另計（ubuntu，獨立 job）。
+    # timeout 只算結構行（註解掉的 timeout 不算數）
+    jobs = re.split(r"\n  (?=[a-z][a-z0-9-]*:\n)",
+                    "\n".join(structural))
+    for job in jobs:
+        head = re.match(r"\s*([a-z][a-z0-9-]*):", job)
+        timeouts = [int(t) for t in
+                    re.findall(r"timeout-minutes:\s*(\d+)", job)]
+        if not timeouts or not head:
+            continue
+        # 第一個 timeout-minutes 是 job 層級（寫在 steps 之前）
+        steps_at = job.find("steps:")
+        job_timeout = None
+        step_timeouts = []
+        for m in re.finditer(r"timeout-minutes:\s*(\d+)", job):
+            if steps_at == -1 or m.start() < steps_at:
+                job_timeout = int(m.group(1))
+            else:
+                step_timeouts.append(int(m.group(1)))
+        if job_timeout is None:
+            err(f"job {head.group(1)} has no job-level timeout-minutes")
+        elif sum(step_timeouts) > job_timeout:
+            err(f"job {head.group(1)}: step timeouts sum "
+                f"{sum(step_timeouts)} > job timeout {job_timeout}")
+        # 每個 step 都要有 timeout（uses: step 也算）
+        step_blocks = re.split(r"\n      - ", job[steps_at:]) \
+            if steps_at != -1 else []
+        for block in step_blocks[1:]:
+            if "timeout-minutes:" not in block:
+                name = re.search(r"name:\s*(.+)", block)
+                err(f"job {head.group(1)} step without "
+                    f"timeout-minutes: "
+                    f"{name.group(1) if name else block[:60]!r}")
+    for e in workflow_required_errors(yml):
+        err(e)
+    # 簽名 export 不得啟用（ExportOptions 維持佔位）
+    run_lines, _ = workflow_lines(yml)
+    if "-export" + "Archive" in "\n".join(run_lines):
+        err("workflow uses exportArchive; signing pipeline not approved")
+    # shell_changed 判定契約：rename/中文路徑/symlink/.gitignore
+    # 不得漏判（邏輯本體由 test_ci_static 合成案例驗證，這裡
+    # 擋判定器被換回 --name-only 前綴 grep 的回歸）。
+    detector = read("ci/shell_changed.py")
+    for needle in ("core.quotepath=false", "--raw", '"-z"',
+                   "--find-renames", "--find-copies", "120000",
+                   ".git"):
+        if needle not in detector:
+            err(f"ci/shell_changed.py missing {needle!r} "
+                "(rename/non-ASCII/symlink/.gitignore changes "
+                "must trigger the macOS build, fail-closed)")
+    if "--name-only" in detector:
+        err("ci/shell_changed.py uses --name-only; rename "
+            "source paths would be invisible to the gate")
+
+
+# PiP 契約（運行時開關預設關、暫停卡片、偵測切背景暫停）：
+# 背景模式恰 [audio, voip]，順序亦算數（equals 不用 contains，
+# 多一個 location、少了 voip、或順序漂移都紅）。
+EXPECTED_BACKGROUND_MODES = ["audio", "voip"]
+
+
+def _project_background_modes(project_text: str):
+    """project.yml 的 UIBackgroundModes 清單（恰一處才回 list）。
+
+    只認 info.properties 的區塊清單寫法（現行格式）；缺席、
+    重複定義、或改成 inline 寫法都回 None 讓呼叫端報錯，
+    不猜、不放行。"""
+    blocks = re.findall(
+        r"^\s*UIBackgroundModes:\s*\n"
+        r"((?:[ \t]*-[ \t]*[^\n#]+(?:#[^\n]*)?\n?)+)",
+        project_text, re.M)
+    if len(blocks) != 1:
+        return None
+    return [item.strip().strip("\"'").split("#")[0].strip()
+            for item in re.findall(r"^[ \t]*-[ \t]*([^\n]+)$",
+                                   blocks[0], re.M)]
+
+
+def background_mode_errors(project_text: str, plist_modes) -> list:
+    """Info.plist 與 project.yml 背景模式漂移檢查（mutation
+    可測）。voip 只供 PiP 暫停卡片浮窗存活、非通話不保相機；
+    漂移代表宣告與誠實文案/審核前提脫節，必須紅。"""
+    errs = []
+    if plist_modes != EXPECTED_BACKGROUND_MODES:
+        errs.append(
+            f"App/Info.plist UIBackgroundModes={plist_modes!r}, "
+            f"expected {EXPECTED_BACKGROUND_MODES!r} exactly "
+            "(audio=warning sound, voip=PiP paused-card only; "
+            "detection still pauses in background)")
+    project_modes = _project_background_modes(project_text)
+    if project_modes != EXPECTED_BACKGROUND_MODES:
+        errs.append(
+            f"project.yml UIBackgroundModes={project_modes!r}, "
+            f"expected {EXPECTED_BACKGROUND_MODES!r} exactly "
+            "once (audio=warning sound, voip=PiP paused-card "
+            "only; detection still pauses in background)")
+    return errs
+
+
+def feature_pip_gate_errors(file_texts: dict) -> list:
+    """FEATURE_PIP 閘門回歸檢查（mutation 可測）：PiP 已編入
+    正式 build、由運行時開關（預設關）控制，Sources/App
+    不得再出現 #if/#elseif FEATURE_PIP 條件編譯閘門——
+    閘門回來代表 PiP 程式碼又變成平時不編譯、啟用才爆。"""
+    errs = []
+    for rel, text in sorted(file_texts.items()):
+        for m in re.finditer(
+                r"^\s*#\s*(?:if|elseif)\b[^\n]*"
+                r"\bFEATURE_PIP\b[^\n]*$",
+                text, re.M):
+            errs.append(
+                f"{rel} reintroduces FEATURE_PIP compile gate: "
+                f"{m.group(0).strip()!r} (PiP is compiled into "
+                "the normal build and controlled by the "
+                "runtime toggle, default off)")
+    return errs
+
+
+def compilation_condition_errors(project_text: str) -> list:
+    """project.yml active conditions 不得含 FEATURE_PIP
+    （mutation 可測；閘門已移除，定義回來即回歸）。"""
+    errs = []
+    for m in re.finditer(
+            r"SWIFT_ACTIVE_COMPILATION_CONDITIONS:\s*\"([^\"]*)\"",
+            project_text):
+        if "FEATURE_PIP" in m.group(1):
+            errs.append(
+                "project.yml defines FEATURE_PIP in "
+                "SWIFT_ACTIVE_COMPILATION_CONDITIONS; the "
+                "compile gate was removed (PiP is in the "
+                "normal build, runtime toggle default off)")
+    return errs
+
+
+def _swift_code_lines(text: str):
+    """剔除全行註解後的程式碼行（註解裡的 = false/= true
+    不算把關證據，也不可誤紅）。"""
+    return [line for line in text.splitlines()
+            if not line.strip().startswith("//")]
+
+
+def pip_default_errors(file_texts: dict) -> list:
+    """PiP 預設關 + 多工相機關閉檢查（mutation 可測）。
+
+    背景模式/FEATURE_PIP 把關擋不住「把開關預設翻成開」或
+    「開啟多工相機讓背景繼續拍」——兩者都會讓 CI 全綠卻
+    破壞誠實邊界（預設不浮窗、切背景偵測/相機照停）。故：
+    - pipEnabled 宣告恰一處且型別 Bool、預設值 false；
+    - UserDefaults 載入恰一處 `as? Bool ?? false`
+      （無紀錄/損壞值一律關），不得 ?? true；
+    - 不得有 pipEnabled = true 的程式碼賦值；
+    - isMultitaskingCameraAccessEnabled 至少一處明示
+      = false，且所有賦值都必須是 false（無 =true）。"""
+    errs = []
+    decls, loads, multitasking = [], [], []
+    for rel, text in sorted(file_texts.items()):
+        for line in _swift_code_lines(text):
+            if re.search(r"\bvar\s+pipEnabled\b", line):
+                decls.append((rel, line.strip()))
+            if re.search(r"\bpipEnabled\s*=.*\?\?", line):
+                loads.append((rel, line.strip()))
+            elif re.search(r"\bpipEnabled\s*(?:=\s*(?:true\b|!)"
+                           r"|\.toggle\s*\()", line):
+                errs.append(
+                    f"{rel} assigns pipEnabled = true in code: "
+                    f"{line.strip()!r} (PiP toggle must default "
+                    "off and only turn on by user action)")
+            for m in re.finditer(
+                    r"isMultitaskingCameraAccessEnabled\s*=\s*"
+                    r"([A-Za-z_][A-Za-z0-9_]*)", line):
+                multitasking.append((rel, m.group(1),
+                                     line.strip()))
+    good_decl = [d for d in decls if re.search(
+        r"\bvar\s+pipEnabled\s*:\s*Bool\s*=\s*false\b",
+        d[1])]
+    if len(decls) != 1 or len(good_decl) != 1:
+        errs.append(
+            f"pipEnabled declaration must be exactly one "
+            f"'var pipEnabled: Bool = false', found {decls!r} "
+            "(flipping the default on must fail CI)")
+    good_load = [ld for ld in loads if re.search(
+        r'\bpipEnabled\s*=.*object\(forKey:\s*"pipEnabled"\)'
+        r"\s*as\?\s*Bool\s*\?\?\s*false\b", ld[1])]
+    if len(loads) != 1 or len(good_load) != 1:
+        errs.append(
+            f"pipEnabled load must be exactly one "
+            f"'pipEnabled = ...object(forKey: \"pipEnabled\") "
+            f"as? Bool ?? false', found {loads!r} (missing/"
+            "corrupt record must default off, never ?? true)")
+    if not multitasking:
+        errs.append(
+            "isMultitaskingCameraAccessEnabled is never "
+            "explicitly set to false in code (voip is for the "
+            "PiP paused card only; camera must stop in "
+            "background)")
+    for rel, value, line in multitasking:
+        if value != "false":
+            errs.append(
+                f"{rel} sets isMultitaskingCameraAccessEnabled"
+                f" = {value}: {line!r} (multitasking camera "
+                "must stay disabled; detection pauses in "
+                "background)")
+    return errs
+
+
+
+def check_pip_contract():
+    project_text = read("project.yml")
+    plist_path = ROOT / "App" / "Info.plist"
+    plist_modes = None
+    if plist_path.is_file():
+        try:
+            plist_modes = plistlib.loads(
+                plist_path.read_bytes()).get("UIBackgroundModes")
+        except Exception as exc:
+            err(f"App/Info.plist unparseable: {exc}")
+    else:
+        err("missing file: App/Info.plist")
+    for e in background_mode_errors(project_text, plist_modes):
+        err(e)
+    file_texts = {}
+    for base in ("Sources", "App"):
+        for path in sorted((ROOT / base).rglob("*.swift")):
+            file_texts[str(path.relative_to(ROOT))] = \
+                path.read_text(encoding="utf-8", errors="replace")
+    if not file_texts:
+        err("no Swift sources found under Sources/App; "
+            "FEATURE_PIP gate check would be a false-pass")
+    for e in feature_pip_gate_errors(file_texts):
+        err(e)
+    for e in pip_default_errors(file_texts):
+        err(e)
+
+
+def project_suppression_errors(project_text: str) -> list:
+    """warning 致命化不得被 project.yml 抑制（mutation 可測）。
+
+    archive log 的 Swift warning 掃描只看得到 log 裡的
+    warning；SWIFT_SUPPRESS_WARNINGS=YES（或 -suppress-
+    warnings/-w flag）讓 warning 根本不進 log，掃描假通過。
+    故：抑制開關恰一處且必須 NO；未核准的 script phase
+    （pre/postBuildScripts 等）與 configFiles（xcconfig 可
+    藏抑制設定）一律禁——目前無核准清單，新增須先改這裡
+    明列核准。註解行不算定義。"""
+    errs = []
+    lines = [line for line in project_text.splitlines()
+             if not line.strip().startswith("#")]
+    text = "\n".join(lines)
+    suppress = re.findall(
+        r"^\s*([A-Z_]*SUPPRESS_WARNINGS)\s*:\s*\"?([^\"\s#]+)",
+        text, re.M)
+    if suppress != [("SWIFT_SUPPRESS_WARNINGS", "NO")]:
+        errs.append(
+            f"project.yml warning-suppression settings="
+            f"{suppress}, expected exactly "
+            "[('SWIFT_SUPPRESS_WARNINGS', 'NO')] (suppressing "
+            "warnings would blind the archive warning gate)")
+    for key in ("preBuildScripts", "postBuildScripts",
+                "postCompileScripts", "buildScripts",
+                "configFiles"):
+        if re.search(r"^\s*" + key + r"\s*:", text, re.M):
+            errs.append(
+                f"project.yml declares unapproved {key}; script "
+                "phases/xcconfig can suppress warnings or alter "
+                "the build outside CI review (no approved list)")
+    for m in re.finditer(
+            r"^\s*(OTHER_SWIFT_FLAGS|WARNING_CFLAGS|"
+            r"OTHER_CFLAGS)\s*:\s*(.+)$", text, re.M):
+        if "-suppress-warnings" in m.group(2) or re.search(
+                r"(?:^|[\s\"'\[])-w(?:[\s\"'\],]|$)",
+                m.group(2)):
+            errs.append(
+                f"project.yml {m.group(1)} suppresses warnings: "
+                f"{m.group(2).strip()!r}")
+    treat = re.findall(
+        r"^\s*SWIFT_TREAT_WARNINGS_AS_ERRORS\s*:\s*\"?([^\"\s#]+)",
+        text, re.M)
+    if any(v != "YES" for v in treat):
+        errs.append(
+            f"project.yml SWIFT_TREAT_WARNINGS_AS_ERRORS={treat}"
+            ", expected YES if present")
+    return errs
+
+
+def check_project():
+    yml = read("project.yml")
+    if not yml:
+        return
+    versions = re.findall(r"SWIFT_VERSION:\s*\"([^\"]+)\"", yml)
+    if versions != ["5.0"]:
+        err(f"project.yml SWIFT_VERSION={versions}, expected exactly "
+            "['5.0'] (Swift 5 language mode is load-bearing)")
+    if yml.count("com.howard.pedestrian") < 1:
+        err("project.yml missing Bundle ID com.howard.pedestrian")
+    if 'IPHONEOS_DEPLOYMENT_TARGET: "18.0"' not in yml:
+        err("project.yml IPHONEOS_DEPLOYMENT_TARGET != 18.0")
+    for needle in ("ci/Assets.xcassets", "ci/PrivacyInfo.xcprivacy",
+                   "ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon",
+                   "dwarf-with-dsym"):
+        if needle not in yml:
+            err(f"project.yml missing {needle}")
+    # PiP 無 build-flag 閘門：active conditions 不得定義
+    # FEATURE_PIP（PiP 編入正式 build、運行時開關預設關；
+    # 背景模式與 #if 殘留由 check_pip_contract 把關）。
+    for e in compilation_condition_errors(yml):
+        err(e)
+    for e in project_suppression_errors(yml):
+        err(e)
+
+
+def check_weights_lock():
+    raw = read("ci/weights.lock.json")
+    if not raw:
+        return
+    try:
+        lock = json.loads(raw)
+    except ValueError as exc:
+        err(f"weights.lock.json unparseable: {exc}")
+        return
+    entries = {k: v for k, v in lock.items() if not k.startswith("_")}
+    if set(entries) != {"yolo26n.pt", "yolo26n-depth.pt"}:
+        err(f"weights.lock.json entries={sorted(entries)}, expected "
+            "exactly yolo26n.pt + yolo26n-depth.pt")
+    for name, e in entries.items():
+        url = e.get("url", "")
+        if not url.startswith(
+                "https://github.com/ultralytics/assets/releases/"):
+            err(f"weights.lock.json {name} url not pinned GitHub "
+                f"release: {url!r}")
+        if name not in url:
+            err(f"weights.lock.json {name} url does not name the file")
+        if not re.fullmatch(r"[0-9a-f]{64}", e.get("sha256", "")):
+            err(f"weights.lock.json {name} sha256 malformed")
+        if not isinstance(e.get("size"), int) or e["size"] <= 0:
+            err(f"weights.lock.json {name} size invalid")
+
+
+def check_requirements():
+    txt = read("ci/requirements-coreml.txt")
+    for line in txt.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+==[A-Za-z0-9_.+!-]+", line):
+            err(f"requirements-coreml.txt unpinned requirement: {line!r}")
+    if "--hash" not in txt:
+        warnings.append(
+            "requirements-coreml.txt has no --hash entries; transitive "
+            "deps unpinned (known residual, --only-binary enforced)")
+
+
+def check_export_options():
+    for rel, method in [("ci/ExportOptions-adhoc.plist", "ad-hoc"),
+                        ("ci/ExportOptions-testflight.plist",
+                         "app-store-connect")]:
+        p = ROOT / rel
+        if not p.is_file():
+            err(f"missing {rel}")
+            continue
+        d = plistlib.loads(p.read_bytes())
+        if d.get("method") != method:
+            err(f"{rel} method={d.get('method')!r} != {method!r}")
+        if d.get("teamID"):
+            err(f"{rel} teamID filled; signing not approved")
+        profiles = d.get("provisioningProfiles") or {}
+        if set(profiles) != {"com.howard.pedestrian"} \
+                or any(profiles.values()):
+            err(f"{rel} provisioningProfiles must stay empty "
+                "placeholder for com.howard.pedestrian")
+
+
+def check_privacy_and_icon():
+    p = ROOT / "ci/PrivacyInfo.xcprivacy"
+    if not p.is_file():
+        err("missing ci/PrivacyInfo.xcprivacy")
+    else:
+        d = plistlib.loads(p.read_bytes())
+        if d.get("NSPrivacyTracking") is not False:
+            err("PrivacyInfo NSPrivacyTracking must be false")
+        if d.get("NSPrivacyCollectedDataTypes"):
+            err("PrivacyInfo collected data types must be empty")
+        accessed = {
+            e.get("NSPrivacyAccessedAPIType"): sorted(
+                e.get("NSPrivacyAccessedAPITypeReasons") or [])
+            for e in d.get("NSPrivacyAccessedAPITypes") or []}
+        expected = {
+            "NSPrivacyAccessedAPICategoryUserDefaults": ["CA92.1"],
+            "NSPrivacyAccessedAPICategorySystemBootTime": ["35F9.1"]}
+        if accessed != expected:
+            err(f"PrivacyInfo accessed APIs={accessed} != {expected}")
+    icon = ROOT / "ci/Assets.xcassets/AppIcon.appiconset/icon-1024.png"
+    contents = ROOT / "ci/Assets.xcassets/AppIcon.appiconset/Contents.json"
+    if not icon.is_file() or not contents.is_file():
+        err("AppIcon icon-1024.png/Contents.json missing")
+        return
+    head = icon.read_bytes()[:24]
+    if head[:8] != b"\x89PNG\r\n\x1a\n" \
+            or struct.unpack(">II", head[16:24]) != (1024, 1024):
+        err("AppIcon icon-1024.png is not a 1024x1024 PNG")
+    if "icon-1024.png" not in contents.read_text():
+        err("AppIcon Contents.json does not reference icon-1024.png")
+
+
+def check_sources_readonly():
+    # URLSession delegate @Sendable（唯讀檢查，不改 Sources；
+    # 修復屬 Sources 代理，CI 在此吵而不是靜默失效）。
+    hot = read("Sources/HotUpdate.swift")
+    for m in re.finditer(
+            r"func urlSession\([^)]*?completionHandler:\s*"
+            r"@escaping\s*(@Sendable\s*)?\(", hot, re.S):
+        if not m.group(1):
+            err("Sources/HotUpdate.swift URLSession delegate "
+                "completionHandler missing @Sendable (iOS 18 SDK "
+                "signature; nearly-matches = delegate never called)")
+    nav = read("Sources/WebBridge.swift")
+    if "WKNavigationDelegate" in nav and "@MainActor @Sendable" not in nav:
+        err("Sources/WebBridge.swift navigation delegate missing "
+            "@MainActor @Sendable decisionHandler")
+
+
+def check_verify_script():
+    swift = read("ci/verify_model_io.swift")
+    for needle, label in [
+            ("compileModel(at:", "mlpackage compileModel loading"),
+            ("syntheticInference", "synthetic inference check"),
+            ("isFinite", "finite-output check"),
+            ("classLabels", "COCO-80 classLabels order assertion"),
+            ("expectedClassLabels", "COCO-80 expected label table"),
+            ("singleArrayOutput", "depth any-name single output")]:
+        if needle not in swift:
+            err(f"verify_model_io.swift missing {label} ({needle!r})")
+    # 直接 contentsOf: 原始 url 是 P0 本體，不得回歸
+    if "MLModel(contentsOf: url)" in swift:
+        err("verify_model_io.swift loads MLModel(contentsOf: url) "
+            "directly; .mlpackage must compileModel first")
+    models_py = read("ci/verify_models.py")
+    for needle, label in [
+            ("COCO_CLASS_LABELS", "COCO-80 label table"),
+            ("_class_label_errors", "classLabels order check")]:
+        if needle not in models_py:
+            err(f"verify_models.py missing {label} ({needle!r})")
+
+
+PACK_VERSION_RE = re.compile(
+    r"(\d{4})\.(\d{2})\.(\d{2})-([1-9]\d{0,5})")
+SHELL_VERSION_RE = re.compile(
+    r"(0|[1-9]\d{0,4})(\.(0|[1-9]\d{0,4})){0,3}")
+
+
+def pack_version_key(version):
+    """YYYY.MM.DD-<seq> 數值鍵 (y,m,d,seq)；格式/曆日不合回 None
+    （與 HotUpdate.packVersionKey / hotupdate.py VERSION_RE 同步：
+    seq >= 1、無前導零、真實曆日）。"""
+    m = PACK_VERSION_RE.fullmatch(version) \
+        if isinstance(version, str) else None
+    if not m:
+        return None
+    y, mo, d, seq = (int(x) for x in m.groups())
+    try:
+        datetime.date(y, mo, d)
+    except ValueError:
+        return None
+    return (y, mo, d, seq)
+
+
+def shell_version_key(version):
+    """殼版號數值鍵（1-4 段、無前導零）；不合回 None。比較時
+    以 0 補齊段數（0.1 == 0.1.0），與 client shellVersionParts
+    + version(_:isAtLeast:) 同語意。"""
+    if not isinstance(version, str) \
+            or not SHELL_VERSION_RE.fullmatch(version):
+        return None
+    return tuple(int(x) for x in version.split("."))
+
+
+def shell_at_least(a, b) -> bool:
+    ka, kb = shell_version_key(a), shell_version_key(b)
+    if ka is None or kb is None:
+        return False
+    n = max(len(ka), len(kb))
+    return ka + (0,) * (n - len(ka)) >= kb + (0,) * (n - len(kb))
+
+
+def bundled_marker_errors(raw: bytes, today=None) -> list:
+    """WebUI/version.json bundle 標記契約（WebUILoader 寬容解析
+    只讀 version，但 CI 收緊為恰一欄位，防標記漂移）：
+    {"version": "YYYY.MM.DD-<seq>"}，真實日期、seq >= 1（與
+    HotUpdate.packVersionKey 同格式；內建標記須嚴格小於 dist
+    版號，數值比較熱更新包才勝出——關係檢查在 check_hotupdate）。
+    P1-7：標記日期不得超未來（容許時區 1 天：以 UTC 今日 +1 為
+    上限；2099.01.01-1 之類打錯年份在此紅，不等裝置端拒包），
+    也不得早於 2020（client isSanePackVersion 下限）。"""
+    errs = []
+    if b"\\" in raw:
+        errs.append("WebUI/version.json contains a backslash escape")
+    def no_dupes(pairs):
+        keys = [k for k, _ in pairs]
+        if len(keys) != len(set(keys)):
+            raise ValueError("duplicate keys")
+        return dict(pairs)
+    try:
+        doc = json.loads(raw, object_pairs_hook=no_dupes)
+    except ValueError as exc:
+        return [f"WebUI/version.json unparseable: {exc}"]
+    if not isinstance(doc, dict) or set(doc) != {"version"}:
+        return ["WebUI/version.json must contain exactly "
+                f"{{'version': ...}}, got {doc!r}"]
+    version = doc["version"]
+    key = pack_version_key(version)
+    if key is None:
+        errs.append(
+            f"WebUI/version.json version={version!r}, expected "
+            "YYYY.MM.DD-<seq> (seq >= 1, real calendar date, "
+            "same as pack versions)")
+        return errs
+    marker_date = datetime.date(key[0], key[1], key[2])
+    if today is None:
+        today = datetime.datetime.now(datetime.timezone.utc).date()
+    if marker_date > today + datetime.timedelta(days=1):
+        errs.append(
+            f"WebUI/version.json version={version!r} is dated in "
+            f"the future (UTC today {today}, +1d timezone "
+            "allowance); a future marker blocks every real pack")
+    if marker_date < datetime.date(2020, 1, 1):
+        errs.append(
+            f"WebUI/version.json version={version!r} predates "
+            "2020-01-01 (client sane-version floor)")
+    return errs
+
+
+# seed/私鑰檔名（repo 與 hotupdate-dist 共用）：簽章 seed 只准
+# 在 repo 外保管，任何此類檔案進版控/發布目錄即視同外洩。
+SEED_FILENAME_RE = re.compile(
+    r"(seed|private[-_]?key|id_(rsa|ed25519|ecdsa|dsa))"
+    r"|\.(pem|key|p12|pfx|p8|cer|crt|der|keystore|jks|"
+    r"mobileprovision|provisionprofile)$", re.I)
+# 內容特徵（不限副檔名，repo 與 dist 都掃）：改名 cert.bin
+# 的 p12、notes.txt 內的 PEM、zip 內的私鑰、__pycache__
+# 裡的 seed，舊版檔名+seed 形狀掃描全漏。PEM header 以
+# 完整 BEGIN...KEY----- 形狀認（文件/程式提到 PRIVATE KEY
+# 字串不誤紅）；DER 以 ASN.1 結構認 PKCS#12（SEQUENCE{
+# INTEGER 3, SEQUENCE{OID pkcs7-data...}}) 與 PKCS#8 私鑰
+# （SEQUENCE{INTEGER 0, SEQUENCE{OID...}, OCTET STRING})，
+# 憑證 DER 首子元素是 SEQUENCE 不誤紅。
+PEM_PRIVATE_KEY_RE = re.compile(
+    rb"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")
+PEM_CERTIFICATE_RE = re.compile(
+    rb"-----BEGIN (?:[A-Z0-9]+ )*CERTIFICATE-----")
+# 以 hex 建構，避免字面值進本檔的 __pycache__ 後自掃誤紅
+OPENSSH_KEY_MAGIC = bytes.fromhex(
+    "6f70656e7373682d6b65792d763100")
+_PKCS7_DATA_OID = bytes.fromhex("06092a864886f70d010701")
+# 私鑰內容標記（只掃 hotupdate-dist 發布目錄；repo 內文件/程式
+# 提到這些字串是說明不是私鑰，repo 層以檔名+seed 形狀把關）。
+PRIVATE_KEY_CONTENT_MARKERS = (
+    b"PRIVATE KEY-----",
+    b"HOTUPDATE_ED25519_SEED",
+    b"seed.b64",
+)
+# P1-5 seed 形狀：獨立 token、恰 44 字元、尾 '='、base64 解碼
+# 恰 32 bytes（Ed25519 seed/public key 的 seed.b64 形狀）。改名
+# 成 backup.b64 / 塞進 notes.txt 都認得出。誤報控制：前後不得
+# 是 base64 字元或 '='——更長的 base64 字串（圖片 data URI、
+# 88 字元簽章）內部片段不會命中；SHA-256 hex（64 字元、無
+# '='）不命中。白名單逐一列明（seed_shape_whitelist()）：
+#   1. 殼內公鑰 HotUpdater.publicKeyBase64（公開值，本來就該
+#      在 repo；由 Swift 常數動態取，輪換公鑰自動跟上）
+#   2. hotupdate.py TEST_PUBLIC_KEYS 兩把已知測試公鑰的 base64
+#      形狀（RFC 8032/自測向量，公開測試值）
+# 除此之外任何同形狀字串一律視同 seed 外洩。殘留（明示）：
+# 去掉 '=' padding、urlsafe alphabet、hex 編碼、拆行/拆字串
+# 的 seed 認不出——那需要 secret-scanning 服務或 pre-push hook，
+# CI 形狀掃描擋的是「整份 seed.b64 被誤複製進 repo」這一類。
+SEED_SHAPE_RE = re.compile(
+    rb"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{43}=(?![A-Za-z0-9+/=])")
+
+
+def seed_shape_hits(data: bytes, whitelist=frozenset()) -> int:
+    """data 內 seed 形狀 token 數（白名單除外）。只回數量，
+    絕不回傳 token 本身——若真是 seed，印進 CI log 等於二次
+    外洩。"""
+    hits = 0
+    for m in SEED_SHAPE_RE.finditer(data):
+        token = m.group(0)
+        if token in whitelist:
+            continue
+        try:
+            decoded = base64.b64decode(token, validate=True)
+        except ValueError:
+            continue
+        if len(decoded) == 32:
+            hits += 1
+    return hits
+
+
+def _der_tlv(data: bytes, offset: int):
+    """解析一個 DER TLV，回 (tag, content_start, end) 或 None。"""
+    if offset + 2 > len(data):
+        return None
+    tag = data[offset]
+    first_len = data[offset + 1]
+    pos = offset + 2
+    if first_len & 0x80:
+        count = first_len & 0x7F
+        if count == 0 or count > 4 or pos + count > len(data):
+            return None
+        length = int.from_bytes(data[pos:pos + count], "big")
+        pos += count
+    else:
+        length = first_len
+    if pos + length > len(data):
+        return None
+    return tag, pos, pos + length
+
+
+def _der_children(data: bytes, start: int, end: int):
+    children, pos = [], start
+    while pos < end:
+        tlv = _der_tlv(data, pos)
+        if tlv is None or tlv[2] > end:
+            return None
+        children.append((tlv[0], tlv[1], tlv[2]))
+        pos = tlv[2]
+    return children if pos == end else None
+
+
+def _der_key_kind(data: bytes):
+    """DER 內容辨識：回 'PKCS#12'/'PKCS#8 private key'/None。
+
+    不看副檔名——cert.bin 內的 p12 也認得出。要求外層
+    SEQUENCE 恰涵蓋全檔（容尾端空白），避免隨機 binary
+    （模型 weight.bin）誤紅。"""
+    body = data.rstrip(b" \t\r\n")
+    outer = _der_tlv(body, 0)
+    if outer is None or outer[0] != 0x30 or outer[2] != len(body):
+        return None
+    children = _der_children(body, outer[1], outer[2])
+    if not children or len(children) < 2:
+        return None
+    tag, start, end = children[0]
+    if tag != 0x02:  # INTEGER；憑證首子元素是 SEQUENCE
+        return None
+    version = int.from_bytes(body[start:end], "big") \
+        if end > start else None
+    if version == 3 and children[1][0] == 0x30 and \
+            _PKCS7_DATA_OID in body[children[1][1]:children[1][2]]:
+        return "PKCS#12"
+    if version == 0 and len(children) >= 3 \
+            and children[1][0] == 0x30 \
+            and children[2][0] == 0x04:
+        return "PKCS#8 private key"
+    return None
+
+
+def _secret_content_errors(data: bytes, where: str, whitelist,
+                           markers: bool, depth: int = 0) -> list:
+    """單一檔案/zip entry 的內容掃描（不限副檔名）。"""
+    errs = []
+    if PEM_PRIVATE_KEY_RE.search(data):
+        errs.append(
+            f"{where} contains a PEM private key "
+            "(content scan, extension does not matter)")
+    if PEM_CERTIFICATE_RE.search(data):
+        errs.append(
+            f"{where} contains a PEM certificate "
+            "(signing assets stay outside the repo)")
+    if OPENSSH_KEY_MAGIC in data:
+        errs.append(f"{where} contains an OpenSSH private key")
+    kind = _der_key_kind(data)
+    if kind:
+        errs.append(
+            f"{where} is a {kind} by content "
+            "(renaming a .p12 does not hide it)")
+    if markers:
+        for marker in PRIVATE_KEY_CONTENT_MARKERS:
+            if marker in data:
+                errs.append(
+                    f"{where} contains private-key "
+                    f"marker {marker!r}")
+                break
+    hits = seed_shape_hits(data, whitelist)
+    if hits:
+        errs.append(
+            f"{where} contains {hits} seed-shaped "
+            "token(s) (44-char base64 decoding to 32 bytes, "
+            "value redacted); only the shell public key and "
+            "known test public keys are whitelisted")
+    # zip（以 magic 認，不看副檔名）：掃 entry 清單與內容，
+    # 巢狀 zip 遞迴至 depth 3；壞 zip/加密 entry fail-closed。
+    if data[:4] in (b"PK\x03\x04", b"PK\x05\x06",
+                    b"PK\x07\x08"):
+        if depth >= 3:
+            errs.append(
+                f"{where} nests zip archives deeper than 3; "
+                "refusing to trust unscanned content")
+            return errs
+        try:
+            archive = zipfile.ZipFile(io.BytesIO(data))
+            infos = archive.infolist()
+        except zipfile.BadZipFile:
+            errs.append(
+                f"{where} has zip magic but is not a readable "
+                "zip; refusing to trust unscanned content")
+            return errs
+        total = 0
+        for info in infos:
+            name = info.filename
+            entry_where = f"{where}!{name}"
+            if "__pycache__" in Path(name).parts \
+                    or name.endswith(".pyc"):
+                errs.append(
+                    f"{entry_where} is __pycache__/bytecode "
+                    "inside a zip (forbidden)")
+                continue
+            if SEED_FILENAME_RE.search(Path(name).name):
+                errs.append(
+                    f"{entry_where} is a seed/private-key "
+                    "entry inside a zip")
+                continue
+            mode = (info.external_attr >> 16) & 0o170000
+            if mode == 0o120000:
+                errs.append(
+                    f"{entry_where} is a symlink entry "
+                    "inside a zip (forbidden)")
+                continue
+            if info.flag_bits & 0x1:
+                errs.append(
+                    f"{entry_where} is an encrypted zip entry; "
+                    "refusing to trust unscanned content")
+                continue
+            total += info.file_size
+            if total > 256 * 1024 * 1024:
+                errs.append(
+                    f"{where} zip uncompressed size exceeds "
+                    "256MB scan cap; refusing unscanned content")
+                break
+            if info.is_dir():
+                continue
+            try:
+                payload = archive.read(info)
+            except Exception:
+                errs.append(
+                    f"{entry_where} unreadable zip entry; "
+                    "refusing to trust unscanned content")
+                continue
+            errs.extend(_secret_content_errors(
+                payload, entry_where, whitelist, markers,
+                depth + 1))
+    return errs
+
+
+def _tracked_paths(root: Path):
+    """git tracked 路徑集合；非 git 樹/失敗回 None。"""
+    if not (root / ".git").exists():
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "-c", "core.quotepath=false",
+             "ls-files", "-z"],
+            capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    return {p.decode("utf-8", errors="replace")
+            for p in proc.stdout.split(b"\0") if p}
+
+
+def _scan_tree_seed_errors(base: Path, whitelist, label: str,
+                           markers: bool,
+                           exclude_top=frozenset(),
+                           forbid_pycache: bool = False) -> list:
+    errs = []
+    if not base.is_dir():
+        return errs
+    # __pycache__ 禁止進版控（藏 seed/bytecode 的經典位置）：
+    # dist/zip 內出現即紅；repo 以 git tracked 判定（CI
+    # py_compile 與本機測試產生的未追蹤 cache 不是外洩，
+    # 但內容照掃，seed 藏在裡面一樣紅；被 force-add 進
+    # 版控的 cache 則出現即紅）。
+    tracked = None if forbid_pycache else _tracked_paths(base)
+    for path in sorted(base.rglob("*")):
+        if ".git" in path.parts:
+            continue
+        rel = path.relative_to(base)
+        if rel.parts and rel.parts[0] in exclude_top:
+            continue
+        if path.is_symlink():
+            errs.append(
+                f"{label} contains symlink {rel} (forbidden: "
+                "a symlink can point at seed/key material "
+                "outside the scanned tree)")
+            continue
+        if "__pycache__" in rel.parts or rel.suffix == ".pyc":
+            if forbid_pycache or (tracked is not None
+                                  and rel.as_posix() in tracked):
+                errs.append(
+                    f"{label} contains __pycache__/bytecode "
+                    f"{rel} (forbidden in version control; "
+                    "bytecode can hide a seed from text scans)")
+                if path.is_dir():
+                    continue
+        if not path.is_file():
+            continue
+        if SEED_FILENAME_RE.search(path.name):
+            errs.append(
+                f"{label} contains seed/private-key file: {rel} "
+                "(seed lives outside the repo; a committed seed "
+                "is a leaked seed)")
+            continue
+        errs.extend(_secret_content_errors(
+            path.read_bytes(), f"{label} file {rel}",
+            whitelist, markers))
+    return errs
+
+
+def repo_seed_errors(root: Path, whitelist=frozenset()) -> list:
+    """repo 全樹（hotupdate-dist 除外，另由 dist 掃描負責以免
+    重複報錯）：檔名 + 內容特徵（PEM/DER/zip/seed 形狀，
+    不限副檔名）+ symlink/__pycache__ 禁止。"""
+    return _scan_tree_seed_errors(
+        root, whitelist, "repo", markers=False,
+        exclude_top=frozenset({"hotupdate-dist"}))
+
+
+def hotupdate_dist_errors(base: Path,
+                          whitelist=frozenset()) -> list:
+    """hotupdate-dist/ 發布目錄不得含 seed/私鑰：檔名、內容
+    標記、內容特徵、seed 形狀全掃，__pycache__/symlink
+    出現即紅。目錄不存在（尚未發版/未推送）回空清單——
+    發版推送前本機跑 static_checks 時若目錄在場則真的掃；
+    佈局/簽章驗證在 dist_layout_errors。"""
+    return _scan_tree_seed_errors(
+        base, whitelist, "hotupdate-dist", markers=True,
+        forbid_pycache=True)
+
+
+# ----------------------------------------------------------------
+# 同步常數交叉比對（P1-12）：同一常數在 hotupdate.py、
+# HotUpdate.swift、project.yml、README 各寫一份，單邊改版
+# 以前 CI 全綠、裝置端才拒包/抓錯 URL。這裡機器可讀地全比。
+def _swift_string_const(text, name):
+    m = re.search(r"static let " + name + r'\s*=\s*\n?\s*"([^"]*)"',
+                  text)
+    return m.group(1) if m else None
+
+
+def _swift_block(text, name):
+    m = re.search(r"static let " + name + r"[^=]*=\s*\[(.*?)\n\s*\]",
+                  text, re.S)
+    return m.group(1) if m else None
+
+
+def parse_swift_constants(text: str) -> dict:
+    out = {
+        "public_key": _swift_string_const(text, "publicKeyBase64"),
+        "minimum_pack": _swift_string_const(
+            text, "minimumPackVersion"),
+        "manifest_url": _swift_string_const(
+            text, "defaultManifestURLString"),
+    }
+    bounds_block = _swift_block(text, "parameterBounds") or ""
+    out["parameter_bounds"] = {
+        k: (float(lo), float(hi)) for k, lo, hi in re.findall(
+            r'"(\w+)":\s*([0-9.]+)\.\.\.([0-9.]+)', bounds_block)}
+    defaults_block = _swift_block(text, "parameterDefaults") or ""
+    out["parameter_defaults"] = {
+        k: float(v) for k, v in re.findall(
+            r'"(\w+)":\s*([0-9.]+)', defaults_block)}
+    ui_block = _swift_block(text, "uiResourcePaths") or ""
+    out["ui_paths"] = set(re.findall(r'"([^"]+)"', ui_block))
+    gap = re.search(
+        r"static let minimumCautionDangerGapSeconds\s*=\s*([0-9.]+)",
+        text)
+    out["min_ttc_gap"] = float(gap.group(1)) if gap else None
+    ratio = re.search(
+        r"static let minimumCautionDangerRatio\s*=\s*([0-9.]+)",
+        text)
+    out["min_ttc_ratio"] = float(ratio.group(1)) if ratio else None
+    ext_block = _swift_block(text, "allowedExtensions") or ""
+    out["allowed_extensions"] = set(
+        re.findall(r'"([^"]+)"', ext_block))
+    return out
+
+
+def parse_py_constants(text: str) -> dict:
+    """以 AST 取 hotupdate.py 模組層常數（不 import：簽發工具
+    改版中/有副作用時 CI 仍能比對字面值；語法壞了直接報錯）。"""
+    tree = ast.parse(text)
+    wanted = {"PARAMETER_BOUNDS", "PARAMETER_DEFAULTS",
+              "ALLOWED_EXTENSIONS", "UI_RESOURCE_PATHS",
+              "CURRENT_SHELL_VERSION", "TEST_PUBLIC_KEYS",
+              "MIN_TTC_GAP_SECONDS", "MIN_CAUTION_DANGER_RATIO"}
+    out = {}
+    for node in tree.body:
+        if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+            continue
+        target = node.targets[0]
+        if not isinstance(target, ast.Name) or target.id not in wanted:
+            continue
+        if target.id == "TEST_PUBLIC_KEYS":
+            keys = set()
+            for elt in getattr(node.value, "elts", []):
+                # bytes.fromhex("..." "...") 隱含串接已由 parser 合併
+                if isinstance(elt, ast.Call) and elt.args and \
+                        isinstance(elt.args[0], ast.Constant):
+                    keys.add(bytes.fromhex(elt.args[0].value))
+            out["test_public_keys"] = keys
+            continue
+        try:
+            out[target.id.lower()] = ast.literal_eval(node.value)
+        except ValueError:
+            out[target.id.lower()] = None
+    return out
+
+
+def seed_shape_whitelist(swift_consts, py_consts) -> frozenset:
+    """seed 形狀白名單（逐一列明見 SEED_SHAPE_RE 註解）。"""
+    allowed = set()
+    pub = (swift_consts or {}).get("public_key")
+    if pub:
+        allowed.add(pub.encode())
+    for key in (py_consts or {}).get("test_public_keys") or ():
+        allowed.add(base64.b64encode(key))
+    return frozenset(allowed)
+
+
+def sync_constant_errors(swift_text, py_text, project_text,
+                         readme_text, hotupdate_readme_text):
+    """回 (errors, consts)：consts 供 dist 佈局驗證重用。"""
+    errs = []
+    swift = parse_swift_constants(swift_text)
+    try:
+        py = parse_py_constants(py_text)
+    except SyntaxError as exc:
+        return [f"hotupdate/hotupdate.py unparseable: {exc}"], {}
+    marketing = re.findall(
+        r'^\s*MARKETING_VERSION:\s*"([^"]+)"', project_text, re.M)
+    consts = {
+        "public_key": swift["public_key"],
+        "minimum_pack": swift["minimum_pack"],
+        "manifest_url": swift["manifest_url"],
+        "parameter_bounds": swift["parameter_bounds"],
+        "parameter_defaults": swift["parameter_defaults"],
+        "ui_paths": swift["ui_paths"],
+        "min_ttc_gap": swift.get("min_ttc_gap"),
+        "min_ttc_ratio": swift.get("min_ttc_ratio"),
+        "shell_version": marketing[0] if len(marketing) == 1
+        else None,
+    }
+    # 公鑰：恰一處字面值（Swift）、canonical base64 32 bytes、
+    # 不是已知測試公鑰；dist 簽章驗證再把它與發布包綁定。
+    pub = swift["public_key"]
+    if not pub:
+        errs.append("HotUpdate.swift publicKeyBase64 not found")
+    else:
+        try:
+            raw = base64.b64decode(pub, validate=True)
+            if len(raw) != 32 or base64.b64encode(raw).decode() != pub:
+                errs.append("HotUpdate.swift publicKeyBase64 is "
+                            "not canonical base64 of 32 bytes")
+            elif raw in (py.get("test_public_keys") or set()):
+                errs.append("HotUpdate.swift publicKeyBase64 is a "
+                            "known TEST public key; never ship it")
+        except ValueError:
+            errs.append("HotUpdate.swift publicKeyBase64 is not "
+                        "valid base64")
+    # 殼版號：project.yml 恰一處 == hotupdate.py
+    # CURRENT_SHELL_VERSION == README 釘版字串。
+    if len(marketing) != 1:
+        errs.append(f"project.yml MARKETING_VERSION defined "
+                    f"{len(marketing)} times, expected exactly 1")
+    elif shell_version_key(marketing[0]) is None:
+        errs.append(f"project.yml MARKETING_VERSION="
+                    f"{marketing[0]!r} malformed")
+    if py.get("current_shell_version") != consts["shell_version"]:
+        errs.append(
+            f"hotupdate.py CURRENT_SHELL_VERSION="
+            f"{py.get('current_shell_version')!r} != project.yml "
+            f"MARKETING_VERSION={consts['shell_version']!r}")
+    if consts["shell_version"] and \
+            f"MARKETING_VERSION {consts['shell_version']}" \
+            not in readme_text:
+        errs.append("README.md pinned MARKETING_VERSION does not "
+                    f"match {consts['shell_version']!r}")
+    # 參數白名單/上下限：py == Swift（逐鍵逐界）。
+    py_bounds = {k: tuple(v) for k, v in
+                 (py.get("parameter_bounds") or {}).items()}
+    if py_bounds != swift["parameter_bounds"]:
+        errs.append(f"parameter bounds drift: hotupdate.py "
+                    f"{py_bounds} != HotUpdate.swift "
+                    f"{swift['parameter_bounds']}")
+    # 預設值全表比對（整組取代語意下缺席鍵的有效值，兩端
+    # 不一致 = 簽發端以為合法、裝置端有效值不同）。
+    if (py.get("parameter_defaults") or {}) != \
+            swift["parameter_defaults"]:
+        errs.append(f"parameter defaults drift: hotupdate.py "
+                    f"{py.get('parameter_defaults')} != "
+                    f"HotUpdate.swift {swift['parameter_defaults']}")
+    # caution-danger 最小間隔（Swift minimumCautionDangerGapSeconds
+    # / py MIN_TTC_GAP_SECONDS）：一邊有一邊沒有、兩邊都沒有、
+    # 或值不同都紅（缺常數 = 該端沒在擋 tier 塌陷，不准靜默綠）。
+    if swift.get("min_ttc_gap") is None \
+            or py.get("min_ttc_gap_seconds") is None \
+            or swift.get("min_ttc_gap") != py.get("min_ttc_gap_seconds"):
+        errs.append(f"TTC gap drift: HotUpdate.swift "
+                    f"minimumCautionDangerGapSeconds="
+                    f"{swift.get('min_ttc_gap')} != hotupdate.py "
+                    f"MIN_TTC_GAP_SECONDS="
+                    f"{py.get('min_ttc_gap_seconds')}")
+    # caution/danger 最小倍率（Swift minimumCautionDangerRatio
+    # / py MIN_CAUTION_DANGER_RATIO）：同上，一邊缺、兩邊缺、
+    # 值不同都紅。gap 擋不住 danger=2.2/caution=3.0（gap 0.8
+    # 過、倍率僅 1.36），ratio 規則缺席即包絡破口。
+    if swift.get("min_ttc_ratio") is None \
+            or py.get("min_caution_danger_ratio") is None \
+            or swift.get("min_ttc_ratio") \
+            != py.get("min_caution_danger_ratio"):
+        errs.append(f"TTC ratio drift: HotUpdate.swift "
+                    f"minimumCautionDangerRatio="
+                    f"{swift.get('min_ttc_ratio')} != hotupdate.py "
+                    f"MIN_CAUTION_DANGER_RATIO="
+                    f"{py.get('min_caution_danger_ratio')}")
+    if set(swift["parameter_defaults"]) != \
+            set(swift["parameter_bounds"]):
+        errs.append("HotUpdate.swift parameterDefaults keys != "
+                    "parameterBounds keys")
+    for key, value in swift["parameter_defaults"].items():
+        lo_hi = swift["parameter_bounds"].get(key)
+        if lo_hi and not lo_hi[0] <= value <= lo_hi[1]:
+            errs.append(f"parameter default {key}={value} outside "
+                        f"its bounds {lo_hi}")
+    # 預設值本身須滿足跨參數 gap+ratio（空 parameters {} 的
+    # 首包有效值就是預設表；預設違規 = 每包都違規）。
+    def_danger = swift["parameter_defaults"].get("dangerTtcSeconds")
+    def_caution = swift["parameter_defaults"].get("cautionTtcSeconds")
+    if def_danger is not None and def_caution is not None:
+        if swift.get("min_ttc_gap") is not None and \
+                def_caution - def_danger \
+                < swift["min_ttc_gap"] - 1e-9:
+            errs.append(
+                f"parameter defaults caution ({def_caution}) - "
+                f"danger ({def_danger}) < minimumCautionDanger"
+                f"GapSeconds ({swift['min_ttc_gap']})")
+        if swift.get("min_ttc_ratio") is not None and \
+                def_caution < def_danger * swift["min_ttc_ratio"] \
+                - 1e-9:
+            errs.append(
+                f"parameter defaults caution ({def_caution}) < "
+                f"danger ({def_danger}) * minimumCautionDanger"
+                f"Ratio ({swift['min_ttc_ratio']})")
+    # UI 三檔白名單與副檔名白名單。
+    if set(py.get("ui_resource_paths") or ()) != swift["ui_paths"]:
+        errs.append(f"UI resource paths drift: hotupdate.py "
+                    f"{sorted(py.get('ui_resource_paths') or ())} "
+                    f"!= Swift {sorted(swift['ui_paths'])}")
+    py_ext = {e.lstrip(".") for e in
+              (py.get("allowed_extensions") or ())}
+    if py_ext != swift["allowed_extensions"]:
+        errs.append(f"allowed extensions drift: hotupdate.py "
+                    f"{sorted(py_ext)} != Swift "
+                    f"{sorted(swift['allowed_extensions'])}")
+    # 託管 URL：Swift == README == hotupdate/README，且指向
+    # hotupdate-dist/manifest.json（根佈局，被服務的那份）。
+    url = swift["manifest_url"]
+    if not url or not url.startswith("https://") or \
+            not url.endswith("/hotupdate-dist/manifest.json"):
+        errs.append(f"HotUpdate.swift defaultManifestURLString="
+                    f"{url!r}, expected https URL ending "
+                    "/hotupdate-dist/manifest.json")
+    else:
+        if url not in readme_text:
+            errs.append("README.md manifest URL does not match "
+                        "HotUpdate.swift defaultManifestURLString")
+        if url not in hotupdate_readme_text:
+            errs.append("hotupdate/README.md manifest URL does "
+                        "not match HotUpdate.swift "
+                        "defaultManifestURLString")
+    # minimumPackVersion 格式（與 dist 的關係在 dist 驗證）。
+    if pack_version_key(swift["minimum_pack"]) is None:
+        errs.append(f"HotUpdate.swift minimumPackVersion="
+                    f"{swift['minimum_pack']!r} malformed")
+    # 參數名須出現在 hotupdate/README（文件白名單同步的最低
+    # 機器檢查；上下限數字格式文件寫法不一，不在此硬比）。
+    for key in swift["parameter_bounds"]:
+        if key not in hotupdate_readme_text:
+            errs.append(f"hotupdate/README.md missing parameter "
+                        f"{key} (whitelist documentation drift)")
+    consts["swift"] = swift
+    consts["py"] = py
+    return errs, consts
+
+
+# ----------------------------------------------------------------
+# dist 根佈局驗證（P0-1/P1-4）：manifest URL 指向 main 的
+# hotupdate-dist/manifest.json，裝置抓的是根三檔。發版漏複製
+# 三檔到根、根三檔過期、manifest 與 packs 不一致、簽錯鑰——
+# 以前 CI 全綠，裝置端才拒包（或更糟：抓到舊 UI）。這裡把
+# 「被服務的根佈局」整份驗完。
+def _fmt_number(v: float) -> str:
+    """canonical 參數格式（與 hotupdate.py _fmt_number /
+    Swift fmtNumber 同步）：<=4 位小數、去尾零、整數無小數點。
+    0.40 -> "0.4"（尾零向量，P1-6）。"""
+    if not math.isfinite(v):
+        raise ValueError("non-finite parameter value")
+    s = f"{v:.4f}".rstrip("0").rstrip(".")
+    return s if s not in ("-0", "") else "0"
+
+
+def _json_string(s: str) -> str:
+    out = ['"']
+    for ch in s:
+        o = ord(ch)
+        if 0xD800 <= o <= 0xDFFF:
+            raise ValueError("lone surrogate in manifest string")
+        if ch == '"':
+            out.append('\\"')
+        elif ch == "\\":
+            out.append("\\\\")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif o < 0x20:
+            out.append(f"\\u{o:04x}")
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
+def canonical_manifest_bytes(manifest: dict) -> bytes:
+    """簽章覆蓋的 canonical bytes（CI 端獨立實作，不 import
+    簽發工具——工具改版時 CI 仍以規格驗證發布包；與
+    hotupdate.py canonical_bytes / Swift canonicalData 須逐
+    位元組一致，canonical 向量測試另行把關）。"""
+    files = ",".join(
+        '{"path":%s,"sha256":%s,"size":%d}' % (
+            _json_string(f["path"]), _json_string(f["sha256"]),
+            f["size"])
+        for f in manifest["files"])
+    params = ",".join(
+        "%s:%s" % (_json_string(k),
+                   _fmt_number(float(manifest["parameters"][k])))
+        for k in sorted(manifest["parameters"]))
+    text = (
+        '{"files":[%s],"minShellVersion":%s,"parameters":{%s},'
+        '"signature":"","version":%s}' % (
+            files, _json_string(manifest["minShellVersion"]),
+            params, _json_string(manifest["version"])))
+    return text.encode("utf-8")
+
+
+_ED25519_MODULE = None
+
+
+def _ed25519():
+    global _ED25519_MODULE
+    if _ED25519_MODULE is None:
+        path = ROOT / "hotupdate" / "ed25519.py"
+        spec = importlib.util.spec_from_file_location(
+            "ci_hotupdate_ed25519", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _ED25519_MODULE = module
+    return _ED25519_MODULE
+
+
+def _parse_manifest(raw: bytes, label: str, errs: list):
+    def no_dupes(pairs):
+        keys = [k for k, _ in pairs]
+        if len(keys) != len(set(keys)):
+            raise ValueError("duplicate keys")
+        return dict(pairs)
+    try:
+        doc = json.loads(raw, object_pairs_hook=no_dupes)
+    except ValueError as exc:
+        errs.append(f"{label} unparseable: {exc}")
+        return None
+    if not isinstance(doc, dict) or set(doc) != {
+            "version", "minShellVersion", "files", "parameters",
+            "signature"}:
+        errs.append(f"{label} must contain exactly version/"
+                    f"minShellVersion/files/parameters/signature, "
+                    f"got {sorted(doc) if isinstance(doc, dict) else doc!r}")
+        return None
+    return doc
+
+
+def _manifest_content_errors(manifest, label, consts,
+                             bundled_version, today):
+    """manifest 內容與殼的關係（P1-4）：版號/minShell/參數/
+    檔案清單形狀。簽章與實檔 hash 在 dist_layout_errors。"""
+    errs = []
+    version = manifest["version"]
+    key = pack_version_key(version)
+    if key is None:
+        errs.append(f"{label} version={version!r} malformed "
+                    "(YYYY.MM.DD-<seq>, seq >= 1, real date)")
+    else:
+        if bundled_version:
+            bkey = pack_version_key(bundled_version)
+            if bkey and key <= bkey:
+                errs.append(
+                    f"{label} version {version} must be > bundled "
+                    f"marker {bundled_version} (otherwise the "
+                    "pack never wins over the bundled UI)")
+        minimum = consts.get("minimum_pack")
+        mkey = pack_version_key(minimum) if minimum else None
+        if mkey and key < mkey:
+            errs.append(
+                f"{label} version {version} < minimumPackVersion "
+                f"{minimum} (shell rejects it as replay)")
+        pack_date = datetime.date(key[0], key[1], key[2])
+        if pack_date < datetime.date(2020, 1, 1) or \
+                pack_date > today + datetime.timedelta(days=31):
+            errs.append(
+                f"{label} version {version} outside sane date "
+                "range (client isSanePackVersion: >=2020-01-01, "
+                "<= today+31d)")
+    min_shell = manifest["minShellVersion"]
+    shell = consts.get("shell_version")
+    if shell_version_key(min_shell) is None:
+        errs.append(f"{label} minShellVersion={min_shell!r} "
+                    "malformed")
+    elif shell and not shell_at_least(shell, min_shell):
+        errs.append(
+            f"{label} minShellVersion {min_shell} > current shell "
+            f"{shell} (no installed shell can take this pack)")
+    bounds = consts.get("parameter_bounds") or {}
+    defaults = consts.get("parameter_defaults") or {}
+    params = manifest["parameters"]
+    if not isinstance(params, dict):
+        errs.append(f"{label} parameters must be an object")
+        params = {}
+    if len(params) > len(bounds):
+        errs.append(f"{label} has more parameters than the "
+                    "shell whitelist")
+    for name, value in params.items():
+        if name not in bounds:
+            errs.append(f"{label} parameter {name!r} not in shell "
+                        "whitelist")
+            continue
+        if not isinstance(value, (int, float)) or \
+                isinstance(value, bool) or not math.isfinite(value):
+            errs.append(f"{label} parameter {name}={value!r} is "
+                        "not a finite number")
+            continue
+        lo, hi = bounds[name]
+        if not lo <= float(value) <= hi:
+            errs.append(f"{label} parameter {name}={value} "
+                        f"outside [{lo}, {hi}]")
+        if round(float(value), 4) != float(value):
+            errs.append(f"{label} parameter {name}={value} has "
+                        "more than 4 decimal places")
+    # 跨參數以有效值判（缺鍵補預設，整組取代語意；與客戶端
+    # effectiveParameters / hotupdate.py validate_parameters
+    # 同語意）：gap 與 ratio 兩條都要過，缺一條常數（consts
+    # 沒帶）即紅，不准靜默跳過該規則。
+    danger = params.get("dangerTtcSeconds",
+                        defaults.get("dangerTtcSeconds"))
+    caution = params.get("cautionTtcSeconds",
+                         defaults.get("cautionTtcSeconds"))
+    if isinstance(danger, (int, float)) and \
+            not isinstance(danger, bool) and \
+            isinstance(caution, (int, float)) and \
+            not isinstance(caution, bool) and \
+            math.isfinite(danger) and math.isfinite(caution):
+        gap = consts.get("min_ttc_gap")
+        if gap is None:
+            errs.append(
+                f"{label} cannot verify TTC gap rule: "
+                "minimumCautionDangerGapSeconds missing from "
+                "sync constants")
+        elif danger >= caution or caution - danger < gap - 1e-9:
+            errs.append(
+                f"{label} effective cautionTtcSeconds ({caution})"
+                f" - dangerTtcSeconds ({danger}) must be >= "
+                f"{gap} (TTC gap rule; warning tiers must not "
+                "collapse)")
+        ratio = consts.get("min_ttc_ratio")
+        if ratio is None:
+            errs.append(
+                f"{label} cannot verify TTC ratio rule: "
+                "minimumCautionDangerRatio missing from sync "
+                "constants")
+        elif caution < danger * ratio - 1e-9:
+            errs.append(
+                f"{label} effective cautionTtcSeconds ({caution})"
+                f" must be >= {ratio}x effective "
+                f"dangerTtcSeconds ({danger}) (TTC ratio rule; "
+                "warning tiers must not collapse)")
+    files = manifest["files"]
+    ui_paths = consts.get("ui_paths") or set()
+    if not isinstance(files, list):
+        errs.append(f"{label} files must be a list")
+        files = []
+    paths = []
+    for entry in files:
+        if not isinstance(entry, dict) or set(entry) != {
+                "path", "sha256", "size"}:
+            errs.append(f"{label} file entry malformed: {entry!r}")
+            continue
+        paths.append(entry["path"])
+        if not re.fullmatch(r"[0-9a-f]{64}",
+                            entry["sha256"] or ""):
+            errs.append(f"{label} file {entry['path']!r} sha256 "
+                        "malformed")
+        if not isinstance(entry["size"], int) or \
+                isinstance(entry["size"], bool) or \
+                entry["size"] <= 0 or \
+                entry["size"] > 5 * 1024 * 1024:
+            errs.append(f"{label} file {entry['path']!r} size "
+                        f"{entry['size']!r} invalid (UI trio cap "
+                        "5MB)")
+    if set(paths) != set(ui_paths) or len(paths) != len(ui_paths):
+        errs.append(
+            f"{label} files {sorted(map(str, paths))} must be "
+            f"exactly the UI trio {sorted(ui_paths)} (root flat "
+            "layout the shell downloads)")
+    if paths != sorted(paths):
+        errs.append(f"{label} files not sorted by path "
+                    "(canonical signing order)")
+    return errs
+
+
+def _pack_dir_errors(pack_dir: Path, manifest, label: str,
+                     expected=None):
+    """目錄實檔與 manifest hash/size 相符、條目恰如預期
+    （pack 恰四檔；dist 根另加 packs/）。"""
+    errs = []
+    entries = {p.name for p in pack_dir.iterdir()}
+    if expected is None:
+        expected = {"manifest.json", "index.html", "style.css",
+                    "bridge.js"}
+    if entries != expected:
+        errs.append(f"{label} entries {sorted(entries)} != "
+                    f"{sorted(expected)}")
+    for entry in manifest["files"]:
+        path = pack_dir / entry["path"]
+        if not path.is_file():
+            errs.append(f"{label} missing file {entry['path']}")
+            continue
+        data = path.read_bytes()
+        if len(data) != entry["size"]:
+            errs.append(f"{label} {entry['path']} size "
+                        f"{len(data)} != manifest {entry['size']}")
+        if hashlib.sha256(data).hexdigest() != entry["sha256"]:
+            errs.append(f"{label} {entry['path']} sha256 does "
+                        "not match manifest (stale or corrupted "
+                        "copy)")
+    return errs
+
+
+def dist_layout_errors(base: Path, consts: dict,
+                       bundled_version=None, today=None) -> list:
+    """hotupdate-dist 根佈局全驗（目錄不存在回空清單，呼叫端
+    另行 warning；存在就必須完整——半套發布比未發布更糟）。"""
+    errs = []
+    if not base.is_dir():
+        return errs
+    if today is None:
+        today = datetime.datetime.now(datetime.timezone.utc).date()
+    root_entries = {p.name for p in base.iterdir()}
+    expected_root = {"manifest.json", "index.html", "style.css",
+                     "bridge.js", "packs"}
+    if root_entries != expected_root:
+        errs.append(
+            f"hotupdate-dist root entries {sorted(root_entries)} "
+            f"!= {sorted(expected_root)} (served root layout is "
+            "manifest + UI trio + packs/ archive; missing root "
+            "files = release copy step was skipped)")
+    manifest_path = base / "manifest.json"
+    if not manifest_path.is_file():
+        return errs
+    raw = manifest_path.read_bytes()
+    if len(raw) > 1 << 20:
+        errs.append("hotupdate-dist/manifest.json exceeds the "
+                    "1MB client manifest cap")
+    manifest = _parse_manifest(raw, "hotupdate-dist/manifest.json",
+                               errs)
+    if manifest is None:
+        return errs
+    errs += _manifest_content_errors(
+        manifest, "hotupdate-dist/manifest.json", consts,
+        bundled_version, today)
+    # 簽章以殼內公鑰驗證（簽錯鑰/竄改在此紅，不等裝置拒包）。
+    pub_b64 = consts.get("public_key")
+    signature = manifest["signature"]
+    try:
+        sig_raw = base64.b64decode(signature, validate=True) \
+            if isinstance(signature, str) else b""
+        pub_raw = base64.b64decode(pub_b64, validate=True) \
+            if pub_b64 else b""
+    except ValueError:
+        sig_raw, pub_raw = b"", b""
+    if len(sig_raw) != 64 or \
+            base64.b64encode(sig_raw).decode() != signature:
+        errs.append("hotupdate-dist/manifest.json signature is "
+                    "not canonical base64 of 64 bytes")
+    elif len(pub_raw) != 32:
+        errs.append("cannot verify dist signature: shell public "
+                    "key missing/malformed")
+    else:
+        try:
+            canonical = canonical_manifest_bytes(manifest)
+        except (ValueError, KeyError, TypeError) as exc:
+            errs.append(f"hotupdate-dist/manifest.json canonical "
+                        f"bytes unbuildable: {exc}")
+        else:
+            if not _ed25519().verify(pub_raw, canonical, sig_raw):
+                errs.append(
+                    "hotupdate-dist/manifest.json signature does "
+                    "not verify against the shell publicKeyBase64 "
+                    "(wrong signing key or tampered manifest)")
+    # 根三檔 hash/size 與 manifest 相符（被服務的那份）。
+    errs += _pack_dir_errors(base, manifest, "hotupdate-dist root",
+                             expected=expected_root)
+    # packs/ 存檔：每版恰四檔、manifest 版號與目錄名一致、實檔
+    # hash 相符；根 manifest 必須與 packs/<根版號>/ 位元組相同，
+    # 根三檔與該 pack 三檔位元組相同（漏複製/複製到一半在此紅）。
+    # 舊 pack 簽章不重驗（金鑰輪換後舊包本就被 minimumPackVersion
+    # 封殺；根包簽章已驗且與其 pack 副本位元組相同）。
+    packs_dir = base / "packs"
+    if packs_dir.is_dir():
+        pack_names = sorted(p.name for p in packs_dir.iterdir())
+        for name in pack_names:
+            pack_dir = packs_dir / name
+            if not pack_dir.is_dir() or \
+                    pack_version_key(name) is None:
+                errs.append(f"hotupdate-dist/packs/{name} is not "
+                            "a version directory")
+                continue
+            pack_manifest_path = pack_dir / "manifest.json"
+            if not pack_manifest_path.is_file():
+                errs.append(f"hotupdate-dist/packs/{name}/"
+                            "manifest.json missing")
+                continue
+            pack_manifest = _parse_manifest(
+                pack_manifest_path.read_bytes(),
+                f"hotupdate-dist/packs/{name}/manifest.json", errs)
+            if pack_manifest is None:
+                continue
+            if pack_manifest["version"] != name:
+                errs.append(
+                    f"hotupdate-dist/packs/{name}/manifest.json "
+                    f"version {pack_manifest['version']!r} != "
+                    "directory name")
+            errs += _pack_dir_errors(
+                pack_dir, pack_manifest,
+                f"hotupdate-dist/packs/{name}")
+        version = manifest["version"]
+        current_pack = packs_dir / version \
+            if isinstance(version, str) else None
+        if current_pack is None or not current_pack.is_dir():
+            errs.append(
+                f"hotupdate-dist/packs/{version} archive missing "
+                "for the served root manifest version")
+        else:
+            archived = current_pack / "manifest.json"
+            if archived.is_file() and archived.read_bytes() != raw:
+                errs.append(
+                    "hotupdate-dist/manifest.json differs from "
+                    f"packs/{version}/manifest.json (root copy "
+                    "is stale or from another release)")
+            for name in ("index.html", "style.css", "bridge.js"):
+                root_file, pack_file = base / name, \
+                    current_pack / name
+                if root_file.is_file() and pack_file.is_file() and \
+                        root_file.read_bytes() != \
+                        pack_file.read_bytes():
+                    errs.append(
+                        f"hotupdate-dist/{name} differs from "
+                        f"packs/{version}/{name} (root trio copy "
+                        "is stale)")
+    return errs
+
+
+# dist ↔ WebUI 同步（阻斷修復A）：dist_layout_errors 只驗
+# dist 自身自洽（根三檔 hash 符合自己 manifest、根與 packs
+# 副本相同），驗不出「WebUI 已改、dist 還是舊包」——舊包
+# 2026.12.20-2（bridge 900ms/index 416 文案）落後 WebUI
+# （1200ms/640）時 CI 全綠、裝置卻套到舊 UI。故另加：dist
+# 根三檔（被服務的那份）與 packs/<根版號>/ 三檔，逐檔
+# sha256 必須等於現行 WebUI 三檔；內容漂移（改 WebUI 沒
+# 重打包、或打包後又改 WebUI）即紅，修法是升版號重打包
+# 重簽（hotupdate/README §5），不是改這裡放行。
+# 關鍵契約另行明示（hash 相等只證明兩邊一樣，不證明一樣
+# 的是對的版本——兩邊一起退回舊值 hash 照樣相等）：
+# - bridge.js 圖齡上限 1200ms（鏡像原生
+#   DepthEstimator.maxDepthAgeSeconds=1.2s）：STALE_STATE_MS
+#   恰一處 = 1200、depthFresh 判定 <= 1200，不得殘留 900。
+# - index.html 深度模型文案 640×640（YOLO26n-depth 640
+#   輸入），不得殘留 416×416 舊文案。
+# 契約值變更（原生改圖齡/換模型尺寸）須同步改這裡與
+# WebUI/dist，CI 紅是刻意的提醒，不是誤報。
+DIST_WEBUI_TRIO = ("index.html", "style.css", "bridge.js")
+
+
+def _webui_contract_errors(label: str, bridge: bytes,
+                           index: bytes) -> list:
+    errs = []
+    bridge_text = bridge.decode("utf-8", errors="replace")
+    stale = re.findall(r"STALE_STATE_MS\s*=\s*(\d+)",
+                       bridge_text)
+    if stale != ["1200"]:
+        errs.append(
+            f"{label} bridge.js STALE_STATE_MS assignments="
+            f"{stale}, expected exactly ['1200'] (1200ms mirrors "
+            "DepthEstimator.maxDepthAgeSeconds=1.2s; 900 is the "
+            "stale pre-640 pack value)")
+    if "<= 1200" not in bridge_text or "<= 900" in bridge_text:
+        errs.append(
+            f"{label} bridge.js depth-fresh bound must be "
+            "'<= 1200' with no '<= 900' residue (1200ms depth-age "
+            "contract)")
+    index_text = index.decode("utf-8", errors="replace")
+    if "640×640" not in index_text or "416×416" in index_text:
+        errs.append(
+            f"{label} index.html depth-model copy must state "
+            "640×640 with no 416×416 residue (YOLO26n-depth "
+            "640-input contract)")
+    return errs
+
+
+def dist_webui_sync_errors(dist: Path, webui: Path) -> list:
+    """dist 三檔 ↔ WebUI 三檔逐檔 hash 同步 + 關鍵契約。
+
+    dist 不存在回空清單（未發布狀態由呼叫端 warning，與
+    dist_layout_errors 同語意）；dist 存在但 WebUI 三檔缺席
+    或任一檔漂移即紅。"""
+    errs = []
+    if not dist.is_dir():
+        return errs
+    webui_bytes = {}
+    for name in DIST_WEBUI_TRIO:
+        path = webui / name
+        if not path.is_file():
+            errs.append(f"WebUI/{name} missing; dist↔WebUI sync "
+                        "cannot be verified (fail-closed)")
+        else:
+            webui_bytes[name] = path.read_bytes()
+    # 被服務的根三檔 + packs/<根版號>/ 存檔三檔都要等於
+    # WebUI（根與存檔互等已由 dist_layout_errors 把關，
+    # 這裡兩處都比是防其中一處被單獨換舊時錯誤訊息指名）。
+    targets = [("hotupdate-dist", dist)]
+    manifest_path = dist / "manifest.json"
+    version = None
+    if manifest_path.is_file():
+        try:
+            version = json.loads(
+                manifest_path.read_bytes()).get("version")
+        except ValueError:
+            version = None
+    if isinstance(version, str) and \
+            pack_version_key(version) is not None:
+        pack_dir = dist / "packs" / version
+        if pack_dir.is_dir():
+            targets.append(
+                (f"hotupdate-dist/packs/{version}", pack_dir))
+    for label, base in targets:
+        for name in DIST_WEBUI_TRIO:
+            if name not in webui_bytes:
+                continue
+            path = base / name
+            if not path.is_file():
+                errs.append(f"{label}/{name} missing; dist is "
+                            "behind or incomplete vs WebUI")
+                continue
+            data = path.read_bytes()
+            if hashlib.sha256(data).hexdigest() != \
+                    hashlib.sha256(webui_bytes[name]).hexdigest():
+                errs.append(
+                    f"{label}/{name} sha256 != WebUI/{name} "
+                    "(dist pack is stale vs current WebUI; "
+                    "repack with a new version and re-sign per "
+                    "hotupdate/README §5, do not edit dist files "
+                    "by hand)")
+    if "bridge.js" in webui_bytes and "index.html" in webui_bytes:
+        errs += _webui_contract_errors(
+            "WebUI", webui_bytes["bridge.js"],
+            webui_bytes["index.html"])
+    root_bridge, root_index = dist / "bridge.js", dist / "index.html"
+    if root_bridge.is_file() and root_index.is_file():
+        errs += _webui_contract_errors(
+            "hotupdate-dist", root_bridge.read_bytes(),
+            root_index.read_bytes())
+    return errs
+
+
+def check_hotupdate():
+    swift_text = read("Sources/HotUpdate.swift")
+    py_text = read("hotupdate/hotupdate.py")
+    sync_errs, consts = sync_constant_errors(
+        swift_text, py_text, read("project.yml"), read("README.md"),
+        read("hotupdate/README.md"))
+    for e in sync_errs:
+        err(e)
+    whitelist = seed_shape_whitelist(consts.get("swift"),
+                                     consts.get("py"))
+    bundled_version = None
+    marker = ROOT / "WebUI" / "version.json"
+    if not marker.is_file():
+        err("missing WebUI/version.json bundled version marker "
+            "(hot packs compare against it; without it a stale "
+            "pack could shadow a newer bundled UI)")
+    else:
+        raw = marker.read_bytes()
+        for e in bundled_marker_errors(raw):
+            err(e)
+        try:
+            bundled_version = json.loads(raw).get("version")
+        except ValueError:
+            bundled_version = None
+        if pack_version_key(bundled_version) is None:
+            bundled_version = None
+    # project.yml 必須以 folder reference 把整個 WebUI/（含
+    # version.json）進 bundle；逐檔列舉漏了標記在此吵。
+    project = read("project.yml")
+    if "path: WebUI" not in project or "type: folder" not in project:
+        err("project.yml must include WebUI as a folder reference "
+            "so version.json ships in the bundle")
+    # verify_ipa 的 WebUI allowlist/必要檔須含 version.json，
+    # 否則 CI 產物斷言會把正確 bundle 判成多檔（或漏驗標記）。
+    verify_ipa = read("ci/verify_ipa.py")
+    if '"version.json"' not in verify_ipa \
+            or "WebUI/version.json" not in verify_ipa:
+        err("ci/verify_ipa.py WebUI allowlist/required entries "
+            "must include version.json")
+    # seed/私鑰：repo 全樹檔名+形狀、dist 另加內容標記。
+    for e in repo_seed_errors(ROOT, whitelist):
+        err(e)
+    dist = ROOT / "hotupdate-dist"
+    for e in hotupdate_dist_errors(dist, whitelist):
+        err(e)
+    if dist.is_dir():
+        for e in dist_layout_errors(dist, consts, bundled_version):
+            err(e)
+        # dist 自洽不夠：三檔還須等於現行 WebUI（舊包落後
+        # WebUI 時 dist_layout 全綠、裝置套舊 UI，見
+        # dist_webui_sync_errors 註解）。
+        for e in dist_webui_sync_errors(dist, ROOT / "WebUI"):
+            err(e)
+    else:
+        warnings.append(
+            "hotupdate-dist/ absent; served root layout NOT "
+            "verified (pre-publish state). Once published it "
+            "must stay in the repo or updates 404 fail-closed.")
+
+
+def main() -> int:
+    check_workflow()
+    check_project()
+    check_pip_contract()
+    check_weights_lock()
+    check_requirements()
+    check_export_options()
+    check_privacy_and_icon()
+    check_sources_readonly()
+    check_verify_script()
+    check_hotupdate()
+    for w in warnings:
+        print(f"::warning::static checks: {w}")
+    for e in errors:
+        print(f"::error::static checks: {e}")
+    if errors:
+        print(f"Static checks FAILED ({len(errors)} problem(s))")
+        return 1
+    print("Static checks OK (workflow run lines/project/"
+          "PiP background modes + no FEATURE_PIP gate + "
+          "pipEnabled default off + multitasking camera off "
+          "+ AVKit critical-linked/weights/"
+          "privacy/icon/delegate signatures/model-verify script/"
+          "hotupdate sync constants/seed shape/dist root layout/"
+          "dist-WebUI trio sync + 1200ms/640 contract)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

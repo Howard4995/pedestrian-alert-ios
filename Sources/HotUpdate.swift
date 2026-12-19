@@ -4,33 +4,82 @@ import Foundation
 /// 熱更新（遊戲式內部更新）：原生殼很少更新，介面文案/模型/參數走熱更新包，
 /// 避免每次改 bug 都要重簽重裝。
 ///
-/// 邊界（Apple Guideline 2.5.2）：熱更新包只放**資源與資料**——
-/// 介面版面/文案、模型檔、受上下限驗證的參數。
-/// 禁止：可執行程式碼、任意 JS 警告邏輯、改變 App 功能的下載內容。
-/// 警告決策（safetyGate/等級/方向）永遠在原生殼內，熱更新碰不到。
+/// 邊界（定案）：熱更新包只放下列資源與資料——
+/// 1. UI 三檔 index.html / style.css / bridge.js（恰此三個根目錄
+///    檔名，大小寫與路徑都必須精確；其餘 .html/.css/.js 與一切
+///    可執行副檔名仍拒）。三檔齊全才可採用，缺一整包拒絕。
+/// 2. 受上下限驗證的參數（見 parameterBounds/defaults）。
+/// 3. 一般資源檔（json/txt/strings/圖片/plist 白名單）。
+/// 模型檔（zip/mlmodel/onnx/bin 或 model/ 路徑）本期不啟用：
+/// manifest 含模型檔整包拒絕，outcome=.modelUpdateNotEnabled。
+/// 警告決策（safetyGate/等級/方向）永遠在原生殼內，熱更新碰不到；
+/// bridge.js 只是顯示層橋接，簽章把關其來源。
 ///
 /// manifest.json 格式（靜態 HTTPS 託管即可）：
 /// {
 ///   "version": "2026.12.20-1",
-///   "minShellVersion": "1.0",
+///   "minShellVersion": "0.1.0",
 ///   "files": [
-///     {"path": "model/YOLOX-Tiny.mlpackage.zip",
-///      "sha256": "<hex>", "size": 20971520}
+///     {"path": "index.html",
+///      "sha256": "<lowercase hex>", "size": 12345},
+///     {"path": "style.css", "sha256": "...", "size": 1234},
+///     {"path": "bridge.js", "sha256": "...", "size": 12345}
 ///   ],
-///   "parameters": {"vehicleNightThreshold": 0.60},
-///   "signature": "<base64 Ed25519 簽章，簽 version+files+parameters 的 canonical JSON>"
+///   "parameters": {"vehicleNightThreshold": 0.55},
+///   "signature": "<canonical base64 Ed25519，簽 canonical bytes>"
 /// }
 ///
+/// 參數語意（定案）：**整組取代**，不 merge。包內缺席的參數 =
+/// 殼預設值，絕不沿用上一包的值（上一包的危險參數不得在修復包
+/// 默默存活）。消費端套用前必須先重置全部參數為預設，再套包內值。
+///
 /// 驗證鏈（任一步失敗 → 整包丟棄、維持現行版，絕不半套用）：
-/// 1. HTTPS 下載 manifest → Ed25519 公鑰驗簽（私鑰離線保存，App 只放公鑰）
-/// 2. minShellVersion 相容檢查；version 必須比現行新（防降版攻擊）
-/// 3. 逐檔下載 → size + SHA-256 驗證
-/// 4. 參數逐項上下限驗證（白名單外參數直接拒絕整包）
-/// 5. 寫入閒置槽（A/B），全部成功才切換 active 指標；偵測進行中不啟用，
-///    下次啟動/停止偵測時才生效
-/// 6. 啟用後健康檢查失敗（模型載入失敗等）→ 自動回退上一槽
-struct HotUpdateManifest: Codable {
-    struct FileEntry: Codable {
+/// 1. HTTPS 下載 manifest（整體 deadline + 串流上限）→ 嚴格解析
+///    （欄位集合/型別/重複鍵/跳脫字元）→ Ed25519 驗簽
+/// 2. minShellVersion 相容；version 數值比較防降版 + 日期 sanity
+///    cap（防 9999 年版號鎖死所有未來更新）+ 重播下限
+///    minimumPackVersion（舊已簽包不得重播）；失敗版號精確
+///    集合永不重套，安裝另受失敗最大值高水位限制
+/// 3. 逐檔串流下載到暫存檔（邊下邊雜湊、上限當下中止）→
+///    size + SHA-256 + payload 消毒 → rename 進閒置槽
+/// 4. 已驗簽 manifest 原文 + parameters.json 一併存入槽，
+///    slot-complete.json 標記綁定兩者雜湊，最後才落檔
+/// 5. 從磁碟重驗整槽（簽章+逐檔雜湊+目錄全內容精確比對）才以
+///    單一 UserDefaults 值原子切換 (slot, version)；偵測閘門
+///    開啟時只下載/驗證/暫存，切槽延到 applyPendingInstallIfSafe。
+///    切換後進入試啟動（pending-confirm）：呼叫端健康確認前不算
+///    lastKnownGood；未確認啟動次數超限自動回退（見試啟動段）。
+/// 6. 健康檢查失敗分級：只有包本身故障（packFault）才記入精確
+///    失敗集合；暫時/殼端原因只本次不用、不永久封殺。rollback
+///    只回退到曾健康確認的 lastKnownGood（精確 slot+version、
+///    較舊、重驗通過），否則退回 bundled；失敗最大值僅作安裝
+///    高水位（防降版重裝），不再封殺較舊的已確認好包。
+/// 7. 版號一律須比 bundle 標記版號新（UI 與參數同規則）；無
+///    bundle 標記資訊時 fail-closed，不讓舊包遮蔽新殼預設。
+/// 重播/降級覆寫（P0 定案）：新裝版號必須嚴格大於本機全部
+/// 歷史證據下限——active（含日期不 sanity 但可解析者）、
+/// legacy/activeState 原始版號、lastKnownGood、everActivated、
+/// 失敗集合/最大值、試啟動耗盡、pendingTrial、雙槽內已驗簽
+/// manifest，以及持久化的最高已見版號（highestSeen，見過
+/// 合資格新版 manifest 即記錄，即使檔案下載失敗/未安裝）與
+/// 最高已裝版號（highestInstalled，切槽前記錄）。因此
+/// rollback/discard/試啟動回退後，遠端重播同版或中間版一律
+/// 拒絕（outcome=.replayBlocked），修復只能發更高版號；
+/// 本地 rollback 到 lastKnownGood 不經安裝閘門，仍可用。
+/// 唯一同版例外：版號恰等於 highestSeen 且 canonical 內容
+/// 雜湊相同、且未曾安裝——那是同一包下載失敗後重試；同版
+/// 號重簽不同內容（雜湊不同）一律拒絕，須升版號。
+/// 凍結殘留：manifest 無簽發時間/到期欄位，本期不改格式
+/// （首包 2026.12.20-1 相容不變）。曾見新版的裝置，伺服器
+/// 換回舊包會被 highestSeen 擋下並回 .replayBlocked（凍結/
+/// 重播嫌疑可觀測）；但從未見過新版的新裝裝置，伺服器永遠
+/// 只給首包時，客戶端無法分辨「首包即最新」與「被凍結在
+/// 首包」——只能靠升殼提高 minimumPackVersion/bundle 標記，
+/// 或日後 manifest 加到期欄位（須簽發端同步）。整機備份
+/// 還原到舊快照（UserDefaults 與槽同時回舊）同理不可偵測；
+/// 部分還原（只還原 state 或只還原槽）由歷史證據下限擋下。
+struct HotUpdateManifest {
+    struct FileEntry {
         var path: String
         var sha256: String
         var size: Int
@@ -39,131 +88,3338 @@ struct HotUpdateManifest: Codable {
     var minShellVersion: String
     var files: [FileEntry]
     var parameters: [String: Double]
-    var signature: String   // base64
+    var signature: String   // canonical base64
 }
 
 enum HotUpdateError: Error {
+    case disabled
+    case invalidManifestURL
+    case busy
     case badSignature
     case incompatibleShell
     case notNewer
+    case failedVersion
+    case invalidManifest
     case hashMismatch(String)
     case parameterOutOfRange(String)
     case downloadFailed
+    case deadlineExceeded
+    case slotInvalid
+    case belowReplayFloor
+    case cancelled
+    case missingBundledVersion
+    case pendingConfirmation(String)
+    case trialExhausted(String)
+    /// 重播/降級覆寫被歷史高水位擋下：payload 為
+    /// (被拒版號, 本機最高已見/已裝版號)。
+    case replayBlocked(String, String)
+    /// 本期模型熱更新未啟用，payload 為首個模型檔路徑。
+    case modelUpdateNotEnabled(String)
+}
+
+/// checkAndApply 的可觀測結果：舊版所有失敗都回 nil 沉默，
+/// minShell 不相容（範例 1.0 vs 殼 0.1.0）與網路失敗無從分辨。
+/// 未來呼叫端/UI 應顯示 lastOutcome，至少 debug 頁可見。
+enum HotUpdateOutcome: Equatable {
+    case notChecked
+    case applied(String)
+    case disabled
+    case invalidManifestURL
+    case busy
+    case incompatibleShell(required: String, shell: String)
+    case notNewer(String)
+    case failedVersion(String)
+    case badSignature
+    case invalidManifest
+    case downloadFailed
+    case deadlineExceeded
+    case slotInvalid
+    /// 版號低於重播下限 minimumPackVersion（舊已簽包重播）。
+    case belowReplayFloor(String)
+    /// manifest 含模型檔，本期不啟用、整包拒絕（非忽略）。
+    case modelUpdateNotEnabled(String)
+    /// 已切槽但尚待呼叫端健康確認（試啟動中），非永久生效。
+    case appliedPendingConfirmation(String)
+    /// 偵測中已下載驗證並暫存，切槽待安全時機。
+    case stagedAwaitingSafePoint(String)
+    /// 無 bundle 版號標記資訊，fail-closed 未安裝/未套參數。
+    case missingBundledVersion
+    /// 上一包尚待健康確認，拒絕疊加新試啟動。
+    case pendingConfirmation(String)
+    /// 該版試啟動耗盡且在冷卻期內，暫不重裝。
+    case trialExhausted(String)
+    /// 伺服器給的版號低於本機曾見/曾裝最高版號（重播舊包
+    /// 或凍結後換回舊包），或同版號內容雜湊與曾見不同
+    /// （同版重簽）。與 .notNewer（恰為目前版、無更新）
+    /// 區分：此 case 表示伺服器版號曾經倒退。
+    case replayBlocked(version: String, highestSeen: String)
+    case cancelled
+}
+
+/// 失敗分級：只有 packFault（包本身壞：橋接死亡、UI 錯誤、
+/// 雜湊/簽章不符等）才永久記錄失敗版號；transient（記憶體
+/// 壓力、冷啟逾時、暫時 IO）與 shellSide（minShell 不符、
+/// 重播下限提高、殼版號讀不到）只本次不用，好包不得被殼端
+/// 或暫時原因永久封殺。
+enum HotUpdateFailureKind: Equatable {
+    case packFault
+    case transient
+    case shellSide
+}
+
+/// rollback 結果（區分 busy / 版號不符 / 回退目標，不再只有 Bool）。
+enum HotUpdateRollbackOutcome: Equatable {
+    case restored(version: String, recordedFailed: Bool)
+    case returnedToBundled(recordedFailed: Bool)
+    case alreadyBundled
+    case busy
+    case versionMismatch(current: String)
+}
+
+/// 試啟動檢查結果（beginLaunchTrialCheck）。
+enum HotUpdateTrialOutcome: Equatable {
+    case noPending
+    case trial(version: String, attempt: Int)
+    case autoRolledBack(from: String, to: String)
+    case busy
+}
+
+/// 已驗證參數的型別化消費介面（WarningEngine 套用）。
+/// 語意整組取代：包內缺席參數 = parameterDefaults 殼預設，
+/// 絕不沿用上一包。sourceVersion="bundled" 表示全預設。
+struct HotUpdateParameters: Equatable {
+    var vehicleNightThreshold: Double
+    var personThreshold: Double
+    var dangerTtcSeconds: Double
+    var cautionTtcSeconds: Double
+    var sourceVersion: String
+
+    func value(forKey key: String) -> Double? {
+        switch key {
+        case "vehicleNightThreshold": return vehicleNightThreshold
+        case "personThreshold": return personThreshold
+        case "dangerTtcSeconds": return dangerTtcSeconds
+        case "cautionTtcSeconds": return cautionTtcSeconds
+        default: return nil
+        }
+    }
 }
 
 final class HotUpdater {
+    /// 熱更新總開關（接通定案：true）。真正啟用仍須
+    /// isActivationAllowed 全閘門通過，見下。
+    static let isEnabled = true
+    /// 啟用前提（接通定案：true）：UI 三檔白名單已定案、參數
+    /// 消費介面已暴露、模型本期明示不啟用、重播下限/失敗最大值/
+    /// 安裝備份換槽/discard 與 rollback 互斥已修。
+    /// 現況（2026-12-20）：公鑰已填入（見 publicKeyBase64）、
+    /// manifest URL 已定案、bundle 標記 2026.12.19-1、首包
+    /// 2026.12.20-1、minimumPackVersion="2026.12.20-1"，本機
+    /// 已接通但尚未部署推送。repo 為 private 或 manifest 未
+    /// 部署時 raw URL 抓不到 → outcome=.downloadFailed、誠實
+    /// 維持 bundled，絕不假裝更新。呼叫端仍須：啟動早期
+    /// beginLaunchTrialCheck、偵測狀態 setDetectingActive、
+    /// 健康後 confirmHealthy、resolve/activeParameters 套用、
+    /// lastOutcome 呈現（API 見各函式註解）。
+    /// 殘留：快照 TOCTOU（同 uid 可換快照檔，徹底修法
+    /// WKURLSchemeHandler 記憶體供檔未做）；canonical 向量以
+    /// canonicalVectorCheck() 納入 isActivationAllowed 閘門，
+    /// 每次啟用判定都自檢，不靠人工記得跑。
+    static let activationPrerequisitesMet = true
+    /// Ed25519 公鑰（已填入，canonical base64、32 bytes；
+    /// 私鑰離線保存，勿進 repo/聊天）。trustAnchorConfigured
+    /// 仍逐次驗證其格式/非測試鍵/非小階點。
+    static let publicKeyBase64 = "F0fkTjjSivM92ageqdvqfSFhoLHF3utFsGR5voLYrMA="
+
+    /// manifest 託管定案（已接通、未部署推送）：檔案相對此目錄下載，
+    /// 即 hotupdate-dist/index.html 等三檔與 manifest 同目錄。
+    static let defaultManifestURLString =
+        "https://raw.githubusercontent.com/Howard4995/pedestrian-alert-ios/main/hotupdate-dist/manifest.json"
+    static var defaultManifestURL: URL? {
+        URL(string: defaultManifestURLString)
+    }
+    /// 以定案 URL 建立 updater；URL 不合邊界回 nil（呼叫端
+    /// 應呈現 invalidManifestURL，不得改用其他來源）。
+    /// bundledVersion 省略時自動讀 bundle 內 WebUI/version.json
+    /// 標記（detectedBundledVersion）；讀不到仍建立物件，但
+    /// checkAndApply 會 fail-closed 回 .missingBundledVersion。
+    static func makeDefault(shellVersion: String,
+                            bundledVersion: String? = nil)
+        -> HotUpdater? {
+        guard let url = defaultManifestURL,
+              isAllowedManifestURL(url) else { return nil }
+        return HotUpdater(manifestURL: url, shellVersion: shellVersion,
+                          bundledVersion: bundledVersion)
+    }
+
+    /// 讀 bundle 內建版標記：WebUI/version.json 優先，其次根目錄
+    /// version.json；嚴格解析（無跳脫、無重複鍵、版號 sanity）。
+    /// 缺席/損壞回 nil，呼叫端一律 fail-closed。
+    static func detectedBundledVersion(bundle: Bundle = .main)
+        -> String? {
+        let candidates = [
+            bundle.url(forResource: "version", withExtension: "json",
+                       subdirectory: "WebUI"),
+            bundle.url(forResource: "version", withExtension: "json"),
+        ]
+        for case let url? in candidates {
+            guard let data = readRegularFile(at: url, cap: 64 * 1024),
+                  !data.contains(0x5c),
+                  hasNoDuplicateJSONKeys(data),
+                  let object = try? JSONSerialization
+                      .jsonObject(with: data),
+                  let dict = object as? [String: Any],
+                  let version = dict["version"] as? String,
+                  isSanePackVersion(version)
+            else { continue }
+            return version
+        }
+        return nil
+    }
+
+    /// 有效 bundle 版號：呼叫端明傳者優先（明傳不合法即 nil，
+    /// 不偷偷改用偵測值）；未傳（nil）才自動偵測 bundle 標記。
+    static func effectiveBundledVersion(_ provided: String?,
+                                        bundle: Bundle = .main)
+        -> String? {
+        if let provided {
+            return isSanePackVersion(provided) ? provided : nil
+        }
+        return detectedBundledVersion(bundle: bundle)
+    }
+
+    /// 重播下限（版號+日期下限）：低於此版號的已簽包一律拒絕，
+    /// 即使簽章有效、即使目前是 bundled。首包版號必須
+    /// >= "2026.12.20-1"；日後發生金鑰/包外洩事件，升殼時
+    /// 提高此常數即可封殺舊包重播。
+    static let minimumPackVersion = "2026.12.20-1"
+
+    // 上限與 hotupdate.py 同步（64MB/128MB/64 檔/manifest 1MB）。
+    static let maxFileBytes = 64 * 1024 * 1024
+    static let maxTotalBytes = 128 * 1024 * 1024
+    static let maxFiles = 64
+    static let maxManifestBytes = 1 << 20
+    static let maxTextPayloadBytes = 8 * 1024 * 1024
+    /// 整體下載 deadline：逐檔 resource 逾時串起來可達約 2 小時，
+    /// 慢速/惡意伺服器不得把一次檢查拖成背景常駐任務。
+    /// 240 秒：UI 三檔小包足夠；且下載可取消（cancelInFlightDownload
+    /// / Task 取消），慢速下載不再封鎖 rollback/discard 到 deadline。
+    static let overallDeadlineSeconds: TimeInterval = 240
+
+    /// 檔案副檔名白名單（與 hotupdate.py ALLOWED_EXTENSIONS 同步，
+    /// 簽發端須同步 UI 三檔定案）：簽名只證明來源，不證明內容
+    /// 類別——客戶端也要擋可執行內容。html/css/js 不在此集合：
+    /// 只准 uiResourcePaths 恰三個根目錄檔名（見 isValidPackPath），
+    /// 其餘 html/css/js 與可執行副檔名（sh/dylib/wasm/...）全拒。
+    /// zip/mlmodel/onnx/bin 列在此僅供辨識模型檔並明示拒絕，
+    /// 本期不啟用（modelUpdateEnabled=false）。
+    static let allowedExtensions: Set<String> = [
+        "zip", "mlmodel", "onnx", "bin", "json", "plist",
+        "txt", "strings", "png", "jpg", "jpeg", "webp",
+    ]
+    /// UI 熱更新資源白名單定案：恰此三名、根目錄、大小寫精確。
+    static let uiResourcePaths: Set<String> = [
+        "index.html", "style.css", "bridge.js",
+    ]
+    static let maxUIFileBytes = 5 * 1024 * 1024
+    /// 模型熱更新本期不啟用：manifest 含模型檔整包拒絕並回報
+    /// outcome=.modelUpdateNotEnabled，不忽略、不半套用。
+    static let modelUpdateEnabled = false
+    static let modelExtensions: Set<String> = [
+        "zip", "mlmodel", "onnx", "bin",
+    ]
+    /// 是否模型檔：模型副檔名，或路徑任一段為 model/models
+    /// （大小寫不敏感）。簽發端不得把模型檔混入包。
+    static func isModelFilePath(_ path: String) -> Bool {
+        let components = path.split(separator: "/").map {
+            String($0).lowercased(with: Locale(identifier: "en_US_POSIX"))
+        }
+        if components.contains("model") || components.contains("models") {
+            return true
+        }
+        guard let last = components.last, last.contains("."),
+              let ext = last.split(separator: ".").last
+        else { return false }
+        return modelExtensions.contains(String(ext))
+    }
     /// 參數白名單與上下限：熱更新只能在這個範圍內調參。
     /// 新增參數必須改原生殼（重新簽名），這是刻意的。
+    /// 包絡收緊（與簽發端 hotupdate.py 必須同步，數值如下）：
+    /// vehicle 0.45...0.70、person 0.35...0.60、
+    /// dangerTtc 1.5...2.2、cautionTtc 2.4...3.8；
+    /// 跨參數另要求 caution-danger >= 0.8 且 caution >=
+    /// danger*1.4（見 effectiveParameters，兩者皆含與簽發端
+    /// 一致的 1e-9 浮點容差），杜絕 vehicle 0.80
+    /// + danger 1.2 或 danger/caution 幾乎相等的危險組合。
     static let parameterBounds: [String: ClosedRange<Double>] = [
-        "vehicleNightThreshold": 0.40...0.80,
-        "personThreshold": 0.30...0.70,
-        "dangerTtcSeconds": 1.2...2.5,
-        "cautionTtcSeconds": 2.0...4.5,
+        "vehicleNightThreshold": 0.45...0.70,
+        "personThreshold": 0.35...0.60,
+        "dangerTtcSeconds": 1.5...2.2,
+        "cautionTtcSeconds": 2.4...3.8,
+    ]
+    static let minimumCautionDangerGapSeconds = 0.8
+    static let minimumCautionDangerRatio = 1.4
+    /// 殼預設參數表（與 hotupdate.py PARAMETER_DEFAULTS 同步，
+    /// 簽發端須同步）：整組取代語意下包內缺席參數的有效值。
+    /// 跨參數檢查一律以有效值（包內值 ?? 預設）判定，
+    /// 例如包內只給 danger=3.0（超 bounds 已拒）或只給
+    /// caution=1.5（低於預設 danger 1.8）都必須拒絕，
+    /// 不能只在兩者同時出現時才查。
+    static let parameterDefaults: [String: Double] = [
+        "vehicleNightThreshold": 0.55,
+        "personThreshold": 0.45,
+        "dangerTtcSeconds": 1.8,
+        "cautionTtcSeconds": 3.0,
     ]
 
-    /// Ed25519 公鑰（施工：產生金鑰對後填入；私鑰離線保存，勿進 repo/聊天）。
-    private let publicKeyBase64 = "REPLACE_WITH_ED25519_PUBLIC_KEY_BASE64"
+    /// 全預設參數（bundled / 任何驗證失敗時的消費值）。
+    static var defaultParameters: HotUpdateParameters {
+        // 預設表為編譯期常數且已滿足 bounds/跨參數檢查；
+        // effectiveParameters 仍重驗，失敗時逐欄位回退字面預設。
+        effectiveParameters(from: [:], sourceVersion: "bundled")
+            ?? HotUpdateParameters(
+                vehicleNightThreshold: 0.55, personThreshold: 0.45,
+                dangerTtcSeconds: 1.8, cautionTtcSeconds: 3.0,
+                sourceVersion: "bundled")
+    }
+
+    /// 由已驗簽 manifest 的 parameters 組有效參數：未知鍵、
+    /// 超 bounds、非有限、有效值 danger>=caution 一律 nil。
+    /// 缺席鍵用 parameterDefaults（整組取代，不沿用上一包）。
+    static func effectiveParameters(
+        from parameters: [String: Double],
+        sourceVersion: String) -> HotUpdateParameters? {
+        for (key, value) in parameters {
+            guard let bounds = parameterBounds[key],
+                  value.isFinite, bounds.contains(value)
+            else { return nil }
+        }
+        // 缺鍵只准用 parameterDefaults；預設表缺鍵是殼 bug，
+        // 明確 nil（fail-closed），絕不 ?? 0 靜默代入。
+        func effective(_ key: String) -> Double? {
+            if let value = parameters[key] { return value }
+            return parameterDefaults[key]
+        }
+        guard let vehicle = effective("vehicleNightThreshold"),
+              let person = effective("personThreshold"),
+              let danger = effective("dangerTtcSeconds"),
+              let caution = effective("cautionTtcSeconds"),
+              // 1e-9 浮點容差與簽發端 hotupdate.py / CI 一致：
+              // 恰 gap=0.8 的組合（danger 1.6/caution 2.4、
+              // 2.0/2.8）在 binary64 差值為 0.7999…，無容差
+              // 會簽得出但裝置拒；ratio 同理。容差只吸收
+              // 表示誤差，不放寬實質門檻。
+              caution - danger
+                  >= minimumCautionDangerGapSeconds - 1e-9,
+              caution >= danger * minimumCautionDangerRatio - 1e-9
+        else { return nil }
+        return HotUpdateParameters(
+            vehicleNightThreshold: vehicle,
+            personThreshold: person,
+            dangerTtcSeconds: danger,
+            cautionTtcSeconds: caution,
+            sourceVersion: sourceVersion)
+    }
+
+    /// 消費端入口（WarningEngine）：回傳目前應套用的已驗證
+    /// 參數。啟用閘門未過、狀態 bundled、版號失敗/低於重播
+    /// 下限/未比 bundle 新/本次啟動被抑制/試啟動冷卻中、
+    /// 無安裝出處（state 被拼湊指向舊槽：既非 pendingTrial
+    /// 試啟動、也非 lastKnownGood 健康確認、也非無歷史證據
+    /// 的 legacy active）、槽重驗不過、版號與狀態不符，任一
+    /// 成立回全預設（0.55/0.45/1.8/3.0）。rollback 後的
+    /// lastKnownGood 參數屬本地已驗證槽，照常套用；遠端舊包
+    /// 參數永不遮蔽較新 active/殼預設。
+    /// 注意：effectiveParameters(from:) 是純函式，不做出處/
+    /// 新鮮度檢查，消費端不得繞過本入口自行餵舊 manifest。
+    /// bundledVersion：明傳 bundle version.json 標記版號；
+    /// 傳 nil 則自動偵測 bundle 標記，偵測不到 fail-closed
+    /// 回全預設——舊包參數永不遮蔽新殼預設，UI 與參數同規則。
+    /// 槽重驗有同程序快取（見 verifiedManifest），仍應在啟動/
+    /// 套用更新後呼叫一次並快取，不得逐幀呼叫。整組取代。
+    static func activeParameters(
+        shellVersion: String,
+        bundledVersion: String? = nil,
+        defaults: UserDefaults = .standard) -> HotUpdateParameters {
+        guard let bundled = effectiveBundledVersion(bundledVersion)
+        else { return defaultParameters }
+        _ = beginLaunchTrialCheck(shellVersion: shellVersion,
+                                  bundledVersion: bundled,
+                                  defaults: defaults)
+        let state = readState(defaults: defaults)
+        guard isActivationAllowed, state.version != "bundled",
+              isSanePackVersion(state.version),
+              isAtOrAboveReplayFloor(state.version),
+              !isFailedVersion(state.version, defaults: defaults),
+              !isSuppressedForSession(state.version),
+              !isTrialCoolingDown(state.version, defaults: defaults),
+              hasInstallProvenance(slot: state.slot,
+                                   version: state.version,
+                                   defaults: defaults),
+              let stateKey = packVersionKey(state.version),
+              let bundledKey = packVersionKey(bundled),
+              keyCompare(stateKey, bundledKey) > 0,
+              let manifest = verifiedSlotManifest(
+                  slot: state.slot, shellVersion: shellVersion,
+                  bundledVersion: bundled, defaults: defaults),
+              manifest.version == state.version,
+              // 重驗期間狀態被 discard/rollback 改過：不用舊結果。
+              readState(defaults: defaults) == state,
+              let params = effectiveParameters(
+                  from: manifest.parameters,
+                  sourceVersion: manifest.version)
+        else { return defaultParameters }
+        return params
+    }
+
+    /// 版號是否達重播下限（數值比較，含下限本身）。
+    static func isAtOrAboveReplayFloor(_ version: String) -> Bool {
+        guard let key = packVersionKey(version),
+              let floor = packVersionKey(minimumPackVersion)
+        else { return false }
+        return keyCompare(key, floor) >= 0
+    }
+
+    // MARK: - 信任錨
+
+    /// 已知測試公鑰（test_hotupdate.py / RFC 8032）：永遠不得
+    /// 成為信任錨，否則任何人都能用公開的測試私鑰簽包。
+    private static let testPublicKeyHex: Set<String> = [
+        "dd7ef0e6360bcd0e0b666ebf944a990ef3e08f11b20705be010f6ea2841d2a82",
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+    ]
+    /// Ed25519 小階點的 canonical 編碼（8 個，階整除 8）+ 兩個
+    /// x=0/sign=1 無效編碼。小階公鑰可偽造驗證方程，必須拒絕；
+    /// 非 canonical 編碼（y >= p）另以數值檢查拒絕。
+    private static let smallOrderHex: Set<String> = [
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0000000000000000000000000000000000000000000000000000000000000080",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+        "0100000000000000000000000000000000000000000000000000000000000080",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    ]
+
+    static func hexString(_ data: Data) -> String {
+        data.map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }
+            .joined()
+    }
+
+    /// 點編碼是否可接受為公鑰/R 點：非小階、非測試鍵、
+    /// y < p（canonical）、非全同位元組佔位。
+    static func isAcceptablePointEncoding(_ data: Data) -> Bool {
+        guard data.count == 32 else { return false }
+        let hex = hexString(data)
+        if testPublicKeyHex.contains(hex) || smallOrderHex.contains(hex) {
+            return false
+        }
+        if Set(data).count == 1 { return false }
+        // y 為小端 255-bit（最高位是 x 符號）；p = 2^255-19，
+        // 小端位元組 [0xed, 0xff×30, 0x7f]。y >= p 拒絕。
+        var y = [UInt8](data)
+        y[31] &= 0x7f
+        let p: [UInt8] = [0xed] + [UInt8](repeating: 0xff, count: 30) + [0x7f]
+        for i in stride(from: 31, through: 0, by: -1) {
+            if y[i] != p[i] { return y[i] < p[i] }
+        }
+        return false   // y == p
+    }
+
+    /// canonical base64：長度/字元集/padding 正規且重編碼一致，
+    /// 不接受缺 padding、空白或異形編碼。
+    static func decodeCanonicalBase64(_ s: String) -> Data? {
+        guard !s.isEmpty, s.count % 4 == 0,
+              s.allSatisfy({ $0.isASCII
+                  && ($0.isLetter || $0.isNumber
+                      || $0 == "+" || $0 == "/" || $0 == "=") }),
+              let data = Data(base64Encoded: s),
+              data.base64EncodedString() == s else { return nil }
+        return data
+    }
+
+    /// 信任錨是否已填真值：佔位字串、非 canonical base64、
+    /// 非 32 bytes、測試鍵、小階點一律未建立。
+    static var trustAnchorConfigured: Bool {
+        guard let keyData = decodeCanonicalBase64(publicKeyBase64),
+              isAcceptablePointEncoding(keyData),
+              (try? Curve25519.Signing.PublicKey(
+                  rawRepresentation: keyData)) != nil else { return false }
+        return true
+    }
+    /// 唯一啟用判準：所有入口（checkAndApply/verify/loader/
+    /// activeParameters）只認此值，不直接認 isEnabled，單改一處
+    /// 開關啟用不了。canonicalVectorCheck 納入閘門：簽名字節
+    /// 格式與 hotupdate.py 向量不一致時（格式漂移）恆停用，
+    /// 不靠人工記得在 CI 跑自檢。
+    static var isActivationAllowed: Bool {
+        isEnabled && activationPrerequisitesMet
+            && trustAnchorConfigured && canonicalVectorCheck()
+    }
+
+    // MARK: - 狀態（單一鍵原子切換）
+
+    static let activeStateKey = "hotUpdate.activeState"
+    static let legacySlotKey = "hotUpdate.activeSlot"
+    static let legacyVersionKey = "hotUpdate.activeVersion"
+    static let failedVersionKey = "hotUpdate.failedVersion"
+    static let failedVersionsKey = "hotUpdate.failedVersions"
+    static let lastKnownGoodKey = "hotUpdate.lastKnownGood"
+    static let everActivatedKey = "hotUpdate.everActivatedVersions"
+    static let pendingTrialKey = "hotUpdate.pendingTrial"
+    static let trialExhaustionKey = "hotUpdate.trialExhaustions"
+    /// 最高已見版號（"version|canonicalSha256"，雜湊可空=
+    /// 舊記錄回填不知內容）：見過合資格已簽 manifest 即單調
+    /// 記錄，之後舊版 manifest 一律拒絕（凍結/重播防護）。
+    static let highestSeenKey = "hotUpdate.highestSeenVersion"
+    /// 最高已裝版號（同格式）：切槽前單調記錄，rollback/
+    /// discard/試啟動回退後同版與中間版遠端重裝一律拒絕。
+    static let highestInstalledKey = "hotUpdate.highestInstalledVersion"
+    /// 切槽時被換下槽的保留備份記錄
+    /// （"slot|version|dirName|forVersion"）：新包
+    /// confirmHealthy 前備份不得刪除（可能是唯一
+    /// lastKnownGood 副本，見 restorePreservedBackupIfNeeded）。
+    static let preservedBackupKey = "hotUpdate.preservedBackup"
+
+    struct ActiveState: Equatable {
+        var slot: String      // slotA / slotB
+        var version: String   // pack version 或 "bundled"
+    }
+
+    /// 讀取 (slot, version)：以單一 activeState 為準（寫入原子，
+    /// 不會出現 slot 已翻、version 未翻的半套狀態）。activeState
+    /// 存在但損壞 → fail-closed 回 bundled，不退回可能不一致的
+    /// legacy 兩鍵（但其原始版號與 legacy 版號仍作歷史證據
+    /// 下限，見 evidenceFloor，損壞 state 不能洗掉高水位）；
+    /// legacy 只供舊版升級遷移讀取，且 slot/version 必須
+    /// 成對合法，任一損壞整組回 bundled——不得把合法版號
+    /// 拼到預設 slotA 上冒充 active（拼湊降級）。版號只要求
+    /// 可解析、不要求日期 sanity：不 sanity 的 active 版號
+    /// 仍保留作比較下限，消費端另以 sanity 擋下不用，
+    /// 安裝端不得以「active 不 sanity」為由放行舊包覆寫。
+    static func readState(defaults: UserDefaults = .standard) -> ActiveState {
+        if let raw = defaults.string(forKey: activeStateKey) {
+            let parts = raw.split(separator: "|",
+                                  omittingEmptySubsequences: false)
+            if parts.count == 2,
+               parts[0] == "slotA" || parts[0] == "slotB",
+               parts[1] == "bundled" || packVersionKey(String(parts[1])) != nil {
+                return ActiveState(slot: String(parts[0]),
+                                   version: String(parts[1]))
+            }
+            return ActiveState(slot: "slotA", version: "bundled")
+        }
+        let slot = defaults.string(forKey: legacySlotKey)
+        let version = defaults.string(forKey: legacyVersionKey) ?? "bundled"
+        guard slot == "slotA" || slot == "slotB",
+              version == "bundled" || packVersionKey(version) != nil
+        else {
+            return ActiveState(slot: "slotA", version: "bundled")
+        }
+        return ActiveState(slot: slot ?? "slotA", version: version)
+    }
+
+    /// 原子切換：單一鍵寫入 (slot, version) 並 synchronize；
+    /// legacy 兩鍵只是鏡像（供舊版降級讀取），崩潰在鏡像前
+    /// 也不影響 activeState 的一致性。
+    /// 降級寫入防護：非 bundled 目標必須是 pendingTrial/
+    /// lastKnownGood 精確命中（切槽/本地回退），或版號不
+    /// 低於全部歷史證據下限；否則靜默拒寫（fail-closed，
+    /// 維持現行 state），外部呼叫端不得直接 writeState
+    /// 把 active 拼回舊槽。bundled 永遠可寫（discard/回退）。
+    static func writeState(_ state: ActiveState,
+                           defaults: UserDefaults = .standard) {
+        if state.version != "bundled" {
+            guard packVersionKey(state.version) != nil else { return }
+            let isPending = pendingTrial(defaults: defaults)
+                .map { $0.slot == state.slot
+                    && $0.version == state.version } ?? false
+            let isKnownGood = lastKnownGood(defaults: defaults)
+                == state
+            if !isPending, !isKnownGood,
+               let floor = evidenceFloor(
+                   defaults: defaults, includeHighestSeen: true),
+               let floorKey = packVersionKey(floor),
+               let key = packVersionKey(state.version),
+               keyCompare(key, floorKey) < 0 {
+                return
+            }
+        }
+        defaults.set("\(state.slot)|\(state.version)",
+                     forKey: activeStateKey)
+        defaults.set(state.slot, forKey: legacySlotKey)
+        defaults.set(state.version, forKey: legacyVersionKey)
+        _ = defaults.synchronize()
+        invalidateVerifiedCache()
+    }
+
+    static func failedVersions(defaults: UserDefaults = .standard) -> Set<String> {
+        Set(defaults.stringArray(forKey: failedVersionsKey) ?? [])
+    }
+
+    /// 失敗版號最大值（單調記錄，見 recordFailedVersion）；
+    /// 無記錄或不 sanity 回 nil。
+    static func failedVersionMax(
+        defaults: UserDefaults = .standard) -> String? {
+        guard let failed = defaults.string(forKey: failedVersionKey),
+              isSanePackVersion(failed) else { return nil }
+        return failed
+    }
+
+    /// 版號是否已被判失敗（精確集合）：集合命中，或等於舊版
+    /// 只寫最大值的記錄（精確相等）。不再用 <= 最大值——那會
+    /// 把較舊的已確認好包一併封殺、rollback 永遠只能退
+    /// bundled。版號無法解析 fail-closed 視為失敗。
+    static func isFailedVersion(
+        _ version: String,
+        defaults: UserDefaults = .standard) -> Bool {
+        guard packVersionKey(version) != nil else { return true }
+        if failedVersions(defaults: defaults).contains(version) {
+            return true
+        }
+        return failedVersionMax(defaults: defaults) == version
+    }
+
+    /// 安裝高水位（版號層級，不含內容雜湊判準；雜湊層級見
+    /// installGate）：新裝版號必須嚴格大於全部歷史證據下限
+    /// （active/legacy/LKG/ever/失敗/耗盡/pending/雙槽已簽
+    /// manifest/最高已裝），且不得低於最高已見版號。恰等於
+    /// 最高已見但未曾安裝者不在此封鎖（同內容重試由
+    /// installGate 以雜湊把關）。本次抑制、試啟動耗盡
+    /// >=2 次亦封鎖。本地 rollback 到 lastKnownGood 不經
+    /// 此判準（用 isFailedVersion 精確判準），不受影響。
+    /// 修復包必須發新版號。高水位記錄損壞 fail-closed 封鎖。
+    static func isBlockedForInstall(
+        _ version: String,
+        defaults: UserDefaults = .standard) -> Bool {
+        guard let key = packVersionKey(version) else { return true }
+        if isFailedVersion(version, defaults: defaults) { return true }
+        if isSuppressedForSession(version) { return true }
+        if trialExhaustionCount(version, defaults: defaults) >= 2 {
+            return true
+        }
+        if highestRecordCorrupt(defaults: defaults) { return true }
+        if let seen = highestSeenRecord(defaults: defaults),
+           let seenKey = packVersionKey(seen.version),
+           keyCompare(key, seenKey) < 0 {
+            return true
+        }
+        if let floor = evidenceFloor(defaults: defaults,
+                                     includeHighestSeen: false),
+           let floorKey = packVersionKey(floor),
+           keyCompare(key, floorKey) <= 0 {
+            return true
+        }
+        return false
+    }
+
+    /// 記錄失敗版號（僅 packFault 呼叫）：精確集合 + 最大值
+    /// 高水位（單調不降，供 isBlockedForInstall）。集合上限
+    /// 256；即使舊版號被淘汰，安裝高水位仍擋其重裝，rollback
+    /// 候選另須 lastKnownGood 精確命中，不會被淘汰復活。
+    /// 日期不 sanity 的版號只進集合、不進最大值。
+    static func recordFailedVersion(_ version: String,
+                                    defaults: UserDefaults = .standard) {
+        guard let key = packVersionKey(version) else { return }
+        var set = failedVersions(defaults: defaults)
+        set.insert(version)
+        if set.count > 256 {
+            let sorted = set.sorted {
+                keyCompare(packVersionKey($0) ?? [], packVersionKey($1) ?? []) > 0
+            }
+            set = Set(sorted.prefix(256))
+        }
+        defaults.set(Array(set), forKey: failedVersionsKey)
+        if isSanePackVersion(version) {
+            let current = defaults.string(forKey: failedVersionKey)
+            if let current, let currentKey = packVersionKey(current),
+               keyCompare(currentKey, key) >= 0 {
+                // 單調：不降。
+            } else {
+                defaults.set(version, forKey: failedVersionKey)
+            }
+        }
+        _ = defaults.synchronize()
+        invalidateVerifiedCache()
+        if pendingTrial(defaults: defaults)?.version == version {
+            clearPendingTrial(defaults: defaults)
+        }
+        if lastKnownGood(defaults: defaults)?.version == version {
+            defaults.removeObject(forKey: lastKnownGoodKey)
+            _ = defaults.synchronize()
+        }
+        // 失敗版號必曾被見過/裝過：回填最高已見，防舊記錄
+        // 缺高水位時中間版重播（雜湊取槽內同版已簽 manifest）。
+        recordHighestSeen(
+            version: version,
+            canonicalHash: slotEvidenceHash(version: version),
+            defaults: defaults)
+    }
+
+    // MARK: - 最高已見/已裝高水位與歷史證據下限
+
+    struct HighestRecord: Equatable {
+        var version: String
+        /// canonical manifest 雜湊；nil = 舊記錄回填、不知內容
+        /// （同版重裝因無法證明內容相同而拒絕，fail-closed）。
+        var canonicalHash: String?
+    }
+
+    private static func parseHighestRecord(
+        _ raw: String?) -> HighestRecord? {
+        guard let raw else { return nil }
+        let parts = raw.split(separator: "|",
+                              omittingEmptySubsequences: false)
+        guard parts.count == 2,
+              packVersionKey(String(parts[0])) != nil,
+              parts[1].isEmpty || isLowercaseHex64(String(parts[1]))
+        else { return nil }
+        return HighestRecord(
+            version: String(parts[0]),
+            canonicalHash: parts[1].isEmpty ? nil : String(parts[1]))
+    }
+
+    static func highestSeenRecord(
+        defaults: UserDefaults = .standard) -> HighestRecord? {
+        parseHighestRecord(defaults.string(forKey: highestSeenKey))
+    }
+
+    static func highestInstalledRecord(
+        defaults: UserDefaults = .standard) -> HighestRecord? {
+        parseHighestRecord(
+            defaults.string(forKey: highestInstalledKey))
+    }
+
+    /// 最高已見版號（供 UI/debug 呈現凍結嫌疑）；無記錄 nil。
+    static func highestSeenVersion(
+        defaults: UserDefaults = .standard) -> String? {
+        highestSeenRecord(defaults: defaults)?.version
+    }
+
+    /// 最高已裝版號（供 UI/debug）；無記錄 nil。
+    static func highestInstalledVersion(
+        defaults: UserDefaults = .standard) -> String? {
+        highestInstalledRecord(defaults: defaults)?.version
+    }
+
+    /// 高水位鍵存在但無法解析：證據被損壞/竄改，安裝
+    /// fail-closed 全封鎖（bundled/LKG 消費不受影響），
+    /// 不得把損壞當「從未見過」放行舊包。
+    static func highestRecordCorrupt(
+        defaults: UserDefaults = .standard) -> Bool {
+        for key in [highestSeenKey, highestInstalledKey] {
+            if let raw = defaults.string(forKey: key),
+               parseHighestRecord(raw) == nil {
+                return true
+            }
+            // 型別不對（非字串）同樣視為損壞。
+            if defaults.object(forKey: key) != nil,
+               defaults.string(forKey: key) == nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func recordHighest(
+        key: String, version: String, canonicalHash: String?,
+        defaults: UserDefaults) {
+        guard let newKey = packVersionKey(version) else { return }
+        if let raw = defaults.string(forKey: key) {
+            guard let existing = parseHighestRecord(raw),
+                  let existingKey = packVersionKey(existing.version)
+            else { return }  // 損壞記錄不覆寫、不洗白
+            let order = keyCompare(newKey, existingKey)
+            if order < 0 { return }
+            if order == 0 {
+                // 同版：只補未知雜湊；雜湊不同保留先見者，
+                // 後來者由 installGate 拒絕，不得改寫歷史。
+                guard existing.canonicalHash == nil,
+                      let canonicalHash,
+                      isLowercaseHex64(canonicalHash)
+                else { return }
+                defaults.set("\(version)|\(canonicalHash)",
+                             forKey: key)
+                _ = defaults.synchronize()
+                return
+            }
+        } else if defaults.object(forKey: key) != nil {
+            return  // 型別損壞，不覆寫
+        }
+        let hash = canonicalHash.flatMap {
+            isLowercaseHex64($0) ? $0 : nil
+        } ?? ""
+        defaults.set("\(version)|\(hash)", forKey: key)
+        _ = defaults.synchronize()
+    }
+
+    /// 單調記錄最高已見版號（永不下降）。
+    static func recordHighestSeen(
+        version: String, canonicalHash: String? = nil,
+        defaults: UserDefaults = .standard) {
+        recordHighest(key: highestSeenKey, version: version,
+                      canonicalHash: canonicalHash,
+                      defaults: defaults)
+    }
+
+    /// 單調記錄最高已裝版號（永不下降），並同步已見。
+    static func recordHighestInstalled(
+        version: String, canonicalHash: String? = nil,
+        defaults: UserDefaults = .standard) {
+        recordHighest(key: highestInstalledKey, version: version,
+                      canonicalHash: canonicalHash,
+                      defaults: defaults)
+        recordHighestSeen(version: version,
+                          canonicalHash: canonicalHash,
+                          defaults: defaults)
+    }
+
+    /// 雙槽內已驗簽 manifest 證據（slot, 版號, canonical
+    /// 雜湊）：只認簽章有效者，未簽/偽造槽不得抬高下限
+    /// 凍結更新；已簽但日期不 sanity 者仍作證據（fail-closed，
+    /// 曾被簽發且落入槽內，舊包不得覆寫）。部分備份還原
+    /// （state 回舊、槽較新）靠此擋下重播。
+    private static func signedSlotEvidence()
+        -> [(slot: String, version: String, canonicalHash: String)] {
+        var out: [(slot: String, version: String,
+                   canonicalHash: String)] = []
+        // 保留備份內的已驗簽 manifest 同為歷史證據：備份版
+        // 不得被中間版重播覆寫（slot 欄位標 "backup"）。
+        var dirs: [(slot: String, dir: URL)] =
+            ["slotA", "slotB"].compactMap {
+                slot -> (slot: String, dir: URL)? in
+                (try? slotDirectory(slot)).map {
+                    (slot: slot, dir: $0)
+                }
+            }
+        dirs += backupDirectories().map {
+            (slot: "backup", dir: $0)
+        }
+        for (slot, dir) in dirs {
+            guard
+                  let data = readRegularFile(
+                      at: dir.appending(path: "manifest.json"),
+                      cap: maxManifestBytes),
+                  let manifest = try? parseManifest(data),
+                  packVersionKey(manifest.version) != nil,
+                  (try? verifySignatureAndContents(manifest)) != nil
+            else { continue }
+            out.append((slot: slot, version: manifest.version,
+                        canonicalHash: sha256Hex(
+                            canonicalData(manifest))))
+        }
+        return out
+    }
+
+    private static func slotEvidenceHash(version: String) -> String? {
+        signedSlotEvidence().first { $0.version == version }?
+            .canonicalHash
+    }
+
+    /// 歷史證據下限：本機一切曾見/曾裝/曾失敗/曾確認記錄
+    /// 的最大版號。includeHighestSeen=false 時排除最高已見，
+    /// 供「恰等於已見、同內容重試」例外判定；其餘證據
+    /// （含最高已裝、active、legacy 與 activeState 原始版號、
+    /// LKG、ever、失敗集合與原始最大值、耗盡鍵、pending、
+    /// 雙槽已簽 manifest）一律計入，任一來源被還原/損壞
+    /// 都不能單獨洗掉下限。
+    static func evidenceFloor(
+        defaults: UserDefaults = .standard,
+        includeHighestSeen: Bool) -> String? {
+        var versions: [String] = []
+        let state = readState(defaults: defaults)
+        if state.version != "bundled" { versions.append(state.version) }
+        // activeState 損壞時 readState 回 bundled，但原始版號
+        // 仍是證據；legacy 鏡像版號同理（即使與 active 不符）。
+        if let raw = defaults.string(forKey: activeStateKey) {
+            let parts = raw.split(separator: "|",
+                                  omittingEmptySubsequences: false)
+            if parts.count == 2 { versions.append(String(parts[1])) }
+        }
+        if let legacy = defaults.string(forKey: legacyVersionKey) {
+            versions.append(legacy)
+        }
+        if let good = lastKnownGood(defaults: defaults) {
+            versions.append(good.version)
+        }
+        if let pending = pendingTrial(defaults: defaults) {
+            versions.append(pending.version)
+        }
+        versions.append(contentsOf:
+            everActivatedVersions(defaults: defaults))
+        versions.append(contentsOf:
+            failedVersions(defaults: defaults))
+        if let failedMax = defaults.string(forKey: failedVersionKey) {
+            versions.append(failedMax)
+        }
+        versions.append(contentsOf:
+            trialExhaustions(defaults: defaults).keys)
+        if let installed = highestInstalledRecord(defaults: defaults) {
+            versions.append(installed.version)
+        }
+        if includeHighestSeen,
+           let seen = highestSeenRecord(defaults: defaults) {
+            versions.append(seen.version)
+        }
+        versions.append(contentsOf:
+            signedSlotEvidence().map { $0.version })
+        return versions
+            .filter { packVersionKey($0) != nil }
+            .max {
+                keyCompare(packVersionKey($0) ?? [],
+                           packVersionKey($1) ?? []) < 0
+            }
+    }
+
+    enum InstallGateResult: Equatable {
+        case allowed
+        /// 恰為目前 active 版且內容相同：無更新，非重播。
+        case notNewer
+        /// 重播/降級/同版異內容：payload 為歷史最高版號。
+        case replayBlocked(highest: String)
+    }
+
+    /// 安裝閘門（內容層級）：版號 + canonical 雜湊一起判。
+    /// - 低於最高已見、或 <= 其餘歷史證據下限 → replayBlocked
+    ///   （rollback/discard/回退後重裝同版/中間版、伺服器
+    ///   換回舊包、備份還原 state 後重播，全部在此擋下）。
+    /// - 恰等於最高已見：雜湊相同且未曾安裝才放行（同一包
+    ///   下載失敗重試）；雜湊不同/未知 → replayBlocked
+    ///   （同版號重簽不同內容必須升版號）。
+    /// - 恰等於 active 且與已見/已裝/槽內同版雜湊全一致
+    ///   → notNewer；任一同版雜湊不一致 → replayBlocked。
+    /// - 高水位記錄損壞 → replayBlocked（fail-closed）。
+    static func installGate(
+        version: String, canonicalHash: String,
+        defaults: UserDefaults = .standard) -> InstallGateResult {
+        guard let key = packVersionKey(version) else {
+            return .replayBlocked(highest: "unknown")
+        }
+        if highestRecordCorrupt(defaults: defaults) {
+            return .replayBlocked(highest: "unknown")
+        }
+        // 同版內容一致性：已見/已裝/雙槽任一同版記錄雜湊
+        // 與來包不同（或已見/已裝雜湊未知而來包聲稱同版
+        // 已裝/已見），即同版異內容。
+        let seen = highestSeenRecord(defaults: defaults)
+        let installed = highestInstalledRecord(defaults: defaults)
+        for record in [seen, installed] {
+            if let record, record.version == version,
+               record.canonicalHash != canonicalHash {
+                return .replayBlocked(highest: record.version)
+            }
+        }
+        for evidence in signedSlotEvidence()
+        where evidence.version == version
+            && evidence.canonicalHash != canonicalHash {
+            return .replayBlocked(highest: evidence.version)
+        }
+        let state = readState(defaults: defaults)
+        if state.version == version {
+            // active 同版但低於最高已見/已裝：是重播降級，
+            // 不是「無更新」。
+            for record in [seen, installed] {
+                if let record,
+                   let recordKey = packVersionKey(record.version),
+                   keyCompare(key, recordKey) < 0 {
+                    return .replayBlocked(highest: record.version)
+                }
+            }
+            return .notNewer
+        }
+        if let floor = evidenceFloor(defaults: defaults,
+                                     includeHighestSeen: false),
+           let floorKey = packVersionKey(floor),
+           keyCompare(key, floorKey) <= 0 {
+            return .replayBlocked(highest: floor)
+        }
+        if let seen, let seenKey = packVersionKey(seen.version),
+           keyCompare(key, seenKey) < 0 {
+            return .replayBlocked(highest: seen.version)
+        }
+        return .allowed
+    }
+
+    /// 安裝出處：該 (slot, version) 是否有資格被消費
+    /// （UI/參數）。資格來源只有三種：pendingTrial 試啟動
+    /// 精確命中、lastKnownGood 健康確認精確命中、或無
+    /// pending/LKG 記錄的 legacy active 且版號不低於全部
+    /// 歷史證據下限。state 被拼湊指向舊槽、備份還原出
+    /// 舊 active、everActivated 舊版復活，皆無出處。
+    /// loader（WebUILoader）採用槽 UI 前應同樣檢查；
+    /// verifiedSlotManifest 預設已內建此檢查。
+    static func hasInstallProvenance(
+        slot: String, version: String,
+        defaults: UserDefaults = .standard) -> Bool {
+        guard packVersionKey(version) != nil else { return false }
+        if let pending = pendingTrial(defaults: defaults),
+           pending.slot == slot, pending.version == version {
+            // 試啟動版若低於已裝最高（舊包被拼湊成 pending），
+            // 無出處；僅低於已見最高（見過新版但未裝）不影響
+            // 現行試啟動包消費，安裝閘門另行把關。
+            if let installed = highestInstalledVersion(
+                    defaults: defaults),
+               let installedKey = packVersionKey(installed),
+               let key = packVersionKey(version),
+               keyCompare(key, installedKey) < 0 {
+                return false
+            }
+            return true
+        }
+        if let good = lastKnownGood(defaults: defaults),
+           good.slot == slot, good.version == version {
+            return true
+        }
+        guard pendingTrial(defaults: defaults) == nil,
+              lastKnownGood(defaults: defaults) == nil,
+              readState(defaults: defaults)
+                  == ActiveState(slot: slot, version: version)
+        else { return false }
+        // legacy 出處下限不含最高已見：見過新版 manifest
+        // 但未安裝，不使現行 active 失去出處；已裝/確認/
+        // 失敗/槽證據有更高版，才是拼湊/還原降級。
+        guard let floor = evidenceFloor(defaults: defaults,
+                                        includeHighestSeen: false),
+              let floorKey = packVersionKey(floor),
+              let key = packVersionKey(version)
+        else { return true }
+        return keyCompare(key, floorKey) >= 0
+    }
+
+    // MARK: - lastKnownGood / 試啟動 / 本次抑制
+
+    /// 曾健康確認的最後好包（rollback 唯一候選來源證明）。
+    static func lastKnownGood(defaults: UserDefaults = .standard)
+        -> ActiveState? {
+        guard let raw = defaults.string(forKey: lastKnownGoodKey)
+        else { return nil }
+        let parts = raw.split(separator: "|",
+                              omittingEmptySubsequences: false)
+        guard parts.count == 2,
+              parts[0] == "slotA" || parts[0] == "slotB",
+              packVersionKey(String(parts[1])) != nil
+        else { return nil }
+        return ActiveState(slot: String(parts[0]),
+                           version: String(parts[1]))
+    }
+
+    static func everActivatedVersions(
+        defaults: UserDefaults = .standard) -> Set<String> {
+        Set(defaults.stringArray(forKey: everActivatedKey) ?? [])
+    }
+
+    struct PendingTrial: Equatable {
+        var slot: String
+        var version: String
+        var attempts: Int
+    }
+
+    static func pendingTrial(defaults: UserDefaults = .standard)
+        -> PendingTrial? {
+        guard let raw = defaults.string(forKey: pendingTrialKey)
+        else { return nil }
+        let parts = raw.split(separator: "|",
+                              omittingEmptySubsequences: false)
+        guard parts.count == 3,
+              parts[0] == "slotA" || parts[0] == "slotB",
+              packVersionKey(String(parts[1])) != nil,
+              let attempts = Int(parts[2]), attempts >= 0
+        else { return nil }
+        return PendingTrial(slot: String(parts[0]),
+                            version: String(parts[1]),
+                            attempts: attempts)
+    }
+
+    private static func writePendingTrial(_ trial: PendingTrial,
+                                          defaults: UserDefaults) {
+        defaults.set("\(trial.slot)|\(trial.version)|\(trial.attempts)",
+                     forKey: pendingTrialKey)
+        _ = defaults.synchronize()
+    }
+
+    static func clearPendingTrial(defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: pendingTrialKey)
+        _ = defaults.synchronize()
+    }
+
+    /// 版號嚴格較新（兩者皆可解析才成立，否則 fail-closed）。
+    static func isStrictlyNewerVersion(_ version: String,
+                                       than other: String) -> Bool {
+        guard let key = packVersionKey(version),
+              let otherKey = packVersionKey(other) else { return false }
+        return keyCompare(key, otherKey) > 0
+    }
+
+    // MARK: - 保留備份（切槽換下槽，confirmHealthy 前不刪）
+
+    struct PreservedBackup: Equatable {
+        var slot: String
+        var version: String
+        var dirName: String
+        /// 為了安裝哪一版而備份（該版試啟動結束前保留）。
+        var forVersion: String
+    }
+
+    private static func preservedBackup(
+        defaults: UserDefaults) -> PreservedBackup? {
+        guard let raw = defaults.string(forKey: preservedBackupKey)
+        else { return nil }
+        let parts = raw.split(separator: "|",
+                              omittingEmptySubsequences: false)
+        guard parts.count == 4,
+              parts[0] == "slotA" || parts[0] == "slotB",
+              packVersionKey(String(parts[1])) != nil,
+              String(parts[2]).hasPrefix(".backup-"),
+              !String(parts[2]).contains("/"),
+              packVersionKey(String(parts[3])) != nil
+        else { return nil }
+        return PreservedBackup(slot: String(parts[0]),
+                               version: String(parts[1]),
+                               dirName: String(parts[2]),
+                               forVersion: String(parts[3]))
+    }
+
+    private static func writePreservedBackup(
+        _ backup: PreservedBackup, defaults: UserDefaults) {
+        defaults.set("\(backup.slot)|\(backup.version)"
+                     + "|\(backup.dirName)|\(backup.forVersion)",
+                     forKey: preservedBackupKey)
+        _ = defaults.synchronize()
+    }
+
+    private static func clearPreservedBackupRecord(
+        defaults: UserDefaults) {
+        defaults.removeObject(forKey: preservedBackupKey)
+        _ = defaults.synchronize()
+    }
+
+    /// base 下全部 .backup-* 目錄（非 symlink）。
+    private static func backupDirectories() -> [URL] {
+        guard let base = try? hotUpdateBaseDirectory(),
+              let entries = try? FileManager.default
+                .contentsOfDirectory(atPath: base.path)
+        else { return [] }
+        return entries.filter { $0.hasPrefix(".backup-") }
+            .map { base.appending(path: $0,
+                                  directoryHint: .isDirectory) }
+            .filter {
+                let values = try? $0.resourceValues(
+                    forKeys: [.isDirectoryKey,
+                              .isSymbolicLinkKey])
+                return values?.isDirectory == true
+                    && values?.isSymbolicLink != true
+            }
+    }
+
+    /// 目錄內 manifest 版號（僅解析，不驗簽；消費端另重驗）。
+    private static func slotManifestVersion(at dir: URL) -> String? {
+        guard let data = readRegularFile(
+                at: dir.appending(path: "manifest.json"),
+                cap: maxManifestBytes),
+              let manifest = try? parseManifest(data)
+        else { return nil }
+        return manifest.version
+    }
+
+    /// 把備份目錄移回槽位（現有槽內容移開後刪除——呼叫端
+    /// 已判定該內容是試啟動壞包/錯誤內容；還原失敗則把
+    /// 原內容移回，不讓槽位落空）。
+    private static func restoreBackupDirectory(
+        _ backup: URL, toSlot slot: String) -> Bool {
+        guard let target = try? slotDirectory(slot),
+              let base = try? hotUpdateBaseDirectory()
+        else { return false }
+        if slotManifestVersion(at: target)
+            == slotManifestVersion(at: backup) {
+            // 槽內已是同版內容：備份只是副本，可清。
+            try? FileManager.default.removeItem(at: backup)
+            return true
+        }
+        var displaced: URL?
+        if FileManager.default.fileExists(atPath: target.path) {
+            let aside = base.appending(
+                path: ".displaced-\(UUID().uuidString)",
+                directoryHint: .isDirectory)
+            guard (try? FileManager.default.moveItem(
+                    at: target, to: aside)) != nil
+            else { return false }
+            displaced = aside
+        }
+        do {
+            try FileManager.default.moveItem(at: backup, to: target)
+        } catch {
+            if let displaced {
+                try? FileManager.default.moveItem(at: displaced,
+                                                  to: target)
+            }
+            return false
+        }
+        invalidateVerifiedCache()
+        if let displaced {
+            try? FileManager.default.removeItem(at: displaced)
+        }
+        return true
+    }
+
+    /// 還原保留備份（呼叫時須持有操作 token）。
+    /// - force=false（啟動/檢查時）：只還原「切槽未完成或
+    ///   已回退」的備份——state/pending 都不指向 forVersion
+    ///   時，備份才是應在槽內的內容（崩潰在切槽中途）；
+    ///   試啟動進行中（state/pending 指向 forVersion）不動，
+    ///   備份留作 rollback 退路。另掃描 .backup-*：LKG 槽
+    ///   缺失/內容不符且備份為已驗簽 LKG 版時還原（舊版
+    ///   切槽覆寫 LKG 槽的崩潰殘留），但不奪走試啟動槽。
+    /// - force=true（rollback/試啟動耗盡/discard packFault，
+    ///   試啟動已結束）：一律優先還原備份而非刪除，之後
+    ///   rollback 候選判定才看得到完整 LKG。
+    @discardableResult
+    static func restorePreservedBackupIfNeeded(
+        defaults: UserDefaults = .standard,
+        force: Bool = false) -> Bool {
+        var restored = false
+        let state = readState(defaults: defaults)
+        if let record = preservedBackup(defaults: defaults),
+           let base = try? hotUpdateBaseDirectory() {
+            let dir = base.appending(path: record.dirName,
+                                     directoryHint: .isDirectory)
+            let trialAlive = state.version == record.forVersion
+                || pendingTrial(defaults: defaults)?.version
+                    == record.forVersion
+            if force || !trialAlive {
+                if FileManager.default.fileExists(atPath: dir.path),
+                   slotManifestVersion(at: dir) == record.version,
+                   restoreBackupDirectory(dir, toSlot: record.slot) {
+                    restored = true
+                    clearPreservedBackupRecord(defaults: defaults)
+                } else if !FileManager.default
+                    .fileExists(atPath: dir.path) {
+                    // 備份已不在（已還原/已清）：記錄失效。
+                    clearPreservedBackupRecord(defaults: defaults)
+                }
+            }
+        }
+        // LKG 唯一副本掃描還原（含無記錄的舊 .backup-*）。
+        if let good = lastKnownGood(defaults: defaults),
+           let goodDir = try? slotDirectory(good.slot),
+           slotManifestVersion(at: goodDir) != good.version {
+            let trialOccupiesGoodSlot = !force
+                && state.slot == good.slot
+                && pendingTrial(defaults: defaults)?.version
+                    == state.version
+                && state.version != good.version
+            if !trialOccupiesGoodSlot {
+                for dir in backupDirectories()
+                where slotManifestVersion(at: dir) == good.version {
+                    guard let data = readRegularFile(
+                            at: dir.appending(path: "manifest.json"),
+                            cap: maxManifestBytes),
+                          let manifest = try? parseManifest(data),
+                          (try? verifySignatureAndContents(
+                              manifest)) != nil
+                    else { continue }
+                    if restoreBackupDirectory(dir,
+                                              toSlot: good.slot) {
+                        restored = true
+                    }
+                    break
+                }
+            }
+        }
+        return restored
+    }
+
+    /// confirmHealthy 成功後才可清全部保留備份：新版已是
+    /// lastKnownGood，舊備份不再是唯一退路。
+    private static func discardPreservedBackups(
+        defaults: UserDefaults) {
+        for dir in backupDirectories() {
+            try? FileManager.default.removeItem(at: dir)
+        }
+        clearPreservedBackupRecord(defaults: defaults)
+        invalidateVerifiedCache()
+    }
+
+    /// 未健康確認允許的啟動次數（含安裝後第一次）；超過自動
+    /// 回退，避免壞包開機迴圈。呼叫端應在 UI ready + 引擎
+    /// 正常後儘早 confirmHealthy，不要等到次數耗盡。
+    static let maxTrialLaunches = 3
+    /// 試啟動耗盡後的重裝冷卻（秒）；冷卻內同版不重裝，
+    /// 第二次耗盡才記為 packFault 永久封殺。
+    static let trialCooldownSeconds: TimeInterval = 7 * 24 * 3600
+
+    private static let sessionLock = NSLock()
+    private static var suppressedVersions: Set<String> = []
+    private static var trialCheckDoneThisProcess = false
+
+    /// 本次啟動抑制（transient/shellSide 只本次不用）。
+    static func suppressVersionForSession(_ version: String) {
+        sessionLock.lock()
+        suppressedVersions.insert(version)
+        sessionLock.unlock()
+        invalidateVerifiedCache()
+    }
+
+    static func isSuppressedForSession(_ version: String) -> Bool {
+        sessionLock.lock(); defer { sessionLock.unlock() }
+        return suppressedVersions.contains(version)
+    }
+
+    /// 健康確認：呼叫端在 UI ready、橋接正常、引擎可運作後
+    /// 呼叫。版號必須與目前 active 相符，且有安裝出處：
+    /// pendingTrial 精確命中（正常試啟動）、已是
+    /// lastKnownGood、或無 pending/LKG 記錄的 legacy active
+    /// 且不低於歷史證據下限。state 被拼湊指向舊槽時不得
+    /// 藉確認洗成 lastKnownGood。成功後記為 lastKnownGood
+    /// + 曾啟用、清試啟動與該版耗盡記錄、回填最高已裝。
+    /// 回傳是否確認成功。
+    @discardableResult
+    static func confirmHealthy(version: String,
+                               defaults: UserDefaults = .standard)
+        -> Bool {
+        guard let token = tryAcquireOperationToken(kind: "confirm")
+        else { return false }
+        defer { releaseOperation(token: token) }
+        let state = readState(defaults: defaults)
+        guard state.version == version, version != "bundled",
+              isSanePackVersion(version),
+              isAtOrAboveReplayFloor(version),
+              !isFailedVersion(version, defaults: defaults),
+              !isSuppressedForSession(version),
+              hasInstallProvenance(slot: state.slot,
+                                   version: version,
+                                   defaults: defaults)
+        else { return false }
+        defaults.set("\(state.slot)|\(state.version)",
+                     forKey: lastKnownGoodKey)
+        var ever = everActivatedVersions(defaults: defaults)
+        ever.insert(version)
+        if ever.count > 64 {
+            let sorted = ever.sorted {
+                keyCompare(packVersionKey($0) ?? [],
+                           packVersionKey($1) ?? []) > 0
+            }
+            ever = Set(sorted.prefix(64))
+        }
+        defaults.set(Array(ever), forKey: everActivatedKey)
+        defaults.removeObject(forKey: pendingTrialKey)
+        var exhaustions = trialExhaustions(defaults: defaults)
+        if exhaustions.removeValue(forKey: version) != nil {
+            defaults.set(exhaustions, forKey: trialExhaustionKey)
+        }
+        _ = defaults.synchronize()
+        recordHighestInstalled(
+            version: version,
+            canonicalHash: slotEvidenceHash(version: version),
+            defaults: defaults)
+        // 新版已確認健康成為 lastKnownGood：切槽保留備份
+        // 此時才可刪除（確認前可能是唯一 rollback 副本）。
+        discardPreservedBackups(defaults: defaults)
+        return true
+    }
+
+    /// 確認目前 active 版健康（confirmHealthy 的便利版）。
+    @discardableResult
+    static func confirmCurrentHealthy(
+        defaults: UserDefaults = .standard) -> Bool {
+        let state = readState(defaults: defaults)
+        guard state.version != "bundled" else { return false }
+        return confirmHealthy(version: state.version,
+                              defaults: defaults)
+    }
+
+    private static func trialExhaustions(
+        defaults: UserDefaults) -> [String: String] {
+        defaults.dictionary(forKey: trialExhaustionKey)?
+            .compactMapValues { $0 as? String } ?? [:]
+    }
+
+    /// 該版試啟動耗盡次數；記錄存在但損壞回 Int.max
+    /// （fail-closed，不得以竄改格式繞過冷卻/封殺）。
+    static func trialExhaustionCount(
+        _ version: String,
+        defaults: UserDefaults = .standard) -> Int {
+        guard let dict = defaults.dictionary(
+                forKey: trialExhaustionKey),
+              let rawAny = dict[version] else { return 0 }
+        guard let raw = rawAny as? String else { return Int.max }
+        let parts = raw.split(separator: "|",
+                              omittingEmptySubsequences: false)
+        guard parts.count == 2, let count = Int(parts[0]),
+              count >= 1, Double(parts[1]) != nil
+        else { return Int.max }
+        return count
+    }
+
+    /// 該版是否在試啟動耗盡冷卻期內（格式 "count|epoch"）。
+    /// 記錄損壞、或耗盡 >=2 次，一律視為冷卻中（永久封鎖
+    /// 另由 isBlockedForInstall 把關）；epoch 在未來（時鐘
+    /// 回撥）差值為負仍在冷卻內。時鐘前跳可縮短冷卻，但
+    /// 最高已裝高水位仍擋同版/中間版重裝，冷卻非唯一防線。
+    static func isTrialCoolingDown(_ version: String,
+                                   defaults: UserDefaults = .standard)
+        -> Bool {
+        if trialExhaustionCount(version, defaults: defaults) >= 2 {
+            return true
+        }
+        guard let raw = trialExhaustions(defaults: defaults)[version]
+        else { return false }
+        let parts = raw.split(separator: "|")
+        guard parts.count == 2, let epoch = Double(parts[1]),
+              epoch.isFinite
+        else { return true }
+        return Date().timeIntervalSince1970 - epoch
+            < trialCooldownSeconds
+    }
+
+    /// 啟動早期呼叫（App init / 首次 resolve 前；resolve 與
+    /// activeParameters 也會呼叫，同程序只計一次）：試啟動
+    /// 計數 +1，超限自動回退到 lastKnownGood 或 bundled。
+    /// 第一次耗盡只冷卻不永久封殺（冷啟逾時等暫時原因不得
+    /// 殺好包），第二次耗盡才記 packFault。若程序在呼叫此
+    /// 函式前就崩潰，計數不會增加——呼叫端務必儘早呼叫。
+    @discardableResult
+    static func beginLaunchTrialCheck(
+        shellVersion: String,
+        bundledVersion: String? = nil,
+        defaults: UserDefaults = .standard) -> HotUpdateTrialOutcome {
+        sessionLock.lock()
+        if trialCheckDoneThisProcess {
+            sessionLock.unlock()
+            return .noPending
+        }
+        sessionLock.unlock()
+        guard let token = tryAcquireOperationToken(kind: "trialCheck")
+        else { return .busy }
+        defer { releaseOperation(token: token) }
+        sessionLock.lock()
+        if trialCheckDoneThisProcess {
+            sessionLock.unlock()
+            return .noPending
+        }
+        trialCheckDoneThisProcess = true
+        sessionLock.unlock()
+        // 切槽中途崩潰（state/pending 未指向新版）：優先
+        // 還原保留備份，不刪除；試啟動進行中則不動備份。
+        restorePreservedBackupIfNeeded(defaults: defaults)
+        guard let pending = pendingTrial(defaults: defaults)
+        else { return .noPending }
+        let state = readState(defaults: defaults)
+        guard state.slot == pending.slot,
+              state.version == pending.version else {
+            // pending 與 state 不符（切槽前崩潰/狀態被還原）：
+            // 清除前先回填最高已裝，該版已落槽，不得因清除
+            // pending 就讓同版/中間版遠端重裝。
+            recordHighestInstalled(
+                version: pending.version,
+                canonicalHash: slotEvidenceHash(
+                    version: pending.version),
+                defaults: defaults)
+            clearPendingTrial(defaults: defaults)
+            // 切槽未完成：還原保留備份回原槽（優先還原，
+            // 不刪除），state 指向的舊版才有完整內容。
+            restorePreservedBackupIfNeeded(defaults: defaults,
+                                           force: true)
+            return .noPending
+        }
+        // 試啟動版必曾切槽安裝：回填高水位（舊記錄相容）。
+        recordHighestInstalled(
+            version: pending.version,
+            canonicalHash: slotEvidenceHash(
+                version: pending.version),
+            defaults: defaults)
+        let attempt = pending.attempts + 1
+        if attempt <= maxTrialLaunches,
+           !isFailedVersion(pending.version, defaults: defaults) {
+            writePendingTrial(
+                PendingTrial(slot: pending.slot,
+                             version: pending.version,
+                             attempts: attempt),
+                defaults: defaults)
+            return .trial(version: pending.version, attempt: attempt)
+        }
+        // 超限或已被判失敗：自動回退，不讓壞包開機迴圈。
+        // 回退後同版/中間版重裝由最高已裝高水位擋下，
+        // 不只靠冷卻期（冷卻可被時鐘前跳縮短）。
+        var exhaustions = trialExhaustions(defaults: defaults)
+        let prior = min(
+            trialExhaustionCount(pending.version,
+                                 defaults: defaults), 1000)
+        let count = prior + 1
+        exhaustions[pending.version] =
+            "\(count)|\(Int(Date().timeIntervalSince1970))"
+        defaults.set(exhaustions, forKey: trialExhaustionKey)
+        clearPendingTrial(defaults: defaults)
+        suppressVersionForSession(pending.version)
+        if count >= 2 {
+            recordFailedVersion(pending.version, defaults: defaults)
+        }
+        // 試啟動已結束：先還原保留備份（可能含唯一 LKG
+        // 副本）再判 rollback 候選，不得直接刪除備份。
+        restorePreservedBackupIfNeeded(defaults: defaults,
+                                       force: true)
+        let bundled = effectiveBundledVersion(bundledVersion)
+        if let target = rollbackTargetLocked(
+            current: state, shellVersion: shellVersion,
+            bundledVersion: bundled, defaults: defaults) {
+            writeState(target, defaults: defaults)
+            return .autoRolledBack(from: pending.version,
+                                   to: target.version)
+        }
+        writeState(ActiveState(slot: state.slot, version: "bundled"),
+                   defaults: defaults)
+        return .autoRolledBack(from: pending.version, to: "bundled")
+    }
+
+    /// rollback 候選（呼叫時須持有操作旗標）：只認
+    /// lastKnownGood 精確 slot+version、曾健康確認、比現行舊、
+    /// 比 bundle 新（bundle 未知時 fail-closed 不回退舊包，
+    /// 改退 bundled，避免舊包遮蔽新殼）、精確失敗集合外、
+    /// 非抑制/冷卻中、槽重驗通過。未曾啟用/未確認的新包
+    /// 永不被 rollback 復活。此為本地已驗證槽回退，與遠端
+    /// 舊包重播不同，不受最高已見/已裝安裝閘門限制。
+    private static func rollbackTargetLocked(
+        current: ActiveState, shellVersion: String,
+        bundledVersion: String?,
+        defaults: UserDefaults) -> ActiveState? {
+        guard isActivationAllowed,
+              let good = lastKnownGood(defaults: defaults),
+              good.slot != current.slot,
+              good.version != current.version,
+              everActivatedVersions(defaults: defaults)
+                  .contains(good.version),
+              isSanePackVersion(good.version),
+              isAtOrAboveReplayFloor(good.version),
+              !isFailedVersion(good.version, defaults: defaults),
+              !isSuppressedForSession(good.version),
+              !isTrialCoolingDown(good.version, defaults: defaults),
+              let goodKey = packVersionKey(good.version),
+              let currentKey = packVersionKey(current.version),
+              keyCompare(goodKey, currentKey) < 0,
+              let bundledVersion,
+              isSanePackVersion(bundledVersion),
+              let bundledKey = packVersionKey(bundledVersion),
+              keyCompare(goodKey, bundledKey) > 0
+        else { return nil }
+        guard let candidate = verifiedSlotManifest(
+                slot: good.slot, shellVersion: shellVersion,
+                bundledVersion: bundledVersion, defaults: defaults),
+              candidate.version == good.version
+        else { return nil }
+        return good
+    }
+
+    // MARK: - 全域 in-flight（跨 instance）
+
+    private static let inFlightLock = NSLock()
+    private static var operationOwner: UUID?
+    private static var operationKindStorage: String?
+    private static var legacyOperationToken: UUID?
+    private static weak var currentRedirectGuard: RedirectGuard?
+
+    static var isUpdateInFlight: Bool {
+        inFlightLock.lock(); defer { inFlightLock.unlock() }
+        return operationOwner != nil
+    }
+
+    /// 目前操作種類（download/rollback/discard/...），供診斷
+    /// 與「下載中可取消」判斷；無操作回 nil。
+    static var currentOperationKind: String? {
+        inFlightLock.lock(); defer { inFlightLock.unlock() }
+        return operationKindStorage
+    }
+
+    /// 取得操作旗標並回傳 owner token：只有持有 token 者能
+    /// 釋放，杜絕無主旗標被他人誤放。新程式碼一律用此版。
+    static func tryAcquireOperationToken(kind: String = "operation")
+        -> UUID? {
+        inFlightLock.lock(); defer { inFlightLock.unlock() }
+        if operationOwner != nil { return nil }
+        let token = UUID()
+        operationOwner = token
+        operationKindStorage = kind
+        return token
+    }
+
+    static func releaseOperation(token: UUID) {
+        inFlightLock.lock()
+        if operationOwner == token {
+            operationOwner = nil
+            operationKindStorage = nil
+        }
+        inFlightLock.unlock()
+    }
+
+    /// 舊版 Bool 介面（相容保留）：內部仍以 token 持有，
+    /// releaseOperation() 只釋放舊介面取得的那一次。
+    static func tryAcquireOperation() -> Bool {
+        guard let token = tryAcquireOperationToken(kind: "legacy")
+        else { return false }
+        inFlightLock.lock()
+        legacyOperationToken = token
+        inFlightLock.unlock()
+        return true
+    }
+
+    static func releaseOperation() {
+        inFlightLock.lock()
+        let token = legacyOperationToken
+        legacyOperationToken = nil
+        inFlightLock.unlock()
+        if let token { releaseOperation(token: token) }
+    }
+
+    static func registerRedirectGuard(_ guard_: RedirectGuard) {
+        inFlightLock.lock()
+        currentRedirectGuard = guard_
+        inFlightLock.unlock()
+    }
+
+    static func unregisterRedirectGuard(_ guard_: RedirectGuard) {
+        inFlightLock.lock()
+        if currentRedirectGuard === guard_ {
+            currentRedirectGuard = nil
+        }
+        inFlightLock.unlock()
+    }
+
+    /// 取消進行中的下載（慢速伺服器封鎖 rollback/discard 時
+    /// 用）；回傳是否有下載被取消。取消後操作旗標由下載流程
+    /// 自行釋放，呼叫端稍候重試 rollback/discard，或用
+    /// rollbackAfterCancellingDownload / loader 的 async 版。
+    @discardableResult
+    static func cancelInFlightDownload() -> Bool {
+        inFlightLock.lock()
+        let guard_ = currentRedirectGuard
+        inFlightLock.unlock()
+        guard let guard_ else { return false }
+        guard_.cancelCurrent()
+        return true
+    }
+
+    // MARK: - 偵測閘門與暫存待切換
+
+    private static var detectingStorage = false
+
+    /// 呼叫端在偵測開始/停止時設定。閘門開啟期間 checkAndApply
+    /// 只下載/驗證/暫存，不切槽（outcome=
+    /// .stagedAwaitingSafePoint）；停止偵測後呼叫
+    /// applyPendingInstallIfSafe() 才切換。偵測中絕不切換是
+    /// 執行期互斥，不再只是註解約定。
+    static func setDetectingActive(_ active: Bool) {
+        sessionLock.lock()
+        detectingStorage = active
+        sessionLock.unlock()
+    }
+
+    static var isDetectingActive: Bool {
+        sessionLock.lock(); defer { sessionLock.unlock() }
+        return detectingStorage
+    }
+
+    struct PendingStagedInstall {
+        var stagingDir: URL
+        var version: String
+        var targetSlot: String
+        var stateBefore: ActiveState
+        var shellVersion: String
+        var bundledVersion: String
+    }
+
+    private static var pendingStagedStorage: PendingStagedInstall?
+
+    static var hasPendingStagedInstall: Bool {
+        sessionLock.lock(); defer { sessionLock.unlock() }
+        return pendingStagedStorage != nil
+    }
+
+    static func pendingStagedVersion() -> String? {
+        sessionLock.lock(); defer { sessionLock.unlock() }
+        return pendingStagedStorage?.version
+    }
+
+    private static func storePendingStaged(
+        _ pending: PendingStagedInstall) {
+        sessionLock.lock()
+        let old = pendingStagedStorage
+        pendingStagedStorage = pending
+        sessionLock.unlock()
+        if let old, old.stagingDir != pending.stagingDir {
+            try? FileManager.default.removeItem(at: old.stagingDir)
+        }
+    }
+
+    private static func takePendingStaged()
+        -> PendingStagedInstall? {
+        sessionLock.lock(); defer { sessionLock.unlock() }
+        let pending = pendingStagedStorage
+        pendingStagedStorage = nil
+        return pending
+    }
+
+    private static func peekPendingStaged()
+        -> PendingStagedInstall? {
+        sessionLock.lock(); defer { sessionLock.unlock() }
+        return pendingStagedStorage
+    }
+
+    /// 取消暫存待切換安裝並刪 staging（不記失敗版號）。
+    static func cancelPendingStagedInstall() {
+        if let pending = takePendingStaged() {
+            try? FileManager.default.removeItem(
+                at: pending.stagingDir)
+        }
+    }
+
+    // MARK: - 已驗證槽快取
+
+    private static let verifiedCacheLock = NSLock()
+    private static var verifiedCache:
+        [String: (fingerprint: String, manifest: HotUpdateManifest)] = [:]
+
+    static func invalidateVerifiedCache() {
+        verifiedCacheLock.lock()
+        verifiedCache.removeAll()
+        verifiedCacheLock.unlock()
+    }
+
+    private static func cachedVerifiedManifest(
+        key: String, fingerprint: String) -> HotUpdateManifest? {
+        verifiedCacheLock.lock(); defer { verifiedCacheLock.unlock() }
+        guard let entry = verifiedCache[key],
+              entry.fingerprint == fingerprint else { return nil }
+        return entry.manifest
+    }
+
+    private static func storeVerifiedManifest(
+        key: String, fingerprint: String,
+        manifest: HotUpdateManifest) {
+        verifiedCacheLock.lock()
+        if verifiedCache.count > 8 { verifiedCache.removeAll() }
+        verifiedCache[key] = (fingerprint, manifest)
+        verifiedCacheLock.unlock()
+    }
+
     private let manifestURL: URL
     private let shellVersion: String
+    /// 明傳的 bundle 版號；nil 時 checkAndApply 自動偵測，
+    /// 偵測不到 fail-closed（.missingBundledVersion）。
+    private let bundledVersion: String?
 
-    init(manifestURL: URL, shellVersion: String) {
+    private let outcomeLock = NSLock()
+    private var lastOutcomeStorage: HotUpdateOutcome = .notChecked
+    /// 最近一次 checkAndApply/applyPending 結果（鎖保護，
+    /// 跨執行緒讀寫安全）。
+    private(set) var lastOutcome: HotUpdateOutcome {
+        get {
+            outcomeLock.lock(); defer { outcomeLock.unlock() }
+            return lastOutcomeStorage
+        }
+        set {
+            outcomeLock.lock()
+            lastOutcomeStorage = newValue
+            outcomeLock.unlock()
+        }
+    }
+
+    init(manifestURL: URL, shellVersion: String,
+         bundledVersion: String? = nil) {
         self.manifestURL = manifestURL
         self.shellVersion = shellVersion
+        self.bundledVersion = bundledVersion
+    }
+
+    // MARK: - manifest URL 邊界
+
+    /// 只准公開 DNS 名稱的 https（443 或預設 port）：localhost、
+    /// *.local、example/test/invalid TLD、IP 字面值（私網/迴路/
+    /// link-local 全含在內，公開託管用 DNS 名稱即可）、userinfo、
+    /// fragment、尾隨點、非 ASCII host 一律拒絕。重導向另由
+    /// RedirectGuard 限同 host 同 port https。
+    static func isAllowedManifestURL(_ url: URL) -> Bool {
+        guard url.scheme == "https", url.user == nil,
+              url.password == nil, url.fragment == nil,
+              url.port == nil || url.port == 443,
+              let host = url.host?.lowercased(
+                  with: Locale(identifier: "en_US_POSIX")),
+              !host.isEmpty, !host.hasSuffix("."),
+              host.allSatisfy({ $0.isASCII }),
+              !host.contains(":") else { return false }
+        let labels = host.split(separator: ".",
+                                omittingEmptySubsequences: false)
+        guard labels.count >= 2,
+              labels.allSatisfy({ label in
+                  !label.isEmpty && label.count <= 63
+                      && !label.hasPrefix("-") && !label.hasSuffix("-")
+                      && label.allSatisfy({
+                          $0.isASCII && ($0.isLetter || $0.isNumber
+                                         || $0 == "-")
+                      })
+              }),
+              let tld = labels.last, tld.count >= 2,
+              tld.allSatisfy({ $0.isASCII && $0.isLetter })
+        else { return false }
+        // 純數字 host 是 IP 字面值或其異形寫法（2130706433、
+        // 0x7f000001 類）：一律拒絕，不逐一列私網網段。
+        if labels.allSatisfy({ $0.allSatisfy({ $0.isNumber }) }) {
+            return false
+        }
+        let blockedTLDs: Set<String> = [
+            "local", "localhost", "example", "test", "invalid",
+            "internal", "home", "lan", "corp", "onion",
+        ]
+        if blockedTLDs.contains(String(tld)) { return false }
+        if host == "localhost" || host.hasSuffix(".localhost") {
+            return false
+        }
+        return true
+    }
+
+    // MARK: - 檢查並套用
+
+    /// 檢查並套用更新。回傳新版本號（已切槽、待健康確認）；
+    /// 無更新/驗證失敗/偵測中暫存回 nil，原因見 lastOutcome。
+    /// 偵測閘門（setDetectingActive）開啟時只下載驗證暫存，
+    /// 不切槽；停止偵測後呼叫 applyPendingInstallIfSafe()。
+    /// bundle 版號未知時 fail-closed 不安裝。manifest 未部署/
+    /// repo private 抓不到時 .downloadFailed 誠實維持現行版。
+    func checkAndApply() async -> String? {
+        guard Self.isActivationAllowed else {
+            lastOutcome = .disabled
+            return nil
+        }
+        guard Self.isAllowedManifestURL(manifestURL) else {
+            lastOutcome = .invalidManifestURL
+            return nil
+        }
+        guard let bundled = Self.effectiveBundledVersion(
+                bundledVersion) else {
+            lastOutcome = .missingBundledVersion
+            return nil
+        }
+        _ = Self.beginLaunchTrialCheck(shellVersion: shellVersion,
+                                       bundledVersion: bundled)
+        // pending trial 不得鎖死更新檢查：壞包切槽後 UI 可能
+        // 已死、永遠無法 confirmHealthy，kill-switch/緊急包
+        // 必須仍能下載 manifest。版號嚴格高於 pending 者可
+        // 取代 pending（見 parse 後檢查與 commit 閘門）；
+        // 不高於者才回 pendingConfirmation。
+        let pendingBefore = Self.pendingTrial()
+        if !Self.isDetectingActive {
+            Self.cancelPendingStagedInstall()
+        }
+        guard let token = Self.tryAcquireOperationToken(
+                kind: "download") else {
+            lastOutcome = .busy
+            return nil
+        }
+        defer { Self.releaseOperation(token: token) }
+        let deadline = Date().addingTimeInterval(
+            Self.overallDeadlineSeconds)
+        let stateBefore = Self.readState()
+        let targetSlot = Self.installTargetSlot(state: stateBefore)
+        var stagingDir: URL?
+        var manifestVersion: String?
+        lastOutcome = .notChecked
+        do {
+            if Task.isCancelled { throw HotUpdateError.cancelled }
+            let guard_ = RedirectGuard(allowedHost: manifestURL.host,
+                                       allowedPort: manifestURL.port)
+            Self.registerRedirectGuard(guard_)
+            defer { Self.unregisterRedirectGuard(guard_) }
+            let session = makeSession(delegate: guard_)
+            defer { session.finishTasksAndInvalidate() }
+            let manifestData = try await downloadManifestData(
+                session: session, redirectGuard: guard_,
+                deadline: deadline)
+            if Task.isCancelled { throw HotUpdateError.cancelled }
+            let manifest = try Self.parseManifest(manifestData)
+            manifestVersion = manifest.version
+            if let pendingBefore,
+               Self.packVersionKey(manifest.version) != nil,
+               !Self.isStrictlyNewerVersion(
+                   manifest.version, than: pendingBefore.version) {
+                lastOutcome = .pendingConfirmation(
+                    pendingBefore.version)
+                throw HotUpdateError.pendingConfirmation(
+                    pendingBefore.version)
+            }
+            try verifyForInstall(manifest, bundledVersion: bundled)
+            // 最高已見已在 verifyForInstall 內於下載檔案前
+            // 單調記錄：下載失敗/暫存未裝後中間版重播被擋。
+            let base = try Self.hotUpdateBaseDirectory()
+            try FileManager.default.createDirectory(
+                at: base, withIntermediateDirectories: true)
+            // 清理崩潰殘留 staging，保留待切換暫存。
+            // .backup-* 絕不盲刪：可能是唯一 lastKnownGood
+            // 副本；先嘗試還原（切槽未完成者），其餘保留到
+            // confirmHealthy/rollback 時處理。
+            Self.restorePreservedBackupIfNeeded()
+            let keepStaging = Self.peekPendingStaged()?
+                .stagingDir.lastPathComponent
+            if let entries = try? FileManager.default
+                .contentsOfDirectory(atPath: base.path) {
+                for entry in entries
+                where entry.hasPrefix(".staging-")
+                    && entry != keepStaging {
+                    try? FileManager.default.removeItem(
+                        at: base.appending(path: entry))
+                }
+            }
+            let staging = base.appending(
+                path: ".staging-\(UUID().uuidString)",
+                directoryHint: .isDirectory)
+            stagingDir = staging
+            try await downloadFiles(manifest,
+                                    rawManifest: manifestData,
+                                    intoDirectory: staging,
+                                    session: session,
+                                    redirectGuard: guard_,
+                                    deadline: deadline)
+            if Task.isCancelled { throw HotUpdateError.cancelled }
+            // 下載期間狀態/失敗/抑制/高水位可能被外部改動
+            // （recordFailed/suppress 無操作旗標）：切槽或
+            // 暫存前完整重驗安裝閘門，不只比 state。
+            guard Self.readState() == stateBefore,
+                  !Self.isFailedVersion(manifest.version),
+                  !Self.isSuppressedForSession(manifest.version),
+                  !Self.isTrialCoolingDown(manifest.version)
+            else { throw HotUpdateError.failedVersion }
+            switch Self.installGate(
+                version: manifest.version,
+                canonicalHash: Self.sha256Hex(
+                    Self.canonicalData(manifest))) {
+            case .allowed:
+                break
+            case .notNewer:
+                lastOutcome = .notNewer(manifest.version)
+                throw HotUpdateError.notNewer
+            case .replayBlocked(let highest):
+                lastOutcome = .replayBlocked(
+                    version: manifest.version, highestSeen: highest)
+                throw HotUpdateError.replayBlocked(
+                    manifest.version, highest)
+            }
+            guard Self.verifiedManifest(
+                    in: staging, shellVersion: shellVersion,
+                    bundledVersion: bundled)?.version
+                    == manifest.version
+            else { throw HotUpdateError.slotInvalid }
+            if Self.isDetectingActive {
+                Self.storePendingStaged(PendingStagedInstall(
+                    stagingDir: staging, version: manifest.version,
+                    targetSlot: targetSlot, stateBefore: stateBefore,
+                    shellVersion: shellVersion,
+                    bundledVersion: bundled))
+                stagingDir = nil
+                lastOutcome = .stagedAwaitingSafePoint(
+                    manifest.version)
+                return nil
+            }
+            let applied = try commitStagedInstall(
+                staging: staging, version: manifest.version,
+                targetSlot: targetSlot, stateBefore: stateBefore,
+                bundledVersion: bundled)
+            stagingDir = nil
+            return applied
+        } catch let error as HotUpdateError {
+            if let stagingDir {
+                do {
+                    try FileManager.default.removeItem(at: stagingDir)
+                } catch {
+                    try? FileManager.default.removeItem(
+                        at: stagingDir.appending(
+                            path: "slot-complete.json"))
+                }
+            }
+            if lastOutcome == .notChecked {
+                lastOutcome = outcome(for: error,
+                                      version: manifestVersion)
+            }
+            return nil
+        } catch is CancellationError {
+            if let stagingDir {
+                try? FileManager.default.removeItem(at: stagingDir)
+            }
+            lastOutcome = .cancelled
+            return nil
+        } catch {
+            if let stagingDir {
+                try? FileManager.default.removeItem(at: stagingDir)
+            }
+            lastOutcome = .downloadFailed
+            return nil
+        }
+    }
+
+    /// 便利版：先設定偵測閘門再檢查（呼叫端若已用
+    /// setDetectingActive 維護狀態，用無參數版即可）。
+    func checkAndApply(isDetecting: Bool) async -> String? {
+        Self.setDetectingActive(isDetecting)
+        return await checkAndApply()
+    }
+
+    /// 安裝目標槽：永遠不用 lastKnownGood 槽（新包
+    /// confirmHealthy 前 LKG 必須完整保留作 rollback）。
+    /// - pending trial 取代（緊急包）：用 pending 自己的
+    ///   槽覆寫未確認壞包，LKG 槽不動。
+    /// - 一般：用閒置槽；閒置槽恰是 LKG 時改用現行槽
+    ///   （bundled 已丟棄槽或未確認 active 槽，其內容
+    ///   切槽時保留備份至 confirmHealthy）。
+    private static func installTargetSlot(state: ActiveState)
+        -> String {
+        let good = lastKnownGood()
+        if let pending = pendingTrial(),
+           pending.slot != good?.slot {
+            return pending.slot
+        }
+        let other = state.slot == "slotA" ? "slotB" : "slotA"
+        if good?.slot != other {
+            return other
+        }
+        return state.slot
+    }
+
+    /// 偵測停止後切換暫存安裝。偵測中呼叫不切換、保留暫存；
+    /// 狀態已變/版號已失敗/冷卻中則丟棄暫存並回 nil。
+    @discardableResult
+    func applyPendingInstallIfSafe() -> String? {
+        guard !Self.isDetectingActive else {
+            if let version = Self.pendingStagedVersion() {
+                lastOutcome = .stagedAwaitingSafePoint(version)
+            }
+            return nil
+        }
+        guard Self.peekPendingStaged() != nil else { return nil }
+        guard let token = Self.tryAcquireOperationToken(
+                kind: "install") else {
+            lastOutcome = .busy
+            return nil
+        }
+        defer { Self.releaseOperation(token: token) }
+        guard let pending = Self.takePendingStaged() else {
+            return nil
+        }
+        do {
+            // 暫存期間 bundle 標記認知可能更新（呼叫端改傳
+            // 較新標記）：以較新者為下限，舊暫存包不得遮蔽
+            // 新殼；目前標記讀不到 fail-closed 丟棄暫存。
+            guard let currentBundled = Self
+                    .effectiveBundledVersion(bundledVersion)
+            else { throw HotUpdateError.missingBundledVersion }
+            let pendingKey = Self.packVersionKey(
+                pending.bundledVersion) ?? []
+            let currentKey = Self.packVersionKey(currentBundled) ?? []
+            let effectiveBundled = Self.keyCompare(
+                currentKey, pendingKey) > 0
+                ? currentBundled : pending.bundledVersion
+            return try commitStagedInstall(
+                staging: pending.stagingDir, version: pending.version,
+                targetSlot: pending.targetSlot,
+                stateBefore: pending.stateBefore,
+                bundledVersion: effectiveBundled,
+                shellVersionOverride: pending.shellVersion)
+        } catch let error as HotUpdateError {
+            try? FileManager.default.removeItem(
+                at: pending.stagingDir)
+            lastOutcome = outcome(for: error, version: pending.version)
+            return nil
+        } catch {
+            try? FileManager.default.removeItem(
+                at: pending.stagingDir)
+            lastOutcome = .slotInvalid
+            return nil
+        }
+    }
+
+    /// 切槽（呼叫時須持有操作 token 且偵測閘門關閉）：
+    /// 完整重驗安裝閘門（暫存期間歷史高水位可能已抬高：
+    /// 較新版已裝/已見、rollback/discard 改 state、失敗/
+    /// 抑制/冷卻新增，舊暫存包不得趁安全時機降級切入）、
+    /// 重驗 staging、備份舊槽、換入、重驗、記錄最高已裝、
+    /// 寫試啟動記錄後才原子切 state。任一步失敗還原舊槽、
+    /// 不記失敗版號（殼端/暫時原因不得封殺好包）。
+    private func commitStagedInstall(
+        staging: URL, version: String, targetSlot: String,
+        stateBefore: ActiveState, bundledVersion: String,
+        shellVersionOverride: String? = nil) throws -> String {
+        let shell = shellVersionOverride ?? shellVersion
+        guard !Self.isDetectingActive else {
+            throw HotUpdateError.busy
+        }
+        guard Self.readState() == stateBefore else {
+            throw HotUpdateError.failedVersion
+        }
+        if let pending = Self.pendingTrial(),
+           !Self.isStrictlyNewerVersion(version,
+                                        than: pending.version) {
+            // 只有嚴格更高版號（kill-switch/緊急包）可取代
+            // pending trial；同版/舊版不得趁 UI 死亡降級。
+            lastOutcome = .pendingConfirmation(pending.version)
+            throw HotUpdateError.pendingConfirmation(pending.version)
+        }
+        if Self.lastKnownGood()?.slot == targetSlot {
+            // 暫存期間 pending 已被 confirmHealthy 成 LKG
+            // （或目標槽即 LKG）：不得覆寫唯一 rollback，
+            // 丟棄暫存、重新檢查會選正確目標槽。
+            lastOutcome = .slotInvalid
+            throw HotUpdateError.slotInvalid
+        }
+        guard let manifest = Self.verifiedManifest(
+                in: staging, shellVersion: shell,
+                bundledVersion: bundledVersion),
+              manifest.version == version
+        else { throw HotUpdateError.slotInvalid }
+        let canonicalHash = Self.sha256Hex(
+            Self.canonicalData(manifest))
+        guard !Self.isFailedVersion(version) else {
+            lastOutcome = .failedVersion(version)
+            throw HotUpdateError.failedVersion
+        }
+        guard !Self.isTrialCoolingDown(version) else {
+            lastOutcome = .trialExhausted(version)
+            throw HotUpdateError.trialExhausted(version)
+        }
+        switch Self.installGate(version: version,
+                                canonicalHash: canonicalHash) {
+        case .allowed:
+            break
+        case .notNewer:
+            lastOutcome = .notNewer(version)
+            throw HotUpdateError.notNewer
+        case .replayBlocked(let highest):
+            lastOutcome = .replayBlocked(
+                version: version, highestSeen: highest)
+            throw HotUpdateError.replayBlocked(version, highest)
+        }
+        guard !Self.isBlockedForInstall(version) else {
+            lastOutcome = .failedVersion(version)
+            throw HotUpdateError.failedVersion
+        }
+        let base = try Self.hotUpdateBaseDirectory()
+        let targetURL = try Self.slotDirectory(targetSlot)
+        var backupDir: URL?
+        if FileManager.default.fileExists(atPath: targetURL.path) {
+            // 被換下槽保留為備份直到新包 confirmHealthy
+            // （可能是唯一 rollback 副本）：記錄先落檔再
+            // 移動，崩潰在任一步都能辨識並優先還原。
+            // 舊保留備份目錄不刪（可能是唯一 LKG 副本，
+            // restore 掃描仍找得到），confirm 時一併清。
+            let backupVersion = Self.slotManifestVersion(
+                at: targetURL)
+                ?? (stateBefore.slot == targetSlot
+                    ? stateBefore.version : "unknown")
+            let dirName = ".backup-\(targetSlot)-\(backupVersion)"
+                + "-\(UUID().uuidString)"
+            let backup = base.appending(
+                path: dirName, directoryHint: .isDirectory)
+            if Self.packVersionKey(backupVersion) != nil {
+                Self.writePreservedBackup(
+                    PreservedBackup(slot: targetSlot,
+                                    version: backupVersion,
+                                    dirName: dirName,
+                                    forVersion: version),
+                    defaults: .standard)
+            }
+            try FileManager.default.moveItem(at: targetURL,
+                                             to: backup)
+            backupDir = backup
+        }
+        do {
+            try FileManager.default.moveItem(at: staging,
+                                             to: targetURL)
+            Self.invalidateVerifiedCache()
+            guard Self.verifiedSlotManifest(
+                    slot: targetSlot, shellVersion: shell,
+                    bundledVersion: bundledVersion,
+                    requireProvenance: false)?.version
+                    == version,
+                  Self.readState() == stateBefore,
+                  !Self.isFailedVersion(version),
+                  !Self.isSuppressedForSession(version),
+                  !Self.isTrialCoolingDown(version)
+            else { throw HotUpdateError.slotInvalid }
+        } catch {
+            try? FileManager.default.removeItem(at: targetURL)
+            if let backupDir,
+               (try? FileManager.default.moveItem(
+                   at: backupDir, to: targetURL)) != nil {
+                // 已還原舊槽：保留記錄失效。還原失敗則保留
+                // 記錄+備份，下次啟動/檢查優先還原不刪除。
+                if Self.preservedBackup(defaults: .standard)?
+                    .dirName == backupDir.lastPathComponent {
+                    Self.clearPreservedBackupRecord(
+                        defaults: .standard)
+                }
+            }
+            Self.invalidateVerifiedCache()
+            throw error
+        }
+        // 最高已裝先落檔再切 state：崩潰在記錄與切換之間，
+        // state 仍舊版但高水位已抬高，同版/中間版重播被擋，
+        // 只能等更高版；絕不出現「已裝新版、rollback 後
+        // 舊包可重裝」的窗口。
+        Self.recordHighestInstalled(
+            version: version, canonicalHash: canonicalHash)
+        // 試啟動記錄先落檔再切 state：崩潰在兩者之間時 pending
+        // 與 state 不符，下次啟動自動清除，不誤判。
+        Self.writePendingTrial(
+            PendingTrial(slot: targetSlot, version: version,
+                         attempts: 0),
+            defaults: .standard)
+        Self.writeState(ActiveState(slot: targetSlot,
+                                    version: version))
+        // 保留備份不刪：新包 confirmHealthy 前，備份（與
+        // 未被覆寫的 LKG 槽）是唯一 rollback 退路；確認
+        // 健康時 discardPreservedBackups 才清理，試啟動
+        // 失敗/rollback 時優先還原。
+        _ = backupDir
+        lastOutcome = .appliedPendingConfirmation(version)
+        return version
+    }
+
+    private func outcome(for error: HotUpdateError,
+                         version: String? = nil)
+        -> HotUpdateOutcome {
+        switch error {
+        case .disabled: return .disabled
+        case .invalidManifestURL: return .invalidManifestURL
+        case .busy: return .busy
+        case .badSignature: return .badSignature
+        case .incompatibleShell:
+            return .incompatibleShell(required: "?", shell: shellVersion)
+        case .notNewer: return .notNewer(version ?? "?")
+        case .failedVersion: return .failedVersion(version ?? "?")
+        case .invalidManifest: return .invalidManifest
+        case .hashMismatch, .parameterOutOfRange: return .invalidManifest
+        case .downloadFailed: return .downloadFailed
+        case .deadlineExceeded: return .deadlineExceeded
+        case .slotInvalid: return .slotInvalid
+        case .belowReplayFloor:
+            return .belowReplayFloor(version ?? "?")
+        case .cancelled: return .cancelled
+        case .missingBundledVersion: return .missingBundledVersion
+        case .pendingConfirmation(let v):
+            return .pendingConfirmation(v)
+        case .trialExhausted(let v): return .trialExhausted(v)
+        case .replayBlocked(let v, let highest):
+            return .replayBlocked(version: v, highestSeen: highest)
+        case .modelUpdateNotEnabled(let path):
+            return .modelUpdateNotEnabled(path)
+        }
+    }
+
+    /// 健康檢查失敗時回退（舊 Bool 介面，相容保留）：
+    /// 預設 packFault 並綁定呼叫當下 active 版號；新程式碼
+    /// 應改用 rollback(expectedVersion:reason:) 取得分級結果。
+    @discardableResult
+    func rollback() -> Bool {
+        let current = Self.readState().version
+        guard current != "bundled" else { return false }
+        switch rollback(expectedVersion: current, reason: .packFault) {
+        case .restored, .returnedToBundled: return true
+        case .alreadyBundled, .busy, .versionMismatch: return false
+        }
+    }
+
+    /// 版號綁定 + 分級 rollback：expectedVersion 與目前 active
+    /// 不符時不動任何狀態（競態下新裝好包不被誤殺）。只有
+    /// packFault 記失敗版號；transient/shellSide 只本次抑制。
+    /// 回退目標只認 lastKnownGood，否則 bundled。
+    @discardableResult
+    func rollback(expectedVersion: String,
+                  reason: HotUpdateFailureKind = .packFault)
+        -> HotUpdateRollbackOutcome {
+        Self.rollbackActiveState(
+            shellVersion: shellVersion, bundledVersion: bundledVersion,
+            expectedVersion: expectedVersion, reason: reason)
+    }
+
+    /// 下載封鎖 rollback 時：先取消下載、等操作旗標釋放再回退。
+    @discardableResult
+    func rollbackAfterCancellingDownload(
+        expectedVersion: String,
+        reason: HotUpdateFailureKind = .packFault) async
+        -> HotUpdateRollbackOutcome {
+        Self.cancelInFlightDownload()
+        for _ in 0..<50 {
+            if !Self.isUpdateInFlight { break }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        return rollback(expectedVersion: expectedVersion,
+                        reason: reason)
+    }
+
+    @discardableResult
+    static func rollbackActiveState(
+        shellVersion: String, bundledVersion: String? = nil,
+        expectedVersion: String? = nil,
+        reason: HotUpdateFailureKind = .packFault,
+        defaults: UserDefaults = .standard)
+        -> HotUpdateRollbackOutcome {
+        guard let token = tryAcquireOperationToken(kind: "rollback")
+        else { return .busy }
+        defer { releaseOperation(token: token) }
+        let state = readState(defaults: defaults)
+        guard state.version != "bundled" else {
+            return .alreadyBundled
+        }
+        if let expectedVersion, expectedVersion != state.version {
+            return .versionMismatch(current: state.version)
+        }
+        let bundled = effectiveBundledVersion(bundledVersion)
+        // 先還原保留備份再找候選：LKG 唯一副本可能在
+        // .backup-* 內，刪除或跳過都會銷毀唯一 rollback。
+        // 僅試啟動版 rollback 時強制還原其備份；已確認版
+        // rollback 只做 LKG 缺失掃描，不奪走現行槽。
+        restorePreservedBackupIfNeeded(
+            defaults: defaults,
+            force: pendingTrial(defaults: defaults)?.version
+                == state.version)
+        // 先找候選再記錄失敗：候選以精確失敗集合把關，記錄
+        // 現行版（較新）不會封殺較舊 lastKnownGood。
+        let target = rollbackTargetLocked(
+            current: state, shellVersion: shellVersion,
+            bundledVersion: bundled, defaults: defaults)
+        // 回退前回填最高已裝：transient/shellSide 只抑制
+        // 本次，程序重啟後抑制消失，靠高水位擋同版與
+        // 中間版遠端重裝（本地 LKG 回退不受影響）。
+        recordHighestInstalled(
+            version: state.version,
+            canonicalHash: slotEvidenceHash(version: state.version),
+            defaults: defaults)
+        let recorded = reason == .packFault
+        if recorded {
+            recordFailedVersion(state.version, defaults: defaults)
+        } else {
+            suppressVersionForSession(state.version)
+            if pendingTrial(defaults: defaults)?.version
+                == state.version {
+                clearPendingTrial(defaults: defaults)
+            }
+        }
+        if let target {
+            writeState(target, defaults: defaults)
+            return .restored(version: target.version,
+                             recordedFailed: recorded)
+        }
+        writeState(ActiveState(slot: state.slot, version: "bundled"),
+                   defaults: defaults)
+        return .returnedToBundled(recordedFailed: recorded)
     }
 
     // MARK: - A/B 槽目錄（Application Support/HotUpdate/slotA|slotB）
-    private func slotURL(_ slot: String) throws -> URL {
+
+    static func hotUpdateBaseDirectory() throws -> URL {
         let base = try FileManager.default.url(
             for: .applicationSupportDirectory, in: .userDomainMask,
             appropriateFor: nil, create: true)
-        return base.appending(path: "HotUpdate/\(slot)", directoryHint: .isDirectory)
+        let dir = base.appending(path: "HotUpdate",
+                                 directoryHint: .isDirectory)
+        if FileManager.default.fileExists(atPath: dir.path) {
+            let values = try dir.resourceValues(
+                forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            guard values.isDirectory == true,
+                  values.isSymbolicLink != true
+            else { throw HotUpdateError.slotInvalid }
+        }
+        return dir
     }
 
-    private var activeSlot: String {
-        get { UserDefaults.standard.string(forKey: "hotUpdate.activeSlot") ?? "slotA" }
-        set { UserDefaults.standard.set(newValue, forKey: "hotUpdate.activeSlot") }
-    }
-    private var activeVersion: String {
-        get { UserDefaults.standard.string(forKey: "hotUpdate.activeVersion") ?? "bundled" }
-        set { UserDefaults.standard.set(newValue, forKey: "hotUpdate.activeVersion") }
+    static func slotDirectory(_ slot: String) throws -> URL {
+        guard slot == "slotA" || slot == "slotB" else {
+            throw HotUpdateError.slotInvalid
+        }
+        return try hotUpdateBaseDirectory()
+            .appending(path: slot, directoryHint: .isDirectory)
     }
 
-    /// 檢查並套用更新。回傳新版本號；無更新/驗證失敗回 nil（維持現行版）。
-    /// 呼叫時機：App 啟動或停止偵測時，禁止偵測進行中切換。
-    func checkAndApply() async -> String? {
-        do {
-            let manifest = try await downloadManifest()
-            try verify(manifest)
-            let targetSlot = activeSlot == "slotA" ? "slotB" : "slotA"
-            try await downloadFiles(manifest, into: targetSlot)
-            // 全部驗證通過才切換指標（原子性靠 UserDefaults 單值寫入）
-            activeSlot = targetSlot
-            activeVersion = manifest.version
-            return manifest.version
-        } catch {
-            return nil   // 施工：記錄原因供 debug 顯示，不打擾使用者
+    /// 刪除槽目錄：失敗必須拋出（舊版 try? 吞掉，半套舊槽會與
+    /// 新下載混在一起）。槽本身是 symlink 時只刪連結、不追目標。
+    static func removeSlotDirectory(_ slot: String) throws {
+        let dir = try slotDirectory(slot)
+        guard FileManager.default.fileExists(atPath: dir.path) else {
+            return
+        }
+        try FileManager.default.removeItem(at: dir)
+        guard !FileManager.default.fileExists(atPath: dir.path) else {
+            throw HotUpdateError.slotInvalid
         }
     }
 
-    /// 健康檢查失敗時回退上一槽（模型載入失敗、參數異常等）。
-    func rollback() {
-        activeSlot = activeSlot == "slotA" ? "slotB" : "slotA"
-        // 施工：activeVersion 一併回退至該槽記錄的版本
+    /// 重驗整槽並回傳其 manifest：標記嚴格欄位 + manifest 原文
+    /// 雜湊綁定 + 簽章/內容重驗 + parameters.json 一致 + 目錄
+    /// 全內容精確比對（額外檔案/子目錄/symlink 一律拒，參數型
+    /// 包槽不得被植入 index.html）+ 逐檔 size/串流雜湊/payload。
+    /// bundledVersion 明傳時另要求版號比 bundle 新；傳 nil
+    /// 表示呼叫端已自行比版（如 loader 無 bundle 時獨立採用），
+    /// 參數路徑不得傳 nil（activeParameters 已 fail-closed）。
+    /// 預設 requireProvenance=true：槽必須有安裝出處
+    /// （pendingTrial/lastKnownGood/legacy active，見
+    /// hasInstallProvenance），且非抑制/冷卻中、同版內容
+    /// 雜湊與最高已見/已裝一致、非「低於高水位的非 LKG
+    /// 舊槽」——state 拼湊指向舊槽時 UI/參數一律不採用。
+    /// 只有切槽流程在寫 pending/state 前的預檢可傳 false。
+    /// 同程序快取：以 marker/manifest 雜湊 + 全目錄指紋
+    /// （路徑+size+mtime+inode）為鍵，命中時跳過逐檔全量雜湊，
+    /// 但簽章/失敗集合/版號等狀態檢查每次重做。殘留：同 uid
+    /// 程序在同程序內改檔並還原 size+mtime+inode 可騙過快取；
+    /// 狀態寫入/discard/rollback 一律清快取。
+    static func verifiedSlotManifest(
+        slot: String, shellVersion: String,
+        bundledVersion: String? = nil,
+        defaults: UserDefaults = .standard,
+        requireProvenance: Bool = true)
+        -> HotUpdateManifest? {
+        guard let dir = try? slotDirectory(slot),
+              let manifest = verifiedManifest(
+                  in: dir, shellVersion: shellVersion,
+                  bundledVersion: bundledVersion,
+                  defaults: defaults)
+        else { return nil }
+        guard !isSuppressedForSession(manifest.version),
+              !isTrialCoolingDown(manifest.version,
+                                  defaults: defaults)
+        else { return nil }
+        let canonicalHash = sha256Hex(canonicalData(manifest))
+        for record in [highestSeenRecord(defaults: defaults),
+                       highestInstalledRecord(defaults: defaults)] {
+            if let record, record.version == manifest.version,
+               let recordedHash = record.canonicalHash,
+               recordedHash != canonicalHash {
+                return nil
+            }
+        }
+        if requireProvenance {
+            guard hasInstallProvenance(
+                    slot: slot, version: manifest.version,
+                    defaults: defaults)
+            else { return nil }
+            // 低於最高已裝者只有 lastKnownGood 本地回退可
+            // 消費；pending/legacy 出處的舊槽屬拼湊/還原
+            // 降級。僅低於最高已見（見過未裝）不擋消費。
+            let isKnownGood = lastKnownGood(defaults: defaults)
+                == ActiveState(slot: slot,
+                               version: manifest.version)
+            if !isKnownGood,
+               let key = packVersionKey(manifest.version),
+               let highest = highestInstalledVersion(
+                   defaults: defaults),
+               let highestKey = packVersionKey(highest),
+               keyCompare(key, highestKey) < 0 {
+                return nil
+            }
+        }
+        return manifest
+    }
+
+    /// 目錄層級重驗（staging/槽共用）：只證明該目錄是完整
+    /// 已簽包，不證明它有資格被消費（出處/高水位/抑制/
+    /// 冷卻在 verifiedSlotManifest 與 activeParameters）。
+    /// 消費端不得直接以本函式採用 UI/參數，否則舊槽可
+    /// 繞過出處檢查降級遮蔽現行版。
+    static func verifiedManifest(
+        in dir: URL, shellVersion: String,
+        bundledVersion: String? = nil,
+        defaults: UserDefaults = .standard)
+        -> HotUpdateManifest? {
+        guard isActivationAllowed,
+              shellVersionParts(shellVersion) != nil,
+              let dirValues = try? dir.resourceValues(
+                  forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+              dirValues.isDirectory == true,
+              dirValues.isSymbolicLink != true,
+              let markerData = readRegularFile(
+                  at: dir.appending(path: "slot-complete.json"),
+                  cap: 64 * 1024),
+              let marker = parseSlotMarker(markerData),
+              let manifestData = readRegularFile(
+                  at: dir.appending(path: "manifest.json"),
+                  cap: maxManifestBytes),
+              sha256Hex(manifestData) == marker.manifestSha256,
+              let manifest = try? parseManifest(manifestData),
+              manifest.version == marker.version,
+              manifest.minShellVersion == marker.minShellVersion,
+              isSanePackVersion(manifest.version),
+              isAtOrAboveReplayFloor(manifest.version),
+              !isFailedVersion(manifest.version, defaults: defaults),
+              version(shellVersion,
+                      isAtLeast: manifest.minShellVersion),
+              (try? verifySignatureAndContents(manifest)) != nil,
+              let paramsData = readRegularFile(
+                  at: dir.appending(path: "parameters.json"),
+                  cap: 64 * 1024),
+              sha256Hex(paramsData) == marker.parametersSha256,
+              paramsData == canonicalParametersData(
+                  manifest.parameters)
+        else { return nil }
+        if let bundledVersion {
+            guard isSanePackVersion(bundledVersion),
+                  let versionKey = packVersionKey(manifest.version),
+                  let bundledKey = packVersionKey(bundledVersion),
+                  keyCompare(versionKey, bundledKey) > 0
+            else { return nil }
+        }
+        guard let fingerprint = slotFingerprint(
+                dir: dir, manifest: manifest,
+                markerHash: sha256Hex(markerData))
+        else { return nil }
+        let cacheKey = dir.standardizedFileURL.path
+        if let cached = cachedVerifiedManifest(
+                key: cacheKey, fingerprint: fingerprint),
+           cached.version == manifest.version {
+            return manifest
+        }
+        let resolvedDir = dir.resolvingSymlinksInPath()
+            .standardizedFileURL
+        for file in manifest.files {
+            let dest = file.path.split(separator: "/")
+                .reduce(dir) { $0.appending(path: String($1)) }
+            guard isPath(dest, inside: resolvedDir),
+                  let values = try? dest.resourceValues(
+                      forKeys: [.isRegularFileKey, .isSymbolicLinkKey,
+                                .fileSizeKey]),
+                  values.isRegularFile == true,
+                  values.isSymbolicLink != true,
+                  values.fileSize == file.size,
+                  streamingSHA256Hex(at: dest,
+                                     expectedSize: file.size)
+                      == file.sha256,
+                  payloadIsSane(at: dest, path: file.path,
+                                size: file.size)
+            else { return nil }
+        }
+        // 雜湊期間目錄被改：指紋重算不一致不採用、不進快取。
+        guard slotFingerprint(dir: dir, manifest: manifest,
+                              markerHash: sha256Hex(markerData))
+                == fingerprint
+        else { return nil }
+        storeVerifiedManifest(key: cacheKey,
+                              fingerprint: fingerprint,
+                              manifest: manifest)
+        return manifest
+    }
+
+    /// 目錄全內容精確比對 + 指紋：實際檔案集合必須恰等於
+    /// manifest 檔案 + 三個槽內保留檔，目錄集合恰等於 manifest
+    /// 路徑的祖先目錄；任何額外/隱藏/symlink/特殊檔回 nil。
+    private static func slotFingerprint(
+        dir: URL, manifest: HotUpdateManifest,
+        markerHash: String) -> String? {
+        var expectedFiles = Set(manifest.files.map(\.path))
+        expectedFiles.formUnion(
+            ["manifest.json", "parameters.json",
+             "slot-complete.json"])
+        var expectedDirs: Set<String> = []
+        for path in manifest.files.map(\.path) {
+            let parts = path.split(separator: "/").map(String.init)
+            if parts.count > 1 {
+                for i in 1..<parts.count {
+                    expectedDirs.insert(
+                        parts[0..<i].joined(separator: "/"))
+                }
+            }
+        }
+        let basePath = dir.standardizedFileURL.path
+        guard let enumerator = FileManager.default.enumerator(
+            at: dir,
+            includingPropertiesForKeys: [.isRegularFileKey,
+                                         .isDirectoryKey,
+                                         .isSymbolicLinkKey,
+                                         .fileSizeKey,
+                                         .contentModificationDateKey],
+            options: []) else { return nil }
+        var actualFiles: Set<String> = []
+        var actualDirs: Set<String> = []
+        var fingerprintParts = [markerHash, manifest.version]
+        for case let url as URL in enumerator {
+            let path = url.standardizedFileURL.path
+            guard path.hasPrefix(basePath + "/") else { return nil }
+            let relative = String(
+                path.dropFirst(basePath.count + 1))
+            guard !relative.isEmpty,
+                  !relative.split(separator: "/")
+                      .contains(where: { $0.hasPrefix(".") }),
+                  let values = try? url.resourceValues(
+                      forKeys: [.isRegularFileKey, .isDirectoryKey,
+                                .isSymbolicLinkKey, .fileSizeKey,
+                                .contentModificationDateKey]),
+                  values.isSymbolicLink != true
+            else { return nil }
+            if values.isDirectory == true {
+                actualDirs.insert(relative)
+            } else if values.isRegularFile == true {
+                actualFiles.insert(relative)
+                let attrs = try? FileManager.default
+                    .attributesOfItem(atPath: path)
+                let inode = (attrs?[.systemFileNumber]
+                    as? NSNumber)?.int64Value ?? -1
+                let mtime = values.contentModificationDate?
+                    .timeIntervalSince1970 ?? -1
+                fingerprintParts.append(
+                    "\(relative):\(values.fileSize ?? -1):"
+                    + "\(mtime):\(inode)")
+            } else {
+                return nil
+            }
+        }
+        guard actualFiles == expectedFiles,
+              actualDirs == expectedDirs else { return nil }
+        return sha256Hex(Data(
+            fingerprintParts.sorted().joined(separator: "|").utf8))
+    }
+
+    private struct SlotMarker {
+        var version: String
+        var minShellVersion: String
+        var manifestSha256: String
+        var parametersSha256: String
+    }
+
+    private static func parseSlotMarker(_ data: Data) -> SlotMarker? {
+        guard !data.contains(0x5c),   // 反斜線：簽發端不產生跳脫
+              hasNoDuplicateJSONKeys(data),
+              let object = try? JSONSerialization.jsonObject(with: data),
+              let dict = object as? [String: Any],
+              Set(dict.keys) == ["version", "minShellVersion",
+                                 "manifestSha256", "parametersSha256"],
+              let version = dict["version"] as? String,
+              let minShell = dict["minShellVersion"] as? String,
+              let manifestSha = dict["manifestSha256"] as? String,
+              let paramsSha = dict["parametersSha256"] as? String,
+              packVersionKey(version) != nil,
+              shellVersionParts(minShell) != nil,
+              isLowercaseHex64(manifestSha),
+              isLowercaseHex64(paramsSha)
+        else { return nil }
+        return SlotMarker(version: version, minShellVersion: minShell,
+                          manifestSha256: manifestSha,
+                          parametersSha256: paramsSha)
+    }
+
+    static func isLowercaseHex64(_ s: String) -> Bool {
+        s.count == 64 && s.allSatisfy({
+            $0.isASCII && ($0.isNumber
+                || ("a"..."f").contains(String($0)))
+        })
+    }
+
+    /// 元件級路徑包含判斷（解析 symlink 後）：字串 prefix 會被
+    /// /slotA-evil 這類同前綴目錄騙過，逐元件比較不會。
+    static func isPath(_ url: URL, inside dir: URL) -> Bool {
+        let dirParts = dir.standardizedFileURL.pathComponents
+        let parts = url.resolvingSymlinksInPath()
+            .standardizedFileURL.pathComponents
+        return parts.count > dirParts.count
+            && Array(parts.prefix(dirParts.count)) == dirParts
+    }
+
+    /// 有界讀一般檔案：拒 symlink/目錄/空檔/超 cap，實際位元組
+    /// 數須與宣告大小一致（檢查後被換檔不半套採用）。
+    static func readRegularFile(at url: URL, cap: Int) -> Data? {
+        guard let values = try? url.resourceValues(
+                forKeys: [.isRegularFileKey, .isSymbolicLinkKey,
+                          .fileSizeKey]),
+              values.isRegularFile == true,
+              values.isSymbolicLink != true,
+              let size = values.fileSize, size > 0, size <= cap,
+              let handle = try? FileHandle(forReadingFrom: url)
+        else { return nil }
+        defer { try? handle.close() }
+        var data = Data()
+        data.reserveCapacity(size)
+        while data.count <= cap {
+            guard let chunk = try? handle.read(
+                    upToCount: min(1 << 20, cap + 1 - data.count)),
+                  !chunk.isEmpty else { break }
+            data.append(chunk)
+        }
+        guard data.count == size else { return nil }
+        return data
+    }
+
+    /// 串流雜湊（不把整檔讀進記憶體），大小須恰好等於預期。
+    static func streamingSHA256Hex(at url: URL,
+                                   expectedSize: Int) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url)
+        else { return nil }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        var total = 0
+        while true {
+            guard let chunk = try? handle.read(upToCount: 1 << 20)
+            else { return nil }
+            if chunk.isEmpty { break }
+            total += chunk.count
+            if total > expectedSize { return nil }
+            hasher.update(data: chunk)
+        }
+        guard total == expectedSize else { return nil }
+        return hexString(Data(hasher.finalize()))
+    }
+
+    /// payload 消毒（與簽發端 _check_payload 須同步）：
+    /// UI 三檔/文字 UTF-8 無 NUL；JSON 可解析且無重複鍵
+    /// （跳脫感知掃描，\uXXXX 偽裝鍵也擋）；plist 須可解析
+    /// 且根為 dict/array；圖片驗結構（PNG IHDR+IEND 無尾隨、
+    /// JPEG SOI/EOI、WebP RIFF 大小相符），不只魔術位元組；
+    /// 模型/未知副檔名一律拒。
+    static func payloadIsSane(at url: URL, path: String,
+                              size: Int) -> Bool {
+        let ext = path.split(separator: ".").last
+            .map { String($0).lowercased(
+                with: Locale(identifier: "en_US_POSIX")) } ?? ""
+        switch ext {
+        case "html", "css", "js":
+            guard uiResourcePaths.contains(path),
+                  size <= maxUIFileBytes,
+                  let data = readRegularFile(at: url,
+                                             cap: maxUIFileBytes),
+                  !data.contains(0),
+                  String(data: data, encoding: .utf8) != nil
+            else { return false }
+            return true
+        case "json", "txt", "strings":
+            guard size <= maxTextPayloadBytes,
+                  let data = readRegularFile(
+                      at: url, cap: maxTextPayloadBytes),
+                  !data.contains(0),
+                  String(data: data, encoding: .utf8) != nil
+            else { return false }
+            if ext == "json" {
+                return hasNoDuplicateJSONKeys(data)
+                    && (try? JSONSerialization.jsonObject(
+                        with: data)) != nil
+            }
+            return true
+        case "plist":
+            guard size <= maxTextPayloadBytes,
+                  let data = readRegularFile(
+                      at: url, cap: maxTextPayloadBytes),
+                  let object = try? PropertyListSerialization
+                      .propertyList(from: data, options: [],
+                                    format: nil)
+            else { return false }
+            return object is [String: Any] || object is [Any]
+        case "png", "jpg", "jpeg", "webp":
+            guard size >= 16, size <= 32 * 1024 * 1024,
+                  let data = readRegularFile(
+                      at: url, cap: 32 * 1024 * 1024),
+                  data.count == size
+            else { return false }
+            let bytes = [UInt8](data)
+            switch ext {
+            case "png":
+                // 簽章 + IHDR chunk（長度 13）+ 尺寸合理 +
+                // IEND 恰在檔尾（無尾隨植入內容）。
+                guard bytes.starts(with: [0x89, 0x50, 0x4e, 0x47,
+                                          0x0d, 0x0a, 0x1a, 0x0a]),
+                      bytes.count >= 33,
+                      Array(bytes[8..<12]) == [0, 0, 0, 13],
+                      Array(bytes[12..<16])
+                          == [0x49, 0x48, 0x44, 0x52],
+                      Array(bytes.suffix(12))
+                          == [0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44,
+                              0xae, 0x42, 0x60, 0x82]
+                else { return false }
+                let width = bytes[16..<20].reduce(0) {
+                    ($0 << 8) | Int($1)
+                }
+                let height = bytes[20..<24].reduce(0) {
+                    ($0 << 8) | Int($1)
+                }
+                return (1...8192).contains(width)
+                    && (1...8192).contains(height)
+                    && width * height <= 40_000_000
+            case "jpg", "jpeg":
+                return Array(bytes.prefix(3)) == [0xff, 0xd8, 0xff]
+                    && Array(bytes.suffix(2)) == [0xff, 0xd9]
+            default:
+                let riffSize = bytes[4..<8].enumerated().reduce(0) {
+                    $0 | (Int($1.element) << (8 * $1.offset))
+                }
+                let chunk = Array(bytes[12..<16])
+                return Array(bytes[0..<4])
+                        == [0x52, 0x49, 0x46, 0x46]
+                    && Array(bytes[8..<12])
+                        == [0x57, 0x45, 0x42, 0x50]
+                    && riffSize == bytes.count - 8
+                    && (chunk == [0x56, 0x50, 0x38, 0x20]
+                        || chunk == [0x56, 0x50, 0x38, 0x4c]
+                        || chunk == [0x56, 0x50, 0x38, 0x58])
+            }
+        default:
+            return false
+        }
+    }
+
+    // MARK: - 下載
+
+    private func makeSession(delegate: RedirectGuard) -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = Self.overallDeadlineSeconds
+        config.waitsForConnectivity = false
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.httpMaximumConnectionsPerHost = 2
+        config.tlsMinimumSupportedProtocolVersion = .TLSv12
+        return URLSession(configuration: config, delegate: delegate,
+                          delegateQueue: nil)
+    }
+
+    private func downloadManifestData(session: URLSession,
+                                      redirectGuard: RedirectGuard,
+                                      deadline: Date) async throws -> Data {
+        var request = URLRequest(url: manifestURL)
+        request.timeoutInterval = max(1, min(30,
+            deadline.timeIntervalSinceNow))
+        return try await redirectGuard.downloadData(
+            request: request, cap: Self.maxManifestBytes,
+            deadline: deadline, session: session)
+    }
+
+    private func downloadFiles(_ manifest: HotUpdateManifest,
+                               rawManifest: Data,
+                               intoDirectory dir: URL,
+                               session: URLSession,
+                               redirectGuard: RedirectGuard,
+                               deadline: Date) async throws {
+        // staging 目錄必須是新建的（存在即異常，防混入舊檔案
+        // 讓標記背書到不屬於此包的殘留檔案）。
+        guard !FileManager.default.fileExists(atPath: dir.path)
+        else { throw HotUpdateError.slotInvalid }
+        try FileManager.default.createDirectory(
+            at: dir, withIntermediateDirectories: false)
+        let dirValues = try dir.resourceValues(
+            forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        guard dirValues.isDirectory == true,
+              dirValues.isSymbolicLink != true
+        else { throw HotUpdateError.slotInvalid }
+        let resolvedDir = dir.resolvingSymlinksInPath()
+            .standardizedFileURL
+
+        for file in manifest.files {
+            guard Date() < deadline else {
+                throw HotUpdateError.deadlineExceeded
+            }
+            guard Self.isValidPackPath(file.path) else {
+                throw HotUpdateError.hashMismatch(file.path)
+            }
+            var url = manifestURL.deletingLastPathComponent()
+            for component in file.path.split(separator: "/") {
+                url = url.appending(path: String(component))
+            }
+            guard url.scheme == "https", url.host == manifestURL.host,
+                  url.port == manifestURL.port, url.user == nil
+            else { throw HotUpdateError.downloadFailed }
+            let dest = file.path.split(separator: "/")
+                .reduce(dir) { $0.appending(path: String($1)) }
+            let parent = dest.deletingLastPathComponent()
+            try FileManager.default.createDirectory(
+                at: parent, withIntermediateDirectories: true)
+            guard Self.isPath(parent, inside: resolvedDir)
+                    || parent.standardizedFileURL == resolvedDir
+            else { throw HotUpdateError.hashMismatch(file.path) }
+            // 串流下載到同目錄暫存檔，邊下邊雜湊；驗證通過才
+            // rename 到定位。記憶體不隨檔案大小成長，落檔位元組
+            // 即雜湊過的位元組（無 hash-then-reread 窗口）。
+            let temp = parent.appending(
+                path: ".download-\(UUID().uuidString).tmp")
+            var request = URLRequest(url: url)
+            request.timeoutInterval = max(1, min(30,
+                deadline.timeIntervalSinceNow))
+            do {
+                let result = try await redirectGuard.downloadFile(
+                    request: request, cap: file.size, to: temp,
+                    deadline: deadline, session: session)
+                guard result.size == file.size,
+                      result.sha256Hex == file.sha256,
+                      Self.payloadIsSane(at: temp, path: file.path,
+                                         size: file.size)
+                else { throw HotUpdateError.hashMismatch(file.path) }
+                if FileManager.default.fileExists(atPath: dest.path) {
+                    throw HotUpdateError.slotInvalid
+                }
+                try FileManager.default.moveItem(at: temp, to: dest)
+            } catch {
+                try? FileManager.default.removeItem(at: temp)
+                throw error
+            }
+        }
+        // 已驗簽 manifest 原文與 parameters 一併存槽（舊版不存，
+        // 消費端無從得知參數、標記無從綁定）；標記最後落檔，
+        // 綁定兩者雜湊。parameters 語意：整組取代，見檔頭。
+        let paramsData = Self.canonicalParametersData(manifest.parameters)
+        try rawManifest.write(
+            to: dir.appending(path: "manifest.json"), options: .atomic)
+        try paramsData.write(
+            to: dir.appending(path: "parameters.json"), options: .atomic)
+        let markerText = "{\"manifestSha256\":\""
+            + Self.sha256Hex(rawManifest)
+            + "\",\"minShellVersion\":"
+            + Self.jsonString(manifest.minShellVersion)
+            + ",\"parametersSha256\":\""
+            + Self.sha256Hex(paramsData)
+            + "\",\"version\":"
+            + Self.jsonString(manifest.version) + "}"
+        try Data(markerText.utf8).write(
+            to: dir.appending(path: "slot-complete.json"),
+            options: .atomic)
+    }
+
+    static func canonicalParametersData(
+        _ parameters: [String: Double]) -> Data {
+        let body = parameters.keys.sorted().map { key in
+            "\(jsonString(key)):\(fmtNumber(parameters[key] ?? 0))"
+        }.joined(separator: ",")
+        return Data("{\(body)}".utf8)
+    }
+
+    // MARK: - manifest 嚴格解析
+
+    /// 重複 JSON 鍵偵測（JSONSerialization 對重複鍵取最後值，
+    /// 簽發端 Python 同樣拒絕；兩端解析歧義不得存在）。
+    /// 跳脫感知：字串內 \" \\ \/ \b \f \n \r \t \uXXXX
+    /// （含 surrogate pair）先解碼再比較鍵，\u0061 與 "a"
+    /// 視為同鍵；非法跳脫/控制字元/未閉合一律回 false。
+    static func hasNoDuplicateJSONKeys(_ data: Data) -> Bool {
+        guard let text = String(data: data, encoding: .utf8)
+        else { return false }
+        let chars = Array(text)
+        var i = 0
+        var isObjectStack: [Bool] = []
+        var keysStack: [Set<String>] = []
+        var expectKeyStack: [Bool] = []
+
+        func parseString() -> String? {
+            // chars[i] == "\""
+            i += 1
+            var out = ""
+            while i < chars.count {
+                let ch = chars[i]
+                i += 1
+                if ch == "\"" { return out }
+                if ch == "\\" {
+                    guard i < chars.count else { return nil }
+                    let esc = chars[i]
+                    i += 1
+                    switch esc {
+                    case "\"": out.append("\"")
+                    case "\\": out.append("\\")
+                    case "/": out.append("/")
+                    case "b": out.append("\u{08}")
+                    case "f": out.append("\u{0c}")
+                    case "n": out.append("\n")
+                    case "r": out.append("\r")
+                    case "t": out.append("\t")
+                    case "u":
+                        func hex4() -> UInt32? {
+                            guard i + 4 <= chars.count else {
+                                return nil
+                            }
+                            var value: UInt32 = 0
+                            for j in 0..<4 {
+                                guard let digit = chars[i + j]
+                                        .hexDigitValue
+                                else { return nil }
+                                value = value * 16 + UInt32(digit)
+                            }
+                            i += 4
+                            return value
+                        }
+                        guard let first = hex4() else { return nil }
+                        if (0xd800...0xdbff).contains(first) {
+                            guard i + 1 < chars.count,
+                                  chars[i] == "\\",
+                                  chars[i + 1] == "u"
+                            else { return nil }
+                            i += 2
+                            guard let second = hex4(),
+                                  (0xdc00...0xdfff).contains(second)
+                            else { return nil }
+                            let scalarValue = 0x10000
+                                + ((first - 0xd800) << 10)
+                                + (second - 0xdc00)
+                            guard let scalar = Unicode.Scalar(
+                                    scalarValue)
+                            else { return nil }
+                            out.unicodeScalars.append(scalar)
+                        } else if (0xdc00...0xdfff).contains(first) {
+                            return nil
+                        } else {
+                            guard let scalar = Unicode.Scalar(first)
+                            else { return nil }
+                            out.unicodeScalars.append(scalar)
+                        }
+                    default:
+                        return nil
+                    }
+                    continue
+                }
+                if ch.unicodeScalars.contains(
+                    where: { $0.value < 0x20 }) {
+                    return nil
+                }
+                out.append(ch)
+            }
+            return nil
+        }
+
+        while i < chars.count {
+            let ch = chars[i]
+            switch ch {
+            case "\"":
+                guard let string = parseString() else {
+                    return false
+                }
+                if isObjectStack.last == true,
+                   expectKeyStack.last == true {
+                    let top = keysStack.count - 1
+                    if keysStack[top].contains(string) {
+                        return false
+                    }
+                    keysStack[top].insert(string)
+                    expectKeyStack[top] = false
+                }
+            case "{":
+                isObjectStack.append(true)
+                keysStack.append([])
+                expectKeyStack.append(true)
+                i += 1
+            case "[":
+                isObjectStack.append(false)
+                keysStack.append([])
+                expectKeyStack.append(false)
+                i += 1
+            case "}", "]":
+                guard !isObjectStack.isEmpty else { return false }
+                let wasObject = isObjectStack.removeLast()
+                keysStack.removeLast()
+                expectKeyStack.removeLast()
+                if (ch == "}") != wasObject { return false }
+                i += 1
+            case ",":
+                if isObjectStack.last == true {
+                    expectKeyStack[expectKeyStack.count - 1] = true
+                }
+                i += 1
+            default:
+                i += 1
+            }
+        }
+        return isObjectStack.isEmpty
+    }
+
+    private static func jsonNumberKind(_ value: Any) -> String? {
+        guard let number = value as? NSNumber else { return nil }
+        // JSONSerialization: bool 的 objCType 為 "c"，整數 "q"/"i"，
+        // 浮點 "d"。bool 不得冒充 size/參數。
+        return String(cString: number.objCType)
+    }
+
+    /// 嚴格解析：欄位集合恰好定版、型別精確（size 為整數、
+    /// 參數為非 bool 數字）、無重複鍵、無跳脫字元、無未知欄位。
+    /// Codable 會忽略多餘欄位且型別寬容，不用於信任邊界。
+    static func parseManifest(_ data: Data) throws -> HotUpdateManifest {
+        guard data.count <= maxManifestBytes, !data.contains(0x5c),
+              hasNoDuplicateJSONKeys(data),
+              let object = try? JSONSerialization.jsonObject(with: data),
+              let dict = object as? [String: Any],
+              Set(dict.keys) == ["version", "minShellVersion", "files",
+                                 "parameters", "signature"],
+              let version = dict["version"] as? String,
+              let minShell = dict["minShellVersion"] as? String,
+              let signature = dict["signature"] as? String,
+              let rawFiles = dict["files"] as? [Any],
+              let rawParams = dict["parameters"] as? [String: Any]
+        else { throw HotUpdateError.invalidManifest }
+        var files: [HotUpdateManifest.FileEntry] = []
+        for raw in rawFiles {
+            guard let entry = raw as? [String: Any],
+                  Set(entry.keys) == ["path", "sha256", "size"],
+                  let path = entry["path"] as? String,
+                  let sha = entry["sha256"] as? String,
+                  let kind = jsonNumberKind(entry["size"] ?? NSNull()),
+                  ["q", "i", "l", "s"].contains(kind),
+                  let size = (entry["size"] as? NSNumber)?.intValue,
+                  // intValue 對超範圍值會截斷，以 double 回比防溢位
+                  Double(size) == (entry["size"] as? NSNumber)?.doubleValue
+            else { throw HotUpdateError.invalidManifest }
+            files.append(.init(path: path, sha256: sha, size: size))
+        }
+        var parameters: [String: Double] = [:]
+        for (key, value) in rawParams {
+            guard let kind = jsonNumberKind(value), kind != "c",
+                  let number = value as? NSNumber
+            else { throw HotUpdateError.invalidManifest }
+            parameters[key] = number.doubleValue
+        }
+        return HotUpdateManifest(version: version,
+                                 minShellVersion: minShell,
+                                 files: files,
+                                 parameters: parameters,
+                                 signature: signature)
     }
 
     // MARK: - 驗證
-    private func downloadManifest() async throws -> HotUpdateManifest {
-        let (data, response) = try await URLSession.shared.data(from: manifestURL)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-            throw HotUpdateError.downloadFailed
-        }
-        return try JSONDecoder().decode(HotUpdateManifest.self, from: data)
-    }
 
-    private func verify(_ manifest: HotUpdateManifest) throws {
-        // 1. 簽章：對 canonical 內容驗 Ed25519
-        guard let keyData = Data(base64Encoded: publicKeyBase64),
-              let publicKey = try? Curve25519.Signing.PublicKey(rawRepresentation: keyData),
-              let signature = Data(base64Encoded: manifest.signature),
-              publicKey.isValidSignature(signature, for: canonicalData(manifest))
-        else { throw HotUpdateError.badSignature }
-
-        // 2. 相容與防降版
-        guard Self.version(shellVersion, isAtLeast: manifest.minShellVersion) else {
+    /// 安裝前驗證：簽章/內容 + 殼相容 + 新鮮度。版號必須同時
+    /// 比 bundle、active（含日期不 sanity 但可解析的 active，
+    /// 不得以異常為由放行舊包覆寫）與全部歷史證據下限新，
+    /// 且不在失敗/抑制/試啟動冷卻內。outcome 區分：
+    /// .notNewer = 恰為目前版或未比 bundle 新（無更新）；
+    /// .replayBlocked = 低於曾見/曾裝最高或同版異內容
+    /// （伺服器版號倒退：重播/凍結嫌疑）；.belowReplayFloor
+    /// = 低於 minimumPackVersion。
+    /// 最高已見記錄時機：簽章、殼相容、sanity、重播下限、
+    /// bundle 與安裝閘門全過後立即記錄（檔案下載失敗也算
+    /// 見過，之後舊包被擋、同版同內容可重試）。不相容殼/
+    /// 不 sanity 的高版號不記錄，避免重播一個裝不了的
+    /// 未來包就凍結全部較舊合資格更新。
+    private func verifyForInstall(_ manifest: HotUpdateManifest,
+                                  bundledVersion: String) throws {
+        try Self.verifySignatureAndContents(manifest)
+        guard Self.shellVersionParts(shellVersion) != nil,
+              Self.version(shellVersion,
+                           isAtLeast: manifest.minShellVersion) else {
+            lastOutcome = .incompatibleShell(
+                required: manifest.minShellVersion, shell: shellVersion)
             throw HotUpdateError.incompatibleShell
         }
-        guard activeVersion == "bundled" || manifest.version > activeVersion else {
+        guard let newKey = Self.packVersionKey(manifest.version),
+              Self.isSanePackVersion(manifest.version) else {
+            lastOutcome = .invalidManifest
+            throw HotUpdateError.invalidManifest
+        }
+        guard Self.isAtOrAboveReplayFloor(manifest.version) else {
+            lastOutcome = .belowReplayFloor(manifest.version)
+            throw HotUpdateError.belowReplayFloor
+        }
+        guard let bundledKey = Self.packVersionKey(bundledVersion),
+              Self.keyCompare(newKey, bundledKey) > 0 else {
+            lastOutcome = .notNewer(manifest.version)
             throw HotUpdateError.notNewer
         }
-
-        // 3. 參數白名單 + 上下限
-        for (key, value) in manifest.parameters {
-            guard let bounds = Self.parameterBounds[key], bounds.contains(value) else {
-                throw HotUpdateError.parameterOutOfRange(key)
+        if Self.isFailedVersion(manifest.version) {
+            lastOutcome = .failedVersion(manifest.version)
+            throw HotUpdateError.failedVersion
+        }
+        if Self.isTrialCoolingDown(manifest.version) {
+            lastOutcome = .trialExhausted(manifest.version)
+            throw HotUpdateError.trialExhausted(manifest.version)
+        }
+        let canonicalHash = Self.sha256Hex(
+            Self.canonicalData(manifest))
+        switch Self.installGate(version: manifest.version,
+                                canonicalHash: canonicalHash) {
+        case .allowed:
+            break
+        case .notNewer:
+            // 恰為 active 版且內容一致：回填高水位後回無更新。
+            Self.recordHighestInstalled(
+                version: manifest.version,
+                canonicalHash: canonicalHash)
+            lastOutcome = .notNewer(manifest.version)
+            throw HotUpdateError.notNewer
+        case .replayBlocked(let highest):
+            lastOutcome = .replayBlocked(
+                version: manifest.version, highestSeen: highest)
+            throw HotUpdateError.replayBlocked(
+                manifest.version, highest)
+        }
+        Self.recordHighestSeen(version: manifest.version,
+                               canonicalHash: canonicalHash)
+        if Self.isBlockedForInstall(manifest.version) {
+            lastOutcome = .failedVersion(manifest.version)
+            throw HotUpdateError.failedVersion
+        }
+        let state = Self.readState()
+        if state.version != "bundled",
+           let activeKey = Self.packVersionKey(state.version),
+           Self.keyCompare(newKey, activeKey) <= 0 {
+            // installGate 已擋，此為防禦性重檢（active 不
+            // sanity 亦同，不開恢復後門；異常 active 的消費
+            // 端本就退 bundled，等更高版或升殼恢復）。
+            if Self.keyCompare(newKey, activeKey) == 0 {
+                lastOutcome = .notNewer(manifest.version)
+                throw HotUpdateError.notNewer
             }
+            lastOutcome = .replayBlocked(
+                version: manifest.version,
+                highestSeen: state.version)
+            throw HotUpdateError.replayBlocked(
+                manifest.version, state.version)
         }
     }
+
+    /// 簽章與內容驗證（不含新鮮度/殼相容，供槽重驗共用）。
+    static func verifySignatureAndContents(
+        _ manifest: HotUpdateManifest) throws {
+        guard isActivationAllowed,
+              let keyData = decodeCanonicalBase64(publicKeyBase64),
+              isAcceptablePointEncoding(keyData),
+              let publicKey = try? Curve25519.Signing.PublicKey(
+                  rawRepresentation: keyData),
+              let signature = decodeCanonicalBase64(manifest.signature),
+              signature.count == 64,
+              // R 點小階/非 canonical 拒絕；S 必須 < L（canonical
+              // 簽章，防延展性）。
+              isAcceptablePointEncoding(Data(signature.prefix(32))),
+              isCanonicalSignatureScalar(Data(signature.suffix(32))),
+              publicKey.isValidSignature(signature,
+                                         for: canonicalData(manifest))
+        else { throw HotUpdateError.badSignature }
+
+        guard packVersionKey(manifest.version) != nil,
+              shellVersionParts(manifest.minShellVersion) != nil
+        else { throw HotUpdateError.invalidManifest }
+
+        guard !manifest.files.isEmpty,
+              manifest.files.count <= maxFiles
+        else { throw HotUpdateError.invalidManifest }
+        // 模型檔本期不啟用：整包拒絕並明示路徑，不忽略續裝
+        // （忽略會讓參數/UI 與模型版本不一致地半套用）。
+        if !modelUpdateEnabled,
+           let modelFile = manifest.files.first(where: {
+               isModelFilePath($0.path)
+           }) {
+            throw HotUpdateError.modelUpdateNotEnabled(modelFile.path)
+        }
+        // UI 三檔齊全才可採用：出現任一即須三檔全到，半套 UI
+        // 整包拒絕；完全不含 UI 的參數/資源包合法（loader 退
+        // bundled UI，參數仍可套用）。
+        let uiPresent = Set(manifest.files.map(\.path))
+            .intersection(uiResourcePaths)
+        guard uiPresent.isEmpty || uiPresent == uiResourcePaths else {
+            throw HotUpdateError.invalidManifest
+        }
+        var totalBytes = 0
+        var seenPaths: Set<String> = []
+        for file in manifest.files {
+            if uiResourcePaths.contains(file.path),
+               file.size > maxUIFileBytes {
+                throw HotUpdateError.invalidManifest
+            }
+            guard isValidPackPath(file.path),
+                  file.size > 0, file.size <= maxFileBytes,
+                  isLowercaseHex64(file.sha256)
+            else { throw HotUpdateError.hashMismatch(file.path) }
+            // APFS 大小寫/正規化不敏感：正規化小寫判重複
+            // （POSIX locale，不隨系統地區變）。
+            let pathKey = file.path
+                .lowercased(with: Locale(identifier: "en_US_POSIX"))
+                .precomposedStringWithCanonicalMapping
+            guard seenPaths.insert(pathKey).inserted else {
+                throw HotUpdateError.hashMismatch(file.path)
+            }
+            // 檔案/目錄前綴衝突：a/b 與 a/b/c 不能並存（前者是
+            // 檔案、後者要求 a/b 是目錄），驗證期即拒，不等
+            // 落檔時才以半套槽失敗。大小寫正規化後比較。
+            for other in seenPaths where other != pathKey {
+                if pathKey.hasPrefix(other + "/")
+                    || other.hasPrefix(pathKey + "/") {
+                    throw HotUpdateError.invalidManifest
+                }
+            }
+            totalBytes += file.size
+            guard totalBytes <= maxTotalBytes else {
+                throw HotUpdateError.invalidManifest
+            }
+        }
+
+        guard manifest.parameters.count <= parameterBounds.count else {
+            throw HotUpdateError.parameterOutOfRange("count")
+        }
+        for (key, value) in manifest.parameters {
+            guard let bounds = parameterBounds[key],
+                  value.isFinite, bounds.contains(value),
+                  abs(value * 10000 - (value * 10000).rounded()) < 0.001
+            else { throw HotUpdateError.parameterOutOfRange(key) }
+        }
+        // 跨參數有效值檢查與 effectiveParameters 同一判準
+        // （缺席用殼預設、caution-danger 間隔與倍率下限），
+        // 簽發端須同步相同包絡。
+        guard effectiveParameters(from: manifest.parameters,
+                                  sourceVersion: manifest.version)
+                != nil else {
+            throw HotUpdateError.parameterOutOfRange("dangerTtcSeconds")
+        }
+    }
+
+    /// S < L（Ed25519 群階），小端位元組由高位比起。
+    private static func isCanonicalSignatureScalar(_ s: Data) -> Bool {
+        guard s.count == 32 else { return false }
+        // L = 2^252 + 27742317777372353535851937790883648493
+        let lHex = "1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed"
+        var lBytes: [UInt8] = []
+        var index = lHex.startIndex
+        while index < lHex.endIndex {
+            let next = lHex.index(index, offsetBy: 2)
+            lBytes.append(UInt8(lHex[index..<next], radix: 16) ?? 0)
+            index = next
+        }
+        let lLittle = Array(lBytes.reversed())
+        let sBytes = [UInt8](s)
+        for i in stride(from: 31, through: 0, by: -1) {
+            if sBytes[i] != lLittle[i] { return sBytes[i] < lLittle[i] }
+        }
+        return false   // S == L
+    }
+
+    // MARK: - canonical 簽名字節
 
     /// 簽章涵蓋的 canonical 位元組，規格見 hotupdate/README.md §3，
     /// 與簽發端 hotupdate.py canonical_bytes() 逐位元組一致：
     /// sorted keys、無空白、signature 存在但為空字串、"/" 不跳脫、
     /// 參數數字最多 4 位小數去尾零（整數不帶小數點）。
     /// 不可用 JSONEncoder 重序列化：Foundation 會跳脫 "/" 且
-    /// Double 格式不保證一致，驗簽必失敗（骨架舊版的已知缺陷）。
-    private func canonicalData(_ manifest: HotUpdateManifest) -> Data {
+    /// Double 格式不保證一致，驗簽必失敗。
+    static func canonicalData(_ manifest: HotUpdateManifest) -> Data {
         let files = manifest.files.map { f in
-            "{\"path\":\(Self.jsonString(f.path)),\"sha256\":\(Self.jsonString(f.sha256)),\"size\":\(f.size)}"
+            "{\"path\":\(jsonString(f.path)),\"sha256\":\(jsonString(f.sha256)),\"size\":\(f.size)}"
         }.joined(separator: ",")
         let params = manifest.parameters.keys.sorted().map { k in
-            "\(Self.jsonString(k)):\(Self.fmtNumber(manifest.parameters[k] ?? 0))"
+            "\(jsonString(k)):\(fmtNumber(manifest.parameters[k] ?? 0))"
         }.joined(separator: ",")
-        let text = "{\"files\":[\(files)],\"minShellVersion\":\(Self.jsonString(manifest.minShellVersion)),"
-            + "\"parameters\":{\(params)},\"signature\":\"\",\"version\":\(Self.jsonString(manifest.version))}"
+        let text = "{\"files\":[\(files)],\"minShellVersion\":\(jsonString(manifest.minShellVersion)),"
+            + "\"parameters\":{\(params)},\"signature\":\"\",\"version\":\(jsonString(manifest.version))}"
         return Data(text.utf8)
     }
 
-    /// 與 hotupdate.py _json_string 相同：只跳脫 " \ 與控制字元，"/" 原樣。
-    private static func jsonString(_ s: String) -> String {
+    /// CI 向量自檢（啟用前提 1）：與 hotupdate.py
+    /// canonical_test_vectors() 完全相同的兩組向量。
+    static func canonicalVectorCheck() -> Bool {
+        let shaAB = String(repeating: "ab", count: 32)
+        let sha00 = String(repeating: "00", count: 32)
+        let first = HotUpdateManifest(
+            version: "2026.12.20-1", minShellVersion: "0.1.0",
+            files: [.init(path: "model/detector.zip",
+                          sha256: shaAB, size: 123)],
+            parameters: ["vehicleNightThreshold": 0.6,
+                         "dangerTtcSeconds": 1.8],
+            signature: "ignored")
+        let expectedFirst = "{\"files\":[{\"path\":\"model/detector.zip\",\"sha256\":\"\(shaAB)\",\"size\":123}],\"minShellVersion\":\"0.1.0\",\"parameters\":{\"dangerTtcSeconds\":1.8,\"vehicleNightThreshold\":0.6},\"signature\":\"\",\"version\":\"2026.12.20-1\"}"
+        let second = HotUpdateManifest(
+            version: "2026.12.20-2", minShellVersion: "0.1.0",
+            files: [.init(path: "ui/strings.json",
+                          sha256: sha00, size: 2)],
+            parameters: ["dangerTtcSeconds": 2,
+                         "personThreshold": 0.1234],
+            signature: "")
+        let expectedSecond = "{\"files\":[{\"path\":\"ui/strings.json\",\"sha256\":\"\(sha00)\",\"size\":2}],\"minShellVersion\":\"0.1.0\",\"parameters\":{\"dangerTtcSeconds\":2,\"personThreshold\":0.1234},\"signature\":\"\",\"version\":\"2026.12.20-2\"}"
+        return canonicalData(first) == Data(expectedFirst.utf8)
+            && canonicalData(second) == Data(expectedSecond.utf8)
+    }
+
+    /// 與 hotupdate.py _json_string 相同：只跳脫 " \ 與控制字元，
+    /// "/" 原樣，\u 小寫十六進位。
+    static func jsonString(_ s: String) -> String {
         var out = "\""
         for scalar in s.unicodeScalars {
             switch scalar {
@@ -185,18 +3441,100 @@ final class HotUpdater {
     }
 
     /// 與 hotupdate.py _fmt_number 相同：4 位小數、去尾零、-0 → 0。
-    private static func fmtNumber(_ v: Double) -> String {
-        guard v.isFinite else { return "0" }   // 非有限值參數驗證會先擋下
-        var s = String(format: "%.4f", v)
+    /// 固定 POSIX locale：部分地區小數點為逗號，canonical
+    /// 位元組必須與簽發端逐位元組一致，不可隨系統地區變。
+    static func fmtNumber(_ v: Double) -> String {
+        guard v.isFinite else { return "0" }
+        var s = String(format: "%.4f",
+                       locale: Locale(identifier: "en_US_POSIX"), v)
         while s.hasSuffix("0") { s.removeLast() }
         if s.hasSuffix(".") { s.removeLast() }
         return (s == "-0" || s.isEmpty) ? "0" : s
     }
 
-    /// 版本字串數值比較（"1.10" > "1.9"），逐段比整數，缺段補 0。
-    private static func version(_ a: String, isAtLeast b: String) -> Bool {
-        let pa = a.split(separator: ".").map { Int($0) ?? 0 }
-        let pb = b.split(separator: ".").map { Int($0) ?? 0 }
+    // MARK: - 版號
+
+    /// 包版號數值鍵：YYYY.MM.DD-<seq>，真實曆日（含閏年）、
+    /// seq 無前導零且 ≥1，比較一律數值（"-10" > "-2"）。
+    /// 純格式檢查；日期 sanity cap 見 isSanePackVersion。
+    static func packVersionKey(_ v: String) -> [Int]? {
+        let halves = v.split(separator: "-", omittingEmptySubsequences: false)
+        let isDigit: (Character) -> Bool = { $0.isASCII && $0.isNumber }
+        guard halves.count == 2, !halves[1].isEmpty, halves[1].count <= 6,
+              halves[1].first != "0",
+              halves[1].allSatisfy(isDigit),
+              let seq = Int(halves[1]), seq >= 1 else { return nil }
+        let date = halves[0].split(separator: ".",
+                                   omittingEmptySubsequences: false)
+        let widths = [4, 2, 2]
+        guard date.count == 3,
+              zip(date, widths).allSatisfy({ (part, width) in
+                  part.count == width && part.allSatisfy(isDigit)
+              }),
+              let year = Int(date[0]), let month = Int(date[1]),
+              let day = Int(date[2]),
+              (1970...9999).contains(year), (1...12).contains(month)
+        else { return nil }
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+        let daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30,
+                           31, 31, 30, 31, 30, 31][month - 1]
+        guard (1...daysInMonth).contains(day) else { return nil }
+        return [year, month, day, seq]
+    }
+
+    /// 數值鍵字典序比較（Swift Array 無 Comparable，不可直接
+    /// 用 < 比較 [Int]）：回 -1/0/1。
+    static func keyCompare(_ a: [Int], _ b: [Int]) -> Int {
+        for i in 0..<max(a.count, b.count) {
+            let x = i < a.count ? a[i] : 0
+            let y = i < b.count ? b[i] : 0
+            if x != y { return x < y ? -1 : 1 }
+        }
+        return 0
+    }
+
+    /// 防鎖死 sanity cap：包日期不得早於 2020、不得晚於今日
+    /// (UTC) +31 天。9999 年版號一旦裝入，防降版規則會擋下
+    /// 所有真實修復包；裝置時鐘錯誤時 fail-closed 拒裝，
+    /// 時鐘修正後自動恢復。與 hotupdate.py sane_version 同窗。
+    static func isSanePackVersion(_ v: String) -> Bool {
+        guard let key = packVersionKey(v) else { return false }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)
+            ?? TimeZone.current
+        guard let limitDate = calendar.date(
+                byAdding: .day, value: 31, to: Date()) else {
+            return false
+        }
+        let limit = calendar.dateComponents([.year, .month, .day],
+                                            from: limitDate)
+        let packDate = [key[0], key[1], key[2]]
+        let limitKey = [limit.year ?? 0, limit.month ?? 0, limit.day ?? 0]
+        return keyCompare(packDate, [2020, 1, 1]) >= 0
+            && keyCompare(packDate, limitKey) <= 0
+    }
+
+    /// 殼版號嚴格解析：1–4 段純數字、無前導零（"01.0" 與
+    /// "1.0" 不得是兩種拼法），假版號不洗成 1.0。
+    static func shellVersionParts(_ v: String) -> [Int]? {
+        let parts = v.split(separator: ".", omittingEmptySubsequences: false)
+        guard (1...4).contains(parts.count) else { return nil }
+        var out: [Int] = []
+        for part in parts {
+            guard !part.isEmpty, part.count <= 5,
+                  part.count == 1 || part.first != "0",
+                  part.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let n = Int(part) else { return nil }
+            out.append(n)
+        }
+        return out
+    }
+
+    /// 版本字串數值比較（"1.10" > "1.9"），逐段比整數，缺段補 0；
+    /// 任一邊無法解析回 false（fail-closed）。
+    static func version(_ a: String, isAtLeast b: String) -> Bool {
+        guard let pa = shellVersionParts(a),
+              let pb = shellVersionParts(b) else { return false }
         for i in 0..<max(pa.count, pb.count) {
             let x = i < pa.count ? pa[i] : 0
             let y = i < pb.count ? pb[i] : 0
@@ -205,33 +3543,364 @@ final class HotUpdater {
         return true
     }
 
-    private func downloadFiles(_ manifest: HotUpdateManifest,
-                               into slot: String) async throws {
-        let dir = try slotURL(slot)
-        try? FileManager.default.removeItem(at: dir)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    /// 槽根目錄保留名：安裝端寫入槽內，包內同名檔會被覆寫或
+    /// 冒充背書。大小寫不敏感拒絕（APFS 不分大小寫，
+    /// "Manifest.json" 與 "manifest.json" 是同一檔）。
+    static let reservedRootNames: Set<String> = [
+        "slot-complete.json", "manifest.json", "parameters.json",
+        "version.json",
+    ]
 
-        for file in manifest.files {
-            // 路徑穿越防護：只允許槽內相對路徑
-            guard !file.path.contains(".."), !file.path.hasPrefix("/") else {
-                throw HotUpdateError.hashMismatch(file.path)
+    /// 包內相對路徑驗證（與 hotupdate.py valid_pack_path 同規格，
+    /// 簽發端須同步）：ASCII 字元集、逐段非空/非 ./../非隱藏、
+    /// 深度 ≤8、長度上限、副檔名資源白名單、保留名大小寫
+    /// 不敏感拒絕。UI 三檔恰三個根目錄檔名精確放行；同名異
+    /// 大小寫、子目錄同名、其他 html/css/js 一律拒絕。
+    static func isValidPackPath(_ path: String) -> Bool {
+        if uiResourcePaths.contains(path) { return true }
+        let components = path.split(separator: "/",
+                                    omittingEmptySubsequences: false)
+        let loweredPath = path.lowercased(
+            with: Locale(identifier: "en_US_POSIX"))
+        let loweredLast = components.last.map {
+            String($0).lowercased(with: Locale(identifier: "en_US_POSIX"))
+        } ?? ""
+        guard !components.isEmpty, components.count <= 8,
+              path.count <= 512,
+              !reservedRootNames.contains(loweredPath),
+              !uiResourcePaths.contains(loweredLast),
+              path.allSatisfy({ ch in
+                  ch.isASCII && (ch.isLetter || ch.isNumber
+                      || ch == "." || ch == "_" || ch == "-"
+                      || ch == "/")
+              }),
+              components.allSatisfy({ c in
+                  !c.isEmpty && c != "." && c != ".."
+                      && !c.hasPrefix(".") && c.count <= 128
+              }),
+              let last = components.last,
+              last.contains("."),
+              let ext = last.split(separator: ".").last,
+              allowedExtensions.contains(
+                  String(ext).lowercased(
+                      with: Locale(identifier: "en_US_POSIX")))
+        else { return false }
+        return true
+    }
+}
+
+/// https 重導向把關 + 有界串流下載。
+///
+/// 執行緒/過期回呼紀律（舊版共享可變狀態無鎖、且不辨認 task，
+/// 被取消的舊下載晚到的 didComplete 會誤完成下一個下載）：
+/// - 所有狀態以 lock 保護，continuation 只在 lock 內取出一次；
+/// - 每個回呼先核對 taskIdentifier 與目前下載相同，過期回呼
+///   一律忽略；allowedHost/Port 建立時固定、不可變；
+/// - 整體 deadline 到期以 timer 取消 task 並以失敗完成；
+/// - payload 串流寫檔邊雜湊，manifest 有界讀入記憶體。
+final class RedirectGuard: NSObject, URLSessionDataDelegate {
+    struct FileResult {
+        var size: Int
+        var sha256Hex: String
+    }
+
+    private let allowedHost: String?
+    private let allowedPort: Int?
+    private let lock = NSLock()
+    private var generation = 0
+    private var currentTaskID: Int?
+    private var currentTask: URLSessionTask?
+    private var dataContinuation: CheckedContinuation<Data, Error>?
+    private var fileContinuation: CheckedContinuation<FileResult, Error>?
+    private var buffer = Data()
+    private var fileHandle: FileHandle?
+    private var hasher: SHA256?
+    private var bytesReceived = 0
+    private var cap = 0
+    private var deadlineTimer: DispatchWorkItem?
+
+    init(allowedHost: String?, allowedPort: Int?) {
+        self.allowedHost = allowedHost?.lowercased(
+            with: Locale(identifier: "en_US_POSIX"))
+        self.allowedPort = allowedPort
+    }
+
+    func downloadData(request: URLRequest, cap: Int, deadline: Date,
+                      session: URLSession) async throws -> Data {
+        // Task 取消必須真的取消網路工作並喚醒 continuation，
+        // 否則慢速下載會封鎖 rollback/discard 到 deadline。
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+            lock.lock()
+            if Task.isCancelled {
+                lock.unlock()
+                cont.resume(throwing: HotUpdateError.cancelled)
+                return
             }
-            let url = manifestURL.deletingLastPathComponent()
-                .appending(path: file.path)
-            let (data, response) = try await URLSession.shared.data(from: url)
-            guard (response as? HTTPURLResponse)?.statusCode == 200,
-                  data.count == file.size else {
-                throw HotUpdateError.downloadFailed
+            guard currentTaskID == nil, dataContinuation == nil,
+                  fileContinuation == nil else {
+                lock.unlock()
+                cont.resume(throwing: HotUpdateError.busy)
+                return
             }
-            let digest = SHA256.hash(data: data)
+            generation += 1
+            let gen = generation
+            buffer = Data()
+            buffer.reserveCapacity(min(cap, 1 << 20))
+            bytesReceived = 0
+            self.cap = cap
+            dataContinuation = cont
+            let task = session.dataTask(with: request)
+            currentTaskID = task.taskIdentifier
+            currentTask = task
+            scheduleDeadline(deadline, generation: gen, task: task)
+            lock.unlock()
+            task.resume()
+            }
+        } onCancel: {
+            cancelCurrent()
+        }
+    }
+
+    /// 取消目前下載並以 .cancelled 完成 continuation。
+    func cancelCurrent() {
+        lock.lock()
+        let task = currentTask
+        let taskID = currentTaskID
+        lock.unlock()
+        task?.cancel()
+        if let taskID {
+            failCurrent(taskID: taskID, error: .cancelled)
+        }
+    }
+
+    func downloadFile(request: URLRequest, cap: Int, to tempURL: URL,
+                      deadline: Date,
+                      session: URLSession) async throws -> FileResult {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+            lock.lock()
+            if Task.isCancelled {
+                lock.unlock()
+                cont.resume(throwing: HotUpdateError.cancelled)
+                return
+            }
+            guard currentTaskID == nil, dataContinuation == nil,
+                  fileContinuation == nil else {
+                lock.unlock()
+                cont.resume(throwing: HotUpdateError.busy)
+                return
+            }
+            // 暫存檔以 O_EXCL 語意建立：createFile 會截斷既有檔，
+            // 先確認不存在（UUID 名稱，存在即異常）。
+            guard !FileManager.default.fileExists(atPath: tempURL.path),
+                  FileManager.default.createFile(
+                      atPath: tempURL.path, contents: nil),
+                  let handle = try? FileHandle(forWritingTo: tempURL)
+            else {
+                lock.unlock()
+                cont.resume(throwing: HotUpdateError.slotInvalid)
+                return
+            }
+            generation += 1
+            let gen = generation
+            fileHandle = handle
+            hasher = SHA256()
+            bytesReceived = 0
+            self.cap = cap
+            fileContinuation = cont
+            let task = session.dataTask(with: request)
+            currentTaskID = task.taskIdentifier
+            currentTask = task
+            scheduleDeadline(deadline, generation: gen, task: task)
+            lock.unlock()
+            task.resume()
+            }
+        } onCancel: {
+            cancelCurrent()
+        }
+    }
+
+    /// 呼叫時須持有 lock。
+    private func scheduleDeadline(_ deadline: Date, generation gen: Int,
+                                  task: URLSessionTask) {
+        deadlineTimer?.cancel()
+        let item = DispatchWorkItem { [weak self, weak task] in
+            guard let self else { return }
+            self.lock.lock()
+            let isCurrent = self.generation == gen
+                && self.currentTaskID == task?.taskIdentifier
+            self.lock.unlock()
+            guard isCurrent else { return }
+            task?.cancel()
+            if let taskID = task?.taskIdentifier {
+                self.failCurrent(taskID: taskID,
+                                 error: .deadlineExceeded)
+            }
+        }
+        deadlineTimer = item
+        let delay = max(0, deadline.timeIntervalSinceNow)
+        DispatchQueue.global(qos: .utility)
+            .asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func finish(taskID: Int?, result: Result<Data, Error>) {
+        lock.lock()
+        guard let taskID, currentTaskID == taskID,
+              let cont = dataContinuation else {
+            lock.unlock()
+            return
+        }
+        currentTaskID = nil
+        currentTask = nil
+        dataContinuation = nil
+        buffer = Data()
+        deadlineTimer?.cancel()
+        deadlineTimer = nil
+        lock.unlock()
+        cont.resume(with: result)
+    }
+
+    private func finishFile(taskID: Int?,
+                            result: Result<FileResult, Error>) {
+        lock.lock()
+        guard let taskID, currentTaskID == taskID,
+              let cont = fileContinuation else {
+            lock.unlock()
+            return
+        }
+        currentTaskID = nil
+        currentTask = nil
+        fileContinuation = nil
+        let handle = fileHandle
+        fileHandle = nil
+        hasher = nil
+        deadlineTimer?.cancel()
+        deadlineTimer = nil
+        lock.unlock()
+        if case .success = result {
+            try? handle?.synchronize()
+        }
+        try? handle?.close()
+        cont.resume(with: result)
+    }
+
+    private func failCurrent(taskID: Int, error: HotUpdateError) {
+        lock.lock()
+        let isData = dataContinuation != nil
+        let isFile = fileContinuation != nil
+        lock.unlock()
+        if isData {
+            finish(taskID: taskID, result: .failure(error))
+        } else if isFile {
+            finishFile(taskID: taskID, result: .failure(error))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        lock.lock()
+        let isCurrent = currentTaskID == task.taskIdentifier
+        lock.unlock()
+        let host = request.url?.host?.lowercased(
+            with: Locale(identifier: "en_US_POSIX"))
+        let ok = isCurrent
+            && request.url?.scheme == "https"
+            && allowedHost != nil && host == allowedHost
+            && request.url?.port == allowedPort
+            && request.url?.user == nil
+        completionHandler(ok ? request : nil)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping @Sendable
+                        (URLSession.ResponseDisposition) -> Void) {
+        lock.lock()
+        let isCurrent = currentTaskID == dataTask.taskIdentifier
+        let currentCap = cap
+        lock.unlock()
+        let host = response.url?.host?.lowercased(
+            with: Locale(identifier: "en_US_POSIX"))
+        guard isCurrent,
+              let http = response as? HTTPURLResponse,
+              http.statusCode == 200,
+              http.url?.scheme == "https",
+              allowedHost != nil, host == allowedHost,
+              http.url?.port == allowedPort,
+              http.expectedContentLength <= Int64(currentCap) else {
+            completionHandler(.cancel)
+            if isCurrent {
+                failCurrent(taskID: dataTask.taskIdentifier,
+                            error: .downloadFailed)
+            }
+            return
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive data: Data) {
+        lock.lock()
+        guard currentTaskID == dataTask.taskIdentifier else {
+            lock.unlock()
+            return   // 過期回呼：忽略，不污染目前下載
+        }
+        bytesReceived += data.count
+        if bytesReceived > cap {
+            lock.unlock()
+            dataTask.cancel()
+            failCurrent(taskID: dataTask.taskIdentifier,
+                        error: .downloadFailed)
+            return
+        }
+        if dataContinuation != nil {
+            buffer.append(data)
+            lock.unlock()
+            return
+        }
+        // 檔案模式：寫檔+雜湊在 lock 內串行，handle 不外洩。
+        do {
+            try fileHandle?.write(contentsOf: data)
+            hasher?.update(data: data)
+            lock.unlock()
+        } catch {
+            lock.unlock()
+            dataTask.cancel()
+            failCurrent(taskID: dataTask.taskIdentifier,
+                        error: .slotInvalid)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didCompleteWithError error: Error?) {
+        lock.lock()
+        guard currentTaskID == task.taskIdentifier else {
+            lock.unlock()
+            return   // 過期完成回呼：不得完成下一個下載
+        }
+        let isData = dataContinuation != nil
+        let finalBuffer = buffer
+        let finalSize = bytesReceived
+        var finalHash = ""
+        if var finalHasher = hasher {
+            finalHash = finalHasher.finalize()
                 .map { String(format: "%02x", $0) }.joined()
-            guard digest == file.sha256.lowercased() else {
-                throw HotUpdateError.hashMismatch(file.path)
-            }
-            let dest = dir.appending(path: file.path)
-            try FileManager.default.createDirectory(
-                at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try data.write(to: dest, options: .atomic)
+        }
+        lock.unlock()
+        if let error {
+            _ = error
+            failCurrent(taskID: task.taskIdentifier,
+                        error: .downloadFailed)
+        } else if isData {
+            finish(taskID: task.taskIdentifier,
+                   result: .success(finalBuffer))
+        } else {
+            finishFile(taskID: task.taskIdentifier,
+                       result: .success(FileResult(
+                           size: finalSize, sha256Hex: finalHash)))
         }
     }
 }

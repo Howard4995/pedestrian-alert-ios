@@ -1,0 +1,1358 @@
+#!/usr/bin/env python3
+"""CI 驗證器單元測試（stdlib unittest，ubuntu/macOS 皆可跑）。
+
+用法：python3 -m unittest ci.test_ci_static -v
+  或：python3 ci/test_ci_static.py
+
+目的：驗證器本身不 false-pass。合成 IPA 案例涵蓋歷史漏洞：
+mode==0 無執行位元、fat Mach-O、minOS 錯誤、Info.plist
+contains 蒙混（背景模式恰 [audio, voip]，多一個 location
+即紅）、PiP 契約 mutation（背景模式漂移、FEATURE_PIP
+閘門回歸應紅）、allowlist 外檔案、WebUI 多檔、WebUI/version.json 標記
+缺失/格式壞、hotupdate-dist seed/私鑰掃描、簽名資產混入；以及正常 IPA 必須通過（防驗證器誤殺）。
+另測 verify_models 形狀規則（depth 輸出名 var_1249 任意名）、
+weights lock / requirements 釘版格式，以及熱更新 CI 把關：
+workflow mutation（註解掉執行行必紅）、seed 形狀掃描（改名
+backup.b64 必紅、hash/長 base64 不誤紅）、dist 根佈局（根三檔
+過期/manifest 不一致/簽錯鑰/版號關係/參數違規必紅）、dist↔
+WebUI 三檔同步（舊包 900ms/416 落後 WebUI 1200ms/640 必紅、
+兩邊一起退回舊契約亦紅）、同步常數漂移、canonical 首包形狀
+與尾零參數。
+"""
+import io
+import json
+import plistlib
+import struct
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+CI_DIR = Path(__file__).resolve().parent
+ROOT = CI_DIR.parent
+sys.path.insert(0, str(CI_DIR))
+
+import shell_changed  # noqa: E402
+import static_checks  # noqa: E402
+import verify_ipa  # noqa: E402
+import verify_models  # noqa: E402
+
+
+def macho_arm64(minos=(18, 0, 0), platform=2, cputype=0x0100000C):
+    """最小 thin Mach-O：header + LC_BUILD_VERSION。"""
+    minos_v = (minos[0] << 16) | (minos[1] << 8) | minos[2]
+    cmd = struct.pack("<6I", 0x32, 24, platform, minos_v, minos_v, 0)
+    header = struct.pack(
+        "<8I", 0xFEEDFACF, cputype, 0, 2, 1, len(cmd), 0, 0)
+    return header + cmd + b"\x00" * 64
+
+
+def good_plist(**overrides):
+    plist = {
+        "CFBundleIdentifier": "com.howard.pedestrian",
+        "CFBundleExecutable": "Pedestrian",
+        "CFBundlePackageType": "APPL",
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleDisplayName": "行人障礙警告",
+        "CFBundleVersion": "12301",
+        "CFBundleShortVersionString": "0.1.0",
+        "MinimumOSVersion": "18.0",
+        "NSCameraUsageDescription": "camera",
+        # audio 警告音 + voip 只供 PiP 暫停卡片浮窗存活
+        # （運行時開關預設關、偵測切背景暫停、非通話不保相機）
+        "UIBackgroundModes": ["audio", "voip"],
+        "UISupportedInterfaceOrientations":
+            ["UIInterfaceOrientationPortrait"],
+        "UIDeviceFamily": [1],
+        "CFBundleSupportedPlatforms": ["iPhoneOS"],
+        "LSRequiresIPhoneOS": True,
+        "UILaunchScreen": {},
+        "UIApplicationSceneManifest":
+            {"UIApplicationSupportsMultipleScenes": False},
+        "CFBundleIcons": {"CFBundlePrimaryIcon":
+                          {"CFBundleIconName": "AppIcon"}},
+    }
+    plist.update(overrides)
+    return plist
+
+
+def build_ipa(path, exec_data=None, exec_mode=0o100755, plist=None,
+              extra=None, omit=()):
+    prefix = "Payload/Pedestrian.app/"
+    entries = {
+        prefix + "Pedestrian": (exec_data or macho_arm64(), exec_mode),
+        prefix + "Info.plist": (
+            plistlib.dumps(plist or good_plist()), 0o100644),
+        prefix + "Assets.car": (b"car" * 100, 0o100644),
+        prefix + "PrivacyInfo.xcprivacy": (b"<plist/>", 0o100644),
+        prefix + "WebUI/index.html": (b"<html/>", 0o100644),
+        prefix + "WebUI/style.css": (b"css", 0o100644),
+        prefix + "WebUI/bridge.js": (b"js", 0o100644),
+        prefix + "WebUI/version.json": (
+            b'{"version": "2026.12.19-1"}', 0o100644),
+    }
+    for name, wmin in verify_ipa.MLMODELC_WEIGHT_MIN.items():
+        entries[prefix + name + "/coremldata.bin"] = (b"x" * 100, 0o100644)
+        entries[prefix + name + "/model.mil"] = (b"mil", 0o100644)
+        entries[prefix + name + "/weights/weight.bin"] = (
+            b"\x00" * (wmin + 10), 0o100644)
+    entries.update(extra or {})
+    # ZIP_STORED：合成權重是零 bytes，壓縮後 IPA 會小於
+    # MIN_IPA_BYTES 而誤觸大小下限，掩蓋要測的斷言。
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED) as zf:
+        for name, (data, mode) in entries.items():
+            if name in omit:
+                continue
+            info = zipfile.ZipInfo(name)
+            info.external_attr = mode << 16
+            info.compress_type = zipfile.ZIP_STORED
+            zf.writestr(info, data)
+    return path
+
+
+class VerifyIpaTests(unittest.TestCase):
+    def run_verify(self, **kwargs):
+        with tempfile.TemporaryDirectory() as td:
+            ipa = build_ipa(Path(td) / "test.ipa", **kwargs)
+            argv = sys.argv
+            sys.argv = ["verify_ipa.py", str(ipa), "Pedestrian.app"]
+            try:
+                with io.StringIO() as buf:
+                    old = sys.stdout
+                    sys.stdout = buf
+                    try:
+                        code = verify_ipa.main()
+                    finally:
+                        sys.stdout = old
+                    return code, buf.getvalue()
+            finally:
+                sys.argv = argv
+
+    def test_good_ipa_passes(self):
+        code, out = self.run_verify()
+        self.assertEqual(code, 0, out)
+
+    def test_mode_zero_fails(self):
+        # 歷史 false-pass：mode==0 時 `if mode and not exec` 放行
+        code, out = self.run_verify(exec_mode=0)
+        self.assertEqual(code, 1, out)
+        # zipfile 寫入時把 mode 0 正規化成 0o600（無檔案型別位元），
+        # 兩種訊息都代表「無可用 unix mode」被擋下，不 false-pass。
+        self.assertTrue(
+            "no unix mode" in out or "not a regular file" in out, out)
+
+    def test_no_execute_bit_fails(self):
+        code, out = self.run_verify(exec_mode=0o100644)
+        self.assertEqual(code, 1, out)
+
+    def test_fat_macho_fails(self):
+        fat = b"\xca\xfe\xba\xbe" + b"\x00" * 200
+        code, out = self.run_verify(exec_data=fat)
+        self.assertEqual(code, 1, out)
+        self.assertIn("fat", out)
+
+    def test_wrong_arch_fails(self):
+        code, out = self.run_verify(
+            exec_data=macho_arm64(cputype=0x01000007))  # x86_64
+        self.assertEqual(code, 1, out)
+
+    def test_wrong_minos_fails(self):
+        code, out = self.run_verify(exec_data=macho_arm64(minos=(17, 0, 0)))
+        self.assertEqual(code, 1, out)
+
+    def test_extra_background_mode_fails(self):
+        # contains 檢查會放行多一個 location；equals 必須擋
+        code, out = self.run_verify(
+            plist=good_plist(
+                UIBackgroundModes=["audio", "voip", "location"]))
+        self.assertEqual(code, 1, out)
+
+    def test_missing_voip_background_mode_fails(self):
+        # 少了 voip = PiP 暫停卡片浮窗宣告漂移，同樣必須擋
+        code, out = self.run_verify(
+            plist=good_plist(UIBackgroundModes=["audio"]))
+        self.assertEqual(code, 1, out)
+
+    def test_landscape_fails(self):
+        code, out = self.run_verify(plist=good_plist(
+            UISupportedInterfaceOrientations=[
+                "UIInterfaceOrientationPortrait",
+                "UIInterfaceOrientationLandscapeLeft"]))
+        self.assertEqual(code, 1, out)
+
+    def test_allowlist_rejects_embedded_framework(self):
+        code, out = self.run_verify(extra={
+            "Payload/Pedestrian.app/Frameworks/Evil.framework/Evil":
+                (b"x", 0o100755)})
+        self.assertEqual(code, 1, out)
+
+    def test_allowlist_rejects_extra_webui(self):
+        code, out = self.run_verify(extra={
+            "Payload/Pedestrian.app/WebUI/evil.js": (b"x", 0o100644)})
+        self.assertEqual(code, 1, out)
+
+    def test_missing_version_marker_fails(self):
+        code, out = self.run_verify(omit=(
+            "Payload/Pedestrian.app/WebUI/version.json",))
+        self.assertEqual(code, 1, out)
+        self.assertIn("version.json", out)
+
+    def test_bad_version_marker_fails(self):
+        # 點格式 seq 的 bundle 標記與 packVersionKey 不符，必須擋
+        code, out = self.run_verify(extra={
+            "Payload/Pedestrian.app/WebUI/version.json":
+                (b'{"version": "2026.12.20.0"}', 0o100644)})
+        self.assertEqual(code, 1, out)
+        self.assertIn("version.json", out)
+
+    def test_signing_asset_fails(self):
+        code, out = self.run_verify(extra={
+            "Payload/Pedestrian.app/embedded.mobileprovision":
+                (b"x", 0o100644)})
+        self.assertEqual(code, 1, out)
+
+    def test_missing_model_weight_fails(self):
+        code, out = self.run_verify(omit=(
+            "Payload/Pedestrian.app/YOLO26nDepth.mlmodelc"
+            "/weights/weight.bin",))
+        self.assertEqual(code, 1, out)
+
+
+class ModelShapeTests(unittest.TestCase):
+    def test_depth_any_name_shape_ok(self):
+        # var_1249 是 bundled 實檔輸出名；形狀規則不認名稱。
+        # 定案 imgsz 640：640 深度輸出必須通過。
+        self.assertEqual(
+            verify_models._shape_errors(
+                "depth", "var_1249", [1, 1, 640, 640], True), [])
+
+    def test_depth_wrong_imgsz_fails(self):
+        # 舊 416 深度模型與 640 契約不相容，必須 fail-closed
+        self.assertTrue(verify_models._shape_errors(
+            "depth", "var_1249", [1, 1, 416, 416], True))
+
+    def test_io_expect_both_640(self):
+        # 偵測＋深度輸入契約同為 640x640（舊 416 偵測模型
+        # 由 image_input 斷言拒載，與 Detector.inputSide 一致）
+        for expect in verify_models.IO_EXPECT.values():
+            self.assertEqual(expect["image_input"],
+                             ("image", 640, 640))
+
+    def test_detect_shapes(self):
+        self.assertEqual(verify_models._shape_errors(
+            "detect", "coordinates", [-1, 4], False), [])
+        self.assertEqual(verify_models._shape_errors(
+            "detect", "confidence", [-1, 80], False), [])
+        self.assertTrue(verify_models._shape_errors(
+            "detect", "confidence", [-1, 20], False))
+
+
+class LockFormatTests(unittest.TestCase):
+    def test_weights_lock_pinned(self):
+        lock = json.loads((CI_DIR / "weights.lock.json").read_text())
+        entries = {k: v for k, v in lock.items()
+                   if not k.startswith("_")}
+        self.assertEqual(set(entries),
+                         {"yolo26n.pt", "yolo26n-depth.pt"})
+        for name, e in entries.items():
+            self.assertTrue(e["url"].startswith("https://github.com/"))
+            self.assertIn(name, e["url"])
+            self.assertRegex(e["sha256"], r"^[0-9a-f]{64}$")
+            self.assertGreater(e["size"], 0)
+
+    def test_requirements_all_pinned(self):
+        for line in (CI_DIR / "requirements-coreml.txt") \
+                .read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#"):
+                self.assertIn("==", line)
+
+    def test_swift_version_pinned_5(self):
+        yml = (ROOT / "project.yml").read_text()
+        self.assertIn('SWIFT_VERSION: "5.0"', yml)
+
+
+class HotupdateStaticTests(unittest.TestCase):
+    def test_bundled_marker_ok(self):
+        self.assertEqual(static_checks.bundled_marker_errors(
+            b'{"version": "2026.12.19-1"}'), [])
+
+    def test_bundled_marker_rejects_seq_and_bad_date(self):
+        self.assertTrue(static_checks.bundled_marker_errors(
+            b'{"version": "2026.12.20.0"}'))
+        self.assertTrue(static_checks.bundled_marker_errors(
+            b'{"version": "2026.02.31-1"}'))
+        self.assertTrue(static_checks.bundled_marker_errors(
+            b'{"version": "2026.12.19-1", "extra": 1}'))
+        self.assertTrue(static_checks.bundled_marker_errors(
+            b'{"version": "2026.12.19-1",'
+            b' "version": "2026.12.19-1"}'))
+
+    def test_hotupdate_dist_seed_scan(self):
+        with tempfile.TemporaryDirectory() as td:
+            dist = Path(td)
+            (dist / "manifest.json").write_text("{}")
+            self.assertEqual(
+                static_checks.hotupdate_dist_errors(dist), [])
+            (dist / "hotupdate.seed.b64").write_text("AAAA")
+            self.assertTrue(
+                static_checks.hotupdate_dist_errors(dist))
+        with tempfile.TemporaryDirectory() as td:
+            dist = Path(td)
+            (dist / "notes.txt").write_text("".join(
+                ("-----BEGIN OPENSSH ", "PRIVATE KEY-----")))
+            self.assertTrue(
+                static_checks.hotupdate_dist_errors(dist))
+        # 目錄不存在 = 尚未發版，不誤殺
+        self.assertEqual(static_checks.hotupdate_dist_errors(
+            Path("/nonexistent-hotupdate-dist")), [])
+
+    def test_bundled_marker_future_date_fails(self):
+        # P1-7：2099 年標記會擋掉所有真包，必須紅；容許時區 1 天
+        import datetime
+        today = datetime.date(2026, 12, 20)
+        self.assertTrue(static_checks.bundled_marker_errors(
+            b'{"version": "2099.01.01-1"}', today=today))
+        self.assertEqual(static_checks.bundled_marker_errors(
+            b'{"version": "2026.12.21-1"}', today=today), [])
+        self.assertTrue(static_checks.bundled_marker_errors(
+            b'{"version": "2026.12.22-1"}', today=today))
+
+
+
+def _load_ed25519():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "test_ed25519", ROOT / "hotupdate" / "ed25519.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class PipContractTests(unittest.TestCase):
+    """PiP 契約 mutation：背景模式漂移、FEATURE_PIP 閘門
+    回歸、pipEnabled 預設翻開、多工相機開啟、AVKit 移出
+    critical 連結清單都必須紅。現行契約：PiP 編入正式
+    build、運行時開關預設關、窗只有「偵測已暫停」卡片、
+    偵測切背景暫停、UIBackgroundModes 恰 [audio, voip]
+    （voip 非通話不保相機，上架須移除）。"""
+
+    PROJECT = (
+        "        UIBackgroundModes:\n"
+        "          - audio\n"
+        "          - voip\n"
+        "    settings:\n")
+
+    def test_real_files_pass(self):
+        import plistlib as _plistlib
+        project = (ROOT / "project.yml").read_text()
+        modes = _plistlib.loads(
+            (ROOT / "App" / "Info.plist").read_bytes()
+        ).get("UIBackgroundModes")
+        self.assertEqual(
+            static_checks.background_mode_errors(project, modes),
+            [])
+        texts = {
+            str(p.relative_to(ROOT)): p.read_text(
+                encoding="utf-8", errors="replace")
+            for base in ("Sources", "App")
+            for p in sorted((ROOT / base).rglob("*.swift"))}
+        self.assertTrue(texts)
+        self.assertEqual(
+            static_checks.feature_pip_gate_errors(texts), [])
+        self.assertEqual(
+            static_checks.compilation_condition_errors(project),
+            [])
+        self.assertEqual(
+            static_checks.pip_default_errors(texts), [])
+
+    def test_background_mode_drift_fails(self):
+        good = ["audio", "voip"]
+        self.assertEqual(static_checks.background_mode_errors(
+            self.PROJECT, good), [])
+        # plist 漂移：少 voip、多 location、順序漂移、缺席
+        for modes in (["audio"], ["audio", "voip", "location"],
+                      ["voip", "audio"], [], None):
+            self.assertTrue(static_checks.background_mode_errors(
+                self.PROJECT, modes), modes)
+        # project.yml 漂移：少 voip、多 location、整段缺席、
+        # 重複定義
+        for project in (
+                self.PROJECT.replace("          - voip\n", ""),
+                self.PROJECT.replace(
+                    "          - voip\n",
+                    "          - voip\n          - location\n"),
+                "    settings:\n",
+                self.PROJECT + self.PROJECT):
+            self.assertTrue(static_checks.background_mode_errors(
+                project, good), project)
+
+    def test_feature_pip_gate_regression_fails(self):
+        for text in ("#if FEATURE_PIP\nlet x = 1\n#endif\n",
+                     "#if !FEATURE_PIP\n#endif\n",
+                     "#if os(iOS) && FEATURE_PIP\n#endif\n",
+                     "#elseif FEATURE_PIP\n"):
+            errs = static_checks.feature_pip_gate_errors(
+                {"Sources/PiPController.swift": text})
+            self.assertTrue(errs, text)
+            self.assertIn("FEATURE_PIP", " ".join(errs))
+        # 運行時開關寫法（現行契約）不得誤紅
+        self.assertEqual(static_checks.feature_pip_gate_errors({
+            "Sources/WarningEngine.swift":
+                "@Published var pipEnabled: Bool = false\n",
+            "App/ContentView.swift":
+                "Toggle(isOn: $engine.pipEnabled) {}\n"}), [])
+        # project.yml 把閘門定義回來同樣紅
+        self.assertTrue(
+            static_checks.compilation_condition_errors(
+                'SWIFT_ACTIVE_COMPILATION_CONDITIONS: '
+                '"$(inherited) FEATURE_PIP"\n'))
+        self.assertEqual(
+            static_checks.compilation_condition_errors(
+                'SWIFT_ACTIVE_COMPILATION_CONDITIONS: '
+                '"$(inherited)"\n'), [])
+
+    # 現行契約的最小合成程式碼（宣告/載入/多工相機各一處）
+    GOOD_CODE = {
+        "Sources/WarningEngine.swift": (
+            "@Published var pipEnabled: Bool = false {\n"
+            "    didSet { UserDefaults.standard.set("
+            "pipEnabled, forKey: \"pipEnabled\") }\n}\n"
+            "pipEnabled = d.object(forKey: \"pipEnabled\") "
+            "as? Bool ?? false\n"),
+        "Sources/CameraSession.swift": (
+            "session.isMultitaskingCameraAccessEnabled"
+            " = false\n"),
+    }
+
+    def test_pip_default_off_contract(self):
+        self.assertEqual(
+            static_checks.pip_default_errors(self.GOOD_CODE), [])
+        we = "Sources/WarningEngine.swift"
+        cs = "Sources/CameraSession.swift"
+        mutations = [
+            # 預設值翻開 / 型別拿掉 / 宣告缺席 / 宣告重複
+            {we: self.GOOD_CODE[we].replace(
+                "Bool = false", "Bool = true"),
+             cs: self.GOOD_CODE[cs]},
+            {we: self.GOOD_CODE[we].replace(
+                "var pipEnabled: Bool = false",
+                "var pipEnabled = false"),
+             cs: self.GOOD_CODE[cs]},
+            {cs: self.GOOD_CODE[cs]},
+            {we: self.GOOD_CODE[we]
+             + "var pipEnabled: Bool = false\n",
+             cs: self.GOOD_CODE[cs]},
+            # 載入預設翻開 / 載入缺席
+            {we: self.GOOD_CODE[we].replace(
+                "?? false", "?? true"),
+             cs: self.GOOD_CODE[cs]},
+            {we: self.GOOD_CODE[we].replace(
+                'pipEnabled = d.object(forKey: "pipEnabled") '
+                "as? Bool ?? false\n", ""),
+             cs: self.GOOD_CODE[cs]},
+            # 程式碼直接把開關打開
+            {we: self.GOOD_CODE[we] + "pipEnabled = true\n",
+             cs: self.GOOD_CODE[cs]},
+            {we: self.GOOD_CODE[we] + "pipEnabled.toggle()\n",
+             cs: self.GOOD_CODE[cs]},
+            # 多工相機開啟 / 明示 false 被拿掉（只剩註解不算）
+            {we: self.GOOD_CODE[we],
+             cs: "session.isMultitaskingCameraAccessEnabled"
+                 " = true\n"},
+            {we: self.GOOD_CODE[we],
+             cs: "// isMultitaskingCameraAccessEnabled"
+                 " = false\n"},
+            {we: self.GOOD_CODE[we], cs: ""},
+        ]
+        for texts in mutations:
+            self.assertTrue(
+                static_checks.pip_default_errors(texts), texts)
+
+    def test_avkit_critical_framework_contract(self):
+        yml = (ROOT / ".github/workflows/ios.yml").read_text()
+        self.assertEqual(
+            static_checks.critical_framework_errors(yml), [])
+        # AVKit 移出 critical 清單（allowlist 還在）必須紅
+        mutated = yml.replace(
+            "for fw in AVFoundation AVKit CoreML",
+            "for fw in AVFoundation CoreML", 1)
+        self.assertNotEqual(mutated, yml)
+        self.assertTrue(
+            static_checks.critical_framework_errors(mutated))
+        self.assertTrue(
+            static_checks.workflow_required_errors(mutated))
+        # AVKit 移出 allowlist（critical 還在）同樣紅
+        mutated = yml.replace(
+            "/System/Library/Frameworks/AVKit.framework/*|\\\n",
+            "", 1)
+        self.assertNotEqual(mutated, yml)
+        self.assertTrue(
+            static_checks.critical_framework_errors(mutated))
+
+
+class WorkflowMutationTests(unittest.TestCase):
+    """P1-6：註解掉執行行/只在註解提及，把關必須紅。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.yml = (ROOT / ".github/workflows/ios.yml").read_text()
+
+    def test_real_workflow_passes(self):
+        self.assertEqual(
+            static_checks.workflow_required_errors(self.yml), [])
+
+    def test_commented_out_static_gate_fails(self):
+        mutated = self.yml.replace(
+            "          python3 ci/static_checks.py",
+            "          # python3 ci/static_checks.py", 1)
+        self.assertNotEqual(mutated, self.yml)
+        self.assertTrue(
+            static_checks.workflow_required_errors(mutated))
+
+    def test_commented_out_canonical_check_fails(self):
+        mutated = self.yml.replace(
+            "          python3 -c \"import sys; sys.path.insert(0, "
+            "'hotupdate'); import hotupdate; "
+            "hotupdate.canonical_test_vectors();",
+            "          # canonical_test_vectors() removed", 1)
+        self.assertNotEqual(mutated, self.yml)
+        self.assertTrue(
+            static_checks.workflow_required_errors(mutated))
+
+    def test_paths_filter_on_trigger_fails(self):
+        # paths filter 會讓 dist-only push 連 static gate 都跳過
+        mutated = self.yml.replace(
+            "  push:\n    branches: [main]",
+            "  push:\n    branches: [main]\n"
+            "    paths: ['Sources/**']", 1)
+        self.assertNotEqual(mutated, self.yml)
+        self.assertTrue(
+            static_checks.workflow_required_errors(mutated))
+
+    def test_removing_shell_changed_gate_fails(self):
+        mutated = self.yml.replace(
+            "    if: needs.static-checks.outputs.shell_changed "
+            "== 'true'\n", "", 1)
+        self.assertNotEqual(mutated, self.yml)
+        self.assertTrue(
+            static_checks.workflow_required_errors(mutated))
+
+    def test_echoed_gate_command_fails(self):
+        # echo 印出把關指令不是執行（P0 繞過寫法）
+        mutated = self.yml.replace(
+            "          python3 ci/static_checks.py\n",
+            '          echo "python3 ci/static_checks.py"\n', 1)
+        self.assertNotEqual(mutated, self.yml)
+        self.assertTrue(
+            static_checks.workflow_required_errors(mutated))
+
+    def test_printed_gate_command_fails(self):
+        mutated = self.yml.replace(
+            "          python3 ci/static_checks.py\n",
+            "          python3 -c \"print('python3 "
+            "ci/static_checks.py')\"\n", 1)
+        self.assertNotEqual(mutated, self.yml)
+        self.assertTrue(
+            static_checks.workflow_required_errors(mutated))
+
+    def test_or_true_gate_command_fails(self):
+        mutated = self.yml.replace(
+            "          python3 ci/static_checks.py\n",
+            "          python3 ci/static_checks.py || true\n", 1)
+        self.assertNotEqual(mutated, self.yml)
+        self.assertTrue(
+            static_checks.workflow_required_errors(mutated))
+
+    def test_if_false_gate_step_fails(self):
+        mutated = self.yml.replace(
+            "      - name: Static contracts, CI verifier and "
+            "hotupdate tests\n",
+            "      - name: Static contracts, CI verifier and "
+            "hotupdate tests\n        if: false\n", 1)
+        self.assertNotEqual(mutated, self.yml)
+        self.assertTrue(
+            static_checks.workflow_required_errors(mutated))
+
+    def test_continue_on_error_gate_step_fails(self):
+        mutated = self.yml.replace(
+            "      - name: Static contracts, CI verifier and "
+            "hotupdate tests\n",
+            "      - name: Static contracts, CI verifier and "
+            "hotupdate tests\n        continue-on-error: true\n", 1)
+        self.assertNotEqual(mutated, self.yml)
+        self.assertTrue(
+            static_checks.workflow_required_errors(mutated))
+
+
+class ShellChangedTests(unittest.TestCase):
+    """shell_changed 判定：rename/中文/symlink/.gitignore
+    不得漏判跳過 build；不確定一律跑（fail-closed）。"""
+
+    @staticmethod
+    def raw(entries):
+        out = b""
+        for old_mode, new_mode, status, paths in entries:
+            out += (f":{old_mode} {new_mode} "
+                    f"{'a' * 40} {'b' * 40} {status}\0"
+                    ).encode()
+            for path in paths:
+                out += path.encode() + b"\0"
+        return out
+
+    def decide(self, entries):
+        parsed = shell_changed.parse_raw_diff(self.raw(entries))
+        self.assertIsNotNone(parsed)
+        return shell_changed.shell_changed(parsed)
+
+    def test_dist_and_docs_only_skips_build(self):
+        self.assertFalse(self.decide([
+            ("100644", "100644", "M",
+             ["hotupdate-dist/manifest.json"]),
+            ("100644", "100644", "M", ["README.md"]),
+            ("100644", "100644", "M", ["hotupdate/hotupdate.py"]),
+        ]))
+
+    def test_rename_out_of_shell_builds(self):
+        # Sources 檔改名到文件區：舊路徑也要判定
+        self.assertTrue(self.decide([
+            ("100644", "100644", "R100",
+             ["Sources/Foo.swift", "docs/Foo.txt"])]))
+        self.assertTrue(self.decide([
+            ("100644", "100644", "C100",
+             ["Sources/Foo.swift", "hotupdate/Foo.txt"])]))
+        # 安全區內改名仍可跳過
+        self.assertFalse(self.decide([
+            ("100644", "100644", "R100",
+             ["hotupdate-dist/a.json",
+              "hotupdate-dist/b.json"])]))
+
+    def test_non_ascii_shell_path_builds(self):
+        self.assertTrue(self.decide([
+            ("000000", "100644", "A", ["Sources/中文.swift"])]))
+        # quotepath 引號形狀視為不確定，照跑
+        self.assertTrue(self.decide([
+            ("000000", "100644", "A",
+             ['"Sources/\\344\\270\\255.swift"'])]))
+
+    def test_symlink_and_gitignore_build(self):
+        self.assertTrue(self.decide([
+            ("000000", "120000", "A", ["hotupdate/link"])]))
+        self.assertTrue(self.decide([
+            ("100644", "120000", "T", ["README.md"])]))
+        self.assertTrue(self.decide([
+            ("100644", "100644", "M", [".gitignore"])]))
+        self.assertTrue(self.decide([
+            ("100644", "100644", "M", ["Sources/.gitignore"])]))
+
+    def test_unknown_and_empty_build(self):
+        self.assertTrue(self.decide([
+            ("100644", "100644", "M", ["newdir/file.txt"])]))
+        self.assertTrue(shell_changed.shell_changed([]))
+        self.assertTrue(shell_changed.shell_changed(None))
+        self.assertIsNone(
+            shell_changed.parse_raw_diff(b"garbage\0"))
+
+
+class ProjectSuppressionTests(unittest.TestCase):
+    """warning 抑制/script phase 不得進 project.yml。"""
+
+    GOOD = "    SWIFT_SUPPRESS_WARNINGS: NO\n"
+
+    def test_pinned_no_passes(self):
+        self.assertEqual(
+            static_checks.project_suppression_errors(self.GOOD),
+            [])
+
+    def test_suppress_yes_and_missing_fail(self):
+        self.assertTrue(static_checks.project_suppression_errors(
+            "    SWIFT_SUPPRESS_WARNINGS: YES\n"))
+        self.assertTrue(
+            static_checks.project_suppression_errors(""))
+
+    def test_script_phase_and_xcconfig_fail(self):
+        for extra in ("    preBuildScripts:\n",
+                      "    postBuildScripts:\n",
+                      "    configFiles:\n"):
+            self.assertTrue(
+                static_checks.project_suppression_errors(
+                    self.GOOD + extra), extra)
+
+    def test_suppress_flag_fails(self):
+        self.assertTrue(static_checks.project_suppression_errors(
+            self.GOOD
+            + '    OTHER_SWIFT_FLAGS: "-suppress-warnings"\n'))
+
+
+class SeedShapeTests(unittest.TestCase):
+    """P1-5：改名 seed 認得出，hash/長 base64 不誤紅。合成
+    token 一律 runtime 生成，不在 repo 留字面值。"""
+
+    def setUp(self):
+        import base64
+        self.base64 = base64
+        self.token = base64.b64encode(bytes(range(32))).decode()
+        self.assertEqual(len(self.token), 44)
+        self.assertTrue(self.token.endswith("="))
+
+    def test_renamed_seed_in_dist_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            dist = Path(td)
+            (dist / "backup.b64").write_text(self.token + "\n")
+            errs = static_checks.hotupdate_dist_errors(dist)
+            self.assertTrue(errs)
+            # 錯誤訊息不得印出 token 本身（二次外洩）
+            self.assertNotIn(self.token, " ".join(errs))
+        with tempfile.TemporaryDirectory() as td:
+            dist = Path(td)
+            (dist / "notes.txt").write_text(
+                f"backup of the thing: {self.token} keep safe")
+            self.assertTrue(
+                static_checks.hotupdate_dist_errors(dist))
+
+    def test_renamed_seed_in_repo_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "data.txt").write_text(self.token)
+            self.assertTrue(static_checks.repo_seed_errors(root))
+
+    @staticmethod
+    def der(tag, content):
+        if len(content) < 128:
+            return bytes([tag, len(content)]) + content
+        raw = len(content).to_bytes(2, "big")
+        return bytes([tag, 0x82]) + raw + content
+
+    def test_renamed_p12_and_pem_content_fail(self):
+        # cert.bin 內的 PKCS#12 DER（改名繞過副檔名掃描）
+        oid = bytes.fromhex("06092a864886f70d010701")
+        auth_safe = self.der(0x30, oid + self.der(0x04, b"x" * 8))
+        p12 = self.der(
+            0x30, self.der(0x02, b"\x03") + auth_safe)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "cert.bin").write_bytes(p12)
+            self.assertTrue(static_checks.repo_seed_errors(root))
+        # notes.txt 內的 PEM 私鑰（字面值拆開避免自掃）
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "notes.txt").write_text("".join(
+                ("-----BEGIN RSA ", "PRIVATE KEY-----\nAAAA\n")))
+            self.assertTrue(static_checks.repo_seed_errors(root))
+
+    def test_zip_entries_scanned(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with zipfile.ZipFile(root / "bundle.bin", "w") as zf:
+                zf.writestr("inner/notes.txt", self.token)
+            self.assertTrue(static_checks.repo_seed_errors(root))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with zipfile.ZipFile(root / "bundle.zip", "w") as zf:
+                zf.writestr("__pycache__/x.pyc", b"clean")
+            self.assertTrue(static_checks.repo_seed_errors(root))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with zipfile.ZipFile(root / "clean.zip", "w") as zf:
+                zf.writestr("readme.txt", "hello")
+            self.assertEqual(
+                static_checks.repo_seed_errors(root), [])
+
+    def test_pycache_and_symlink_fail(self):
+        # seed 藏在未追蹤 __pycache__：內容掃描照樣紅
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cache = root / "__pycache__"
+            cache.mkdir()
+            (cache / "mod.cpython-312.pyc").write_text(self.token)
+            self.assertTrue(static_checks.repo_seed_errors(root))
+        # __pycache__ 被 force-add 進版控：出現即紅
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cache = root / "__pycache__"
+            cache.mkdir()
+            (cache / "mod.cpython-312.pyc").write_bytes(b"clean")
+            import subprocess
+            subprocess.run(["git", "init", "-q", str(root)],
+                           check=True)
+            subprocess.run(
+                ["git", "-C", str(root), "add", "-f",
+                 "__pycache__/mod.cpython-312.pyc"], check=True)
+            self.assertTrue(static_checks.repo_seed_errors(root))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "real.txt").write_text("hello")
+            try:
+                (root / "link.txt").symlink_to(root / "real.txt")
+            except OSError:
+                self.skipTest("symlink unsupported")
+            self.assertTrue(static_checks.repo_seed_errors(root))
+
+    def test_whitelisted_public_key_passes(self):
+        whitelist = frozenset({self.token.encode()})
+        self.assertEqual(static_checks.seed_shape_hits(
+            self.token.encode(), whitelist), 0)
+
+    def test_hash_and_long_base64_do_not_false_positive(self):
+        sha256_hex = "a" * 64
+        long_b64 = self.base64.b64encode(b"x" * 300).decode()
+        signature_b64 = self.base64.b64encode(
+            bytes(range(64))).decode()
+        embedded = "A" + self.token  # 更長 token 的內部片段
+        for text in (sha256_hex, long_b64, signature_b64, embedded):
+            self.assertEqual(
+                static_checks.seed_shape_hits(text.encode()), 0,
+                text[:50])
+
+
+class CanonicalShapeTests(unittest.TestCase):
+    """P1-6 向量形狀：首包形狀（根三檔+空 parameters {}）與
+    尾零參數 0.40 的 canonical bytes。"""
+
+    def _manifest(self, parameters):
+        return {
+            "version": "2026.12.20-1",
+            "minShellVersion": "0.1.0",
+            "files": [
+                {"path": name, "sha256": "ab" * 32, "size": 3}
+                for name in ("bridge.js", "index.html",
+                             "style.css")],
+            "parameters": parameters,
+            "signature": "ignored",
+        }
+
+    def test_empty_parameters_first_pack_shape(self):
+        canonical = static_checks.canonical_manifest_bytes(
+            self._manifest({}))
+        self.assertIn(b'"parameters":{}', canonical)
+
+    def test_trailing_zero_parameter(self):
+        canonical = static_checks.canonical_manifest_bytes(
+            self._manifest({"vehicleNightThreshold": 0.40}))
+        self.assertIn(b'"vehicleNightThreshold":0.4', canonical)
+        self.assertNotIn(b"0.40", canonical)
+
+
+class DistLayoutTests(unittest.TestCase):
+    """P0-1/P1-4：被服務的根佈局整份驗證（合成簽章 dist）。"""
+
+    def setUp(self):
+        import base64
+        import hashlib
+        self.base64 = base64
+        self.hashlib = hashlib
+        self.ed = _load_ed25519()
+        self.seed = bytes(range(32))
+        if not hasattr(self, "_pub_cache"):
+            type(self)._pub_cache = self.ed.public_key(self.seed)
+        self.pub = self._pub_cache
+        self.consts = {
+            "public_key": base64.b64encode(self.pub).decode(),
+            "minimum_pack": "2026.12.20-1",
+            "shell_version": "0.1.0",
+            # 收緊後包絡（與 HotUpdate.swift / hotupdate.py 同步）：
+            # vehicle 0.45-0.70、person 0.35-0.60、danger
+            # 1.5-2.2、caution 2.4-3.8、gap >= 0.8、ratio >= 1.4。
+            "parameter_bounds": {
+                "vehicleNightThreshold": (0.45, 0.70),
+                "personThreshold": (0.35, 0.60),
+                "dangerTtcSeconds": (1.5, 2.2),
+                "cautionTtcSeconds": (2.4, 3.8),
+            },
+            "parameter_defaults": {
+                "vehicleNightThreshold": 0.55,
+                "personThreshold": 0.45,
+                "dangerTtcSeconds": 1.8,
+                "cautionTtcSeconds": 3.0,
+            },
+            "min_ttc_gap": 0.8,
+            "min_ttc_ratio": 1.4,
+            "ui_paths": {"index.html", "style.css", "bridge.js"},
+        }
+        import datetime
+        self.today = datetime.date(2026, 12, 20)
+
+    _sig_cache = {}
+
+    def build_dist(self, base, version="2026.12.20-1",
+                   min_shell="0.1.0", parameters=None,
+                   sign_seed=None, sign=True):
+        trio = {"index.html": b"<html>hi</html>",
+                "style.css": b"css{}",
+                "bridge.js": b"js();"}
+        manifest = {
+            "version": version,
+            "minShellVersion": min_shell,
+            "files": [
+                {"path": name,
+                 "sha256": self.hashlib.sha256(data).hexdigest(),
+                 "size": len(data)}
+                for name, data in sorted(trio.items())],
+            "parameters": parameters or {},
+        }
+        if sign:
+            canonical = static_checks.canonical_manifest_bytes(
+                manifest)
+            cache_key = (sign_seed or self.seed, canonical)
+            if cache_key not in self._sig_cache:
+                self._sig_cache[cache_key] = self.ed.sign(
+                    sign_seed or self.seed, canonical)
+            signature = self._sig_cache[cache_key]
+        else:
+            # 內容違規案例：簽章故意無效，斷言改查特定錯誤訊息，
+            # 省純 python Ed25519 簽章時間（把關邏輯不靠簽章先行）
+            signature = bytes(64)
+        manifest["signature"] = self.base64.b64encode(
+            signature).decode()
+        pack = base / "packs" / version
+        pack.mkdir(parents=True)
+        for name, data in trio.items():
+            (base / name).write_bytes(data)
+            (pack / name).write_bytes(data)
+        raw = json.dumps(manifest, indent=2).encode()
+        (base / "manifest.json").write_bytes(raw)
+        (pack / "manifest.json").write_bytes(raw)
+        return manifest
+
+    def errors(self, base, bundled="2026.12.19-1"):
+        return static_checks.dist_layout_errors(
+            base, self.consts, bundled, today=self.today)
+
+    def test_good_first_pack_shape_passes(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            self.build_dist(base)  # 空 parameters {}
+            self.assertEqual(self.errors(base), [])
+
+    def test_trailing_zero_parameter_pack_passes(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            # 0.50 在收緊包絡（0.45-0.70）內，canonical 尾零
+            # 形狀仍須驗過（舊例 0.40 已在界外）。
+            self.build_dist(
+                base, parameters={"vehicleNightThreshold": 0.50})
+            self.assertEqual(self.errors(base), [])
+
+    def test_stale_root_file_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            self.build_dist(base)
+            (base / "bridge.js").write_bytes(b"stale();")
+            self.assertTrue(self.errors(base))
+
+    def test_missing_root_file_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            self.build_dist(base)
+            (base / "style.css").unlink()
+            self.assertTrue(self.errors(base))
+
+    def test_root_manifest_differs_from_pack_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            self.build_dist(base)
+            pack_manifest = (base / "packs/2026.12.20-1"
+                             / "manifest.json")
+            pack_manifest.write_bytes(
+                pack_manifest.read_bytes() + b"\n")
+            self.assertTrue(self.errors(base))
+
+    def test_wrong_signing_key_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            self.build_dist(base, sign_seed=bytes(range(32, 64)))
+            self.assertTrue(self.errors(base))
+
+    def test_version_relations_fail(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            self.build_dist(base)
+            # 版號未嚴格大於 bundle 標記
+            self.assertTrue(self.errors(base,
+                                        bundled="2026.12.20-1"))
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            # 低於 minimumPackVersion（重播下限）
+            self.build_dist(base, version="2026.12.19-2",
+                            sign=False)
+            self.assertTrue(any("minimumPackVersion" in e
+                                for e in self.errors(base)))
+
+    def test_min_shell_and_parameter_violations_fail(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            self.build_dist(base, min_shell="0.2.0", sign=False)
+            self.assertTrue(any("minShellVersion" in e
+                                for e in self.errors(base)))
+        for params in ({"unknownKnob": 1.0},
+                       {"vehicleNightThreshold": 0.99},
+                       {"dangerTtcSeconds": 2.2,
+                        "cautionTtcSeconds": 2.4}):
+            with tempfile.TemporaryDirectory() as td:
+                base = Path(td)
+                self.build_dist(base, parameters=params,
+                                sign=False)
+                self.assertTrue(
+                    any("parameter" in e or "dangerTtc" in e
+                        for e in self.errors(base)), params)
+
+    def test_parameter_envelope_boundaries(self):
+        # 界內（含恰在上下限）全過：danger/caution 極端值配對
+        # 使 gap+ratio 同時成立。
+        for params in (
+                {"vehicleNightThreshold": 0.45,
+                 "personThreshold": 0.60,
+                 "dangerTtcSeconds": 1.5,
+                 "cautionTtcSeconds": 2.4},
+                {"vehicleNightThreshold": 0.70,
+                 "personThreshold": 0.35,
+                 "dangerTtcSeconds": 2.2,
+                 "cautionTtcSeconds": 3.8}):
+            with tempfile.TemporaryDirectory() as td:
+                base = Path(td)
+                self.build_dist(base, parameters=params)
+                self.assertEqual(self.errors(base), [], params)
+        # 各參數界外（含舊包絡值）必紅且訊息指名該參數。
+        for params, name in (
+                ({"vehicleNightThreshold": 0.44},
+                 "vehicleNightThreshold"),
+                ({"vehicleNightThreshold": 0.40},
+                 "vehicleNightThreshold"),
+                ({"vehicleNightThreshold": 0.71},
+                 "vehicleNightThreshold"),
+                ({"personThreshold": 0.34}, "personThreshold"),
+                ({"personThreshold": 0.61}, "personThreshold"),
+                ({"dangerTtcSeconds": 1.49}, "dangerTtcSeconds"),
+                ({"dangerTtcSeconds": 2.21,
+                  "cautionTtcSeconds": 3.8}, "dangerTtcSeconds"),
+                ({"dangerTtcSeconds": 1.5,
+                  "cautionTtcSeconds": 2.39}, "cautionTtcSeconds"),
+                ({"cautionTtcSeconds": 3.81}, "cautionTtcSeconds")):
+            with tempfile.TemporaryDirectory() as td:
+                base = Path(td)
+                self.build_dist(base, parameters=params,
+                                sign=False)
+                self.assertTrue(
+                    any(name in e and "outside" in e
+                        for e in self.errors(base)),
+                    (params, self.errors(base)))
+
+    def test_ttc_gap_and_ratio_boundaries(self):
+        # gap 邊界（ratio 兩側都夠）：1.7->2.49 gap 0.79 紅、
+        # 1.7->2.5 gap 0.80 綠。
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            self.build_dist(
+                base, sign=False,
+                parameters={"dangerTtcSeconds": 1.7,
+                            "cautionTtcSeconds": 2.49})
+            self.assertTrue(any("TTC gap" in e
+                                for e in self.errors(base)))
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            self.build_dist(
+                base, parameters={"dangerTtcSeconds": 1.7,
+                                  "cautionTtcSeconds": 2.5})
+            self.assertEqual(self.errors(base), [])
+        # ratio 邊界（gap 兩側都夠）：danger 2.1、caution
+        # 2.919 = 1.39x 紅、2.94 = 1.4x 綠。
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            self.build_dist(
+                base, sign=False,
+                parameters={"dangerTtcSeconds": 2.1,
+                            "cautionTtcSeconds": 2.919})
+            errs = self.errors(base)
+            self.assertTrue(any("TTC ratio" in e for e in errs),
+                            errs)
+            self.assertFalse(any("TTC gap" in e for e in errs),
+                             errs)
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            self.build_dist(
+                base, parameters={"dangerTtcSeconds": 2.1,
+                                  "cautionTtcSeconds": 2.94})
+            self.assertEqual(self.errors(base), [])
+        # 缺鍵補預設後違規：只給 danger 2.2，caution 預設
+        # 3.0，gap 0.8 過但 ratio 1.36 不過，須以 ratio 紅
+        # （不得誤報 gap，也不得放行）。
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            self.build_dist(
+                base, sign=False,
+                parameters={"dangerTtcSeconds": 2.2})
+            errs = self.errors(base)
+            self.assertTrue(any("TTC ratio" in e for e in errs),
+                            errs)
+            self.assertFalse(any("TTC gap" in e for e in errs),
+                             errs)
+        # 只給 caution 2.4 vs 預設 danger 1.8：gap 0.6 紅。
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            self.build_dist(
+                base, sign=False,
+                parameters={"cautionTtcSeconds": 2.4})
+            self.assertTrue(any("TTC gap" in e
+                                for e in self.errors(base)))
+        # consts 缺 ratio 常數：dist 檢查不得靜默跳過該規則。
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            self.build_dist(base)
+            saved = self.consts.pop("min_ttc_ratio")
+            try:
+                errs = self.errors(base)
+            finally:
+                self.consts["min_ttc_ratio"] = saved
+            self.assertTrue(any("ratio" in e for e in errs), errs)
+
+    def test_extra_root_file_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            self.build_dist(base)
+            (base / "backup.b64").write_text(
+                self.base64.b64encode(bytes(range(32))).decode())
+            self.assertTrue(self.errors(base))
+            self.assertTrue(
+                static_checks.hotupdate_dist_errors(base))
+
+
+class SyncConstantTests(unittest.TestCase):
+    """P1-12：同步常數單邊漂移必須紅（合成文本，不依賴現行值）。"""
+
+    def setUp(self):
+        import base64
+        self.pub = base64.b64encode(bytes(range(32))).decode()
+        self.test_pub_hex = bytes(range(32, 64)).hex()
+        self.url = ("https://raw.githubusercontent.com/example/"
+                    "repo/main/hotupdate-dist/manifest.json")
+        self.swift = f'''
+    static let publicKeyBase64 = "{self.pub}"
+    static let defaultManifestURLString =
+        "{self.url}"
+    static let minimumPackVersion = "2026.12.20-1"
+    static let allowedExtensions: Set<String> = [
+        "zip", "json",
+    ]
+    static let uiResourcePaths: Set<String> = [
+        "index.html", "style.css", "bridge.js",
+    ]
+    static let parameterBounds: [String: ClosedRange<Double>] = [
+        "vehicleNightThreshold": 0.45...0.70,
+        "personThreshold": 0.35...0.60,
+        "dangerTtcSeconds": 1.5...2.2,
+        "cautionTtcSeconds": 2.4...3.8,
+    ]
+    static let minimumCautionDangerGapSeconds = 0.8
+    static let minimumCautionDangerRatio = 1.4
+    static let parameterDefaults: [String: Double] = [
+        "vehicleNightThreshold": 0.55,
+        "personThreshold": 0.45,
+        "dangerTtcSeconds": 1.8,
+        "cautionTtcSeconds": 3.0,
+    ]
+'''
+        self.py = f'''
+PARAMETER_BOUNDS = {{"vehicleNightThreshold": (0.45, 0.70),
+                    "personThreshold": (0.35, 0.60),
+                    "dangerTtcSeconds": (1.5, 2.2),
+                    "cautionTtcSeconds": (2.4, 3.8)}}
+MIN_TTC_GAP_SECONDS = 0.8
+MIN_CAUTION_DANGER_RATIO = 1.4
+PARAMETER_DEFAULTS = {{"vehicleNightThreshold": 0.55,
+                      "personThreshold": 0.45,
+                      "dangerTtcSeconds": 1.8,
+                      "cautionTtcSeconds": 3.0}}
+ALLOWED_EXTENSIONS = {{".zip", ".json"}}
+UI_RESOURCE_PATHS = {{"index.html", "style.css", "bridge.js"}}
+CURRENT_SHELL_VERSION = "0.1.0"
+TEST_PUBLIC_KEYS = {{bytes.fromhex("{self.test_pub_hex}")}}
+'''
+        self.project = '    MARKETING_VERSION: "0.1.0"\n'
+        self.readme = f"MARKETING_VERSION 0.1.0 {self.url}"
+        self.hu_readme = (f"{self.url} vehicleNightThreshold "
+                          "personThreshold dangerTtcSeconds "
+                          "cautionTtcSeconds")
+
+    def run_sync(self, **overrides):
+        args = dict(swift_text=self.swift, py_text=self.py,
+                    project_text=self.project,
+                    readme_text=self.readme,
+                    hotupdate_readme_text=self.hu_readme)
+        args.update(overrides)
+        errs, _ = static_checks.sync_constant_errors(**args)
+        return errs
+
+    def test_consistent_constants_pass(self):
+        self.assertEqual(self.run_sync(), [])
+
+    def test_shell_version_drift_fails(self):
+        self.assertTrue(self.run_sync(
+            py_text=self.py.replace('"0.1.0"', '"0.2.0"')))
+
+    def test_bounds_drift_fails(self):
+        self.assertTrue(self.run_sync(
+            py_text=self.py.replace("(0.45, 0.70)", "(0.40, 0.70)")))
+
+    def test_ttc_gap_drift_and_absence_fail(self):
+        # 值不同、一邊缺、兩邊缺都紅。
+        self.assertTrue(any(
+            "TTC gap" in e for e in self.run_sync(
+                py_text=self.py.replace(
+                    "MIN_TTC_GAP_SECONDS = 0.8",
+                    "MIN_TTC_GAP_SECONDS = 0.5"))))
+        self.assertTrue(any(
+            "TTC gap" in e for e in self.run_sync(
+                swift_text=self.swift.replace(
+                    "    static let minimumCautionDangerGapSeconds"
+                    " = 0.8\n", ""))))
+        self.assertTrue(any(
+            "TTC gap" in e for e in self.run_sync(
+                py_text=self.py.replace(
+                    "MIN_TTC_GAP_SECONDS = 0.8\n", ""))))
+        self.assertTrue(any(
+            "TTC gap" in e for e in self.run_sync(
+                swift_text=self.swift.replace(
+                    "    static let minimumCautionDangerGapSeconds"
+                    " = 0.8\n", ""),
+                py_text=self.py.replace(
+                    "MIN_TTC_GAP_SECONDS = 0.8\n", ""))))
+
+    def test_ttc_ratio_drift_and_absence_fail(self):
+        # ratio 規則：一邊有一邊沒有要紅，值不同要紅，兩邊
+        # 都沒有也要紅（缺席 = 沒人在擋 2.2/3.0 這種組合）。
+        self.assertTrue(any(
+            "TTC ratio" in e for e in self.run_sync(
+                py_text=self.py.replace(
+                    "MIN_CAUTION_DANGER_RATIO = 1.4",
+                    "MIN_CAUTION_DANGER_RATIO = 1.3"))))
+        self.assertTrue(any(
+            "TTC ratio" in e for e in self.run_sync(
+                swift_text=self.swift.replace(
+                    "    static let minimumCautionDangerRatio"
+                    " = 1.4\n", ""))))
+        self.assertTrue(any(
+            "TTC ratio" in e for e in self.run_sync(
+                py_text=self.py.replace(
+                    "MIN_CAUTION_DANGER_RATIO = 1.4\n", ""))))
+        self.assertTrue(any(
+            "TTC ratio" in e for e in self.run_sync(
+                swift_text=self.swift.replace(
+                    "    static let minimumCautionDangerRatio"
+                    " = 1.4\n", ""),
+                py_text=self.py.replace(
+                    "MIN_CAUTION_DANGER_RATIO = 1.4\n", ""))))
+
+    def test_url_drift_fails(self):
+        self.assertTrue(self.run_sync(
+            readme_text=self.readme.replace("example", "other")))
+
+    def test_test_public_key_as_shell_key_fails(self):
+        import base64
+        test_pub_b64 = base64.b64encode(
+            bytes(range(32, 64))).decode()
+        self.assertTrue(self.run_sync(
+            swift_text=self.swift.replace(self.pub, test_pub_b64)))
+
+
+class DistWebuiSyncTests(unittest.TestCase):
+    """dist↔WebUI 同步（阻斷修復A）：舊包 2026.12.20-2
+    （900ms/416）落後 WebUI（1200ms/640）曾 CI 全綠。
+    三檔 hash 漂移必紅、兩邊一起退回舊契約值亦紅、真實
+    repo 現況必須通過（防誤殺）。"""
+
+    TRIO = {
+        "index.html": "深度 640×640 輸入".encode("utf-8"),
+        "style.css": b"css{}",
+        "bridge.js": (b"var STALE_STATE_MS = 1200;\n"
+                      b"return live <= 1200;\n"),
+    }
+    VERSION = "2026.12.20-3"
+
+    def build(self, base, webui_trio=None, dist_trio=None):
+        webui = base / "WebUI"
+        dist = base / "hotupdate-dist"
+        pack = dist / "packs" / self.VERSION
+        webui.mkdir(parents=True)
+        pack.mkdir(parents=True)
+        for name, data in (webui_trio or self.TRIO).items():
+            (webui / name).write_bytes(data)
+        for name, data in (dist_trio or self.TRIO).items():
+            (dist / name).write_bytes(data)
+            (pack / name).write_bytes(data)
+        (dist / "manifest.json").write_text(
+            json.dumps({"version": self.VERSION}))
+        return dist, webui
+
+    def test_synced_trio_passes(self):
+        with tempfile.TemporaryDirectory() as td:
+            dist, webui = self.build(Path(td))
+            self.assertEqual(
+                static_checks.dist_webui_sync_errors(dist, webui),
+                [])
+
+    def test_stale_dist_bridge_900_fails(self):
+        # 歷史案例形狀：dist bridge 還在 900、WebUI 已 1200
+        stale = dict(self.TRIO)
+        stale["bridge.js"] = (b"var STALE_STATE_MS = 900;\n"
+                              b"return live <= 900;\n")
+        with tempfile.TemporaryDirectory() as td:
+            dist, webui = self.build(Path(td), dist_trio=stale)
+            errs = static_checks.dist_webui_sync_errors(dist, webui)
+            self.assertTrue(any("bridge.js" in e and "sha256" in e
+                                for e in errs), errs)
+            self.assertTrue(any("1200" in e for e in errs), errs)
+
+    def test_stale_dist_index_416_fails(self):
+        stale = dict(self.TRIO)
+        stale["index.html"] = "深度 416×416 輸入".encode("utf-8")
+        with tempfile.TemporaryDirectory() as td:
+            dist, webui = self.build(Path(td), dist_trio=stale)
+            errs = static_checks.dist_webui_sync_errors(dist, webui)
+            self.assertTrue(any("index.html" in e and "sha256" in e
+                                for e in errs), errs)
+            self.assertTrue(any("640" in e for e in errs), errs)
+
+    def test_any_trio_drift_fails(self):
+        # style.css 無契約字串，純 hash 漂移也要紅
+        drifted = dict(self.TRIO)
+        drifted["style.css"] = b"css{color:red}"
+        with tempfile.TemporaryDirectory() as td:
+            dist, webui = self.build(Path(td), dist_trio=drifted)
+            errs = static_checks.dist_webui_sync_errors(dist, webui)
+            self.assertTrue(any("style.css" in e for e in errs),
+                            errs)
+
+    def test_both_sides_regressed_contract_fails(self):
+        # 兩邊一起退回 900/416：hash 相等，契約斷言仍須紅
+        old = {
+            "index.html": "深度 416×416 輸入".encode("utf-8"),
+            "style.css": b"css{}",
+            "bridge.js": (b"var STALE_STATE_MS = 900;\n"
+                          b"return live <= 900;\n"),
+        }
+        with tempfile.TemporaryDirectory() as td:
+            dist, webui = self.build(Path(td), webui_trio=old,
+                                     dist_trio=old)
+            errs = static_checks.dist_webui_sync_errors(dist, webui)
+            self.assertTrue(errs)
+            self.assertFalse(any("sha256" in e for e in errs), errs)
+
+    def test_missing_dist_is_not_an_error(self):
+        # 未發布狀態與 dist_layout_errors 同語意（呼叫端 warning）
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            self.assertEqual(
+                static_checks.dist_webui_sync_errors(
+                    base / "hotupdate-dist", base / "WebUI"), [])
+
+    def test_real_repo_dist_matches_webui(self):
+        # 現行 dist（2026.12.20-3）必須與現行 WebUI 同步；
+        # 日後改 WebUI 未重打包，這條與 static_checks 一起紅
+        self.assertEqual(
+            static_checks.dist_webui_sync_errors(
+                ROOT / "hotupdate-dist", ROOT / "WebUI"), [])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

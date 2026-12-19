@@ -1,6 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- TODO(施工): teamID 與 provisioningProfiles 換 Howard 的值 -->
+<!-- 未使用佔位：現行 workflow 只有 unsigned job，不讀本檔。
+     teamID/provisioningProfiles 為空是刻意的——填值前先讀 CI.md
+     未來設計 §2/§5（p12 進 GitHub 的風險與 Howard 決定），
+     不要為了讓 export 不報錯就隨手填入真值。
+     ci/static_checks.py 與 workflow preflight 斷言本檔維持
+     空佔位且 workflow 不引用 exportArchive；啟用簽名管線
+     須先由 Howard 決定並同步改檢查，不可默默啟用。 -->
 <plist version="1.0">
 <dict>
 	<key>method</key><string>ad-hoc</string>
@@ -8,7 +14,7 @@
 	<key>signingStyle</key><string>manual</string>
 	<key>provisioningProfiles</key>
 	<dict>
-		<key>com.example.pedestrian</key><string></string>
+		<key>com.howard.pedestrian</key><string></string>
 	</dict>
 	<key>stripSwiftSymbols</key><true/>
 </dict>

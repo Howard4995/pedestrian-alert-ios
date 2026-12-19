@@ -1,0 +1,53 @@
+# 簽名資產 — 絕不進 repo（CI 只產 unsigned IPA、自簽在本機；
+# p12/profile 一旦提交進 git 歷史就視同外洩，刪檔也救不回來）
+*.p12
+*.pfx
+*.mobileprovision
+*.provisionprofile
+*.p8
+*.pem
+*.key
+*.cer
+*.csr
+*.keystore
+*.jks
+AuthKey_*.p8
+*.asc
+# 熱更新簽名 seed — 絕不進 repo（keygen 已拒絕在 repo 樹內生成，
+# 這裡是第二道防線：改名 seed、*.b64、keys/ 目錄全擋）
+*seed*
+*.b64
+keys/
+pedestrian-hotupdate-keys/
+.env.*
+!.env.example
+
+# XcodeGen 生成物 — 由 project.yml 產生，不版控（避免本機設定漂移進 repo）
+*.xcodeproj/
+*.xcworkspace/
+App/Generated-Info.plist
+xcuserdata/
+DerivedData/
+build/
+
+# Build 產物
+*.ipa
+*.ipa.sha256
+*.xcarchive/
+*.dSYM/
+*.dSYM.zip
+*.xcresult/
+*.app/
+
+# 本機雜項
+.DS_Store
+.env
+__pycache__/
+*.pt
+*.part
+.weights-download/
+.convert-staging-*/
+.venv/
+
+# 注意：Models/*.mlpackage 是刻意隨 repo 提交的內建模型，不要忽略；
+# CI 完整性斷言靠它們（缺失/不完整時才在 CI 用鎖版重轉）。
