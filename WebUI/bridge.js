@@ -1327,9 +1327,10 @@
          "未啟動（前景定位）") :
         (p.isRunning ? "偵測中（原生未回報喚醒鎖實測）" :
          "未啟動（前景定位）");
-    /* P1 模型載入失敗無重試：原生 prepare 只載入一次（latch），協定也
-       沒有重試事件，WebUI 送任何「重試」都是假的。文案與實際一致：
-       誠實說 App 內無重試、重新開啟 App 才會重新載入。 */
+    /* P1 模型載入失敗無重試按鈕：原生 prepare 只載入一次（latch），
+       協定也沒有重試事件，WebUI 送任何「重試」都是假的；唯一自動
+       重載是模型下載成功後 reloadModelsFromStoreIfIdle。文案與
+       實際一致：無重試按鈕、下載成功自動重載、否則重開 App。 */
     /* 深度誠實狀態：關閉/未載入/新鮮/未更新/新鮮度未知分開。
        depthFresh/depthAgeMs 為原生真值時顯示圖齡並獨立複驗
        （fresh 但圖齡 >1.2 秒算未更新）；null/缺欄（引擎未暴露）
@@ -1356,7 +1357,7 @@
           "未捲尺校準，深度距離可能偏差" : "校準狀態未回報");
     $("modelStatusText").textContent =
       (p.detectorReady ? "YOLO26n 已載入" :
-        "YOLO26n 載入失敗，未就緒（App 內沒有重試按鈕，重新開啟 App 才會重新載入）") +
+        "YOLO26n 載入失敗，未就緒（App 內沒有重試按鈕；下載新版模型成功會自動重載，否則重新開啟 App 才會重新載入）") +
       " · " + depthText + " · " + calibText + "。影像不會上傳。";
     $("dotModel").className = "dot " + (p.detectorReady ? "on" : "err");
     $("modelState").textContent = p.detectorReady ? "已載入" : "未載入";
@@ -1527,7 +1528,10 @@
       var ackSeq = pendingAckSeq, ackGen = pendingAckGen;
       requestAnimationFrame(function (ts2) {
         paintAckScheduled = false;
-        if (ackSeq > 0 && ts2 > ts1 &&
+        /* 雙 rAF 本身即兩幀證據；timestamp 相等（同幀註冊/
+           高更新率裝置取整）不代表未 paint，舊寫法 ts2>ts1
+           會把合法 ack 丟掉、原生誤判凍結重載。只擋倒退。 */
+        if (ackSeq > 0 && ts2 >= ts1 &&
             document.visibilityState === "visible") {
           var msg = { type: "ack", seq: ackSeq };
           if (ackGen != null) msg.gen = ackGen;
@@ -1668,5 +1672,21 @@
   });
   applyModalInert();   // boot 期間背景 inert（真 modal，停止列除外）
   paintStartButton(false, false);  // boot 未確認：呈現停止且可用
+  /* ready 重送：首送可能在原生 didCommit 前到達被保留逾時
+     丟棄、或冷啟 launch inactive 期間被壓住；只送一次會
+     等不到第二個 ready 而原生 ready 逾時重載迴圈。首幀
+     快照成功 render（last 非 null）前每 300ms 重送，原生
+     gate 每世代只轉交一次、重複 ready 不吃節流；上限
+     40 次（12 秒）後停，仍無首幀由原生恢復接手重載。
+     ready 不宣稱安全：boot 畫面保留到首幀 render，綠色
+     仍須原生快照全驗證（greenPrerequisites）。 */
+  var readyRetries = 0;
   send({ type: "ready" });
+  var readyRetryTimer = setInterval(function () {
+    if (last || ++readyRetries > 40) {
+      clearInterval(readyRetryTimer);
+      return;
+    }
+    send({ type: "ready" });
+  }, 300);
 })();

@@ -967,6 +967,69 @@ final class WarningEngine: ObservableObject {
     }
     nonisolated private let detector = Detector()
     nonisolated private let depth = DepthEstimator()
+
+    /// 模型載入單一入口（下載式）：已驗證下載版優先
+    /// （ModelStore 離線重驗簽章+雜湊），載入 smoke 失敗
+    /// 且無舊模型時退 bundle 內建備援；已有服役中模型時
+    /// 新下載版 smoke 失敗保留舊模型，不降級換 bundled。
+    /// 回傳值反映「有可用模型」（load 失敗保留舊模型）。
+    /// 全量雜湊+compile 可能數秒，呼叫端須在背景執行緒
+    /// （prepare 首次載入除外，與原 loadBundled 同位置）。
+    nonisolated func loadModels(needDetector: Bool = true,
+                                needDepth: Bool = true)
+        -> (detector: Bool, depth: Bool) {
+        let downloaded = (needDetector || needDepth)
+            ? ModelStore.verifiedInstalledModels() : nil
+        var detectorOK = detector.isReady
+        var depthOK = depth.isReady
+        if needDetector {
+            if let downloaded,
+               detector.load(modelURL: downloaded.detectorURL,
+                             version: "downloaded-\(downloaded.version)") {
+                detectorOK = true
+            } else if detector.isReady {
+                detectorOK = true
+            } else {
+                detectorOK = detector.loadBundled()
+                    || detector.isReady
+            }
+        }
+        if needDepth {
+            if let downloaded,
+               depth.load(modelURL: downloaded.depthURL,
+                          version: "downloaded-\(downloaded.version)") {
+                depthOK = true
+            } else if depth.isReady {
+                depthOK = true
+            } else {
+                depthOK = depth.loadBundled() || depth.isReady
+            }
+        }
+        return (detectorOK, depthOK)
+    }
+
+    /// 目前偵測模型版本（downloaded-<版號> / bundled-… /
+    /// none），供 UI 呈現模型來源。
+    var detectorModelVersion: String { detector.modelVersion }
+    var depthModelVersion: String { depth.modelVersion }
+
+    /// 模型下載完成後閒置 reload（偵測中不換模型）：
+    /// 背景載入下載版，失敗保留舊模型/bundled 備援。
+    func reloadModelsFromStoreIfIdle() {
+        guard !isRunning, !modelRetryInFlight else { return }
+        modelRetryInFlight = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            let loaded = self.loadModels()
+            Task { @MainActor in
+                self.modelRetryInFlight = false
+                self.detectorReady = loaded.detector
+                self.detectorLoadFailure = loaded.detector
+                    ? nil : self.detector.lastLoadFailureReason
+                self.depthReady = loaded.depth
+            }
+        }
+    }
     private let haptics = Haptics()
     /// 警告聲音通道（.playback session＋方向 pan＋退避節奏），
     /// 取代舊系統音效與合成雙聲（兩者會被靜音開關吃掉且無降級提示）。
@@ -1658,13 +1721,14 @@ final class WarningEngine: ObservableObject {
         // PiP 事件接線在 pipController() lazy 建立時完成
         // （預設關不建 controller）；生命週期觀察者在 init
         // 已裝，不依賴 prepare/ContentView 掛載。
-        // loadBundled 失敗保留舊模型（第4輪A P1-2）：ready 須
-        // 反映「有可用模型」，不可因重載失敗把能用的偵測/深度
-        // 宣稱未載入（start 誤報、watchdog 每 10 秒重載）。
-        detectorReady = detector.loadBundled() || detector.isReady
+        // 下載版優先、bundled 備援（loadModels）；失敗保留
+        // 舊模型（第4輪A P1-2）：ready 反映「有可用模型」，
+        // 不可因重載失敗把能用的偵測/深度宣稱未載入。
+        let loadedModels = loadModels()
+        detectorReady = loadedModels.detector
         detectorLoadFailure = detectorReady
             ? nil : detector.lastLoadFailureReason
-        depthReady = depth.loadBundled() || depth.isReady
+        depthReady = loadedModels.depth
         // P0 #10：震動運行中失效（被系統停掉/播放失敗）立即回報降級，
         // 不等下一幀 publish 才撤綠；每幀 degraded 清單另持續呈現。
         haptics.setFailureHandler { [weak self] in
@@ -1991,14 +2055,13 @@ final class WarningEngine: ObservableObject {
                         DispatchQueue.global(qos: .utility).async {
                             [weak self] in
                             guard let self else { return }
+                            let loaded = self.loadModels(
+                                needDetector: needDetector,
+                                needDepth: needDepth)
                             let detOK = needDetector
-                                ? (self.detector.loadBundled()
-                                   || self.detector.isReady)
-                                : nil
+                                ? loaded.detector : nil
                             let depOK = needDepth
-                                ? (self.depth.loadBundled()
-                                   || self.depth.isReady)
-                                : nil
+                                ? loaded.depth : nil
                             Task { @MainActor in
                                 self.modelRetryInFlight = false
                                 if let detOK {
@@ -3452,12 +3515,13 @@ final class WarningEngine: ObservableObject {
         // 背景執行緒與旗標被佔用，後續重載不再疊加，狀態
         // 維持降級（殘留風險，見報告）。
         if !modelRetryInFlight,
-           detector.modelVersion == "bundled-yolo26n" {
+           detector.modelVersion == "bundled-yolo26n"
+               || detector.modelVersion.hasPrefix("downloaded-") {
             modelRetryInFlight = true
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 guard let self else { return }
-                let ok = self.detector.loadBundled()
-                    || self.detector.isReady
+                let ok = self.loadModels(
+                    needDetector: true, needDepth: false).detector
                 Task { @MainActor in
                     self.modelRetryInFlight = false
                     self.detectorReady = ok

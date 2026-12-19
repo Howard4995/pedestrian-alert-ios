@@ -5,9 +5,9 @@
 A/B 槽切換、試啟動確認、discard 分級與 rollback 只認 lastKnownGood
 （§5.9）；打包工具 `hotupdate.py` 有 `keygen` / `pack` / `verify` /
 `verify-dist` 四個指令，CI static gate 驗 dist 根佈局、同步常數與
-seed 形狀（§6）。目前 dist `2026.12.20-3`（含新
+seed 形狀（§6）。目前 dist `2026.12.20-6`（含新
 `bridge.js`）已在本機打好：`hotupdate-dist/` 根目錄放 manifest + 三檔，
-`hotupdate-dist/packs/2026.12.20-3/` 為同版存檔；三檔與現行 WebUI
+`hotupdate-dist/packs/2026.12.20-6/` 為同版存檔；三檔與現行 WebUI
 逐位元組相同、`parameters` 為 `{}`。首包 `2026.12.20-1` 為歷史，
 已存檔至 repo 外 `~/workspace/pedestrian-hotupdate-archive/2026.12.20-1/`。但**尚未推送、託管前提未滿足**
 （§1），所以不可宣稱已部署或已可免重簽更新。部署之前，App 每次啟動
@@ -22,14 +22,19 @@ seed 形狀（§6）。目前 dist `2026.12.20-3`（含新
 
 目標：Howard 裝一次 IPA 之後，介面（WebUI 三檔）與受上下限驗證的參數走
 熱更新包，App 啟動時自己檢查更新，不重簽、不重裝；原生殼只在改功能時
-更新。**模型熱更新未啟用**：manifest 含模型檔（`.zip/.mlmodel/.onnx/
-.bin` 或 `model/` 路徑）整包拒絕，不忽略、不半套用；換模型仍走新殼 +
-重新自簽。
+更新。**UI 熱更新包不含模型**：manifest 含模型檔（`.zip/.mlmodel/
+.onnx/.bin` 或 `model/` 路徑）整包拒絕，不忽略、不半套用。模型走
+獨立下載通道 `Sources/ModelStore.swift` + `model_pack.py`：同一
+manifest 格式/同一 Ed25519 公鑰，內容恰雙 `.mlpackage` 6 檔、
+parameters 空；首次下載存 Application Support、離線用下載版、
+bundle 內建備援；託管預設公開 dist repo 的 GitHub Release 資產
+（原 repo private 資產未登入抓不到），URL 可設定。詳見
+`model_pack.py` docstring 與根 README 架構節；dist 未建前未部署。
 
 釘版事實（升版須同步程式/文件）：殼版本 `0.1.0`；bundle 標記
 `WebUI/version.json` = `2026.12.19-1`；殼內重播下限
 `minimumPackVersion = "2026.12.20-1"`（低於此版的已簽包一律拒絕）；
-首包 `2026.12.20-1`（歷史）；目前 dist `2026.12.20-3`（含新
+首包 `2026.12.20-1`（歷史）；目前 dist `2026.12.20-6`（含新
 `bridge.js`）；manifest URL（寫死在殼內）=
 `https://raw.githubusercontent.com/Howard4995/pedestrian-alert-ios/main/hotupdate-dist/manifest.json`；
 公鑰已寫入殼；seed 在 repo 外
@@ -164,7 +169,7 @@ manifest + 三檔 + `packs/`、manifest files 恰為三檔，loader 也只
   `packVersionKey` / 工具 `VERSION_RE` 一致）。bundle 標記
   `WebUI/version.json` = `2026.12.19-1`，格式與包版號相同、seq
   同樣 ≥ 1（**沒有 seq 0**，舊文件寫 seq 0 是錯的，已統一）。
-  目前 dist `2026.12.20-3`（首包 `2026.12.20-1` 為歷史）數值比較
+  目前 dist `2026.12.20-6`（首包 `2026.12.20-1` 為歷史）數值比較
   勝出 bundle 標記才會被採用；殼升級
   內建了更新的 UI 時，舊熱更新包不得遮蔽新內建版。低於殼內重播下限
   `minimumPackVersion = "2026.12.20-1"` 的已簽包一律拒絕。
@@ -249,7 +254,7 @@ manifest + 三檔 + `packs/`、manifest files 恰為三檔，loader 也只
 
 前提：託管選項已由 Howard 拍板並就緒（§1）。未拍板前以下流程只在
 本機演練、**不推送**。範例版號用變數表示：`2026.12.20-1` 已被首包、
-`2026.12.20-2` 已被前一 dist、`2026.12.20-3` 已被目前 dist 用掉，範例不可
+`2026.12.20-2` 至 `2026.12.20-5` 已被先前 dist、`2026.12.20-6` 已被目前 dist 用掉，範例不可
 原樣重跑——每次發版先選一個**未用過、且大於裝置已安裝版號**的新版號（真實日期 + seq ≥ 1）。
 
 ### 5.1 打包與驗證 packs 存檔
@@ -431,7 +436,7 @@ python3 hotupdate/hotupdate.py pack --src /tmp/killswitch-staging/ \
 ### 5.6 首包 smoke 強度與第二包建議
 
 首包 `2026.12.20-1`（歷史）三檔與當時內建逐位元組相同、
-`parameters {}`；目前 dist `2026.12.20-3` 含相對首包的新
+`parameters {}`；目前 dist `2026.12.20-6` 含相對首包的新
 `bridge.js`，但三檔與現行 WebUI 逐位元組相同、`parameters {}`，
 smoke 強度同理。部署
 驗證**只能證明「抓得到、驗得過、切得過去」**，證明不了換 UI 或換
@@ -554,16 +559,18 @@ Swift canonical 向量；bundle/IPA 斷言 WebUI 恰四檔（含
   manifest + 三檔的公開託管（推薦，原始碼維持 private，殼未正式
   安裝前改 URL 幾乎零成本）、(c) VPS 靜態託管。未拍板前不部署、
   不推送。
-- `hotupdate-dist/` 尚未推送；目前 dist `2026.12.20-3`（含新
+- `hotupdate-dist/` 尚未推送；目前 dist `2026.12.20-6`（含新
   `bridge.js`）已在本機打包（根 manifest + 三檔、
-  `packs/2026.12.20-3/` 存檔、三檔同現行 WebUI、`parameters {}`）；
+  `packs/2026.12.20-6/` 存檔、三檔同現行 WebUI、`parameters {}`）；
   首包 `2026.12.20-1` 為歷史、存檔在 repo 外
   `~/workspace/pedestrian-hotupdate-archive/2026.12.20-1/`。
   推送前熱更新是「接通本機、未部署」，App 每次
   啟動檢查失敗退 bundled 屬預期（§5.4）。
 - seed 在 repo 外 `~/workspace/pedestrian-hotupdate-keys/seed.b64`
   （0600），**無離線備份**；備份 + 還原演練（§4）待做。
-- 模型熱更新未啟用；啟用需消費端（解壓/載入切換/健康檢查）施工
-  與新殼，不是只發一個含模型的包。
+- 模型下載通道已實作（ModelStore + model_pack.py）但未部署：
+  公開 dist repo/release 待建、未編譯/真機驗證；部署 = 建 dist
+  repo → model_pack pack（真鑰）→ draft release 傳資產 → publish
+  → 未登入 curl 驗 latest/download URL → App 確認下載版載入。
 - App 呼叫端已接線試啟動確認/偵測閘門/暫存切槽與專屬文案，
   但尚未編譯/真機驗證；部署前先過 CI 與真機 smoke（§5.6）。

@@ -58,7 +58,7 @@ push main / 手動觸發（PR 只檢查、不 upload artifact）
   `https://raw.githubusercontent.com/Howard4995/pedestrian-alert-ios/main/hotupdate-dist/manifest.json`
   （Ed25519 驗簽、A/B 槽、失敗退回內建版；內建標記
   `WebUI/version.json` = `2026.12.19-1`、首包 `2026.12.20-1` 為歷史、
-  目前 dist `2026.12.20-3` 勝出），
+  目前 dist `2026.12.20-6` 勝出），
   但 `hotupdate-dist/` 尚未推送且 raw 未登入存取要求 repo 公開
   （目前 private）——託管三選項待 Howard 拍板：(a) 公開整個 repo
   （整個 git 歷史含已刪檔案公開、fork/clone 後轉 private 收不回、
@@ -69,7 +69,7 @@ push main / 手動觸發（PR 只檢查、不 upload artifact）
   （網域/TLS 到期、主機被入侵可扣留更新或重播舊包、需可用性監控）。
   未拍板前不部署；部署前 App 每次啟動檢查失敗退 bundled 屬預期，
   不可宣稱已部署。殼內重播下限 `minimumPackVersion = "2026.12.20-1"`，
-  目前 dist `2026.12.20-3` 含新 `bridge.js`、三檔與現行 WebUI 逐位元組
+  目前 dist `2026.12.20-6` 含新 `bridge.js`、三檔與現行 WebUI 逐位元組
   相同、`parameters {}`（首包 `2026.12.20-1` 為歷史、已存檔至 repo 外）；seed 在 repo 外
   `~/workspace/pedestrian-hotupdate-keys/seed.b64`（0600、無離線備份，
   遺失只能新鑰 + 重簽殼），公鑰已寫入殼。模型熱更新未啟用
@@ -170,7 +170,7 @@ push / 手動觸發
        └─ TestFlight：App Store Connect API key 上傳 → TestFlight App 點更新
 熱更新包（已接通、未部署；本機 pack，不走 CI workflow）
   └─ 打包 WebUI 三檔/參數 → Ed25519 簽 manifest → 推送 hotupdate-dist/
-     → App 啟動檢查下載驗簽套用（模型未啟用；見 hotupdate/README.md）
+     → App 啟動檢查下載驗簽套用（模型走獨立下載通道 ModelStore、已實作未部署；見 hotupdate/README.md）
 ```
 
 三把鑰匙、三個信任域，**絕不混用**：
@@ -423,7 +423,7 @@ CI 對熱更新只做把關（見現況段）。完整流程、金鑰保管與�
   裝置退回）。
 - **版號**：格式統一 `YYYY.MM.DD-<seq>`、dash 分隔、seq ≥ 1（無
   seq 0）；內建標記 `WebUI/version.json` = `2026.12.19-1`，首包
-  `2026.12.20-1` 為歷史，目前 dist `2026.12.20-3`（含新 `bridge.js`、
+  `2026.12.20-1` 為歷史，目前 dist `2026.12.20-6`（含新 `bridge.js`、
   三檔同現行 WebUI、`parameters {}`），殼內重播下限
   `minimumPackVersion = "2026.12.20-1"`，數值比較、防降版與重播
   下限由客戶端強制。
@@ -527,10 +527,10 @@ CI 對熱更新只做把關（見現況段）。完整流程、金鑰保管與�
    （模擬器驗不了）。
 6. 熱更新已接通本機（canonical 雙端 CI 驗證、UI 三檔白名單、安裝/
    消費端、試啟動/discard 分級/rollback LKG、verify-dist、CI dist
-   驗證與 App 呼叫端接線皆已施工，模型未啟用，未編譯/真機驗證）；
+   驗證與 App 呼叫端接線皆已施工，模型下載通道已實作未部署，未編譯/真機驗證）；
    剩下的是部署：Howard
    拍板託管三選項（公開整個 repo / 另開公開靜態託管（推薦）/ VPS
-   託管，見 §4），推送 `hotupdate-dist/` 目前 dist `2026.12.20-3` 後
+   託管，見 §4），推送 `hotupdate-dist/` 目前 dist `2026.12.20-6` 後
    未登入 curl 驗 URL + 真機驗啟動檢查全鏈。未拍板前不部署，在此
    之前不可宣稱已部署。
 7. 需要時加 TestFlight 通道；設到期提醒（憑證/profile/會員/TestFlight 90 天）。

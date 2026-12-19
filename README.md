@@ -46,7 +46,7 @@ pedestrian-native/
 ├── Models/                    內建 CoreML 模型（隨 repo 提交、CI 逐檔驗雜湊）
 ├── ci/                        模型轉換/驗證腳本、icon、privacy manifest、佔位 ExportOptions
 ├── hotupdate/                 熱更新打包工具 + 發版/金鑰文件（已接通本機、未部署，見下）
-├── hotupdate-dist/            熱更新通道（未推送）：根 manifest.json + 三檔，packs/2026.12.20-3/ 目前 dist 存檔（首包 2026.12.20-1 已存檔至 repo 外）
+├── hotupdate-dist/            熱更新通道（未推送）：根 manifest.json + 三檔，packs/2026.12.20-6/ 目前 dist 存檔（首包 2026.12.20-1 已存檔至 repo 外）
 ├── App/
 │   ├── PedestrianApp.swift    @main 入口
 │   ├── ContentView.swift      WKWebView 宿主 + 載入失敗原生備援
@@ -56,7 +56,7 @@ pedestrian-native/
 │   ├── index.html             狀態帶 / BEV / 巨字 / 三按鈕 / 設定 sheet（CSP 鎖遠端）
 │   ├── style.css              原型 CSS 原樣
 │   ├── bridge.js              只顯示 WarningState 快照、回傳按鈕/設定事件，無警告邏輯
-│   └── version.json           bundle 版號標記 2026.12.19-1（dash 格式、seq≥1；首包 2026.12.20-1 為歷史、目前 dist 2026.12.20-3 勝出）
+│   └── version.json           bundle 版號標記 2026.12.19-1（dash 格式、seq≥1；首包 2026.12.20-1 為歷史、目前 dist 2026.12.20-6 勝出）
 └── Sources/
     ├── CameraSession.swift    AVCaptureSession（1280×720）+ 影格輸出；PiP 開啟且支援多工相機時背景續跑，否則切背景停相機降級暫停
     ├── PiPController.swift    PiP 視訊預覽浮窗+警告橫幅（編入正式 build，運行時開關預設關；收起即暫停偵測）
@@ -69,7 +69,8 @@ pedestrian-native/
     ├── WebBridge.swift        WKWebView 宿主 + WarningState 快照推送（10Hz、danger 立即）
     ├── WebMessageHandler.swift JS 按鈕/設定事件 -> 原生（白名單 + 夾制）
     ├── WebUILoader.swift      介面檔案載入（已驗證熱更新版優先，失敗退內建版）
-    └── HotUpdate.swift        熱更新 manifest 驗證（簽章、雜湊、A/B 槽、回退）
+    ├── HotUpdate.swift        熱更新 manifest 驗證（簽章、雜湊、A/B 槽、回退）
+    └── ModelStore.swift       模型下載式（首次下載存 Application Support、驗簽/雜湊、離線用下載版、bundled 備援）
 ```
 
 ## 架構（2026-12-19 改版）
@@ -96,14 +97,29 @@ pedestrian-native/
   停止後切槽、UI ready 後健康確認與專屬文案，見
   `hotupdate/README.md` §5.9），但未編譯/真機驗證。內建版標記 `WebUI/version.json` = `2026.12.19-1`
   （dash 格式、seq≥1），首包 `2026.12.20-1` 為歷史（當時三檔與
-  內建逐位元組相同），目前 dist `2026.12.20-3`（含新 `bridge.js`、
+  內建逐位元組相同），目前 dist `2026.12.20-6`（含新 `bridge.js`、
   三檔與現行 WebUI 逐位元組相同、`parameters {}`）數值比較勝出；殼內重播下限
   `minimumPackVersion = "2026.12.20-1"`。包內容恰 WebUI 三檔
   （不齊 pack/verify 硬擋）+ 白名單參數（整組取代；包絡
   vehicle 0.45–0.70 / person 0.35–0.60 / dangerTtc 1.5–2.2 /
   cautionTtc 2.4–3.8，有效值另須 caution−danger ≥ 0.8 且
-  caution ≥ danger×1.4）；**模型熱更新未啟用**，含模型檔
-  整包拒絕，換模型仍走新殼。尚未部署的原因：`hotupdate-dist/` 還沒
+  caution ≥ danger×1.4）；UI 熱更新包不含模型（含模型檔整包
+  拒絕），模型走獨立下載通道（下段）。
+- **模型下載式（已實作、未部署）**：首次連網（閒置檢查時）下載
+  雙模型到 `Application Support/Models/<version>/`，manifest 與
+  熱更新同格式、同一 Ed25519 公鑰驗簽 + 逐檔 SHA-256，內容恰
+  雙 `.mlpackage` 6 檔；之後離線用下載版（每次載入重驗），
+  下載版缺失/損壞/smoke 失敗退上一版下載版、再退 bundle 內建
+  備援（內建不移除）。換模型發新版 model manifest 即可、不重簽
+  殼；防降版/重播同熱更新（最高已見版號）。託管預設指向公開
+  dist repo 的 GitHub Release 資產
+  `https://github.com/Howard4995/pedestrian-alert-dist/releases/latest/download/model-manifest.json`
+  （原 repo private，其 release 資產未登入抓不到；資產名扁平化
+  `/`→`__`，重導向資產 host 已白名單）；URL 可由 UserDefaults
+  `modelStore.manifestURL` 或 Info.plist `ModelManifestURL` 覆寫。
+  打包：`hotupdate/model_pack.py pack/verify`（見其 docstring，
+  draft release 先傳資產、最後 publish）。dist repo/release
+  尚未建立前下載失敗、誠實維持內建版，不可宣稱已部署。尚未部署的原因：`hotupdate-dist/` 還沒
   推送，且 raw 未登入存取要求 repo 公開——repo 目前 private，託管
   三選項待 Howard 拍板：(a) 公開整個 repo（整個 git 歷史含已刪檔案
   公開、fork/clone 後轉 private 收不回、模型權重授權散布、公開前須
@@ -180,7 +196,7 @@ pedestrian-native/
    VPS 託管）待 Howard 拍板，未拍板前不部署、抓不到 manifest、
    維持內建版。完整流程、kill switch、金鑰保管與輪替見
    `hotupdate/README.md`。**熱更新包只放 WebUI 三檔與受上下限驗證的
-   參數，不放警告決策邏輯；模型未啟用**。
+   參數，不放警告決策邏輯；模型走獨立下載通道（架構節）**。
 
 ## 已知限制（不可宣稱已解決/已驗證）
 
@@ -341,7 +357,9 @@ CoreHaptics、語音、熱更新器。網頁原型已驗證的規則（寬幅焦
 - **更新路徑**：殼更新 = 新 unsigned IPA + Howard 重新自簽安裝（無法免除）；
   介面/參數熱更新已接通本機（Ed25519 驗簽、A/B 槽、失敗退回），但尚未
   部署（`hotupdate-dist/` 未推送 + 託管三選項未拍板，見架構節），
-  部署後才免重簽，且不碰警告邏輯；模型熱更新未啟用，換模型走殼更新。
+  部署後才免重簽，且不碰警告邏輯；模型下載通道已實作未部署
+  （公開 dist repo 待建），部署後換模型發 model manifest、不重簽殼，
+  內建模型保留備援。
   部署前另須 CI/真機驗證試啟動接線（未驗證，見架構節）。
   PiP 已編入殼（運行時開關預設關、視訊預覽浮窗、開啟切背景
   續跑偵測、收起即暫停、不支援多工相機降級暫停）；

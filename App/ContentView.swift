@@ -99,12 +99,19 @@ final class HotUpdateSession: ObservableObject {
     private var failureRetryCount = 0
     private var updater: HotUpdater?
     private var checkTask: Task<Void, Never>?
+    private var modelCheckTask: Task<Void, Never>?
     private var applyTask: Task<Void, Never>?
     private var healthTask: Task<Void, Never>?
     private var retryTask: Task<Void, Never>?
     private var settleRetryTask: Task<Void, Never>?
     private var confirmRetryTask: Task<Void, Never>?
     private var idleRecheckTask: Task<Void, Never>?
+    /// 內建版介面未就緒的有界自動重載（見
+    /// scheduleBundledAutoReload）：計數只在 ready 成功或
+    /// 使用者手動重載時歸零，失敗本身不歸零，不無限重載。
+    private var bundledAutoReloadTask: Task<Void, Never>?
+    private var bundledAutoReloadGeneration = 0
+    private var bundledAutoReloadAttempts = 0
     private var applyGeneration = 0
     private var healthGeneration = 0
     /// 非同步參數驗證進行中（世代綁定，舊 task 不清新旗標）。
@@ -515,6 +522,36 @@ final class HotUpdateSession: ObservableObject {
             self.checking = false
             self.handleOutcome(engine: engine,
                                outcome: updater.lastOutcome)
+            // 模型通道（下載式）：首次下載存 Application
+            // Support、之後離線用下載版、bundled 備援；
+            // 與 UI 熱更新同一閒置時機觸發，但獨立 task
+            // 不堵熱更新檢查狀態（雙模型約 15MB）。下載
+            // 失敗不影響現行模型；裝好且未偵測才 reload，
+            // 偵測中裝好則下次載入模型時生效。
+            if !ModelStore.isDownloadInFlight {
+                self.modelCheckTask = Task { @MainActor [weak self] in
+                    let modelOutcome = await ModelStore
+                        .checkAndDownload(shellVersion: shellVersion)
+                    guard let self else { return }
+                    switch modelOutcome {
+                    case .installed(let version):
+                        if !engine.isRunning {
+                            engine.reloadModelsFromStoreIfIdle()
+                        }
+                        statusText += "；模型 \(version) 已下載驗證"
+                            + "（下載版優先，內建版備援）"
+                    case .replayBlocked(let version,
+                                        let highestSeen):
+                        statusText += "；模型 \(version) 低於本機"
+                            + "曾見最高版 \(highestSeen)，已拒絕降級"
+                    case .badSignature:
+                        statusText += "；模型 manifest 簽章驗證"
+                            + "失敗，已拒絕，維持現行模型"
+                    default:
+                        break
+                    }
+                }
+            }
         }
     }
 
@@ -1184,6 +1221,11 @@ final class HotUpdateSession: ObservableObject {
                 + "（載入確認前介面與參數尚未成對）"
             scheduleHealth(engine: engine, version: nil,
                            confirmWindow: true)
+            // 退回內建版的新載入若失敗且 loadFailed 本來就
+            // true，onChange 不會再觸發 noteLoadFailed：
+            // 在此直接排有界自動重載（未失敗時 schedule
+            // 自行 no-op，之後轉失敗再由 noteLoadFailed 排）。
+            restartBundledAutoReload(engine: engine)
         } else {
             splitSuspected = false
             requestedUIVersion = nil
@@ -1312,6 +1354,9 @@ final class HotUpdateSession: ObservableObject {
         announce("熱更新介面異常，已退回內建版")
         scheduleHealth(engine: engine, version: nil,
                        confirmWindow: true)
+        // 同 syncToBundled：loadFailed 維持 true 時不會有
+        // 新的 noteLoadFailed，退內建當下直接排自動重載。
+        restartBundledAutoReload(engine: engine)
         // discard 後排定期重查（整合接線）：試啟動壞包退回
         // 後若停留在前景待機，修復包（更高版號）不應等
         // 下一個生命週期事件才被發現；10 分鐘 idle 重查
@@ -1356,6 +1401,8 @@ final class HotUpdateSession: ObservableObject {
         // 副本，避免 onChange 順序使 confirmAwaiting 誤擋）。
         loadFailed = false
         failureStreak = 0
+        // bridge 已 ready：內建版自動重載額度歸零並取消排程。
+        cancelBundledAutoReload(resetAttempts: true)
         let uiVersion: String? = source == .hotUpdate ? version : nil
         if uiVersion != engine.hotParameterVersion
             || uiVersion != effectiveVersion {
@@ -1423,8 +1470,13 @@ final class HotUpdateSession: ObservableObject {
             // scheduleHealth 亦強制重排一輪，不等轉換事件。
             scheduleHealth(engine: engine, version: effectiveVersion,
                            confirmWindow: awaitingReadyVersion != nil)
+            // 內建版未就緒：bridge 內部有界恢復耗盡後由本層
+            // 再給有界的新實例重載機會（熱更新版不走此路，
+            // 由 discard/健康檢查處理，不重載壞包）。
+            scheduleBundledAutoReload(engine: engine)
         } else {
             failureStreak = 0
+            cancelBundledAutoReload(resetAttempts: true)
             checkStateDrift(engine: engine)
             if pendingDiscard != nil,
                HotUpdater.readState().version == effectiveVersion {
@@ -1706,10 +1758,233 @@ final class HotUpdateSession: ObservableObject {
         }
         scheduleHealth(engine: engine, version: effectiveVersion,
                        confirmWindow: awaitingReadyVersion != nil)
+        // 使用者手動重載刷新內建版自動重載額度：手動這次
+        // 若仍失敗（loadFailed 維持 true、無新 noteLoadFailed）
+        // 後續仍有有界自動重載，不必反覆手按。
+        restartBundledAutoReload(engine: engine)
         return true
+    }
+
+    // MARK: 內建版介面未就緒自動重載（有界）
+
+    /// bridge（WebBridge.swift，本檔不可改）的 ready 逾時
+    /// 為分段總上限 4 秒、paint-ack 1.2 秒，內部恢復最多
+    /// 重載 2 次後停在原生備援等手動重載。冷啟 WebContent
+    /// 編譯/模型載入搶 CPU 時，內建版可能只是慢、不是壞，
+    /// 耗盡後若無人手按就永久停在「介面未就緒」。本層在
+    /// bridge 內部恢復窗口之後，再給最多 3 次全新 WebView
+    /// 實例（每次都有完整的分段 ready/paint-ack 窗口）：
+    /// 等待 16/30/60 秒前景時間——第一段 16 秒刻意長於
+    /// bridge 內部 3 次載入全失敗約 13.5 秒，不在它恢復
+    /// 途中拆掉 WebView 重編 content rule、讓編譯逾時
+    /// 一再重演。只限內建版成對狀態（生效/參數/預測介面
+    /// 皆內建、無 pending/discard/awaiting）：熱更新壞包
+    /// 不走此路，仍由 discard 退內建處理。備援遮罩全程
+    /// 不撤（loadFailed 只由 bridge ready 清除），不假裝
+    /// 就緒；額度耗盡誠實停備援等手動重載/重開 App。
+    private func bundledAutoReloadEligible(
+        engine: WarningEngine) -> Bool {
+        effectiveVersion == nil
+            && awaitingReadyVersion == nil
+            && pendingVersion == nil
+            && pendingDiscard == nil
+            && discardRetry == nil
+            && !pendingSyncToBundled
+            && engine.hotParameterVersion == nil
+            && predictedUIVersion(
+                state: HotUpdater.readState()) == nil
+    }
+
+    private func cancelBundledAutoReload(resetAttempts: Bool) {
+        bundledAutoReloadGeneration += 1
+        bundledAutoReloadTask?.cancel()
+        bundledAutoReloadTask = nil
+        if resetAttempts { bundledAutoReloadAttempts = 0 }
+    }
+
+    /// 退回內建/手動重載等新一輪內建載入：額度歸零後排程
+    /// （loadFailed 未成立或非內建成對時 schedule 自行
+    /// no-op，之後轉失敗由 noteLoadFailed 補排）。
+    private func restartBundledAutoReload(engine: WarningEngine) {
+        cancelBundledAutoReload(resetAttempts: true)
+        scheduleBundledAutoReload(engine: engine)
+    }
+
+    private func scheduleBundledAutoReload(engine: WarningEngine) {
+        guard bundledAutoReloadTask == nil, loadFailed,
+              bundledAutoReloadEligible(engine: engine)
+        else { return }
+        bundledAutoReloadGeneration += 1
+        let generation = bundledAutoReloadGeneration
+        bundledAutoReloadTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            // 每段等待後重載一次；最後一次重載後再等一段
+            // 確認窗才宣稱額度耗盡，不在載入途中誤報仍失敗。
+            let waits = [16, 30, 60]
+            var aborted = false
+            var waitIndex = self.bundledAutoReloadAttempts
+            while !aborted, waitIndex <= waits.count {
+                let wait = waitIndex < waits.count
+                    ? waits[waitIndex] : 16
+                var sleptForeground = 0
+                // 只計前景時間：背景 JS 被系統凍結，ready/
+                // paint-ack 判定在 bridge 亦暫停，不在此誤判
+                // 或在背景拆建 WebView。
+                while sleptForeground < wait || !self.isForeground {
+                    try? await Task.sleep(for: .seconds(1))
+                    if Task.isCancelled
+                        || generation
+                            != self.bundledAutoReloadGeneration {
+                        aborted = true
+                        break
+                    }
+                    if !self.loadFailed {
+                        self.bundledAutoReloadAttempts = 0
+                        aborted = true
+                        break
+                    }
+                    if !self.bundledAutoReloadEligible(
+                        engine: engine) {
+                        aborted = true
+                        break
+                    }
+                    if self.isForeground {
+                        sleptForeground = min(wait,
+                                              sleptForeground + 1)
+                    }
+                }
+                if aborted { break }
+                if waitIndex == waits.count { break }  // 確認窗滿
+                guard self.loadFailed,
+                      self.bundledAutoReloadEligible(engine: engine)
+                else { aborted = true; break }
+                waitIndex += 1
+                self.bundledAutoReloadAttempts = waitIndex
+                self.statusText = "內建介面仍未就緒，自動重新"
+                    + "載入中（第 \(waitIndex)/\(waits.count) 次，"
+                    + "原生備援維持顯示，載入確認前不宣稱就緒）"
+                self.bumpReload(engine: engine)
+                self.requestedUIVersion = nil
+                self.requestedUIKnown = true
+                self.scheduleHealth(engine: engine, version: nil,
+                                    confirmWindow: true)
+            }
+            if !aborted, self.loadFailed,
+               self.bundledAutoReloadEligible(engine: engine) {
+                self.statusText = "內建介面多次自動重新載入仍"
+                    + "未就緒，維持原生備援；請按「重新載入介面」"
+                    + "或重新開啟 App"
+                self.announce("介面仍未就緒，維持原生備援，"
+                    + "請重新載入介面或重新開啟 App")
+            }
+            if generation == self.bundledAutoReloadGeneration {
+                self.bundledAutoReloadTask = nil
+            }
+        }
     }
 }
 
+
+// MARK: - Native 視覺主題（DESIGN.md / WebUI/tokens.css 同步值）
+
+/// 原生備援/遮罩/狀態條的唯一色票：暖白 canvas、冷 mist +
+/// 一團 amber glow 的氛圍底、毛玻璃面板、單一 amber tint。
+/// 警告語意色（danger/caution/ok）只用於警告狀態，不作裝飾。
+/// 備援與遮罩的氛圍底為不透明（canvas 打底），玻璃面板只
+/// 疊在氛圍底上，凍結 WebUI 的殘留綠色永遠透不出來；
+/// 疊在 WebUI 上的狀態條/pill 用近不透明玻璃，同理不透色。
+private enum PedNativeTheme {
+    static let canvas = Color(red: 0.965, green: 0.965, blue: 0.957) // #F6F6F4
+    static let well = Color(red: 0.925, green: 0.925, blue: 0.914) // #ECECE9
+    static let hairline = Color(red: 0.863, green: 0.863, blue: 0.847) // #DCDCD8
+    static let ink = Color(red: 0.067, green: 0.067, blue: 0.075) // #111113
+    static let ink2 = Color(red: 0.431, green: 0.431, blue: 0.451) // #6E6E73
+    static let amber = Color(red: 0.706, green: 0.475, blue: 0.122) // #B4791F
+    static let glow = Color(red: 0.949, green: 0.788, blue: 0.478) // #F2C97A
+    static let mist = Color(red: 0.863, green: 0.898, blue: 0.922) // #DCE5EB
+    static let danger = Color(red: 0.761, green: 0.271, blue: 0.176) // #C2452D
+    static let ok = Color(red: 0.247, green: 0.490, blue: 0.345) // #3F7D58
+    /// 疊在 WebUI 上的近不透明玻璃（不透出下層警告色假裝狀態）。
+    static let glassOverWeb = Color.white.opacity(0.92)
+    /// 疊在氛圍底上的毛玻璃（配 .ultraThinMaterial 模糊）。
+    static let glassPanel = Color.white.opacity(0.72)
+}
+
+/// 不透明氛圍底：暖白 canvas + 頂部冷 mist 漸層 + 右上
+/// 一團 amber glow（quiet 版，tokens.css --atmosphere-quiet）。
+private struct PedNativeAtmosphere: View {
+    var body: some View {
+        ZStack {
+            PedNativeTheme.canvas
+            LinearGradient(
+                stops: [
+                    .init(color: PedNativeTheme.mist.opacity(0.9),
+                          location: 0),
+                    .init(color: PedNativeTheme.mist.opacity(0),
+                          location: 0.42),
+                ],
+                startPoint: .top, endPoint: .bottom)
+            RadialGradient(
+                colors: [PedNativeTheme.glow.opacity(0.34),
+                         PedNativeTheme.glow.opacity(0)],
+                center: UnitPoint(x: 0.92, y: 0.10),
+                startRadius: 0, endRadius: 250)
+        }
+        .ignoresSafeArea()
+    }
+}
+
+private extension View {
+    /// 玻璃面板：毛玻璃 + 上亮下淡受光邊 + 唯一柔和陰影，
+    /// 圓角只用 24/26/28（DESIGN.md 硬規則）。
+    func pedNativeGlass(radius: CGFloat = 24,
+                        overWeb: Bool = false) -> some View {
+        self
+            .background {
+                RoundedRectangle(cornerRadius: radius,
+                                 style: .continuous)
+                    .fill(overWeb
+                          ? AnyShapeStyle(PedNativeTheme.glassOverWeb)
+                          : AnyShapeStyle(.ultraThinMaterial))
+                    .overlay {
+                        if !overWeb {
+                            RoundedRectangle(cornerRadius: radius,
+                                             style: .continuous)
+                                .fill(PedNativeTheme.glassPanel)
+                        }
+                    }
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: radius,
+                                 style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [.white.opacity(0.95),
+                                     .white.opacity(0.25)],
+                            startPoint: .top, endPoint: .bottom),
+                        lineWidth: 0.5)
+            }
+            .shadow(color: PedNativeTheme.ink.opacity(0.07),
+                    radius: 30, x: 0, y: 10)
+    }
+
+    /// 膠囊按鈕底（主按鈕 glow+ink、次按鈕玻璃、停止 danger）。
+    func pedNativeCapsule(fill: Color) -> some View {
+        self
+            .background(fill)
+            .clipShape(Capsule())
+            .overlay {
+                Capsule().strokeBorder(
+                    LinearGradient(
+                        colors: [.white.opacity(0.95),
+                                 .white.opacity(0.25)],
+                        startPoint: .top, endPoint: .bottom),
+                    lineWidth: 0.5)
+            }
+            .shadow(color: PedNativeTheme.ink.opacity(0.07),
+                    radius: 30, x: 0, y: 10)
+    }
+}
 
 /// 主介面 = WebUI 顯示層（WKWebView，見 Sources/WebBridge.swift 的 WebUIView / WebUI/bridge.js）。
 /// 狀態真相只有 WarningEngine：相機/CoreML/陀螺儀/警告決策/聲音/震動全在
@@ -1789,11 +2064,9 @@ struct ContentView: View {
     /// 本檔不另存 @State 副本，避免雙份/重建遺失。
     var body: some View {
         ZStack {
-            // WebView 透明，底色在此（與 WebUI CSS --bg 同色系，載入不閃白）
-            LinearGradient(colors: [Color(red: 0.04, green: 0.07, blue: 0.10),
-                                    Color(red: 0.027, green: 0.043, blue: 0.063)],
-                           startPoint: .top, endPoint: .bottom)
-                .ignoresSafeArea()
+            // WebView 透明，底色在此（Native 暖白氛圍底，
+            // 與 WebUI --canvas 同色系，載入不閃色）
+            PedNativeAtmosphere()
             WebUIView(engine: engine,
                       retryToken: hot.reloadToken,
                       // JS start 與原生啟動共用成對閘門：
@@ -1869,7 +2142,8 @@ struct ContentView: View {
         .sheet(isPresented: $pipSheetOpen) {
             pipControlSheet
         }
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(.light)
+        .tint(PedNativeTheme.amber)
         .onAppear {
             engine.prepare()
             // 熱更新 once 消費/檢查在 session 內把關，
@@ -2223,7 +2497,12 @@ struct ContentView: View {
         if engine.isRunning, engine.state.gateReady, engine.fps < 3 {
             reasons.append("辨識速度過慢")
         }
-        if engine.blindZoneM > 1.2 {
+        // blindZoneM >= 90（含 99）是「算不出」的哨兵值，
+        // 不是實際距離：只顯示無法估算，絕不顯示 99 公尺
+        // （與 WarningEngine 降級文案同一門檻）。
+        if !engine.blindZoneM.isFinite || engine.blindZoneM >= 90 {
+            reasons.append("近距離盲區無法估算")
+        } else if engine.blindZoneM > 1.2 {
             reasons.append("近距離盲區約\(String(format: "%.1f", engine.blindZoneM))公尺")
         }
         switch ProcessInfo.processInfo.thermalState {
@@ -2352,7 +2631,7 @@ struct ContentView: View {
         VStack {
             Spacer()
             content()
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 16)
                 .padding(.bottom,
                          verticalSizeClass == .compact ? 116 : 168)
         }
@@ -2370,8 +2649,8 @@ struct ContentView: View {
     private var nativeStatusStripCard: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(nativeStatusText)
-                .font(.footnote.weight(.bold))
-                .foregroundStyle(Color(red: 1, green: 0.9, blue: 0.7))
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(PedNativeTheme.ink)
                 .multilineTextAlignment(.leading)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -2380,30 +2659,20 @@ struct ContentView: View {
                 // 武裝失敗偵測中可見提示（pill 亦標未能浮起，
                 // 點 pill 可關閉或重試切換）。
                 Text(engine.pipStatusText)
-                    .font(.footnote.weight(.bold))
-                    .foregroundStyle(Color(red: 1, green: 0.55,
-                                           blue: 0.45))
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(PedNativeTheme.danger)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             if !engine.isRunning {
                 Divider()
-                    .background(Color(red: 1, green: 0.77,
-                                      blue: 0.19).opacity(0.4))
+                    .background(PedNativeTheme.hairline)
                 pipToggleRow
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(Color(red: 0.16, green: 0.11, blue: 0.02)
-            .opacity(0.96))
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(
-                    Color(red: 1, green: 0.77, blue: 0.19)
-                        .opacity(0.7),
-                    lineWidth: 1))
+        .padding(.horizontal, 18)
+        .padding(.vertical, 14)
+        .pedNativeGlass(radius: 24, overWeb: true)
     }
 
     // MARK: - PiP 視訊預覽開關（原生層，不進 WebUI/熱更新包）
@@ -2433,9 +2702,9 @@ struct ContentView: View {
             Toggle(isOn: pipEnabledBinding) {
                 Text("PiP 視訊預覽浮窗（背景偵測）")
                     .font(.headline)
-                    .foregroundStyle(.white)
+                    .foregroundStyle(PedNativeTheme.ink)
             }
-            .tint(Color(red: 1, green: 0.77, blue: 0.19))
+            .tint(PedNativeTheme.amber)
             .frame(minHeight: 44)
             .accessibilityHint(engine.pipEnabled
                 ? "關閉後解除武裝並收起浮窗（收起完成前 anchor 暫留畫面）；背景或鎖屏續跑中關閉即暫停偵測，之後切背景或鎖屏偵測暫停且無浮窗。關閉狀態會保存"
@@ -2444,16 +2713,15 @@ struct ContentView: View {
             // UI 不另造（phase 變化即時反映，failed 明示
             // 未能浮起、armed 只稱嘗試浮起）。
             Text(engine.pipStatusText)
-                .font(.subheadline.weight(.bold))
+                .font(.subheadline.weight(.semibold))
                 .foregroundStyle(engine.pipPhase == .failed
                     && engine.pipEnabled
-                    ? Color(red: 1, green: 0.55, blue: 0.45)
-                    : Color(red: 1, green: 0.9, blue: 0.7))
+                    ? PedNativeTheme.danger
+                    : PedNativeTheme.amber)
                 .fixedSize(horizontal: false, vertical: true)
             Text("開啟後：偵測中切到背景，PiP 嘗試浮起視訊預覽窗（不保證浮起）；浮起且多工相機啟用成功時相機與偵測才繼續在背景運行，浮窗內顯示相機預覽與警告橫幅，警告聲震依聲音/震動開關、靜音與通道可用性（關閉或不可用的通道不會有警告）。資格齊備時鎖屏也可能繼續相機、偵測與浮窗（耗電較高）；不需要時請停止偵測或關閉本開關。收起浮窗（滑掉/關閉）即暫停偵測、不再保護你；裝置不支援多工相機、浮窗未能浮起或被系統收起時，降級暫停偵測並誠實提示，回 App 須手動重新啟動鏡頭。簽名條件：本專案不附 entitlements 檔，自簽用的 provisioning profile 須含 multitasking-camera-access entitlement，否則多工相機啟用失敗、切背景或鎖屏降級暫停（浮窗至多顯示暫停卡片）。切背景或鎖屏前請先關閉設定 sheet 與本 PiP 面板：面板開啟時浮窗可能無法浮起，偵測可能降級暫停且無浮窗提示。持久化：本開關會保存（首次預設關），下次開啟 App 仍保持你上次的開/關，開啟狀態下啟動偵測即嘗試武裝。偵測中可點左上 PiP 按鈕切換，立即生效於下次切背景，關閉會解除武裝並收起浮窗（收起完成前 anchor 暫留畫面；背景或鎖屏續跑中關閉即暫停偵測）。背景模式用途：audio 供背景/浮窗期間警告音與暫停提示音播放（非錄音、非音樂播放，即使 PiP 關閉仍宣告）；voip 供浮窗與背景續跑保活（非通話）。耗電揭露：背景相機+推論續跑靠 voip 背景模式保活，長時間浮窗明顯增加耗電/發熱，尚未真機量測；不需要時請關閉。審核風險：非通話 App 宣告 voip 上架審核高風險（Guideline 2.5.4），本功能前提是自用側載，上架版須移除 voip 並停用浮窗。")
                 .font(.footnote)
-                .foregroundStyle(Color(red: 0.82, green: 0.88,
-                                       blue: 0.93))
+                .foregroundStyle(PedNativeTheme.ink2)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -2498,21 +2766,18 @@ struct ContentView: View {
                     pipSheetOpen = true
                 } label: {
                     Text(pipPillText)
-                        .font(.footnote.weight(.bold))
+                        .font(.footnote.weight(.semibold))
                         .lineLimit(2)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 10)
                         .frame(minWidth: 44, minHeight: 44)
                         .frame(maxWidth: 150)
                 }
-                .background(Color.black.opacity(0.62))
                 .foregroundStyle(engine.pipEnabled
                     && engine.pipPhase == .failed
-                    ? Color(red: 1, green: 0.55, blue: 0.45)
-                    : Color(red: 1, green: 0.9, blue: 0.7))
-                .clipShape(Capsule())
-                .overlay(Capsule().strokeBorder(
-                    Color.white.opacity(0.35), lineWidth: 1))
+                    ? PedNativeTheme.danger
+                    : PedNativeTheme.ink)
+                .pedNativeCapsule(fill: PedNativeTheme.glassOverWeb)
                 .accessibilityLabel(
                     "PiP 視訊預覽設定，\(engine.pipStatusText)")
                 .accessibilityHint(
@@ -2539,8 +2804,7 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 16) {
                     Text("此面板開啟期間畫面被遮，請先停下再操作；警告聲震依聲音/震動開關、靜音與通道可用性。切到背景或鎖屏前請先關閉此面板：面板開啟時浮窗可能無法浮起，偵測可能降級暫停且無浮窗提示。")
                         .font(.footnote)
-                        .foregroundStyle(Color(red: 0.82, green: 0.88,
-                                               blue: 0.93))
+                        .foregroundStyle(PedNativeTheme.ink2)
                         .fixedSize(horizontal: false, vertical: true)
                     pipToggleRow
                     if engine.isRunning {
@@ -2552,18 +2816,16 @@ struct ContentView: View {
                             Text("■ 緊急停止")
                                 .font(.headline)
                                 .frame(maxWidth: .infinity,
-                                       minHeight: 48)
+                                       minHeight: 50)
                         }
-                        .background(Color(red: 0.55, green: 0.08,
-                                          blue: 0.06).opacity(0.96))
                         .foregroundStyle(.white)
-                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                        .pedNativeCapsule(fill: PedNativeTheme.danger)
                         .accessibilityLabel("緊急停止偵測")
                     }
                 }
                 .padding(20)
             }
-            .background(Color(red: 0.04, green: 0.07, blue: 0.10))
+            .background { PedNativeAtmosphere() }
             .navigationTitle("PiP 視訊預覽")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -2574,7 +2836,8 @@ struct ContentView: View {
             }
         }
         .presentationDetents([.medium, .large])
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(.light)
+        .tint(PedNativeTheme.amber)
     }
 
     /// 多工相機不支援/啟用失敗（引擎公開狀態；啟用中
@@ -2735,16 +2998,12 @@ struct ContentView: View {
                     engine.stop()
                 } label: {
                     Text("■ 緊急停止")
-                        .font(.system(size: 16, weight: .heavy))
-                        .padding(.horizontal, 16)
-                        .frame(minHeight: 48)
+                        .font(.system(size: 16, weight: .semibold))
+                        .padding(.horizontal, 18)
+                        .frame(minHeight: 50)
                 }
-                .background(Color(red: 0.55, green: 0.08, blue: 0.06)
-                    .opacity(0.96))
                 .foregroundStyle(.white)
-                .clipShape(Capsule())
-                .overlay(Capsule().strokeBorder(
-                    Color(red: 1, green: 0.45, blue: 0.4), lineWidth: 1.5))
+                .pedNativeCapsule(fill: PedNativeTheme.danger)
                 .accessibilityLabel("緊急停止偵測")
                 .accessibilityHint("設定開啟中也可立即停止偵測")
                 Spacer()
@@ -2765,10 +3024,11 @@ struct ContentView: View {
             // 關閉解除武裝收窗（背景/鎖屏續跑中關閉即暫停）。
             pipToggleRow
             Divider()
-                .background(Color.white.opacity(0.2))
+                .background(PedNativeTheme.hairline)
             if !degradedReasons.isEmpty {
                 Text("降級理由（全部）：")
-                    .font(.system(size: 14, weight: .heavy))
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(PedNativeTheme.ink)
                 ForEach(degradedReasons, id: \.self) { reason in
                     Text("• \(reason)")
                         .font(.system(size: 14))
@@ -2788,11 +3048,11 @@ struct ContentView: View {
                 .font(.system(size: 14))
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .foregroundStyle(Color(red: 0.82, green: 0.88, blue: 0.93))
+        .foregroundStyle(PedNativeTheme.ink2)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12)
-        .background(Color.white.opacity(0.07))
-        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .padding(.horizontal, 18)
+        .padding(.vertical, 16)
+        .pedNativeGlass(radius: 26)
     }
 
     /// 關閉的警告通道在原生畫面可直接重開：didSet 會 prepare
@@ -2807,12 +3067,11 @@ struct ContentView: View {
                         engine.soundOn = true
                     } label: {
                         Text("開啟警告聲音")
-                            .font(.system(size: 16, weight: .bold))
+                            .font(.system(size: 16, weight: .semibold))
                             .frame(maxWidth: .infinity, minHeight: 50)
                     }
-                    .background(Color(red: 0.04, green: 0.36, blue: 0.68))
-                    .foregroundStyle(.white)
-                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                    .foregroundStyle(PedNativeTheme.ink)
+                    .pedNativeCapsule(fill: PedNativeTheme.well)
                     .accessibilityHint("開啟後未送達的暫停或恢復訊號會補發")
                 }
                 if !engine.vibrationOn {
@@ -2820,12 +3079,11 @@ struct ContentView: View {
                         engine.vibrationOn = true
                     } label: {
                         Text("開啟震動")
-                            .font(.system(size: 16, weight: .bold))
+                            .font(.system(size: 16, weight: .semibold))
                             .frame(maxWidth: .infinity, minHeight: 50)
                     }
-                    .background(Color(red: 0.04, green: 0.36, blue: 0.68))
-                    .foregroundStyle(.white)
-                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                    .foregroundStyle(PedNativeTheme.ink)
+                    .pedNativeCapsule(fill: PedNativeTheme.well)
                     .accessibilityHint("開啟後未送達的暫停或恢復訊號會補發")
                 }
             }
@@ -2865,14 +3123,13 @@ struct ContentView: View {
             }
         } label: {
             Text(engine.isRunning ? "■ 停止" : "▶ 啟動鏡頭")
-                .font(.system(size: 20, weight: .heavy))
-                .frame(maxWidth: .infinity, minHeight: 60)
+                .font(.system(size: 20, weight: .semibold))
+                .frame(maxWidth: .infinity, minHeight: 56)
         }
-        .background(engine.isRunning
-            ? Color(red: 1, green: 0.32, blue: 0.28).opacity(0.35)
-            : Color(red: 0.04, green: 0.36, blue: 0.68))
-        .foregroundStyle(.white)
-        .clipShape(RoundedRectangle(cornerRadius: 17))
+        .foregroundStyle(engine.isRunning
+            ? Color.white : PedNativeTheme.ink)
+        .pedNativeCapsule(fill: engine.isRunning
+            ? PedNativeTheme.danger : PedNativeTheme.glow)
         .accessibilityLabel(engine.isRunning ? "停止偵測" : "啟動鏡頭開始偵測")
         .accessibilityHint(engine.isRunning
             ? "立即停止相機與警告"
@@ -2887,38 +3144,48 @@ struct ContentView: View {
     /// 啟動/顯示介面永遠可見可按。
     private var sceneCover: some View {
         ZStack {
-            Color(red: 0.027, green: 0.043, blue: 0.063)
-                .ignoresSafeArea()
+            // 不透明氛圍底：凍結 WebUI 一點都透不出來
+            PedNativeAtmosphere()
             VStack(spacing: 0) {
               ScrollView {
                 VStack(spacing: 16) {
                     Text(engine.isRunning
                          ? "⚠ 無法確認前方是否安全"
                          : "⚠ 偵測已暫停")
-                        .font(.system(size: 26, weight: .heavy))
+                        .font(.system(size: 26, weight: .bold))
+                        .foregroundStyle(PedNativeTheme.ink)
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
                     Text(engine.state.bannerText)
-                        .font(.system(size: 20, weight: .bold))
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(PedNativeTheme.ink)
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 14)
                         .frame(maxWidth: .infinity)
-                        .background(fallbackBannerColor.opacity(0.28))
-                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                        .background(fallbackBannerColor.opacity(0.16))
+                        .clipShape(RoundedRectangle(
+                            cornerRadius: 24, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 24,
+                                             style: .continuous)
+                                .strokeBorder(
+                                    fallbackBannerColor.opacity(0.45),
+                                    lineWidth: 1)
+                        }
                         .accessibilityLabel("目前狀態：\(engine.state.bannerText)")
                     Text(engine.isRunning
                          ? "\(sceneCoverReason)期間畫面不可信；偵測尚未驗證新鮮結果前，請先停下，不要靠畫面判斷前方是否安全。"
                          : "\(sceneCoverReason)，偵測已停止且不會自動恢復，目前沒有在保護你。回到 App 後請重新啟動鏡頭，啟動後等待第一幀結果前同樣無法確認前方是否安全。")
                         .font(.system(size: 15))
-                        .foregroundStyle(Color(red: 0.65, green: 0.72, blue: 0.78))
+                        .foregroundStyle(PedNativeTheme.ink2)
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
                     statusDetailLines
                 }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 24)
+                .foregroundStyle(PedNativeTheme.ink)
+                .padding(.horizontal, 20)
                 .padding(.top, 24)
               }
               VStack(spacing: 12) {
@@ -2938,12 +3205,12 @@ struct ContentView: View {
                                 ? "顯示介面"
                                 : "等待新鮮偵測結果…")
                              : "顯示介面（尚未開始偵測）")
-                            .font(.system(size: 17, weight: .bold))
-                            .frame(maxWidth: .infinity, minHeight: 54)
+                            .font(.system(size: 17, weight: .semibold))
+                            .frame(maxWidth: .infinity, minHeight: 50)
                     }
-                    .background(Color.white.opacity(0.12))
-                    .foregroundStyle(.white)
-                    .clipShape(RoundedRectangle(cornerRadius: 15))
+                    .foregroundStyle(PedNativeTheme.ink)
+                    .pedNativeCapsule(
+                        fill: PedNativeTheme.glassOverWeb)
                     .disabled(engine.isRunning
                               && !coverFreshFrameConfirmed)
                     .opacity(engine.isRunning
@@ -2955,8 +3222,8 @@ struct ContentView: View {
                              + "以免露出過期畫面；可先停止偵測")
                         : "回到主介面，目前沒有在偵測保護")
               }
-              .foregroundStyle(.white)
-              .padding(.horizontal, 24)
+              .foregroundStyle(PedNativeTheme.ink)
+              .padding(.horizontal, 20)
               .padding(.top, 12)
               .padding(.bottom, 24)
             }
@@ -2972,40 +3239,51 @@ struct ContentView: View {
     /// 重新載入介面都在原生完成。恢復成功（ready）後自動消失。
     private var fallback: some View {
         ZStack {
-            Color(red: 0.027, green: 0.043, blue: 0.063)
-                .ignoresSafeArea()
+            // 不透明氛圍底：凍結 WebUI 一點都透不出來
+            PedNativeAtmosphere()
             VStack(spacing: 0) {
               ScrollView {
                 VStack(spacing: 16) {
                     Text("⚠ 介面未就緒")
-                        .font(.system(size: 26, weight: .heavy))
+                        .font(.system(size: 26, weight: .bold))
+                        .foregroundStyle(PedNativeTheme.ink)
                     Text(engine.state.bannerText)
-                        .font(.system(size: 20, weight: .bold))
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(PedNativeTheme.ink)
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 14)
                         .frame(maxWidth: .infinity)
-                        .background(fallbackBannerColor.opacity(0.28))
-                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                        .background(fallbackBannerColor.opacity(0.16))
+                        .clipShape(RoundedRectangle(
+                            cornerRadius: 24, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 24,
+                                             style: .continuous)
+                                .strokeBorder(
+                                    fallbackBannerColor.opacity(0.45),
+                                    lineWidth: 1)
+                        }
                         .accessibilityLabel("目前狀態：\(engine.state.bannerText)")
                     if !engine.state.nearestTitle.isEmpty {
                         VStack(spacing: 4) {
                             Text(engine.state.nearestTitle)
-                                .font(.system(size: 30, weight: .heavy))
+                                .font(.system(size: 30, weight: .medium))
+                                .foregroundStyle(PedNativeTheme.ink)
                                 .multilineTextAlignment(.center)
                                 .fixedSize(horizontal: false, vertical: true)
                             if !engine.state.nearestDistance.isEmpty {
                                 Text(engine.state.nearestDistance)
-                                    .font(.system(size: 26, weight: .bold))
+                                    .font(.system(size: 26, weight: .medium))
+                                    .foregroundStyle(PedNativeTheme.ink)
                                     .fixedSize(horizontal: false,
                                                vertical: true)
                             }
                             if !engine.state.nearestSub.isEmpty {
                                 Text(engine.state.nearestSub)
                                     .font(.system(size: 15))
-                                    .foregroundStyle(
-                                        Color(red: 0.65, green: 0.72, blue: 0.78))
+                                    .foregroundStyle(PedNativeTheme.ink2)
                                     .multilineTextAlignment(.center)
                                     .fixedSize(horizontal: false,
                                                vertical: true)
@@ -3015,13 +3293,13 @@ struct ContentView: View {
                     }
                     Text("顯示層（WebUI）未能載入或已凍結，無法靠畫面確認前方是否安全。原生偵測不靠顯示層，警告聲震依聲音/震動開關、靜音與通道可用性；請先停下，再重新載入介面或重新開啟 App。")
                         .font(.system(size: 15))
-                        .foregroundStyle(Color(red: 0.65, green: 0.72, blue: 0.78))
+                        .foregroundStyle(PedNativeTheme.ink2)
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
                     statusDetailLines
                 }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 24)
+                .foregroundStyle(PedNativeTheme.ink)
+                .padding(.horizontal, 20)
                 .padding(.top, 24)
               }
               /* 操作按鈕固定在捲動區外：橫幅/巨字再長、小螢幕/橫向時
@@ -3040,12 +3318,12 @@ struct ContentView: View {
                             }
                         } label: {
                             Text("重新載入介面")
-                                .font(.system(size: 17, weight: .bold))
-                                .frame(maxWidth: .infinity, minHeight: 54)
+                                .font(.system(size: 17, weight: .semibold))
+                                .frame(maxWidth: .infinity, minHeight: 50)
                         }
-                        .background(Color.white.opacity(0.12))
-                        .foregroundStyle(.white)
-                        .clipShape(RoundedRectangle(cornerRadius: 15))
+                        .foregroundStyle(PedNativeTheme.ink)
+                        .pedNativeCapsule(
+                            fill: PedNativeTheme.glassOverWeb)
                         .accessibilityHint("重新載入顯示層，偵測不受影響")
                         Button {
                             if Date().timeIntervalSince(lastFallbackMuteTapAt) >= 0.5 {
@@ -3056,12 +3334,14 @@ struct ContentView: View {
                             Text(engine.muted
                                  ? "靜音中 \(engine.muteRemaining)秒"
                                  : "靜音30秒")
-                                .font(.system(size: 17, weight: .bold))
-                                .frame(maxWidth: .infinity, minHeight: 54)
+                                .font(.system(size: 17, weight: .semibold))
+                                .frame(maxWidth: .infinity, minHeight: 50)
                         }
-                        .background(Color.white.opacity(0.12))
-                        .foregroundStyle(.white)
-                        .clipShape(RoundedRectangle(cornerRadius: 15))
+                        .foregroundStyle(engine.muted
+                            ? PedNativeTheme.amber
+                            : PedNativeTheme.ink)
+                        .pedNativeCapsule(
+                            fill: PedNativeTheme.glassOverWeb)
                         .accessibilityLabel(engine.muted
                             ? "取消靜音，剩\(engine.muteRemaining)秒"
                             : "靜音30秒")
@@ -3070,8 +3350,8 @@ struct ContentView: View {
                             ? .isSelected : [])
                     }
               }
-              .foregroundStyle(.white)
-              .padding(.horizontal, 24)
+              .foregroundStyle(PedNativeTheme.ink)
+              .padding(.horizontal, 20)
               .padding(.top, 12)
               .padding(.bottom, 24)
             }
@@ -3084,16 +3364,17 @@ struct ContentView: View {
     /// 亦不給綠，避免過期綠。
     private var fallbackBannerColor: Color {
         switch engine.state.level {
-        case .danger: return Color(red: 1, green: 0.32, blue: 0.28)
-        case .caution, .degraded: return Color(red: 1, green: 0.77, blue: 0.19)
+        case .danger: return PedNativeTheme.danger
+        case .caution, .degraded: return PedNativeTheme.amber
         case .clear:
             // stateStale 明示不給綠（degradedReasons 亦含凍結
-            // 理由，雙重把關，watchdog 翻旗標即降級）。
+            // 理由，雙重把關，watchdog 翻旗標即降級）；閘門
+            // 未開/有降級理由時以 amber 警告色呈現，不給綠。
             return engine.state.gateReady && !stateStale
                 && degradedReasons.isEmpty
-                ? Color(red: 0.18, green: 0.9, blue: 0.42)
-                : Color(red: 0.49, green: 0.64, blue: 0.72)
-        case .notReady: return Color(red: 0.49, green: 0.64, blue: 0.72)
+                ? PedNativeTheme.ok
+                : PedNativeTheme.amber
+        case .notReady: return PedNativeTheme.ink2
         }
     }
 }

@@ -40,7 +40,13 @@ import Foundation
 ///   凍結/ready 逾時一律單調時鐘（systemUptime）+ 背景/ inactive
 ///   豁免（回前景時把背景期間從年齡扣除），牆鐘跳變與切背景不誤判。
 /// - 子資源邊界（原生強制，不靠頁面 CSP）：WKContentRuleList 封鎖
-///   一切載入，只放行載入根目錄下三檔；編譯失敗 fail-closed 不載入。
+///   一切載入，只放行載入根目錄下三檔（每檔一條規則：content
+///   blocker regex 不支援 alternation「|」，合併成
+///   (index|style|bridge) 會整份編譯失敗、介面永遠載不進來）；
+///   編譯失敗 fail-closed 不載入。
+/// - ready 只證明 bridge.js 已執行，不證明首幀已上屏：備援遮罩
+///   解除與健康確認（onLoadedVersionChange）等第一筆同世代
+///   paint-ack 才發，ready 後無 ack 走凍結恢復，不假就緒/假綠。
 ///   導航鎖只准主 frame 以 .other/.reload 載入根目錄 index.html；
 ///   JS 自行 reload 視為新世代（遞增 generation、切備援、排
 ///   ready 逾時），失敗走死亡恢復，不繞世代與備援。
@@ -407,10 +413,20 @@ extension WarningEngine {
                 d += 0.2
             }
             guard left.count >= 2 else { return nil }
-            return left + right.reversed()
+            // JS schema 要求每點 lat ∈ [-20,20]、dist ∈ [0,20]：
+            // 超出就整區不宣稱（回 nil 走保守重建），不可讓一個
+            // 多邊形點把整包快照打回 invalid、ack 永不到達而
+            // 介面被誤判死亡重載迴圈；也不夾值假造覆蓋範圍。
+            let ring = left + right.reversed()
+            guard ring.allSatisfy({
+                $0[0] >= -20 && $0[0] <= 20 && $0[1] >= 0 && $0[1] <= 20
+            }) else { return nil }
+            return ring
         }()
         return WebUIPayload(
-            stateAgeMs: max(0, stateAgeMs),
+            // JS schema 上限 86400000：超齡狀態夾上限仍是 stale，
+            // 不可因年齡欄位本身超限整包被打回、ack 停擺。
+            stateAgeMs: min(max(0, stateAgeMs), 86_400_000),
             level: levelName(state.level),
             levelRaw: state.level.rawValue,
             bannerText: truncNonEmpty(
@@ -421,7 +437,10 @@ extension WarningEngine {
             cameraReady: cameraReady,
             modeLabel: trunc(state.modeLabel, 100),
             nearestArrow: trunc(state.nearestArrow, 8),
-            nearestTitle: trunc(state.nearestTitle, 200),
+            // JS schema 要求 nearestTitle 非空：空標題整包 invalid
+            // 會讓 ack 永不到達、介面死亡重載迴圈，退回誠實文案。
+            nearestTitle: truncNonEmpty(state.nearestTitle, 200,
+                                        fallback: "無法確認前方"),
             nearestDistance: trunc(state.nearestDistance, 100),
             nearestSub: trunc(state.nearestSub, 500),
             tiltDeg: clampFin(tiltDeg, -180, 180, 1),
@@ -483,12 +502,13 @@ struct WebUIView: UIViewRepresentable {
     /// 載入失敗回報綁 retryToken：舊 WebView 實例的遲到
     /// async 回報由呼叫端以 token 忽略，不寫新實例狀態。
     var onLoadFailedChange: ((Bool, Int) -> Void)? = nil
-    /// ready 已確認的實際載入版號與來源（健康確認用）：非 nil 表示
-    /// 該版 bridge 已 ready，source == .hotUpdate 時呼叫端可
+    /// 首幀 paint-ack 已確認的實際載入版號與來源（健康確認
+    /// 用）：非 nil 表示該版 bridge 已 ready 且首幀快照已
+    /// render 上屏，source == .hotUpdate 時呼叫端可
     /// HotUpdater.confirmHealthy(version:)；(nil, nil) 表示目前無
-    /// ready 介面（死亡恢復/載入失敗/重載開始），不可據此確認。
-    /// 第三參數為 retryToken，舊實例遲到 ready 由呼叫端忽略。
-    /// 載入中但未 ready 的版號見 Coordinator.loadedVersion。
+    /// 已確認介面（死亡恢復/載入失敗/重載開始/ready 未 paint），
+    /// 不可據此確認。第三參數為 retryToken，舊實例遲到回報
+    /// 由呼叫端忽略。載入中版號見 Coordinator.loadedVersion。
     var onLoadedVersionChange:
         ((String?, WebUILoader.Source?, Int) -> Void)? = nil
 
@@ -629,6 +649,10 @@ struct WebUIView: UIViewRepresentable {
         private var reloadDeferred = false  // 退避到期時在背景，回前景再載
         private var loadGeneration = 0
         private var readyGeneration = -1    // ready 每世代只收一次
+        /// 首幀 paint-ack 已確認的世代：ready 本身不解除備援/
+        /// 不確認健康，第一筆同世代 ack（render 成功 + 雙 rAF）
+        /// 才算介面真的就緒。世代遞增即自動未確認，不需各處重置。
+        private var paintConfirmedGeneration = -1
         private var recoveryAttempts = 0  // 連續未 ready 的恢復次數，ready 後歸零
         private var detached = false
         /// 恢復進行中（已排退避重載）：didFail + WebContent 終止等
@@ -687,15 +711,17 @@ struct WebUIView: UIViewRepresentable {
         /// 已掛規則，新 controller 無封鎖直接載入（fail-open）。
         private weak var ruleListController: WKUserContentController?
         private var ruleListIdentifier: String?
-        /// 分段 ready 逾時：總上限 4s（舊 8s×3 次+退避≈27s 才停
-        /// 備援）；編譯 1.5s / commit 2.5s / committed 後 ready 1.5s /
-        /// finished 後 0.75s，任一階段卡住提早恢復。本地三檔載入
-        /// 正常遠低於此，冷啟 WebContent 亦有餘裕。
-        private static let readyHardTimeoutSeconds: TimeInterval = 4
-        private static let compileTimeoutSeconds: TimeInterval = 1.5
+        /// 分段 ready 逾時：總上限 6s；編譯 3s / commit 2.5s /
+        /// committed 後 ready 2.5s / finished 後 1s，任一階段
+        /// 卡住提早恢復。真機冷啟（WebContent 程序啟動 + 規則
+        /// 首次編譯 + 模型 prepare 同期競爭）1.5s 編譯窗太緊，
+        /// 逾時會把世代作廢、編譯回呼被丟棄而反覆重來；等待
+        /// 期間畫面是 boot/原生備援（非綠），放寬不假綠。
+        private static let readyHardTimeoutSeconds: TimeInterval = 6
+        private static let compileTimeoutSeconds: TimeInterval = 3
         private static let commitTimeoutSeconds: TimeInterval = 2.5
-        private static let committedReadyTimeoutSeconds: TimeInterval = 1.5
-        private static let finishedReadyTimeoutSeconds: TimeInterval = 0.75
+        private static let committedReadyTimeoutSeconds: TimeInterval = 2.5
+        private static let finishedReadyTimeoutSeconds: TimeInterval = 1
         private static let maxRecoveryAttempts = 2
         private static let maxRecoveriesPerMinute = 5
         /// 凍結/ack 逾時與綠窗一致（擷取後 1.2 秒）：舊值 2/2.5 秒
@@ -745,23 +771,26 @@ struct WebUIView: UIViewRepresentable {
             detached = false
             installLifecycleObservers()
             messageHandler.onReady = { [weak self] in
-                // ready 綁載入世代：每世代只收一次，且須已 didCommit
-                // （gate 亦擋 commit 前的 ready 並短暫保留等 commit，
-                // 舊頁 ready 不得冒充新頁 ready 解除備援遮罩）。
+                // ready 綁載入世代：每世代只收一次。gate 只在
+                // didCommit 後（accepting）才轉交 ready、commit 前
+                // 短暫保留，世代與 frame URL 亦已把關；此處再以
+                // phase 拒絕只會把已被 handler 消耗的 ready 丟掉、
+                // 等不到第二個而逾時重載迴圈，故 loading（回呼
+                // 順序競態）亦接受。備援解除/健康確認不在此發，
+                // 等首筆 paint-ack（見 onAck），ready 不假就緒。
                 guard let self, !self.detached,
                       self.readyGeneration != self.loadGeneration,
-                      self.loadPhase == .committed
+                      self.loadPhase == .loading
+                        || self.loadPhase == .committed
                         || self.loadPhase == .finished else { return }
                 self.readyGeneration = self.loadGeneration
                 self.loadPhase = .ready
                 self.jsReady = true
-                self.recoveryAttempts = 0
+                // recoveryAttempts / invalidatedLoadedVersion 等
+                // 首幀 paint 確認才清（onAck）：ready 後無 ack 的
+                // 死亡仍計入有界恢復，不被 ready 洗掉額度。
                 self.staleResolutionReloads = 0
                 self.loadDeferredForDetecting = false
-                // 這版已 ready 證明可載入，失效標記清除；下次死亡
-                // 仍以 loadedVersion 綁定 discard，無限橫跳由
-                // recoveryTimestamps 窗口上限擋。
-                self.invalidatedLoadedVersion = nil
                 self.evalPending = [:]
                 self.evalFailures = 0
                 self.lastAckSeq = self.seq
@@ -780,11 +809,10 @@ struct WebUIView: UIViewRepresentable {
                 self.lastSentLevel = nil
                 self.lastSentSettingsOpen = nil
                 self.lastSentIsRunning = nil
-                self.onLoadFailed?(false)
-                // ready 已確認的實際載入版號：呼叫端健康確認
-                // （confirmHealthy）以此為準，不以當下 active 猜測。
-                self.onLoadedVersionChange?(self.loadedVersion,
-                                            self.loadedSource)
+                // 不在此解除備援/確認健康：先推首幀快照，JS
+                // render 成功且雙 rAF paint-ack 回來才算就緒
+                // （onAck 首筆確認）。ack 逾時走凍結恢復，
+                // 備援遮罩全程保留，不露未上屏的假介面。
                 self.pushSnapshot(force: true)
             }
             messageHandler.onAck = { [weak self] ackSeq in
@@ -828,6 +856,18 @@ struct WebUIView: UIViewRepresentable {
                 }
                 self.pendingFingerprints = self.pendingFingerprints
                     .filter { $0.key > ackSeq }
+                // 首幀 paint 確認（同世代第一筆 ack）：介面真的
+                // render + 上屏才解除備援遮罩、清恢復額度/失效
+                // 標記並回報實際載入版號供健康確認。stale 畫面
+                // 的 ack 亦算（畫面誠實 slate，非假綠）。
+                if self.paintConfirmedGeneration != self.loadGeneration {
+                    self.paintConfirmedGeneration = self.loadGeneration
+                    self.recoveryAttempts = 0
+                    self.invalidatedLoadedVersion = nil
+                    self.onLoadFailed?(false)
+                    self.onLoadedVersionChange?(self.loadedVersion,
+                                                self.loadedSource)
+                }
             }
             // sheet 開/關以原生認知為真相，變更當下強制回送快照同步
             // JS，避免節流/去重讓 settingsOpen 遲到、JS 本地防打架窗
@@ -929,9 +969,14 @@ struct WebUIView: UIViewRepresentable {
 
         private func appDidBecomeActive() {
             guard !detached else { return }
-            // suspendedAt 可能為 nil（attach 時已 inactive，沒收到
-            // willResignActive）：仍須重排 deadline/補載/同步，
-            // 不可直接返回讓 ready 逾時永遠不排。
+            // suspendedAt 可能為 nil（冷啟 launch inactive 期間
+            // attach，沒收到 willResignActive）：仍須重排
+            // deadline/補載/同步，不可直接返回讓 ready 逾時
+            // 永遠不排；且 launch inactive 期間 JS visibility
+            // hidden、rAF 不跑、ready/paint 被系統壓住，這段
+            // 不可計入逾時，否則一轉 active 就被 deadline
+            // 立即誤殺（下方 wasSuspended == false 分支補窗）。
+            let wasSuspended = suspendedAt != nil
             let delta = suspendedAt.map { max(0, nowUptime() - $0) } ?? 0
             suspendedAt = nil
             // 把 inactive/背景期間從各年齡扣除：JS 與原生同時被
@@ -955,6 +1000,36 @@ struct WebUIView: UIViewRepresentable {
                 loadStartedAt += delta
                 phaseDeadlineAt += delta
                 hardDeadlineAt += delta
+            }
+            if !wasSuspended {
+                // 冷啟 launch inactive 補窗（見上）：載入階段給
+                // 完整階段窗、ready 未 paint 確認給完整 ack 窗。
+                // 已 paint 確認的正常畫面不補窗，不延長綠窗；
+                // 補窗期間畫面為 boot/備援/stale，非假綠。
+                let now = nowUptime()
+                if jsReady,
+                   paintConfirmedGeneration != loadGeneration {
+                    lastAckAt = now
+                    paintAckDeadline = now + Self.ackTimeoutSeconds
+                } else if !jsReady, loadPhase != .idle,
+                          loadPhase != .ready {
+                    let phaseTimeout: TimeInterval
+                    switch loadPhase {
+                    case .compiling:
+                        phaseTimeout = Self.compileTimeoutSeconds
+                    case .loading:
+                        phaseTimeout = Self.commitTimeoutSeconds
+                    case .committed:
+                        phaseTimeout = Self.committedReadyTimeoutSeconds
+                    case .finished:
+                        phaseTimeout = Self.finishedReadyTimeoutSeconds
+                    case .idle, .ready:
+                        phaseTimeout = 0
+                    }
+                    phaseDeadlineAt = max(phaseDeadlineAt,
+                                          now + phaseTimeout)
+                    hardDeadlineAt = max(hardDeadlineAt, phaseDeadlineAt)
+                }
             }
             if reloadDeferred {
                 reloadDeferred = false
@@ -1219,7 +1294,7 @@ struct WebUIView: UIViewRepresentable {
             }
             // 分段 ready 計時自載入開始（含規則編譯）：編譯永不回呼、
             // 導航不 commit、bridge.js 不 ready 各有階段逾時，總上限
-            // 4 秒；首載失敗不再等約 27 秒才停在原生備援。
+            // 6 秒；等待期間 boot/備援誠實顯示，不假綠。
             loadPhase = .compiling
             loadStartedAt = nowUptime()
             hardDeadlineAt = loadStartedAt + Self.readyHardTimeoutSeconds
@@ -1316,6 +1391,17 @@ struct WebUIView: UIViewRepresentable {
         /// WebKit 正規化後的 style.css/bridge.js 請求會被自己擋下。
         /// cache 綁 controller 身分 + 規則內容 SHA-256 identifier：
         /// 同 controller 同規則才沿用，controller 重建必重掛。
+        ///
+        /// P0 真機介面永遠未就緒根源：WebKit content blocker 的
+        /// url-filter regex 是 JS regex 的嚴格子集，不支援
+        /// alternation「|」（也不支援 {n,m}、\d 類跳脫）。
+        /// 舊寫法把三檔合併成 (index\.html|style\.css|bridge\.js)
+        /// 單條規則，compileContentRuleList 必失敗 ->
+        /// contentRuleFailure -> 從未 loadFileURL -> 恢復迴圈
+        /// 停原生備援（bundled 亦然）。改每檔一條 ignore 規則；
+        /// 跳脫只跳 content-blocker 支援的 meta 字元，不用
+        /// NSRegularExpression.escapedPattern（會產出 \/ \- 等
+        /// ICU 寫法，不在子集保證內）。
         private func installContentRules(root: URL, generation: Int,
                                          completion: @escaping @MainActor (Bool) -> Void) {
             guard let webView else { completion(false); return }
@@ -1331,13 +1417,32 @@ struct WebUIView: UIViewRepresentable {
                 ["trigger": ["url-filter": ".*"],
                  "action": ["type": "block"]],
             ]
+            // 只跳脫 content-blocker regex 子集的 meta 字元；
+            // 其餘（/ : - 等）保持字面。rootString 為
+            // absoluteString（已 percent-encode，純 ASCII），
+            // 符合 url-filter ASCII 限制。
+            func escapeLiteral(_ text: String) -> String {
+                var escaped = ""
+                for character in text {
+                    if "\\.^$*+?()[]{}|".contains(character) {
+                        escaped.append("\\")
+                    }
+                    escaped.append(character)
+                }
+                return escaped
+            }
             for rootString in rootStrings {
-                let pattern = "^"
-                    + NSRegularExpression.escapedPattern(for: rootString)
-                    + "(index\\.html|style\\.css|bridge\\.js)$"
-                ruleObjects.append(
-                    ["trigger": ["url-filter": pattern],
-                     "action": ["type": "ignore-previous-rules"]])
+                // 每檔一條規則（無 alternation，見上方 P0 註解）；
+                // url-filter 預設大小寫不敏感，明示 false，
+                // canonical URL 路徑大小寫（WebUI/UUID）不誤擋。
+                for fileName in ["index.html", "style.css", "bridge.js"] {
+                    let pattern = "^" + escapeLiteral(rootString)
+                        + escapeLiteral(fileName) + "$"
+                    ruleObjects.append(
+                        ["trigger": ["url-filter": pattern,
+                                     "url-filter-is-case-sensitive": false],
+                         "action": ["type": "ignore-previous-rules"]])
+                }
             }
             // JSONSerialization 產生規則字串，不手寫跳脫（反斜線/
             // 引號跳脫錯誤會讓編譯必失敗、介面永遠進備援）。
@@ -1359,17 +1464,28 @@ struct WebUIView: UIViewRepresentable {
                 forIdentifier: identifier, encodedContentRuleList: rules)
             { [weak self, weak controller] ruleList, _ in
                 MainActor.assumeIsolated {
-                    guard let self, !self.detached,
-                          self.loadGeneration == generation else { return }
+                    guard let self, !self.detached else { return }
+                    let isCurrentGeneration =
+                        self.loadGeneration == generation
                     guard let ruleList, let controller,
                           self.webView?.configuration
                             .userContentController === controller
-                    else { completion(false); return }
+                    else {
+                        // 過期世代的失敗不打擾新世代載入。
+                        if isCurrentGeneration { completion(false) }
+                        return
+                    }
+                    // 編譯成功即掛上並入 cache，即使世代已過期
+                    // （逾時恢復先行）：下一次 load 同根目錄直接
+                    // cache 命中同步完成，不重複編譯再逾時。
+                    // 過期世代只不呼叫 completion 載入舊頁；
+                    // 新世代若換根目錄，其 install 會 removeAll
+                    // 後掛自己的規則，導航前必經該步。
                     controller.removeAllContentRuleLists()
                     controller.add(ruleList)
                     self.ruleListController = controller
                     self.ruleListIdentifier = identifier
-                    completion(true)
+                    if isCurrentGeneration { completion(true) }
                 }
             }
         }
@@ -1471,7 +1587,7 @@ struct WebUIView: UIViewRepresentable {
             }
             recoveryAttempts += 1
             // 小退避（0.5s/1s）避免 WebContent 連續崩潰時重載迴圈
-            // 燒 CPU；配合 4 秒分段逾時，首載全失敗約 13 秒內停備援
+            // 燒 CPU；配合 6 秒分段逾時，首載全失敗有界停備援
             // （備援遮罩在第一次恢復即已顯示，非等到最後）。
             reloadWork?.cancel()
             let work = DispatchWorkItem { [weak self] in
@@ -1857,7 +1973,7 @@ struct WebUIView: UIViewRepresentable {
 
         /// 載入階段推進（分段逾時 + gate 世代放行）：didCommit 後
         /// 才接受該世代 ready/一般訊息；didFinish 後 ready 只剩
-        /// 0.75 秒收尾寬限。舊世代的遲到回呼在 phase 不符時忽略
+        /// 1 秒收尾寬限。舊世代的遲到回呼在 phase 不符時忽略
         /// （compiling/idle/ready 階段的 commit/finish 不推進）。
         func webView(_ webView: WKWebView,
                      didCommit navigation: WKNavigation!) {
@@ -2063,7 +2179,13 @@ private final class WebMessageGate: NSObject, WKScriptMessageHandler {
                 return
             }
         case "ready":
-            guard consumeBucket("ready", capacity: 3, refillPerSecond: 1)
+            // bridge.js 在首幀快照前每 300ms 重送 ready（首送
+            // 可能在 commit 前被保留逾時丟棄，單送會等不到
+            // 第二個而 ready 逾時迴圈）。已收/保留中的重複
+            // ready 直接丟棄且不吃 bucket，合法重送不被節流
+            // 誤殺；每世代仍只轉交一次（readySeen 把關）。
+            guard !readySeen, pendingReadyMessage == nil,
+                  consumeBucket("ready", capacity: 3, refillPerSecond: 1)
             else { return }
         default:
             guard consumeBucket("control", capacity: 10, refillPerSecond: 10)

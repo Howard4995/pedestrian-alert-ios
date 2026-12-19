@@ -322,8 +322,11 @@ final class HotUpdater {
         "index.html", "style.css", "bridge.js",
     ]
     static let maxUIFileBytes = 5 * 1024 * 1024
-    /// 模型熱更新本期不啟用：manifest 含模型檔整包拒絕並回報
-    /// outcome=.modelUpdateNotEnabled，不忽略、不半套用。
+    /// UI/參數熱更新包不含模型：manifest 含模型檔整包拒絕
+    /// 並回報 outcome=.modelUpdateNotEnabled，不忽略、不
+    /// 半套用。模型走獨立下載通道 ModelStore（同一
+    /// manifest 格式/公鑰，內容契約恰雙模型 6 檔），
+    /// 兩通道分開避免 UI 健康確認背書未 smoke 的模型。
     static let modelUpdateEnabled = false
     static let modelExtensions: Set<String> = [
         "zip", "mlmodel", "onnx", "bin",
@@ -3258,8 +3261,11 @@ final class HotUpdater {
         }
     }
 
-    /// 簽章與內容驗證（不含新鮮度/殼相容，供槽重驗共用）。
-    static func verifySignatureAndContents(
+    /// 只驗 Ed25519 簽章（既有公鑰/canonical 位元組）：
+    /// 模型通道（ModelStore）與 UI/參數通道共用同一信任錨，
+    /// 內容契約各自把關（模型 manifest 含模型檔，UI 通道
+    /// 仍整包拒絕，見 verifySignatureAndContents）。
+    static func verifySignatureOnly(
         _ manifest: HotUpdateManifest) throws {
         guard isActivationAllowed,
               let keyData = decodeCanonicalBase64(publicKeyBase64),
@@ -3275,6 +3281,12 @@ final class HotUpdater {
               publicKey.isValidSignature(signature,
                                          for: canonicalData(manifest))
         else { throw HotUpdateError.badSignature }
+    }
+
+    /// 簽章與內容驗證（不含新鮮度/殼相容，供槽重驗共用）。
+    static func verifySignatureAndContents(
+        _ manifest: HotUpdateManifest) throws {
+        try verifySignatureOnly(manifest)
 
         guard packVersionKey(manifest.version) != nil,
               shellVersionParts(manifest.minShellVersion) != nil
@@ -3604,7 +3616,7 @@ final class RedirectGuard: NSObject, URLSessionDataDelegate {
         var sha256Hex: String
     }
 
-    private let allowedHost: String?
+    private let allowedHosts: Set<String>
     private let allowedPort: Int?
     private let lock = NSLock()
     private var generation = 0
@@ -3620,8 +3632,20 @@ final class RedirectGuard: NSObject, URLSessionDataDelegate {
     private var deadlineTimer: DispatchWorkItem?
 
     init(allowedHost: String?, allowedPort: Int?) {
-        self.allowedHost = allowedHost?.lowercased(
-            with: Locale(identifier: "en_US_POSIX"))
+        self.allowedHosts = allowedHost.map {
+            [$0.lowercased(with: Locale(identifier: "en_US_POSIX"))]
+        } ?? []
+        self.allowedPort = allowedPort
+    }
+
+    /// 多 host 版（模型通道 GitHub Release 資產重導向：
+    /// github.com -> release-assets.githubusercontent.com）。
+    /// 仍限 https + 指定 port；呼叫端只能給固定白名單，
+    /// 不可由 manifest 內容決定。
+    init(allowedHosts: Set<String>, allowedPort: Int?) {
+        self.allowedHosts = Set(allowedHosts.map {
+            $0.lowercased(with: Locale(identifier: "en_US_POSIX"))
+        })
         self.allowedPort = allowedPort
     }
 
@@ -3808,7 +3832,7 @@ final class RedirectGuard: NSObject, URLSessionDataDelegate {
             with: Locale(identifier: "en_US_POSIX"))
         let ok = isCurrent
             && request.url?.scheme == "https"
-            && allowedHost != nil && host == allowedHost
+            && host != nil && allowedHosts.contains(host!)
             && request.url?.port == allowedPort
             && request.url?.user == nil
         completionHandler(ok ? request : nil)
@@ -3828,7 +3852,7 @@ final class RedirectGuard: NSObject, URLSessionDataDelegate {
               let http = response as? HTTPURLResponse,
               http.statusCode == 200,
               http.url?.scheme == "https",
-              allowedHost != nil, host == allowedHost,
+              let host, allowedHosts.contains(host),
               http.url?.port == allowedPort,
               http.expectedContentLength <= Int64(currentCap) else {
             completionHandler(.cancel)

@@ -82,15 +82,26 @@ func checkShape(base: String, name: String, shape: [Int],
                 constraint: MLMultiArrayConstraint? = nil) {
     // 宣告形狀含 0/空時鏡像 Detector 的 shapeRange 證明：
     // 列數 range 上界 >0、末維 range 涵蓋 4/80，固定
-    // 0 列壞模型 CI 先擋，不等真機拒載。
+    // 0 列壞模型 CI 先擋，不等真機拒載。無界上界哨兵
+    // 與 Detector 同判讀：真機 row range {0, Int.min}，
+    // length<0（含 Int.min）/Int.max 皆視為無界
+    // （上界 Int.max）；location 負值（含 Int.min/-1）
+    // 為下界未定哨兵，有效下界以 0 計，length 有限時
+    // 上界仍以原始 location+length 計、不憑空放大。
+    // 合成推論實際形狀把關不變。
     if declared, !expect.isDepth,
        shape.isEmpty || shape.contains(0) {
         let lastDim = name == "coordinates" ? 4 : 80
+        func rangeLower(_ r: NSRange) -> Int {
+            max(r.location, 0)
+        }
         func rangeUpper(_ r: NSRange) -> Int? {
-            if r.length == Int.max { return Int.max }
+            if r.length < 0 || r.length == Int.max {
+                return Int.max
+            }
             let (sum, overflow) = r.location
                 .addingReportingOverflow(r.length)
-            return overflow ? nil : sum
+            return overflow ? Int.max : sum
         }
         guard let constraint,
               constraint.shapeConstraint.type == .range else {
@@ -102,9 +113,9 @@ func checkShape(base: String, name: String, shape: [Int],
             .sizeRangeForDimension.map { $0.rangeValue }
         guard ranges.count == 2,
               let rowUpper = rangeUpper(ranges[0]),
-              rowUpper > 0, ranges[0].location <= 4096,
+              rowUpper > 0, rangeLower(ranges[0]) <= 4096,
               let lastUpper = rangeUpper(ranges[1]),
-              ranges[1].location <= lastDim,
+              rangeLower(ranges[1]) <= lastDim,
               lastUpper >= lastDim else {
             fail("\(base): output '\(name)' shapeRange "
                 + "\(ranges) cannot produce [N,\(lastDim)]")

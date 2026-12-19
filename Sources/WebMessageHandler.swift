@@ -12,7 +12,7 @@ import WebKit
 /// window.webkit.messageHandlers.native.postMessage({ type: "settingsOpen" });
 /// window.webkit.messageHandlers.native.postMessage({ type: "settingsClose" });
 /// window.webkit.messageHandlers.native.postMessage({ type: "ready" });
-/// window.webkit.messageHandlers.native.postMessage({ type: "ack", seq: 42 });
+/// window.webkit.messageHandlers.native.postMessage({ type: "ack", seq: 42, gen: 1 });  // gen 必填，須等於快照 gen，缺/錯被 gate 擋
 /// window.webkit.messageHandlers.native.postMessage({
 ///   type: "settings",
 ///   values: { phoneHeightM: 1.10, soundOn: true }   // 只送有改的欄位
@@ -21,7 +21,7 @@ import WebKit
 /// ```
 ///
 /// 定版單套：handler 名只有 `native`，bridge.js 同步使用此名。
-/// 事件：ready/ack{seq}/start/stop/toggleMute/settingsOpen/
+/// 事件：ready/ack{seq,gen}/start/stop/toggleMute/settingsOpen/
 /// settingsClose/settings{values}/clearSettings。舊別名（mute30/
 /// preview*/settingsToggle 等）一律不受理，避免雙套協定漂移。
 /// 來源檢查（P0-3）：只收主 frame、且 frame URL 恰為目前載入根目錄
@@ -30,7 +30,7 @@ import WebKit
 ///
 /// 事件 -> 原生對應：
 /// - ready            -> 重置 sheet 同步狀態、engine.prepare()、呼叫 onReady
-/// - ack {seq}        -> onAck(seq)（快照確認，WebBridge 凍結偵測用）
+/// - ack {seq,gen}    -> onAck(seq)（gen 由 gate 驗證等於目前載入世代）（快照確認，WebBridge 凍結偵測用）
 /// - start            -> engine.start()（已在跑則忽略，避免重啟 watchdog/相機；
 ///                       非前景（inactive/background）一律拒，見下）
 /// - stop             -> engine.stop()（未在跑則忽略）

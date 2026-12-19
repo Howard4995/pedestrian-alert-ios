@@ -1,0 +1,192 @@
+/* ============================================================
+   Native 設計 Token（唯一來源）
+   依據：專案根目錄 DESIGN.md（Native 風格）與參考圖
+   https://stringers.io/styles/refs/native.jpg
+   （暖白 canvas、頂部 mist＋一團 glow、浮起的毛玻璃面板、
+     系統字體、單一柔和 amber tint）
+
+   使用規則：
+   1. 新寫／改版的樣式一律用這裡的 var(--*)，不要再寫死色碼、
+      圓角或字級；需要新值先加 token，不要在元件裡發明。
+   2. style.css 既有的 --bg/--panel/--text/--cyan/--radius 等
+      是舊深色版的遺留變數，逐步遷移到本檔後刪除；本檔刻意
+      不重用 --glass/--radius 這兩個已被舊樣式佔用的名字
+      （舊 --glass 是漸層、舊 --radius 是 20px），避免互相覆寫。
+   3. 本檔只定義變數，不套用任何版面；切換外觀（canvas、
+      color-scheme 等）由後續改版任務一起做，避免半套狀態。
+   4. DESIGN.md 的 pt 在 iOS WebView 的 CSS 裡以 px 等值使用。
+   5. 警告語意色（--danger/--caution/--ok）不屬於裝飾配色：
+      只用在警告狀態，不得拿來做一般強調；amber 預算
+      （每畫面 2–4 個小記號）不含警告橫幅本身。
+
+   ⚠ 熱更新注意：目前熱更新與 WebUILoader 只認
+   index.html/style.css/bridge.js 三檔，tokens.css 不在包內。
+   App bundle 版（folder reference 整包 WebUI/）可正常
+   @import；熱更新版若未處理，@import 會失敗、token 全部
+   未定義。後續任務必須二選一：把三檔契約擴成四檔，或在
+   打包時把本檔 inline 進 style.css。在那之前，不要假設
+   熱更新環境拿得到這些變數。
+   ============================================================ */
+
+:root{
+  /* ---------- 顏色：Canvas 與表面（淺色，預設） ---------- */
+  --canvas:#F6F6F4;            /* 暖白頁面底色，不是純白、不是冷灰 */
+  --well:#ECECE9;              /* 凹陷填色：分段控制軌道、選取 pill、進度軌 */
+  --hairline:#DCDCD8;          /* 0.5px 列分隔線、1px 圖表基線 */
+  --glass-panel:rgba(255,255,255,.72);       /* 毛玻璃面板（配 blur） */
+  --glass-clear:rgba(255,255,255,.50);       /* 疊在景色上的清透玻璃 */
+  --glass-opaque:rgba(255,255,255,.78);      /* 無 blur 時的替代填色 */
+  --rim:rgba(255,255,255,.8);                /* 面板邊緣（平面替代值） */
+  --rim-gradient:linear-gradient(180deg,
+    rgba(255,255,255,.95), rgba(255,255,255,.25)); /* 上亮下淡的受光邊 */
+
+  /* ---------- 顏色：文字 ---------- */
+  --ink:#111113;               /* 數字、標題、列標題 */
+  --ink-2:#6E6E73;             /* 單位、副標、尾值、說明 */
+  --ink-3:#B4B4B9;             /* chevron、過去列圖示、未來虛線 */
+  --ink-on-glow:#111113;       /* glow 填色上的字，兩種外觀都用 ink，不用白 */
+
+  /* ---------- 顏色：唯一 tint 與氛圍（只在玻璃後面） ---------- */
+  --amber:#B4791F;             /* 選取狀態、目前列、圖表已走段、now 點 */
+  --glow:#F2C97A;              /* amber 的淺色同胞：光暈、面積填色、主按鈕 */
+  --mist:#DCE5EB;              /* 頂部冷色霧面漸層 */
+  --haze:#F7EAD7;              /* 暖色氛圍變體（黃昏／慶祝主題） */
+  --dusk:#F4E2C8;              /* 暖色氛圍變體（較深） */
+  --scenic-mid:#F3EFE8;        /* scenic 漸層中段 */
+
+  /* ---------- 顏色：語意（僅警告／狀態，見檔頭規則 5） ---------- */
+  --danger:#C2452D;
+  --caution:var(--amber);
+  --ok:#3F7D58;
+
+  /* ---------- 氛圍背景（background-image 值，疊在 canvas 上） ----------
+     Quiet：清單／圖表／設定畫面預設。頂部 330px mist 90%→0，
+     右上 92%/85px 一團半徑 250px 的 glow 34%→0。
+     Scenic：主畫面／詳情。頂部 580px mist→scenic-mid→canvas，
+     glow 在 80%/175px、半徑約半個螢幕寬，55%→16%→0。
+     冷霧必須看得見、暖光只是右側一池；整片洗黃就是錯的。 */
+  --atmosphere-quiet:
+    radial-gradient(250px circle at 92% 85px,
+      rgba(242,201,122,.34), rgba(242,201,122,0) 100%),
+    linear-gradient(180deg,
+      rgba(220,229,235,.9), rgba(220,229,235,0) 330px);
+  --atmosphere-scenic:
+    radial-gradient(50vw circle at 80% 175px,
+      rgba(242,201,122,.55), rgba(242,201,122,.16) 33%,
+      rgba(242,201,122,0) 100%),
+    linear-gradient(180deg,
+      var(--mist) 0, var(--scenic-mid) 325px, var(--canvas) 476px,
+      var(--canvas) 580px);
+
+  /* ---------- 玻璃材質與陰影（全系統只有一種陰影） ---------- */
+  --glass-blur:24px;           /* backdrop-filter: blur(var(--glass-blur)) */
+  --shadow-panel:0 10px 30px rgba(17,17,19,.07);
+  --shadow-chip:0 1px 3px rgba(0,0,0,.08);   /* 僅選取中的分段／chip */
+
+  /* ---------- 圓角（8 與 24 之間不准有卡片圓角） ---------- */
+  --radius-progress:4px;       /* 進度軌 */
+  --radius-ribbon:8px;         /* ribbon、列內小圖 */
+  --radius-tile:24px;          /* 磚、單列面板、快速動作 */
+  --radius-panel:26px;         /* 清單面板 */
+  --radius-hero:28px;          /* 主面板、圖表面板、sheet 頂角 */
+  --radius-full:9999px;        /* 膠囊：按鈕、pill、分段控制、tab bar */
+
+  /* ---------- 間距與尺寸 ---------- */
+  --page-hero:20px;            /* 主畫面／詳情頁邊距 */
+  --page-list:16px;            /* 大標題清單頁邊距 */
+  --panel-gap:14px;            /* 面板間距 */
+  --panel-gap-tight:12px;      /* 相關聯的一對面板 */
+  --panel-pad-x:18px;          /* 面板內左右（18–20） */
+  --panel-pad-y:16px;          /* 面板內上下（16–20；清單面板用 4） */
+  --hero-to-panel:46px;        /* hero 區塊到第一塊面板（緊湊時 30） */
+  --row-height:54px;           /* 單行列 */
+  --row-height-two:66px;       /* 雙行列 */
+  --row-icon-col:30px;         /* 列首圖示欄寬（圖示 18px 裸放，不加色磚） */
+  --toolbar-size:44px;         /* 浮動玻璃圓鈕 */
+  --tabbar-height:62px;        /* 浮動膠囊 tab bar */
+  --primary-height:50px;       /* 主膠囊按鈕 */
+  --touch-min:44px;            /* 最小觸控目標 */
+  --scroll-bottom-pad:100px;   /* 內容捲到浮動 tab bar 下方的留白 */
+
+  /* ---------- 字體 ---------- */
+  --font-sans:-apple-system,"SF Pro Text","PingFang TC","PingFang SC",
+    system-ui,sans-serif;      /* 系統字體唯一；繁中 PingFang TC 優先 */
+  --numeric:tabular-nums;      /* 列值／stamp／圖表標籤；36px 以上大數字用比例數字 */
+
+  --weight-regular:400;
+  --weight-medium:500;         /* 大數字用 medium，不用 bold */
+  --weight-semibold:600;
+  --weight-bold:700;           /* 僅大標題與目前時段軸標籤 */
+
+  /* 字級階層（單位字級約為數字的 40%，同基線、ink-2） */
+  --figure-hero:96px;    --figure-hero-unit:38px;
+  --figure-panel:64px;   --figure-panel-unit:26px;
+  --figure-tile:36px;    --figure-tile-unit:17px;
+  --text-title:34px;           /* 大標題 700 */
+  --text-keyword:26px;         /* 面板內一詞答案 600 */
+  --text-statement:20px;       /* 大數字下的說明句 600 */
+  --text-body:17px;            /* 列標題／內文（目前列 600） */
+  --text-label:15px;           /* 面板／區塊標籤 600、ink-2 */
+  --text-sub:15px;             /* 副標／附註 ink-2 */
+  --text-caption:13px;         /* stamp 標籤、圖表 callout */
+  --text-axis:12px;            /* 軸標籤 ink-2 */
+  --text-tab:10px;             /* tab 標籤 600 */
+
+  /* 字距只給數字與拉丁字母；中文保持 0 */
+  --tracking-figure-hero:-2.4px;
+  --tracking-figure-panel:-1.6px;
+  --tracking-figure-tile:-.9px;
+  --tracking-keyword:-.4px;
+  --leading-figure:1.05;
+
+  /* ---------- 動效與焦點 ---------- */
+  --ease-spring:cubic-bezier(.32,.72,0,1);  /* 系統彈簧的近似 */
+  --duration-tab:250ms;        /* tab 選取 pill 滑動 */
+  --duration-panel:300ms;      /* 面板淡入＋上浮 8px */
+  --duration-figure:400ms;     /* 數字 count-up */
+  --press-scale:.97;           /* 按下：縮放＋透明度 .7 */
+  --press-opacity:.7;
+  --focus-ring:3px solid var(--amber);  /* 取代舊版 cyan 第二色相 */
+}
+
+/* ---------- 深色外觀 ----------
+   canvas 近黑、玻璃轉深灰、陰影消失改由 rim（白 18%）撐邊、
+   mist 轉深藍灰、glow 透明度約減半；ink-on-glow 不變。 */
+@media (prefers-color-scheme:dark){
+  :root{
+    --canvas:#0B0B0D;
+    --well:#2A2A2E;
+    --hairline:#303034;
+    --glass-panel:rgba(44,44,48,.60);
+    --glass-clear:rgba(44,44,48,.40);
+    --glass-opaque:rgba(44,44,48,.78);
+    --rim:rgba(255,255,255,.18);
+    --rim-gradient:linear-gradient(180deg,
+      rgba(255,255,255,.18), rgba(255,255,255,.04));
+
+    --ink:#F5F5F7;
+    --ink-2:#98989F;
+    --ink-3:#4A4A50;
+
+    --amber:#E9B45C;
+    --glow:#F3CB84;
+    --mist:#141A20;
+    --scenic-mid:#17181B;
+
+    --atmosphere-quiet:
+      radial-gradient(250px circle at 92% 85px,
+        rgba(243,203,132,.17), rgba(243,203,132,0) 100%),
+      linear-gradient(180deg,
+        rgba(20,26,32,.9), rgba(20,26,32,0) 330px);
+    --atmosphere-scenic:
+      radial-gradient(50vw circle at 80% 175px,
+        rgba(243,203,132,.28), rgba(243,203,132,.08) 33%,
+        rgba(243,203,132,0) 100%),
+      linear-gradient(180deg,
+        var(--mist) 0, var(--scenic-mid) 325px, var(--canvas) 476px,
+        var(--canvas) 580px);
+
+    --shadow-panel:none;
+    --shadow-chip:0 1px 3px rgba(0,0,0,.35);
+  }
+}

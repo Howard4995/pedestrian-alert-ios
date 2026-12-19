@@ -401,11 +401,21 @@ final class Detector {
                 if shape[0] > 0 { fixedRows.append(shape[0]) }
             }
             // 0 維/空 shape 須以 shapeRange 證明彈性：
-            // NSRange location=下界、length=上界-下界
-            // （無界 length=NSUIntegerMax）。列數 range
-            // 上界須 >0（能產出列，固定 0 列壞模型拒載）；
-            // 末維 range 須涵蓋 lastDim。shape 明示 -1
-            // 彈性者不需 range 證明（smoke 實際形狀把關）。
+            // NSRange location=下界、length=上界-下界。
+            // 無界上界的哨兵呈現不只一種：真機 row range
+            // 為 {0, Int.min}（length=Int.min），亦可能
+            // length<0（如 -1）或 length=Int.max，三者皆
+            // 視為無界（上界 Int.max）——舊版只認 Int.max，
+            // {0, Int.min} 被誤拒、真機失明。location 為
+            // 負值（含 Int.min/-1）是下界未定哨兵，有效
+            // 下界以 0 計（維度不可為負）；但 length 有限
+            // 時上界仍以原始 location+length 計，不因下界
+            // 正規化憑空放大（{-1, 1} 上界仍為 0）。列數
+            // range 上界須 >0（能產出列，固定 0 列壞模型
+            // 拒載）；末維 range 須涵蓋 lastDim。shape 明示
+            // -1 彈性者不需 range 證明。此處只放寬哨兵
+            // 判讀，smoke 實際形狀把關（[N,4]/[N,80]、
+            // N≤4096、有限值）不變。
             let needsRangeProof = shape.isEmpty
                 || shape.contains(0)
             if needsRangeProof {
@@ -417,21 +427,33 @@ final class Detector {
                 guard ranges.count == 2 else {
                     return reject("output '\(name)' range count \(ranges.count)")
                 }
+                func rangeLower(_ r: NSRange) -> Int {
+                    // 負 location = 下界未定哨兵，有效下界 0。
+                    max(r.location, 0)
+                }
                 func rangeUpper(_ r: NSRange) -> Int? {
-                    if r.length == Int.max { return Int.max }
+                    // length<0（含 Int.min）/Int.max = 無界哨兵。
+                    if r.length < 0 || r.length == Int.max {
+                        return Int.max
+                    }
                     let (sum, overflow) = r.location
                         .addingReportingOverflow(r.length)
-                    return overflow ? nil : sum
+                    // length 已非負，overflow 只可能來自正
+                    // location+正 length，真上界超過 Int.max，
+                    // 以 Int.max 封頂；負哨兵 location 配有限
+                    // length 不 overflow，sum 為負、由下方
+                    // 上界門檻拒載，不憑空證明能產出。
+                    return overflow ? Int.max : sum
                 }
                 let rowRange = ranges[0]
                 guard let rowUpper = rangeUpper(rowRange),
-                      rowUpper > 0, rowRange.location <= 4096
+                      rowUpper > 0, rangeLower(rowRange) <= 4096
                 else {
                     return reject("output '\(name)' row range \(rowRange) cannot produce rows")
                 }
                 let lastRange = ranges[1]
                 guard let lastUpper = rangeUpper(lastRange),
-                      lastRange.location <= lastDim,
+                      rangeLower(lastRange) <= lastDim,
                       lastUpper >= lastDim else {
                     return reject("output '\(name)' last range \(lastRange) excludes \(lastDim)")
                 }
