@@ -540,6 +540,23 @@ final class HotUpdateSession: ObservableObject {
                         }
                         statusText += "；模型 \(version) 已下載驗證"
                             + "（下載版優先，內建版備援）"
+                    case .pendingHealthConfirmation(let version):
+                        // 已切換 active 但健康確認未完成：
+                        // 閒置時立即成對 reload，由
+                        // loadModels 成功 confirm／失敗
+                        // quarantine 後成對退回，不可只
+                        // 顯示狀態放著未確認版不管（下次
+                        // 程序會被當未確認試用隔離）。
+                        // 偵測中不換模型，下次閒置檢查
+                        // 再回此 case 觸發。
+                        if !engine.isRunning {
+                            engine.reloadModelsFromStoreIfIdle()
+                            statusText += "；模型 \(version) 待健康"
+                                + "確認，已觸發閒置成對載入確認"
+                        } else {
+                            statusText += "；模型 \(version) 待健康"
+                                + "確認，停止偵測後閒置載入確認"
+                        }
                     case .replayBlocked(let version,
                                         let highestSeen):
                         statusText += "；模型 \(version) 低於本機"
@@ -2204,7 +2221,7 @@ struct ContentView: View {
             // 背景中不宣讀。
             guard scenePhase == .active else { return }
             announce(enabled
-                ? "開啟後偵測中切背景會嘗試浮起視訊預覽窗，不保證浮起；浮起且多工相機啟用成功時相機與偵測繼續、浮窗顯示警告橫幅，聲震依通道開關、靜音與可用性。收起浮窗即暫停偵測；裝置不支援多工相機、或自簽 profile 未含 multitasking-camera-access entitlement 時降級暫停。資格齊備時鎖屏也可能繼續相機與偵測。切背景前請先關閉設定或 PiP 面板，面板開啟時浮窗可能無法浮起。開關會保存，下次開啟 App 仍保持開啟。背景續跑靠 voip 背景模式保活，長時間可能增加耗電與發熱，尚未真機量測"
+                ? "開啟後偵測中切背景會嘗試浮起視訊預覽窗，不保證浮起；浮起且多工相機啟用成功時相機與偵測繼續、浮窗顯示警告橫幅，聲震依通道開關、靜音與可用性。收起浮窗即暫停偵測；裝置不支援多工相機或多工相機啟用失敗時降級暫停。iOS 18 以上 voip 路徑不需 restricted entitlement（multitasking-camera-access），不要把該 entitlement 塞入自簽 profile。多工相機啟用成功時鎖屏也可能繼續相機與偵測。切背景前請先關閉設定或 PiP 面板，面板開啟時浮窗可能無法浮起。開關會保存，下次開啟 App 仍保持開啟。背景續跑靠 voip 背景模式保活，長時間可能增加耗電與發熱，尚未真機量測"
                 : "已關閉並保存，浮窗收起中；之後切到背景或鎖屏時偵測暫停且無浮窗")
         }
         .onChange(of: engine.pipPhase) { _, phase in
@@ -2226,9 +2243,20 @@ struct ContentView: View {
                     ? "PiP 視訊預覽窗已收起，偵測進行中；切到背景或鎖屏將暫停且無浮窗提示"
                     : "PiP 視訊預覽窗已收起，偵測已暫停，沒有在保護你")
             case .active:
-                announce(engine.isRunning
-                    ? "PiP 視訊預覽窗顯示中，相機與偵測進行中，警告橫幅會顯示在浮窗"
-                    : "PiP 視訊預覽窗顯示中，但偵測已暫停，沒有在保護你")
+                // active 只代表浮窗顯示，不代表多工相機已
+                // 啟用、背景偵測會續跑：依 multitasking
+                // 分流宣讀，不假保證（與 chip 文案同向）。
+                if !engine.isRunning {
+                    announce("PiP 視訊預覽窗顯示中，但偵測已暫停，沒有在保護你")
+                } else if pipMultitaskingUnsupported {
+                    announce("PiP 視訊預覽窗顯示中，前景偵測進行中；但多工相機不支援或啟用失敗，切到背景或鎖屏偵測將暫停，浮窗至多顯示暫停卡片，不會在背景繼續保護你")
+                } else if engine.pipMultitaskingCameraSupported == nil {
+                    announce("PiP 視訊預覽窗顯示中，前景偵測進行中；多工相機是否支援確認中，不保證切背景或鎖屏後偵測續跑，可能降級暫停")
+                } else if engine.pipBackgroundContinuationActive {
+                    announce("PiP 視訊預覽窗顯示中，背景續跑已確認，相機與偵測進行中，警告橫幅會顯示在浮窗")
+                } else {
+                    announce("PiP 視訊預覽窗顯示中，前景偵測進行中；背景續跑待確認，不保證切背景或鎖屏後偵測續跑")
+                }
             case .idle:
                 // anchorNotReady/disarming 後 phase 回 idle：
                 // chip 已掛上時 onAppear 不會重發，在此補一次
@@ -2282,10 +2310,11 @@ struct ContentView: View {
     /// PiP 視訊預覽型：inactive（鎖屏/來電/控制中心）與
     /// background 都先蓋遮罩再交 engine.suspendFor* 判定——
     /// PiP 開啟且裝置支援多工相機時背景相機/偵測續跑、浮窗
-    /// 顯示視訊預覽與警告橫幅；資格齊備時鎖屏亦可能續跑
-    /// （相機/偵測/浮窗繼續，耗電較高）。PiP 關閉/不支援
-    /// 多工相機（含自簽 profile 未含
-    /// multitasking-camera-access entitlement）/浮窗收起
+    /// 顯示視訊預覽與警告橫幅；多工相機啟用成功時鎖屏亦
+    /// 可能續跑（相機/偵測/浮窗繼續，耗電較高）。iOS 18
+    /// 以上 voip 路徑不需 restricted entitlement
+    /// （multitasking-camera-access），勿塞入自簽 profile。
+    /// PiP 關閉/不支援多工相機/浮窗收起
     /// 或浮起失敗即降級暫停（判定在 WarningEngine 內，
     /// 本檔不重複實作）。遮罩順序不可反：先停後蓋的空窗會
     /// 露出殘留綠色；暫停訊號由 engine 在 stop 前發出（逐
@@ -2346,7 +2375,17 @@ struct ContentView: View {
                 case .dismissed:
                     announce("已回前景，PiP 視訊預覽窗已收起，偵測進行中；切到背景或鎖屏將暫停且無浮窗提示")
                 default:
-                    announce("已回前景，PiP 視訊預覽窗已收起，背景續跑結束，偵測進行中；警告聲震依通道開關、靜音與可用性")
+                    // 只有背景續跑已確認（wasBackground-
+                    // Continuing）才宣稱續跑結束；active 但
+                    // 多工不支援/未確認時，浮窗顯示不代表
+                    // 背景期間偵測曾續跑，不假保證。
+                    if wasBackgroundContinuing {
+                        announce("已回前景，PiP 視訊預覽窗已收起，背景續跑結束，偵測進行中；警告聲震依通道開關、靜音與可用性")
+                    } else if pipMultitaskingUnsupported {
+                        announce("已回前景，PiP 視訊預覽窗已收起，偵測進行中；多工相機不支援或啟用失敗，浮窗不代表背景期間偵測曾續跑，切到背景或鎖屏將暫停")
+                    } else {
+                        announce("已回前景，PiP 視訊預覽窗已收起，偵測進行中；背景續跑未確認，不保證背景期間偵測曾續跑，切到背景或鎖屏可能暫停")
+                    }
                 }
             } else if sceneCoverVisible, !engine.isRunning {
                 var message = "偵測已暫停，無法確認前方是否安全，請重新啟動鏡頭"
@@ -2446,7 +2485,12 @@ struct ContentView: View {
     /// 推導補設定/靜音變更當下、下一幀 publish 前的空窗，合併
     /// 去重後回傳，任一來源有理由都不顯示過期綠。
     private var degradedReasons: [String] {
-        let engineReasons = engine.degradedReasons
+        // 盲區理由只在偵測中成立：停機後引擎殘留的盲區降級
+        // （角度太直/左右視野不足等）不得繼續顯示，否則未
+        // 偵測畫面殘留與當下無關的降級理由。
+        let engineReasons = engine.isRunning
+            ? engine.degradedReasons
+            : engine.degradedReasons.filter { !$0.contains("盲區") }
         return engineReasons + instantDegradedReasons.filter {
             !engineReasons.contains($0)
         }
@@ -2499,11 +2543,28 @@ struct ContentView: View {
         }
         // blindZoneM >= 90（含 99）是「算不出」的哨兵值，
         // 不是實際距離：只顯示無法估算，絕不顯示 99 公尺
-        // （與 WarningEngine 降級文案同一門檻）。
-        if !engine.blindZoneM.isFinite || engine.blindZoneM >= 90 {
-            reasons.append("近距離盲區無法估算")
-        } else if engine.blindZoneM > 1.2 {
-            reasons.append("近距離盲區約\(String(format: "%.1f", engine.blindZoneM))公尺")
+        // （與 WarningEngine 降級文案同一門檻）。負值同樣
+        // 不是實際距離（幾何無效），一律無法估算，不可因
+        // 負值 <= 1.2 就靜默當盲區合格。只在偵測中列入：
+        // 停機後 blindZoneM 是殘值，盲區理由不殘留。
+        // 文案須講後果：盲區內障礙看不見、可能來不及警告；
+        // 距離向上取整到 0.1 公尺（%.1f 四捨五入會把
+        // 1.21 顯示成 1.2，低估看不見的範圍）。
+        if engine.isRunning {
+            if !engine.blindZoneM.isFinite
+                || engine.blindZoneM < 0
+                || engine.blindZoneM >= 90 {
+                reasons.append("近距離盲區無法估算，腳邊近處"
+                    + "障礙可能看不見、來不及警告，請先停下"
+                    + "自己看路並傾斜手機")
+            } else if engine.blindZoneM > 1.2 {
+                let blindCeilTenth = ((engine.blindZoneM * 10)
+                    - 1e-9).rounded(.up) / 10
+                reasons.append("近距離盲區約"
+                    + "\(String(format: "%.1f", blindCeilTenth))"
+                    + "公尺，此範圍內障礙可能看不見、來不及"
+                    + "警告，請傾斜手機或先停下自己看路")
+            }
         }
         switch ProcessInfo.processInfo.thermalState {
         case .serious, .critical:
@@ -2690,10 +2751,12 @@ struct ContentView: View {
     /// 文案誠實：開啟後切背景嘗試浮起視訊預覽窗（不保證）、
     /// 浮起且多工相機啟用成功時相機與偵測繼續、警告橫幅
     /// 顯示於浮窗，聲震依通道開關/靜音/可用性；收起浮窗
-    /// 即暫停偵測；不支援多工相機（含自簽 profile 未含
-    /// multitasking-camera-access entitlement，本專案不附
-    /// entitlements 檔）時降級暫停；開關持久化保存、鎖屏
-    /// 可能續跑、sheet 開啟切背景先關面板、audio/voip
+    /// 即暫停偵測；不支援多工相機或啟用失敗時降級暫停
+    /// （iOS 18 以上 voip 路徑不需 restricted entitlement
+    /// multitasking-camera-access，本專案不附 entitlements
+    /// 檔、勿把該 entitlement 塞入自簽 profile）；開關
+    /// 持久化保存、鎖屏可能續跑、sheet 開啟切背景先關
+    /// 面板、audio/voip
     /// 背景模式用途、耗電/發熱與 voip 自用側載審核風險
     /// 一併揭露。字體跟隨動態字體，
     /// Toggle 觸控目標 >=44pt。
@@ -2708,7 +2771,7 @@ struct ContentView: View {
             .frame(minHeight: 44)
             .accessibilityHint(engine.pipEnabled
                 ? "關閉後解除武裝並收起浮窗（收起完成前 anchor 暫留畫面）；背景或鎖屏續跑中關閉即暫停偵測，之後切背景或鎖屏偵測暫停且無浮窗。關閉狀態會保存"
-                : "開啟後偵測中切背景會嘗試浮起視訊預覽窗，不保證浮起；浮起且多工相機啟用成功時相機與偵測繼續、浮窗顯示警告橫幅，聲震依通道開關、靜音與可用性。收起浮窗即暫停偵測；裝置不支援多工相機、或自簽 profile 未含 multitasking-camera-access entitlement 時降級暫停。資格齊備時鎖屏也可能繼續相機與偵測。切背景前先關閉設定或 PiP 面板。開關會保存，下次開啟 App 仍保持開啟。背景續跑靠 voip 背景模式保活，警告音靠 audio 背景模式，長時間可能增加耗電與發熱，未真機量測")
+                : "開啟後偵測中切背景會嘗試浮起視訊預覽窗，不保證浮起；浮起且多工相機啟用成功時相機與偵測繼續、浮窗顯示警告橫幅，聲震依通道開關、靜音與可用性。收起浮窗即暫停偵測；裝置不支援多工相機或多工相機啟用失敗時降級暫停。iOS 18 以上 voip 路徑不需 restricted entitlement（multitasking-camera-access），不要把該 entitlement 塞入自簽 profile。多工相機啟用成功時鎖屏也可能繼續相機與偵測。切背景前先關閉設定或 PiP 面板。開關會保存，下次開啟 App 仍保持開啟。背景續跑靠 voip 背景模式保活，警告音靠 audio 背景模式，長時間可能增加耗電與發熱，未真機量測")
             // 狀態文案單一真相 = engine.pipStatusText，
             // UI 不另造（phase 變化即時反映，failed 明示
             // 未能浮起、armed 只稱嘗試浮起）。
@@ -2719,7 +2782,7 @@ struct ContentView: View {
                     ? PedNativeTheme.danger
                     : PedNativeTheme.amber)
                 .fixedSize(horizontal: false, vertical: true)
-            Text("開啟後：偵測中切到背景，PiP 嘗試浮起視訊預覽窗（不保證浮起）；浮起且多工相機啟用成功時相機與偵測才繼續在背景運行，浮窗內顯示相機預覽與警告橫幅，警告聲震依聲音/震動開關、靜音與通道可用性（關閉或不可用的通道不會有警告）。資格齊備時鎖屏也可能繼續相機、偵測與浮窗（耗電較高）；不需要時請停止偵測或關閉本開關。收起浮窗（滑掉/關閉）即暫停偵測、不再保護你；裝置不支援多工相機、浮窗未能浮起或被系統收起時，降級暫停偵測並誠實提示，回 App 須手動重新啟動鏡頭。簽名條件：本專案不附 entitlements 檔，自簽用的 provisioning profile 須含 multitasking-camera-access entitlement，否則多工相機啟用失敗、切背景或鎖屏降級暫停（浮窗至多顯示暫停卡片）。切背景或鎖屏前請先關閉設定 sheet 與本 PiP 面板：面板開啟時浮窗可能無法浮起，偵測可能降級暫停且無浮窗提示。持久化：本開關會保存（首次預設關），下次開啟 App 仍保持你上次的開/關，開啟狀態下啟動偵測即嘗試武裝。偵測中可點左上 PiP 按鈕切換，立即生效於下次切背景，關閉會解除武裝並收起浮窗（收起完成前 anchor 暫留畫面；背景或鎖屏續跑中關閉即暫停偵測）。背景模式用途：audio 供背景/浮窗期間警告音與暫停提示音播放（非錄音、非音樂播放，即使 PiP 關閉仍宣告）；voip 供浮窗與背景續跑保活（非通話）。耗電揭露：背景相機+推論續跑靠 voip 背景模式保活，長時間浮窗明顯增加耗電/發熱，尚未真機量測；不需要時請關閉。審核風險：非通話 App 宣告 voip 上架審核高風險（Guideline 2.5.4），本功能前提是自用側載，上架版須移除 voip 並停用浮窗。")
+            Text("開啟後：偵測中切到背景，PiP 嘗試浮起視訊預覽窗（不保證浮起）；浮起且多工相機啟用成功時相機與偵測才繼續在背景運行，浮窗內顯示相機預覽與警告橫幅，警告聲震依聲音/震動開關、靜音與通道可用性（關閉或不可用的通道不會有警告）。多工相機啟用成功時鎖屏也可能繼續相機、偵測與浮窗（耗電較高）；不需要時請停止偵測或關閉本開關。收起浮窗（滑掉/關閉）即暫停偵測、不再保護你；裝置不支援多工相機、浮窗未能浮起或被系統收起時，降級暫停偵測並誠實提示，回 App 須手動重新啟動鏡頭。Entitlement 條件：iOS 18 以上本 App 的 voip 路徑不需 restricted entitlement（multitasking-camera-access），本專案不附 entitlements 檔，也不要把該 entitlement 塞入自簽 provisioning profile；裝置不支援多工相機或多工相機啟用失敗時，切背景或鎖屏降級暫停（浮窗至多顯示暫停卡片）。切背景或鎖屏前請先關閉設定 sheet 與本 PiP 面板：面板開啟時浮窗可能無法浮起，偵測可能降級暫停且無浮窗提示。持久化：本開關會保存（首次預設關），下次開啟 App 仍保持你上次的開/關，開啟狀態下啟動偵測即嘗試武裝。偵測中可點左上 PiP 按鈕切換，立即生效於下次切背景，關閉會解除武裝並收起浮窗（收起完成前 anchor 暫留畫面；背景或鎖屏續跑中關閉即暫停偵測）。背景模式用途：audio 供背景/浮窗期間警告音與暫停提示音播放（非錄音、非音樂播放，即使 PiP 關閉仍宣告）；voip 供浮窗與背景續跑保活（非通話）。耗電揭露：背景相機+推論續跑靠 voip 背景模式保活，長時間浮窗明顯增加耗電/發熱，尚未真機量測；不需要時請關閉。審核風險：非通話 App 宣告 voip 上架審核高風險（Guideline 2.5.4），本功能前提是自用側載，上架版須移除 voip 並停用浮窗。")
                 .font(.footnote)
                 .foregroundStyle(PedNativeTheme.ink2)
                 .fixedSize(horizontal: false, vertical: true)
@@ -3016,15 +3079,10 @@ struct ContentView: View {
     // MARK: - 共用狀態明細（備援/遮罩）
 
     /// 完整降級理由＋模型/權限＋能力上限，逐行完整顯示不截斷。
+    /// 降級理由排在 PiP 開關之前：PiP 開關列文案很長，
+    /// 排前面會把安全降級理由擠到捲動區下方看不到。
     private var statusDetailLines: some View {
         VStack(alignment: .leading, spacing: 6) {
-            // PiP 開關上移明細頂部可發現（同一綁定）：遮罩中
-            // 開啟於下次啟動偵測武裝，偵測中（備援）開啟立即
-            // 武裝、下次切背景嘗試浮起視訊預覽窗（不保證），
-            // 關閉解除武裝收窗（背景/鎖屏續跑中關閉即暫停）。
-            pipToggleRow
-            Divider()
-                .background(PedNativeTheme.hairline)
             if !degradedReasons.isEmpty {
                 Text("降級理由（全部）：")
                     .font(.system(size: 15, weight: .semibold))
@@ -3034,7 +3092,16 @@ struct ContentView: View {
                         .font(.system(size: 14))
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                Divider()
+                    .background(PedNativeTheme.hairline)
             }
+            // PiP 開關（同一綁定）：遮罩中開啟於下次啟動
+            // 偵測武裝，偵測中（備援）開啟立即武裝、下次
+            // 切背景嘗試浮起視訊預覽窗（不保證），關閉
+            // 解除武裝收窗（背景/鎖屏續跑中關閉即暫停）。
+            pipToggleRow
+            Divider()
+                .background(PedNativeTheme.hairline)
             Text(modelText)
                 .font(.system(size: 14))
                 .fixedSize(horizontal: false, vertical: true)
@@ -3266,7 +3333,23 @@ struct ContentView: View {
                                     lineWidth: 1)
                         }
                         .accessibilityLabel("目前狀態：\(engine.state.bannerText)")
-                    if !engine.state.nearestTitle.isEmpty {
+                    // 最近障礙只在偵測中且結果新鮮時顯示：
+                    // stale（>1.2 秒未更新，watchdog 旗標或
+                    // 當下年齡任一判定）或未偵測時，nearest
+                    // 是殘留舊結果，隱藏標題/距離/副文案，
+                    // 改標過期，不讓舊距離冒充目前前方狀態。
+                    if !engine.state.nearestTitle.isEmpty,
+                       !(engine.isRunning && !stateStale
+                           && engine.stateAgeMs <= 1200) {
+                        Text(engine.isRunning
+                             ? "最近障礙資訊已過期（超過1.2秒未更新），舊結果不顯示，無法確認前方是否安全，請先停下"
+                             : "未偵測，最近障礙資訊已過期，舊結果不顯示，無法確認前方是否安全")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(PedNativeTheme.danger)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false,
+                                       vertical: true)
+                    } else if !engine.state.nearestTitle.isEmpty {
                         VStack(spacing: 4) {
                             Text(engine.state.nearestTitle)
                                 .font(.system(size: 30, weight: .medium))

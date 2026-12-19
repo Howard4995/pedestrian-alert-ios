@@ -673,6 +673,146 @@ details{ border-top:1px solid var(--hairline); padding-top:8px;
 summary{ cursor:pointer; min-height:48px; display:flex; align-items:center;
   font-weight:600; color:var(--ink); font-size:15px; }
 
+/* ---------- Hero：大字坐在氛圍上，不包面板（DESIGN Hero Block） ----------
+   toolbar 玻璃膠囊（amber 小 glyph＋16/600 ink）→ eyebrow 17/600
+   ink-2 → 最近障礙物 figure。nearest-card 在 hero 內卸下面板材質；
+   只有危險/注意等級保留語意色底（警告可見性優先於不包面板）。 */
+.hero{ flex:none; display:flex; flex-direction:column;
+  padding:2px 4px 0; min-width:0; }
+.toolbar{ flex:none; display:flex; align-items:center;
+  justify-content:space-between; gap:10px; min-height:44px; }
+.context-pill{ margin:0; display:inline-flex; align-items:center; gap:8px;
+  min-height:44px; padding:6px 16px 6px 14px;
+  border-radius:var(--radius-full);
+  background:var(--glass-panel); border:1px solid var(--rim);
+  box-shadow:var(--shadow-panel); color:var(--ink);
+  font-size:16px; font-weight:600; line-height:1.25;
+  backdrop-filter:blur(var(--glass-blur)) saturate(1.2);
+  -webkit-backdrop-filter:blur(var(--glass-blur)) saturate(1.2); }
+.context-glyph{ flex:none; color:var(--amber); font-size:13px;
+  line-height:1; }
+.eyebrow{ margin:16px 0 2px; font-size:17px; font-weight:600;
+  line-height:1.3; color:var(--ink-2); }
+.hero .nearest-card{ background:transparent; border-color:transparent;
+  box-shadow:none; border-radius:var(--radius-tile);
+  padding:8px; margin:0 -8px;
+  backdrop-filter:none; -webkit-backdrop-filter:none; }
+.hero .nearest-card.level-danger{ background:var(--danger-bg);
+  border-color:var(--danger-border); }
+.hero .nearest-card.level-caution{ background:var(--caution-bg);
+  border-color:var(--caution-border); }
+.hero .nearest-card.level-ok,
+.hero .nearest-card.level-unknown{ background:transparent;
+  border-color:transparent; }
+/* statement：figure 下的 20/600 說明句；疊在深色島上時改 on-dark */
+.statement{ font-size:20px; font-weight:600; line-height:1.35;
+  letter-spacing:0; color:var(--ink); }
+.idle-msg .statement{ color:var(--on-dark); }
+
+/* ---------- 鳥瞰圖 panel-head：浮在 canvas 之上 ----------
+   canvas 為 absolute inset:0，head 若走一般流會被 canvas 蓋住，
+   故 absolute＋z-index 6（高於 canvas/idle-msg 5，低於
+   tilt-overlay 8/start-status 9），不攔觸控；底用深色漸層
+   保證在深色島與 canvas 繪圖上都可讀。 */
+.panel-head{ position:absolute; z-index:6; top:0; left:0; right:0;
+  display:flex; align-items:baseline; justify-content:space-between;
+  gap:10px; padding:12px 18px 18px; pointer-events:none;
+  border-radius:var(--radius-hero) var(--radius-hero) 0 0;
+  background:linear-gradient(180deg,
+    rgba(11,17,24,.62), rgba(11,17,24,0)); }
+.panel-title{ flex:none; font-size:16px; font-weight:600;
+  line-height:1.3; color:var(--on-dark); }
+.panel-note{ min-width:0; font-size:13px; line-height:1.4;
+  color:var(--on-dark-2); text-align:right;
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+/* idle 說明讓開 panel-head，避免大字被標題列壓住 */
+.bev-wrap .idle-msg{ padding-top:54px; }
+
+/* ---------- 浮動操作列：玻璃膠囊容器，鈕在其中 ----------
+   仍在 flex 流內（不 absolute 蓋鳥瞰圖、sheet 開啟時停止鈕
+   位置不變）；容器 6px padding＋54px 鈕＝66px，sheet 的
+   bottom:72px 仍在其上方。 */
+.actions.floating-actions{ gap:6px; padding:6px;
+  border-radius:var(--radius-full);
+  background:var(--glass-panel); border:1px solid var(--rim);
+  box-shadow:var(--shadow-panel);
+  backdrop-filter:blur(var(--glass-blur)) saturate(1.2);
+  -webkit-backdrop-filter:blur(var(--glass-blur)) saturate(1.2); }
+.actions.floating-actions .btn{ height:54px; box-shadow:none; }
+
+/* ---------- 設定 sheet 玻璃與 grabber/head ---------- */
+.glass-sheet{ background:var(--glass-opaque); border:1px solid var(--rim);
+  border-radius:var(--radius-hero); box-shadow:var(--shadow-panel);
+  backdrop-filter:blur(28px) saturate(1.2);
+  -webkit-backdrop-filter:blur(28px) saturate(1.2); }
+/* grabber 36×5 ink-3（DESIGN Sheets）；sticky 讓捲動時仍可見，
+   疊在 sticky sheet-head 之上（head 標題靠左、按鈕靠右，中間淨空） */
+.sheet-grabber{ position:sticky; top:8px; z-index:3;
+  width:36px; height:5px; margin:8px auto 0;
+  border-radius:var(--radius-full); background:var(--ink-3); }
+.sheet .sheet-head{ padding-top:10px; }
+.sheet-head>span{ display:inline-flex; align-items:center; gap:8px;
+  flex:none; }
+.sheet-head>span:first-child{ flex:1 1 auto; min-width:0; }
+
+/* ---------- 玻璃清單面板與列（DESIGN Glass Panel / List Row） ----------
+   清單面板圓角 26；面板套面板時內層卸陰影改 clear glass，
+   避免雙層浮起。panel-label＝15/600 ink-2 區塊標籤。 */
+.glass-panel{ background:var(--glass-panel); border:1px solid var(--rim);
+  border-radius:var(--radius-panel); box-shadow:var(--shadow-panel);
+  backdrop-filter:blur(var(--glass-blur)) saturate(1.2);
+  -webkit-backdrop-filter:blur(var(--glass-blur)) saturate(1.2); }
+.glass-panel .glass-panel{ background:var(--glass-clear);
+  border-color:var(--hairline); box-shadow:none; }
+.panel-label{ margin:2px 2px 10px; font-size:15px; font-weight:600;
+  line-height:1.35; color:var(--ink-2); }
+/* 面板內的 model-box 攤平為清單內容，不再自成一盒 */
+.glass-panel .model-box{ background:transparent; border:0;
+  border-radius:0; padding-left:0; padding-right:0; }
+.list-rows{ min-width:0; }
+.list-row{ min-height:54px; }
+.list-row + .list-row{ border-top:1px solid var(--hairline); }
+.model-box.list-rows{ padding-top:0; padding-bottom:2px;
+  margin-bottom:2px; }
+.model-box.list-rows>b{ display:block; padding:6px 2px 0;
+  font-size:15px; font-weight:600; color:var(--ink-2); }
+.perm-row.list-row{ align-items:center; padding:8px 2px;
+  font-size:17px; line-height:1.35; }
+.perm-row.list-row b{ color:var(--ink-2); font-weight:400;
+  font-variant-numeric:tabular-nums; }
+.model-box.list-row{ display:flex; align-items:center; flex-wrap:wrap;
+  gap:4px 8px; padding:10px 2px; margin-bottom:0;
+  font-size:15px; line-height:1.5; }
+/* 開關列改清單列：卸磚面，整列 54px、hairline 分隔，
+   列標題 17/400（強調靠 weight 不靠磚面） */
+.toggle-row.list-rows{ display:block; }
+.toggle.list-row{ background:transparent; border:0; border-radius:0;
+  box-shadow:none; min-height:54px; padding:8px 2px;
+  font-size:17px; font-weight:400; }
+.toggle.list-row + .toggle.list-row{
+  border-top:1px solid var(--hairline); }
+
+/* ---------- 表單列：標題左、值右，列間 hairline ---------- */
+.field.form-row{ margin-bottom:0; padding:12px 2px; }
+.field.form-row + .field.form-row{
+  border-top:1px solid var(--hairline); }
+.form-row label{ font-size:17px; font-weight:400; }
+.form-row label .mono{ color:var(--ink-2);
+  font-variant-numeric:tabular-nums; }
+.form-row .hint{ font-size:13.5px; }
+
+/* ---------- Stamps：標籤 13 ink-2／值 17/600 ink，卸 pill 膠囊 ----------
+   四個狀態在 sheet 內排 2×2（DESIGN stamps 為 3 欄，此處 4 值
+   且含狀態點，2 欄才不擠）；狀態點語意色保留。 */
+.statusbar.stamps{ display:grid; grid-template-columns:1fr 1fr;
+  gap:2px 14px; min-height:0; white-space:normal; overflow:visible; }
+.stamps .pill{ background:transparent; border:0; border-radius:0;
+  box-shadow:none; padding:6px 2px; font-size:13px; color:var(--ink-2); }
+.stamps .pill:nth-child(even){ justify-content:flex-end;
+  text-align:right; }
+.stamps .pill b{ font-size:17px; font-weight:600; color:var(--ink);
+  font-variant-numeric:tabular-nums; }
+
 /* ---------- 響應式（幾何與舊版一致，只收斂重複覆寫） ---------- */
 @media (max-width:480px){
   .pill{ font-size:12.5px; padding:4px 8px; }
@@ -692,6 +832,12 @@ summary{ cursor:pointer; min-height:48px; display:flex; align-items:center;
 }
 @media (max-height:700px){
   .wrap{ gap:7px; }
+  .toolbar{ min-height:38px; }
+  .context-pill{ min-height:38px; padding-top:4px; padding-bottom:4px; }
+  .eyebrow{ margin-top:8px; font-size:15px; }
+  .hero .nearest-card{ padding-top:4px; padding-bottom:4px; }
+  .panel-head{ padding:9px 16px 14px; }
+  .bev-wrap .idle-msg{ padding-top:46px; }
   .viewport{ height:17dvh; }
   .banner{ min-height:46px; font-size:16px; }
   .mid{ min-height:138px; }
@@ -715,6 +861,7 @@ summary{ cursor:pointer; min-height:48px; display:flex; align-items:center;
   .nearest-card .obs-row{ min-height:24px; }
   .disclaimer{ display:none; }
   .sheet .disclaimer{ display:block; }
+  .bev-wrap .idle-msg{ padding-top:42px; }
   .idle-msg .big{ font-size:16px; }
   .idle-msg p{ font-size:12px; line-height:1.4; }
   .idle-msg .ver{ display:none; }
@@ -724,6 +871,14 @@ summary{ cursor:pointer; min-height:48px; display:flex; align-items:center;
 @media (orientation:landscape) and (max-height:500px){
   body{ padding-bottom:max(8px, env(safe-area-inset-bottom,0px)); }
   .wrap{ display:flex; max-width:1020px; gap:6px; }
+  .toolbar{ min-height:36px; }
+  .context-pill{ min-height:36px; padding:3px 14px 3px 12px;
+    font-size:15px; }
+  .eyebrow{ margin-top:5px; font-size:14px; }
+  .hero .nearest-card{ padding-top:3px; padding-bottom:3px; }
+  .panel-head{ padding:8px 14px 12px; }
+  .bev-wrap .idle-msg{ padding-top:40px; }
+  .actions.floating-actions .btn{ height:48px; }
   .bev-wrap{ min-height:0; }
   .banner{ min-height:42px; font-size:16px; padding:6px 14px; }
   .nearest-card{ padding:7px 14px 8px; }

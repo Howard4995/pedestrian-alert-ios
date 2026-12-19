@@ -194,3 +194,11 @@ Sources/DepthEstimator.swift、Sources/Detector.swift（＋本紀錄）。
 - 15代理修：未校準擋方向、degraded不發恢復訊號、近距低信心provisional、快速車TTC分級封頂、未知rate/TTC、飽和、方向鎖stop過渡、yaw座標/車道分側、深度分車道覆蓋/落差候選、幾何硬體FOV/roll同點/框底非接地、舊深度姿態閘門/圖齡補償/校準證據綁定、App/WebUI凍結殘留、聲震假送達、熱更新kill-switch/rollback、CI漏判。整合接線完成。
 - 尺寸定案偵測640/深度640：偵測模型本機重轉640、hash更新、深度640、排程約1.4Hz、圖齡1.2s；舊校準失效須重做捲尺校準。
 - 熱更新重打包2026.12.20-3（WebUI三檔同步、dist同步斷言入CI）。兩檢查員複檢CONDITIONAL（權威I/O待CI）。
+
+# 視訊 PiP 真機正常＋Int.min＋Native＋模型下載進展（2026-12-20，熱更新/模型下載未部署）
+
+- PiP：視訊通話型浮窗（`AVPictureInPictureVideoCallViewController`，相機預覽＋警告橫幅，`voip` 背景模式＋多工相機存取，收起浮窗即暫停偵測）已**取代舊「偵測已暫停」靜態卡片**（上方「PiP 開關」段落的卡片描述為歷史，已不適用）。Howard 安裝 2026-12-20 凌晨那版後真機回報「Pip是正常的」——僅證明該版該裝置基本浮起正常；長時間背景續跑、鎖屏/來電、耗電發熱仍未量測，不擴大宣稱。
+- 模型介面驗證 `Int.min` 哨兵：真機模型載入曾被介面驗證誤拒（iOS 呈現 shape `[0,80]`、row range `{0, Int.min}`，macOS CI 未能攔下）。`Detector.swift` 已認 `length<0`（含 `Int.min`）/`Int.max` 為無界上界哨兵、負 `location` 為下界未定哨兵（有限 length 時上界仍以原始 `location+length` 計）；smoke 實際形狀把關（`[N,4]`/`[N,80]`、N≤4096、有限值）不放寬。**待新版 IPA 真機確認模型確實載入**，未確認前不宣稱已修好。
+- Native 介面改版：專案根 `DESIGN.md`（stringers.io「Native」風格）＋ `tokens.css`（token 唯一來源，值同步 inline 進 `WebUI/style.css`，因熱更新/CSP 只認三檔）；WebUI 三檔已套用改版中，既有功能須全數保留，尚待檢查迴圈與真機確認。現行 `WebUI/style.css` 已與熱更新 dist `2026.12.20-6` 不同步，部署/發包前須以現行三檔重打包新版並跑 `verify-dist`。
+- 模型下載式（已實作、**未部署**）：`Sources/ModelStore.swift` 首次連網下載雙模型至 Application Support（同熱更新格式/同一 Ed25519 公鑰驗簽＋逐檔 SHA-256，恰雙 `.mlpackage` 6 檔），離線用下載版、失敗退上一版/內建備援；`hotupdate/model_pack.py pack/verify` 打包/驗證（扁平 release 資產、基本模型 I/O 檢查）。本輪 `verify` 新增：`--manifest` 與 assets 目錄內 `model-manifest.json` 必須**逐 byte 相同**（含回歸測試：相同外部副本通過、只差換行副本拒絕），`test_model_pack.py` ALL PASS。公開 dist repo/release 尚未建立，部署前下載失敗誠實退內建版。
+- 熱更新（已接通、**未部署**）：`hotupdate-dist/` 未推送、託管方案待 Howard 拍板（見 README 架構節）；部署前介面/參數變更仍須重建殼＋重新自簽，不可宣稱已可免重簽更新。

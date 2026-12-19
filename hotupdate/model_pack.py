@@ -65,6 +65,24 @@ PACKAGE_FILES = [
     "Data/com.apple.CoreML/weights/weight.bin",
 ]
 DEFAULT_DIST_REPO = "Howard4995/pedestrian-alert-dist"
+# Basic model I/O contract (sync: Detector/DepthEstimator
+# validateInterface + ci/verify_models.py IO_EXPECT). Both
+# models take exactly one required image input named "image"
+# at imgsz 640x640; detector outputs exactly coordinates +
+# confidence, depth exactly one multiArray output (any name).
+# Checked dependency-free by parsing the CoreML spec protobuf
+# (model.mlmodel field 2 = description, inputs field 1,
+# outputs field 10) so a wrong-imgsz / swapped / renamed
+# model is refused at pack/verify time, not on device.
+MODEL_INPUT_SIDE = 640
+# FeatureType oneof field numbers in the CoreML spec proto.
+_FT_DOUBLE = 2
+_FT_IMAGE = 4
+_FT_MULTI_ARRAY = 5
+_FT_IS_OPTIONAL = 1000
+# ArrayFeatureType.ArrayDataType float values
+# (MLMultiArrayDataType: 0x10000 | bits).
+_FLOAT_ARRAY_TYPES = {0x10000 | 16, 0x10000 | 32, 0x10000 | 64}
 
 
 def asset_name(path: str) -> str:
@@ -91,6 +109,280 @@ def _check_package(pkg: Path, label: str) -> None:
     if found != set(PACKAGE_FILES):
         die(f"{label} must contain exactly {PACKAGE_FILES}, "
             f"found {sorted(found)}")
+
+
+def _proto_varint(data: bytes, pos: int):
+    result = 0
+    for shift in range(0, 70, 7):
+        if pos >= len(data):
+            raise ValueError("truncated varint")
+        byte = data[pos]
+        pos += 1
+        result |= (byte & 0x7F) << shift
+        if not byte & 0x80:
+            if result >= 1 << 64:
+                raise ValueError("varint overflow")
+            return result, pos
+    raise ValueError("varint too long")
+
+
+def _proto_fields(data: bytes):
+    """Strict protobuf wire parse -> [(field, wire, value)].
+
+    value is int for wire 0, bytes otherwise. Only used on the
+    spec description subtree; large pipeline fields at the top
+    level are skipped by length, never recursed into.
+    """
+    fields = []
+    pos = 0
+    while pos < len(data):
+        if len(fields) > 100000:
+            raise ValueError("too many protobuf fields")
+        tag, pos = _proto_varint(data, pos)
+        number, wire = tag >> 3, tag & 7
+        if number == 0:
+            raise ValueError("protobuf field number 0")
+        if wire == 0:
+            value, pos = _proto_varint(data, pos)
+        elif wire == 2:
+            length, pos = _proto_varint(data, pos)
+            if length > len(data) - pos:
+                raise ValueError("truncated length-delimited field")
+            value = data[pos:pos + length]
+            pos += length
+        elif wire == 5:
+            value = data[pos:pos + 4]
+            if len(value) != 4:
+                raise ValueError("truncated 32-bit field")
+            pos += 4
+        elif wire == 1:
+            value = data[pos:pos + 8]
+            if len(value) != 8:
+                raise ValueError("truncated 64-bit field")
+            pos += 8
+        else:
+            raise ValueError(f"unsupported protobuf wire type {wire}")
+        fields.append((number, wire, value))
+    return fields
+
+
+def _signed(value: int) -> int:
+    return value - (1 << 64) if value >= 1 << 63 else value
+
+
+def _feature_description(data: bytes):
+    """-> (name, type_fields, is_optional) or raise ValueError."""
+    name = None
+    type_msgs = []
+    for number, wire, value in _proto_fields(data):
+        if number == 1 and wire == 2:
+            name = value.decode("utf-8")
+        elif number == 3 and wire == 2:
+            type_msgs.append(value)
+    if not name:
+        raise ValueError("feature without a name")
+    if len(type_msgs) != 1:
+        raise ValueError(f"feature {name!r} has no single type")
+    type_fields = _proto_fields(type_msgs[0])
+    is_optional = any(
+        n == _FT_IS_OPTIONAL and w == 0 and v == 1
+        for n, w, v in type_fields)
+    return name, type_fields, is_optional
+
+
+def _feature_kind(type_fields):
+    kinds = [n for n, _w, _v in type_fields if n != _FT_IS_OPTIONAL]
+    return kinds[0] if len(kinds) == 1 else None
+
+
+def _image_size(type_fields):
+    for number, wire, value in type_fields:
+        if number == _FT_IMAGE and wire == 2:
+            dims = {n: v for n, w, v in _proto_fields(value)
+                    if w == 0}
+            return dims.get(1), dims.get(2)
+    return None, None
+
+
+def _multi_array_shape(type_fields):
+    """-> (shape list or None, data_type or None)."""
+    for number, wire, value in type_fields:
+        if number == _FT_MULTI_ARRAY and wire == 2:
+            shape = []
+            data_type = None
+            for n, w, v in _proto_fields(value):
+                if n == 1 and w == 2:  # packed repeated int64
+                    pos = 0
+                    while pos < len(v):
+                        dim, pos = _proto_varint(v, pos)
+                        shape.append(_signed(dim))
+                elif n == 1 and w == 0:
+                    shape.append(_signed(v))
+                elif n == 2 and w == 0:
+                    data_type = v
+            return shape, data_type
+    return None, None
+
+
+def _package_manifest_errors(manifest_path: Path, label: str):
+    """.mlpackage/Manifest.json structure (root model +
+    weights entries CoreML expects)."""
+    try:
+        raw = hotupdate._read_bounded(
+            manifest_path, 1024 * 1024, f"{label} Manifest.json")
+        def no_dupes(pairs):
+            obj = {}
+            for key, val in pairs:
+                if key in obj:
+                    raise ValueError(f"duplicate key {key!r}")
+                obj[key] = val
+            return obj
+        doc = json.loads(raw.decode("utf-8"),
+                         object_pairs_hook=no_dupes)
+    except SystemExit:
+        raise
+    except Exception as exc:
+        return [f"{label}: Manifest.json unparseable: {exc}"]
+    errors = []
+    if not isinstance(doc, dict):
+        return [f"{label}: Manifest.json is not an object"]
+    if doc.get("fileFormatVersion") != "1.0.0":
+        errors.append(
+            f"{label}: Manifest.json fileFormatVersion "
+            f"{doc.get('fileFormatVersion')!r}, expected '1.0.0'")
+    entries = doc.get("itemInfoEntries")
+    if not isinstance(entries, dict) or not entries:
+        errors.append(
+            f"{label}: Manifest.json itemInfoEntries missing")
+        return errors
+    paths = {}
+    for entry in entries.values():
+        if isinstance(entry, dict):
+            paths[entry.get("path")] = entry
+    if set(paths) != {"com.apple.CoreML/model.mlmodel",
+                      "com.apple.CoreML/weights"}:
+        errors.append(
+            f"{label}: Manifest.json entries must be exactly "
+            f"model.mlmodel + weights, found {sorted(map(str, paths))}")
+    root = entries.get(doc.get("rootModelIdentifier"))
+    if not isinstance(root, dict) or root.get("path") != \
+            "com.apple.CoreML/model.mlmodel":
+        errors.append(
+            f"{label}: Manifest.json rootModelIdentifier does "
+            "not point at com.apple.CoreML/model.mlmodel")
+    return errors
+
+
+def _model_io_errors(manifest_path: Path, mlmodel_path: Path,
+                     weight_size: int, kind: str, label: str):
+    """Basic I/O check: Manifest structure + spec input/output
+    names, image imgsz 640, output kinds/shapes. Returns a
+    list of errors (empty = ok). Full interface validation
+    (class labels, NMS ranges, smoke inference) remains
+    ci/verify_model_io.swift + on-device load smoke."""
+    errors = _package_manifest_errors(manifest_path, label)
+    if weight_size <= 0:
+        errors.append(f"{label}: weights/weight.bin is empty")
+    try:
+        data = hotupdate._read_bounded(
+            mlmodel_path, hotupdate.MAX_FILE_BYTES,
+            f"{label} model.mlmodel")
+        descriptions = [v for n, w, v in _proto_fields(data)
+                        if n == 2 and w == 2]
+        if len(descriptions) != 1:
+            raise ValueError(
+                f"expected exactly 1 spec description, "
+                f"found {len(descriptions)}")
+        inputs = []
+        outputs = []
+        for number, wire, value in _proto_fields(descriptions[0]):
+            if wire != 2:
+                continue
+            if number == 1:
+                inputs.append(_feature_description(value))
+            elif number == 10:
+                outputs.append(_feature_description(value))
+    except SystemExit:
+        raise
+    except Exception as exc:
+        return errors + [f"{label}: model.mlmodel spec "
+                         f"unparseable: {exc}"]
+    # Inputs: exactly one required image named "image" 640x640;
+    # detector may add optional iou/confidence thresholds only.
+    image_inputs = [(name, tf) for name, tf, _o in inputs
+                    if _feature_kind(tf) == _FT_IMAGE]
+    if len(image_inputs) != 1 or image_inputs[0][0] != "image":
+        errors.append(
+            f"{label}: expected exactly one image input named "
+            f"'image', inputs={sorted(n for n, _t, _o in inputs)}")
+    else:
+        width, height = _image_size(image_inputs[0][1])
+        if (width, height) != (MODEL_INPUT_SIDE, MODEL_INPUT_SIDE):
+            errors.append(
+                f"{label}: image input is {width}x{height}, "
+                f"expected {MODEL_INPUT_SIDE}x{MODEL_INPUT_SIDE} "
+                "(wrong imgsz?)")
+    allowed_optional = {"iouThreshold", "confidenceThreshold"} \
+        if kind == "detector" else set()
+    for name, type_fields, is_optional in inputs:
+        if _feature_kind(type_fields) == _FT_IMAGE:
+            if is_optional:
+                errors.append(
+                    f"{label}: image input must not be optional")
+            continue
+        if name not in allowed_optional or not is_optional:
+            errors.append(
+                f"{label}: unexpected/required non-image input "
+                f"{name!r} (app never fills it)")
+    # Outputs.
+    out_names = [name for name, _t, _o in outputs]
+    if kind == "detector":
+        if sorted(out_names) != ["confidence", "coordinates"]:
+            errors.append(
+                f"{label}: outputs must be exactly coordinates "
+                f"+ confidence, found {sorted(out_names)}")
+    elif len(outputs) != 1:
+        errors.append(
+            f"{label}: expected exactly one output, "
+            f"found {sorted(out_names)}")
+    for name, type_fields, _o in outputs:
+        if _feature_kind(type_fields) != _FT_MULTI_ARRAY:
+            errors.append(
+                f"{label}: output {name!r} is not multiArray")
+            continue
+        shape, data_type = _multi_array_shape(type_fields)
+        if data_type not in _FLOAT_ARRAY_TYPES:
+            errors.append(
+                f"{label}: output {name!r} dataType "
+                f"{data_type} is not float")
+        if kind == "depth" and shape:
+            if not 2 <= len(shape) <= 4 or any(
+                    d not in (1, -1) for d in shape[:-2]) or any(
+                    d not in (MODEL_INPUT_SIDE, -1)
+                    for d in shape[-2:]):
+                errors.append(
+                    f"{label}: depth output shape {shape}, "
+                    f"expected [.., {MODEL_INPUT_SIDE}, "
+                    f"{MODEL_INPUT_SIDE}] (wrong imgsz?)")
+    return errors
+
+
+def _enforce_model_io(errors, test_key: bool) -> None:
+    """Real-key pack/verify: I/O errors are fatal. Test-key
+    packs can never activate on device (shell trust anchor
+    rejects test keys), so self-test placeholder models only
+    warn -- loudly, never silently."""
+    if not errors:
+        return
+    if test_key:
+        for error in errors:
+            print(f"WARNING: model I/O (test key, placeholder "
+                  f"models allowed): {error}", file=sys.stderr)
+        return
+    for error in errors:
+        print(f"model I/O: {error}", file=sys.stderr)
+    die("model I/O check failed; refusing to pack/verify a "
+        "model the shell would reject on device")
 
 
 def _validate_model_manifest(manifest) -> None:
@@ -126,12 +418,26 @@ def cmd_pack(args) -> None:
         else models_dir / "YOLO26nDepth.mlpackage"
     _check_package(detector, "detector .mlpackage")
     _check_package(depth, "depth .mlpackage")
+    # Basic I/O check before signing (Manifest structure,
+    # image imgsz 640, input/output names/kinds): a swapped
+    # or wrong-imgsz model must die here, not on device.
+    io_errors = []
+    for pkg, kind, label in (
+            (detector, "detector", "detector .mlpackage"),
+            (depth, "depth", "depth .mlpackage")):
+        io_errors += _model_io_errors(
+            pkg / "Manifest.json",
+            pkg / "Data/com.apple.CoreML/model.mlmodel",
+            (pkg / "Data/com.apple.CoreML/weights/weight.bin")
+            .stat().st_size, kind, label)
 
     seed = hotupdate._load_seed(args)
     derived_pub = ed25519.public_key(seed)
-    if seed == hotupdate.TEST_SEED \
-            or derived_pub in hotupdate.TEST_PUBLIC_KEYS:
+    test_key = seed == hotupdate.TEST_SEED \
+        or derived_pub in hotupdate.TEST_PUBLIC_KEYS
+    if test_key:
         hotupdate._require_test_key_flags(args, "signing key")
+    _enforce_model_io(io_errors, test_key)
     hotupdate.validate_public_key(
         derived_pub, "signing public key",
         allow_test_key=bool(args.allow_test_key
@@ -245,12 +551,43 @@ def cmd_verify(args) -> None:
         die(f"assets dir must contain exactly {sorted(expected)}, "
             f"found {sorted(actual)} (extra files must never "
             "reach the public release)")
+    # The manifest verified here must be byte-identical to the
+    # model-manifest.json inside the assets dir -- that copy is
+    # what gets published/fetched, so verifying a different
+    # (even semantically equal) file proves nothing about the
+    # published bytes.
+    if hotupdate._read_bounded(
+            args.manifest, hotupdate.MAX_MANIFEST_BYTES,
+            "manifest") != hotupdate._read_bounded(
+                assets / "model-manifest.json",
+                hotupdate.MAX_MANIFEST_BYTES,
+                "assets model-manifest.json"):
+        die("--manifest and assets-dir/model-manifest.json are "
+            "not byte-identical (verify the exact manifest that "
+            "will be published; re-copy it, do not hand-edit "
+            "either)")
     for f in manifest["files"]:
         p = assets / asset_name(f["path"])
         digest, size = hotupdate._hash_file(p)
         if size != f["size"] or digest != f["sha256"]:
             die(f"size/sha256 mismatch: {f['path']}")
         hotupdate._check_payload(p, f["path"], size)
+    # Same basic I/O check on the flat assets (post-hash, so
+    # what is checked is exactly what would be published).
+    sizes = {f["path"]: f["size"] for f in manifest["files"]}
+    io_errors = []
+    for pkg, kind, label in (
+            ("YOLO26n.mlpackage", "detector", "detector .mlpackage"),
+            ("YOLO26nDepth.mlpackage", "depth",
+             "depth .mlpackage")):
+        base = f"model/{pkg}"
+        io_errors += _model_io_errors(
+            assets / asset_name(f"{base}/Manifest.json"),
+            assets / asset_name(
+                f"{base}/Data/com.apple.CoreML/model.mlmodel"),
+            sizes[f"{base}/Data/com.apple.CoreML/weights/"
+                  "weight.bin"], kind, label)
+    _enforce_model_io(io_errors, pub in hotupdate.TEST_PUBLIC_KEYS)
     print(f"model files ok ({len(manifest['files'])})")
     print(f"version {manifest['version']} "
           f"minShell {manifest['minShellVersion']}")

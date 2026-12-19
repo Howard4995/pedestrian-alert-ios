@@ -90,6 +90,20 @@ with tempfile.TemporaryDirectory() as td:
         "--assets-dir", str(pack_dir),
         "--pubkey", str(keys / "public.b64"), *TK)
 
+    # Byte-identical external manifest copy verifies; a copy
+    # differing only by a trailing newline (same JSON, same
+    # signature) must refuse -- the assets copy is what ships.
+    external = td / "external-manifest.json"
+    external.write_bytes(
+        (pack_dir / "model-manifest.json").read_bytes())
+    run("verify", "--manifest", str(external),
+        "--assets-dir", str(pack_dir),
+        "--pubkey", str(keys / "public.b64"), *TK)
+    external.write_bytes(external.read_bytes() + b"\n")
+    run("verify", "--manifest", str(external),
+        "--assets-dir", str(pack_dir),
+        "--pubkey", str(keys / "public.b64"), *TK, expect=1)
+
     # Immutable version: re-pack same version refuses.
     run("pack", "--version", "2026.12.20-1",
         "--min-shell", "0.1.0", "--models-dir", str(models),

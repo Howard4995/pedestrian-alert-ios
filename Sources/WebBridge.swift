@@ -1156,6 +1156,10 @@ struct WebUIView: UIViewRepresentable {
         }
 
         private func load() {
+            // 首次（及每次）load 一開始即切原生備援：介面尚未
+            // 首幀 paint 確認前不露空白/舊頁，ready 亦不解除，
+            // 只由同世代首筆 paint-ack（onAck）發 false 解除。
+            onLoadFailed?(true)
             reloadWork?.cancel(); reloadWork = nil
             reloadDeferred = false
             recovering = false
@@ -1475,17 +1479,19 @@ struct WebUIView: UIViewRepresentable {
                         if isCurrentGeneration { completion(false) }
                         return
                     }
-                    // 編譯成功即掛上並入 cache，即使世代已過期
-                    // （逾時恢復先行）：下一次 load 同根目錄直接
-                    // cache 命中同步完成，不重複編譯再逾時。
-                    // 過期世代只不呼叫 completion 載入舊頁；
-                    // 新世代若換根目錄，其 install 會 removeAll
-                    // 後掛自己的規則，導航前必經該步。
+                    // 過期世代編譯完成不得換現行 controller
+                    // 規則、也不得寫 cache：新世代可能已掛上
+                    // 不同根目錄的規則，舊回呼 removeAll+add
+                    // 會把現行封鎖換成舊根目錄（放行錯檔/擋
+                    // 現行三檔）。過期者直接丟棄、不呼叫
+                    // completion；現行世代自己的 install 負責
+                    // 掛規則，導航前必經該步。
+                    guard isCurrentGeneration else { return }
                     controller.removeAllContentRuleLists()
                     controller.add(ruleList)
                     self.ruleListController = controller
                     self.ruleListIdentifier = identifier
-                    if isCurrentGeneration { completion(true) }
+                    completion(true)
                 }
             }
         }

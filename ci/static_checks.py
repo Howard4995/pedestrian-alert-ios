@@ -34,7 +34,8 @@
   pipEnabled 型別/預設值/載入預設恰 false（翻預設即紅）、
   multitaskingCameraAccessDesired 預設恰 false、
   isMultitaskingCameraAccessEnabled 禁字面 =true（含跨行/
-  括號/!false），僅允許 setMultitaskingCameraAccess 路徑
+  括號/!false/Bool(true)），pipEnabled/desired 同禁
+  Bool(true) 字面賦值，僅允許 setMultitaskingCameraAccess 路徑
   的變數賦值（= enabled / 跨行 = wantedMultitasking），
   且至少一處變數賦值（功能被拿掉不假綠）、workflow 產物
   斷言 critical framework
@@ -149,7 +150,10 @@ def workflow_lines(yml: str):
 #   STEP_SUMMARY 的 echo 是真執行，例外）；
 # - `把關 || true`（或 || : / || exit 0 / || echo）吞掉失敗
 #   不計數；`false && 把關`、`true || 把關` 永不執行不計數；
-# - 行尾註解裡的字串不計數；set +e 一律紅（後續失敗全吞）；
+# - 行尾註解裡的字串不計數；set +e 原則上紅（後續失敗全
+#   吞），唯一例外是 Archive step 的 xcodebuild|tee
+#   pipeline：set +e 後緊接該 pipeline、PIPESTATUS 一次
+#   抓進陣列、立刻 set -e 恢復（見 effective_run_lines）；
 # - 指令型把關須在指令位置（段首，或 python3/swiftc 的
 #   參數、$(...) 內），塞進引號字串/賦值不計數。
 _COMMAND_NEEDLES = {
@@ -379,6 +383,44 @@ def line_executes_needle(line: str, needle: str) -> bool:
     return False
 
 
+_PIPESTATUS_CAPTURE = 'PIPE_STATUSES=("${PIPESTATUS[@]}")'
+_DISABLE_ERREXIT = re.compile(
+    r"set\s+(?:\+[a-z]*e[a-z]*\b|\+o\s+errexit\b)")
+
+
+def _archive_set_plus_e_ok(run: list, idx: int) -> bool:
+    """set +e 唯一合法形狀（Archive xcodebuild|tee）。
+
+    GitHub bash 預設 -e + pipefail 下，pipeline 失敗會在
+    PIPESTATUS/warning 掃描前 exit；故只允許：set +e 後
+    緊接 xcodebuild ... | tee pipeline（續行算同一條）、
+    下一行 PIPESTATUS 一次抓進陣列、再下一行 set -e
+    恢復。其餘 set +e（把關指令在關閉 errexit 區間內、
+    未恢復、分次讀 PIPESTATUS）一律不合法。"""
+    if run[idx].strip() != "set +e":
+        return False
+    j = idx + 1
+    if j >= len(run):
+        return False
+    command = []
+    while j < len(run):
+        command.append(run[j].strip())
+        j += 1
+        if not command[-1].endswith("\\"):
+            break
+    joined = " ".join(command)
+    if not joined.startswith("xcodebuild ") \
+            or "| tee " not in joined:
+        return False
+    if j + 1 >= len(run):
+        return False
+    if run[j].strip() != _PIPESTATUS_CAPTURE:
+        return False
+    return bool(re.fullmatch(
+        r"set\s+-[a-z]*e[a-z]*(?:\s+pipefail)?",
+        run[j + 1].strip()))
+
+
 def effective_run_lines(yml: str):
     """會真的執行、失敗會紅的 run 行 + 繞過寫法錯誤。"""
     steps, errs = workflow_steps(yml)
@@ -387,12 +429,34 @@ def effective_run_lines(yml: str):
         if _if_never_runs(step["if"]) \
                 or _coe_neutralizes(step["coe"]):
             continue
-        lines.extend(step["run"])
+        run = step["run"]
+        lines.extend(run)
+        for idx, line in enumerate(run):
+            code = _strip_shell_comment(line).strip()
+            if _DISABLE_ERREXIT.match(code) \
+                    and not _archive_set_plus_e_ok(run, idx):
+                errs.append(
+                    f"workflow run line disables errexit: "
+                    f"{line!r} (only the Archive "
+                    "xcodebuild|tee pipeline may use set +e, "
+                    "with PIPESTATUS captured once into an "
+                    "array and set -e restored immediately; "
+                    "gate failures after a bare set +e would "
+                    "be swallowed)")
+    # PIPESTATUS 只反映上一條 pipeline：分兩次讀
+    # (${PIPESTATUS[0]} 後再讀 [1]) 第二個值已被賦值指令
+    # 覆寫。全 workflow 恰一次出現且須為一次抓取形狀。
+    pipestatus_lines = [
+        line for line in lines
+        if "PIPESTATUS" in _strip_shell_comment(line)]
+    if pipestatus_lines != [_PIPESTATUS_CAPTURE]:
+        errs.append(
+            f"workflow PIPESTATUS lines={pipestatus_lines!r}, "
+            f"expected exactly [{_PIPESTATUS_CAPTURE!r}] "
+            "(capture both pipeline statuses once, "
+            "immediately after the pipeline; a second "
+            "PIPESTATUS read sees the assignment's status)")
     for line in lines:
-        if re.match(r"set\s+\+(?:e\b|o\s+errexit)", line):
-            errs.append(
-                f"workflow run line disables errexit: {line!r} "
-                "(gate failures after it would be swallowed)")
         if re.match(r"(?:if|while)\s+false\b", line) \
                 or re.match(r"false\s*&&", line):
             errs.append(
@@ -462,6 +526,91 @@ def _job_block(structural, job):
     return out
 
 
+def workflow_timeout_errors(yml: str) -> list:
+    """每 job/step 都有 timeout-minutes 且總和 <= job 上限。
+
+    只認結構行（註解掉的 timeout 不算數）且錨定縮排
+    （job 層 4 空格、step 層 8 空格，env/with 內的同名
+    key 不算）。timeout 全刪、job 層缺席、任一 step 缺席、
+    值非正整數、或 step 總和超過 job 上限（後段 step 永遠
+    等不到自己的 timeout、job 先被砍且訊息誤導）都紅；
+    舊版「一個 timeout 都沒有就跳過」讓全刪假通過。"""
+    _, structural = workflow_lines(yml)
+    errs = []
+    try:
+        jobs_at = structural.index("jobs:")
+    except ValueError:
+        return ["workflow has no jobs: section; timeout "
+                "contract cannot be verified"]
+    jobs = []
+    for line in structural[jobs_at + 1:]:
+        m = re.match(r"^  ([a-z][a-z0-9-]*):\s*$", line)
+        if m:
+            jobs.append((m.group(1), []))
+        elif jobs:
+            jobs[-1][1].append(line)
+    if not jobs:
+        return ["workflow jobs: section has no jobs; timeout "
+                "contract cannot be verified"]
+    for job, block in jobs:
+        steps_at = next(
+            (i for i, line in enumerate(block)
+             if re.match(r"^    steps:\s*$", line)), None)
+        if steps_at is None:
+            errs.append(f"job {job} has no steps: section; "
+                        "timeout contract cannot be verified")
+            continue
+        job_values = [
+            m.group(1) for line in block
+            if (m := re.match(
+                r"^    timeout-minutes:\s*(\S+)\s*$", line))]
+        job_timeout = None
+        if len(job_values) != 1 or not job_values[0].isdigit() \
+                or int(job_values[0]) <= 0:
+            errs.append(
+                f"job {job} job-level timeout-minutes="
+                f"{job_values}, expected exactly one positive "
+                "integer (deleting every timeout must fail, "
+                "not skip the check)")
+        else:
+            job_timeout = int(job_values[0])
+        step_blocks = []
+        for line in block[steps_at + 1:]:
+            if re.match(r"^      - ", line):
+                step_blocks.append([line])
+            elif step_blocks:
+                step_blocks[-1].append(line)
+        if not step_blocks:
+            errs.append(f"job {job} has no steps")
+            continue
+        step_timeouts = []
+        for step_block in step_blocks:
+            values = [
+                m.group(1) for line in step_block
+                if (m := re.match(
+                    r"^        timeout-minutes:\s*(\S+)\s*$",
+                    line))]
+            if len(values) != 1 or not values[0].isdigit() \
+                    or int(values[0]) <= 0:
+                name = next(
+                    (m.group(1) for line in step_block
+                     if (m := re.search(r"name:\s*(.+)", line))),
+                    step_block[0].strip()[:60])
+                errs.append(
+                    f"job {job} step {name!r} timeout-minutes="
+                    f"{values}, expected exactly one positive "
+                    "integer")
+            else:
+                step_timeouts.append(int(values[0]))
+        if job_timeout is not None \
+                and sum(step_timeouts) > job_timeout:
+            errs.append(
+                f"job {job}: step timeouts sum "
+                f"{sum(step_timeouts)} > job timeout "
+                f"{job_timeout}")
+    return errs
+
+
 def workflow_required_errors(yml: str) -> list:
     """workflow 把關完整性（mutation 可測：註解掉執行行必紅）。"""
     errs = []
@@ -487,6 +636,7 @@ def workflow_required_errors(yml: str) -> list:
                         f"found {found}); a comment/echo mentioning "
                         "it, or a failure-swallowing form, "
                         "does not count")
+    errs.extend(workflow_timeout_errors(yml))
     struct_text = "\n".join(structural)
     for pattern, label in WORKFLOW_STRUCT_REQUIRED:
         if not re.search(pattern, struct_text, re.M):
@@ -522,10 +672,19 @@ def workflow_required_errors(yml: str) -> list:
         if not re.search(r"^\s*needs:\s*static-checks\s*$",
                          text, re.M):
             errs.append("unsigned-ipa must need static-checks")
-        if "needs.static-checks.outputs.shell_changed" not in text:
-            errs.append("unsigned-ipa must be gated on "
-                        "shell_changed (dist-only push skips the "
-                        "macOS build, never the static gate)")
+        # fail-closed：只有明確 'false' 才跳過 macOS build。
+        # == 'true' 在輸出缺席/空值/垃圾值時會 fail-open
+        # 跳過 build，故形狀必須恰為 != 'false'。
+        if not re.search(
+                r"^    if:\s*needs\.static-checks\.outputs\."
+                r"shell_changed\s*!=\s*'false'\s*$",
+                text, re.M):
+            errs.append(
+                "unsigned-ipa must be gated on "
+                "shell_changed != 'false' (fail-closed: only "
+                "an explicit 'false' skips the macOS build; "
+                "missing/empty/garbage output must still "
+                "build, never fail-open skip)")
     errs.extend(critical_framework_errors(yml))
     return errs
 
@@ -542,11 +701,18 @@ def critical_framework_errors(yml: str) -> list:
     """workflow critical framework 清單檢查（mutation 可測）。
 
     只認實際 run 行的 `for fw in ...; do` 清單與 allowlist
-    case 行，註解/echo 提及、if:false step 內都不算數。"""
+    case pattern 行（錨定行首的
+    /System/Library/Frameworks/<fw>.framework/*）。行尾
+    註解、echo/printf、字串賦值裡提及 framework 路徑都
+    不算數——舊版子字串比對讓 `# /AVKit.framework/` 註解
+    就能滿足 allowlist；if:false step 內同樣不算。"""
     run_lines, _ = effective_run_lines(yml)
-    run_lines = [line for line in run_lines
-                 if not re.match(r"(?:echo|printf)\b",
-                                 _strip_shell_comment(line))]
+    # 先剔行尾註解再比對（註解裡的路徑不是 allowlist），
+    # echo/printf 印出的路徑也不是。
+    run_lines = [
+        code for line in run_lines
+        if (code := _strip_shell_comment(line).strip())
+        and not re.match(r"(?:echo|printf)\b", code)]
     errs = []
     listed = []
     for line in run_lines:
@@ -559,8 +725,11 @@ def critical_framework_errors(yml: str) -> list:
                 f"workflow critical framework list missing {fw} "
                 "(must-linked assertion; allowlist permission "
                 "alone does not prove it is linked)")
-        if not any(f"/{fw}.framework/" in line
-                   for line in run_lines):
+        if not any(re.fullmatch(
+                r"/System/Library/Frameworks/"
+                + re.escape(fw)
+                + r"\.framework/\*(?:\|\\?|\)\s*;;)?", line)
+                for line in run_lines):
             errs.append(
                 f"workflow linked-library allowlist missing "
                 f"{fw}.framework")
@@ -578,41 +747,9 @@ def check_workflow():
         ref = m.group(1)
         if not re.search(r"@[0-9a-f]{40}$", ref):
             err(f"workflow action not pinned to commit SHA: {ref}")
-    # timeout 總和 <= job timeout（step timeout 加總超過 job 上限
-    # 代表後段 step 永遠等不到自己的 timeout，job 先被砍、
-    # 錯誤訊息誤導）。static-checks job 另計（ubuntu，獨立 job）。
-    # timeout 只算結構行（註解掉的 timeout 不算數）
-    jobs = re.split(r"\n  (?=[a-z][a-z0-9-]*:\n)",
-                    "\n".join(structural))
-    for job in jobs:
-        head = re.match(r"\s*([a-z][a-z0-9-]*):", job)
-        timeouts = [int(t) for t in
-                    re.findall(r"timeout-minutes:\s*(\d+)", job)]
-        if not timeouts or not head:
-            continue
-        # 第一個 timeout-minutes 是 job 層級（寫在 steps 之前）
-        steps_at = job.find("steps:")
-        job_timeout = None
-        step_timeouts = []
-        for m in re.finditer(r"timeout-minutes:\s*(\d+)", job):
-            if steps_at == -1 or m.start() < steps_at:
-                job_timeout = int(m.group(1))
-            else:
-                step_timeouts.append(int(m.group(1)))
-        if job_timeout is None:
-            err(f"job {head.group(1)} has no job-level timeout-minutes")
-        elif sum(step_timeouts) > job_timeout:
-            err(f"job {head.group(1)}: step timeouts sum "
-                f"{sum(step_timeouts)} > job timeout {job_timeout}")
-        # 每個 step 都要有 timeout（uses: step 也算）
-        step_blocks = re.split(r"\n      - ", job[steps_at:]) \
-            if steps_at != -1 else []
-        for block in step_blocks[1:]:
-            if "timeout-minutes:" not in block:
-                name = re.search(r"name:\s*(.+)", block)
-                err(f"job {head.group(1)} step without "
-                    f"timeout-minutes: "
-                    f"{name.group(1) if name else block[:60]!r}")
+    # timeout 契約（每 job/step 都有、總和 <= job 上限、
+    # 全刪也紅）由 workflow_required_errors 內的
+    # workflow_timeout_errors 把關，這裡不重複計。
     for e in workflow_required_errors(yml):
         err(e)
     # 簽名 export 不得啟用（ExportOptions 維持佔位）
@@ -744,12 +881,15 @@ def pip_default_errors(file_texts: dict) -> list:
     - pipEnabled 宣告恰一處且型別 Bool、預設值 false；
     - UserDefaults 載入恰一處 `as? Bool ?? false`
       （無紀錄/損壞值一律關），不得 ?? true；
-    - 不得有 pipEnabled 字面 = true 賦值（含跨行）或
-      .toggle() 程式碼開啟；
+    - 不得有 pipEnabled 字面 = true 賦值（含跨行、
+      Bool(true)/Bool(!false) 包裝）或 .toggle() 開啟；
     - multitaskingCameraAccessDesired 宣告恰一處且預設
-      false（多工相機意圖預設關），不得字面 = true；
+      false（多工相機意圖預設關），不得字面 = true
+      （含 Bool(true) 包裝）；
     - isMultitaskingCameraAccessEnabled 禁字面 = true
-      （含跨行賦值、括號 (true)、!false 偽裝）；允許
+      （含跨行賦值、括號 (true)、!false、Bool(true)/
+      Bool(!false) 偽裝；Bool(false) 為字面 false、
+      Bool(變數) 為變數賦值）；允許
       setMultitaskingCameraAccess 路徑的變數賦值
       （= enabled、跨行 = wantedMultitasking）與字面
       = false（fail-closed），且至少一處變數賦值——
@@ -776,8 +916,11 @@ def pip_default_errors(file_texts: dict) -> list:
                               r"[^\n{]*", code)]
         for name in ("pipEnabled",
                      "multitaskingCameraAccessDesired"):
+            # Bool(true) 包裝同樣是字面 true（舊版只擋裸
+            # true/(true)/!false，= Bool(true) 假通過）。
             for m in re.finditer(
-                    r"\b" + name + r"\s*=(?!=)\s*\(?\s*"
+                    r"\b" + name + r"\s*=(?!=)\s*(?:\(\s*)*"
+                    r"(?:(?:Swift\.)?Bool\s*\(\s*(?:\(\s*)*)?"
                     r"(!\s*false|true)\b", code):
                 errs.append(
                     f"{rel} assigns {name} = {m.group(1)} "
@@ -796,9 +939,14 @@ def pip_default_errors(file_texts: dict) -> list:
         assignments = list(re.finditer(
             r"\bisMultitaskingCameraAccessEnabled\s*=(?!=)",
             code))
+        # Bool(...) 包裝須穿透分類：Bool(true) 是字面 true
+        # （舊版把 Bool 當變數名計數、還湊滿變數賦值要求），
+        # Bool(false) 是字面 false，Bool(enabled) 是變數。
         classified = list(re.finditer(
             r"\bisMultitaskingCameraAccessEnabled\s*=(?!=)"
-            r"\s*\(?\s*(!)?\s*"
+            r"\s*(?:\(\s*)*"
+            r"(?:(?:Swift\.)?Bool\s*\(\s*(?:\(\s*)*)?"
+            r"(!)?\s*"
             r"([A-Za-z_][A-Za-z0-9_]*)", code))
         if len(classified) != len(assignments):
             errs.append(
@@ -2206,6 +2354,15 @@ def dist_layout_errors(base: Path, consts: dict,
                         f"hotupdate-dist/{name} differs from "
                         f"packs/{version}/{name} (root trio copy "
                         "is stale)")
+    else:
+        # packs 是一般檔案（或缺席）時根條目名仍湊齊
+        # expected_root，舊版 is_dir() 為假就整段存檔檢查
+        # 靜默跳過、假通過；存在就必須是目錄。
+        errs.append(
+            "hotupdate-dist/packs is not a directory "
+            "(packs archive must be a directory of version "
+            "packs; a regular file there skips every archive "
+            "check)")
     return errs
 
 

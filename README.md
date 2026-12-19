@@ -1,6 +1,9 @@
 # 行人障礙物警告 — 原生核心 + 網頁介面層
 
-> 狀態：**只寫碼、未編譯、未真機驗證**。本目錄是施工骨架，不是可直接上架的完整 App。
+> 狀態（2026-12-20）：**已有 CI unsigned IPA 經 Howard 自簽安裝真機的紀錄，
+> PiP 基本浮起經 Howard 真機回報正常**（見下）；但其後模型介面驗證
+> （`Int.min` 哨兵）、Native 介面改版與模型下載等變更**尚未經新版 IPA
+> 真機確認**，熱更新與模型下載**皆未部署**，不可宣稱整體已完成或可上架。
 > 定位：自用優先。**實際分發路徑只有一條：CI 產 unsigned IPA，Howard 下載後
 > 用自己的 p12/profile 自簽安裝**（CI 不持有任何簽名 secret；沒有 signed /
 > Ad Hoc / TestFlight job，那些只是 `CI.md` 裡未實作的未來設計）。殼每次更新
@@ -15,14 +18,17 @@
 > 回前景不自動恢復、須手動重新啟動鏡頭。PiP 關閉時切出 App
 > 偵測照樣暫停。`UIBackgroundModes=[audio, voip]`，`voip` 供
 > 視訊預覽浮窗與背景相機/偵測續跑保活（非通話，靠多工相機
-> 存取；entitlement/profile 條件未真機驗證，不支援即降級暫停）；
+> 存取；Howard 當時裝置/profile 已真機浮起成功，其他裝置/profile
+> 不保證，不支援即降級暫停）；視訊預覽窗已**取代舊「偵測已暫停」
+> 靜態卡片**（舊卡片無相機畫面，僅為歷史紀錄）；
 > 非通話 App 宣告 `voip` 上架審核高風險（Guideline 2.5.4），前提是
 > 自用側載，上架版須移除 `voip` 並停用浮窗；**目前無 build-flag
 > 切分，產不出無 `voip` 的上架版，這是已知殘留**，上架前須先做殼
 > 切分並同步 CI 契約，不可宣稱現行版可直接上架。背景相機+推論
 > 續跑長時間浮窗明顯增加耗電/發熱（未真機量測，見待驗證清單）。
-> PiP 背景續跑尚未真機驗證（見待驗證清單），驗證前不可宣稱
-> 背景偵測已可靠持續。
+> PiP 基本浮起 Howard 已真機回報「Pip是正常的」（2026-12-20 凌晨
+> 安裝的那版）；長時間背景續跑、鎖屏/來電、耗電發熱仍未量測
+> （見待驗證清單），不可擴大宣稱背景偵測已可靠持續。
 > **未完成捲尺校準前永不給綠色 clear**（幾何與深度尺度任一未校準即恆降級；
 > 且校準宣稱入口尚無 UI/捲尺流程接線，見「已知限制」）。
 >
@@ -43,16 +49,18 @@ pedestrian-native/
 ├── .github/workflows/ios.yml  唯一 CI job：unsigned IPA（見 CI.md 現況）
 ├── CI.md                      CI 現況 + 未實作的簽名管線未來設計
 ├── REPAIR_LOG.md              各輪修復紀錄（協調者彙整）
+├── DESIGN.md                  Native 設計規格（stringers.io Native 風格）
+├── tokens.css                 Native 設計 token 唯一來源（值同步 inline 進 WebUI/style.css）
 ├── Models/                    內建 CoreML 模型（隨 repo 提交、CI 逐檔驗雜湊）
 ├── ci/                        模型轉換/驗證腳本、icon、privacy manifest、佔位 ExportOptions
 ├── hotupdate/                 熱更新打包工具 + 發版/金鑰文件（已接通本機、未部署，見下）
-├── hotupdate-dist/            熱更新通道（未推送）：根 manifest.json + 三檔，packs/2026.12.20-6/ 目前 dist 存檔（首包 2026.12.20-1 已存檔至 repo 外）
+├── hotupdate-dist/            熱更新通道（未部署）：根 manifest.json + 三檔，packs/2026.12.20-6/ 為上一版 dist 存檔；現行 WebUI/style.css（Native 改版中）已與該包不同步，發包前須重打包新版
 ├── App/
 │   ├── PedestrianApp.swift    @main 入口
 │   ├── ContentView.swift      WKWebView 宿主 + 載入失敗原生備援
 │   ├── PreviewOverlay.swift   原生預覽小窗（AVCaptureVideoPreviewLayer 疊層）
 │   └── Info.plist             NSCameraUsageDescription、UIBackgroundModes([audio, voip]；voip 供 PiP 視訊預覽背景續跑)
-├── WebUI/                     網頁介面層（網頁版原型 v24 顯示層原樣抽出；隨殼內建，熱更新可換三檔）
+├── WebUI/                     網頁介面層（原型功能保留、Native 風格改版中；隨殼內建，熱更新可換三檔）
 │   ├── index.html             狀態帶 / BEV / 巨字 / 三按鈕 / 設定 sheet（CSP 鎖遠端）
 │   ├── style.css              原型 CSS 原樣
 │   ├── bridge.js              只顯示 WarningState 快照、回傳按鈕/設定事件，無警告邏輯
@@ -78,8 +86,12 @@ pedestrian-native/
 原生核心 + 網頁介面層（Capacitor 式，不引第三方框架）：
 - **原生 Swift**：相機 / CoreML 雙模型 / 陀螺儀 / 警告決策（safetyGate）/
   聲音 / CoreHaptics 方向震動 / 原生預覽小窗。警告邏輯永遠在原生。
-- **網頁層**（`WebUI/` 三檔）：網頁版原型 v24 的 HTML/CSS 原樣抽出，
-  `bridge.js` 只把原生推送的 WarningState 畫出來（狀態帶/BEV/巨字/設定），
+- **網頁層**（`WebUI/` 三檔）：功能承接網頁版原型，視覺已依
+  `DESIGN.md`（stringers.io「Native」風格）+ `tokens.css` 改版
+  （token 值同步 inline 進 `style.css`，因熱更新/CSP 只認三檔；
+  改 token 兩檔一起改）；既有功能須全數保留，改版尚待檢查迴圈
+  與真機確認，不可宣稱已定版。`bridge.js` 只把原生推送的
+  WarningState 畫出來（狀態帶/BEV/巨字/設定），
   按鈕與設定事件經 `webkit.messageHandlers.pedestrian` 回傳原生。
   熱更新部署後改介面 = 發熱更新包（下節），不用重簽；部署前仍是
   改三檔後重建殼 + Howard 重新自簽。
@@ -95,10 +107,13 @@ pedestrian-native/
   只本次抑制、下次啟動重試；rollback 只認 lastKnownGood，否則
   退 bundled。App 呼叫端已接線（啟動試啟動檢查、偵測閘門、
   停止後切槽、UI ready 後健康確認與專屬文案，見
-  `hotupdate/README.md` §5.9），但未編譯/真機驗證。內建版標記 `WebUI/version.json` = `2026.12.19-1`
-  （dash 格式、seq≥1），首包 `2026.12.20-1` 為歷史（當時三檔與
-  內建逐位元組相同），目前 dist `2026.12.20-6`（含新 `bridge.js`、
-  三檔與現行 WebUI 逐位元組相同、`parameters {}`）數值比較勝出；殼內重播下限
+  `hotupdate/README.md` §5.9），但未部署、試啟動接線未真機驗證。
+  內建版標記 `WebUI/version.json` = `2026.12.19-1`
+  （dash 格式、seq≥1），首包 `2026.12.20-1` 為歷史，目前 dist
+  `2026.12.20-6`（`parameters {}`）為上一版三檔；**現行
+  `WebUI/style.css` 已再改（Native 改版），與 dist -6 不同步**，
+  部署前須以現行三檔重打包新版、同步 dist 根與 packs 存檔並跑
+  `verify-dist`，不可拿 -6 當現行介面下發。殼內重播下限
   `minimumPackVersion = "2026.12.20-1"`。包內容恰 WebUI 三檔
   （不齊 pack/verify 硬擋）+ 白名單參數（整組取代；包絡
   vehicle 0.45–0.70 / person 0.35–0.60 / dangerTtc 1.5–2.2 /
@@ -118,7 +133,9 @@ pedestrian-native/
   `/`→`__`，重導向資產 host 已白名單）；URL 可由 UserDefaults
   `modelStore.manifestURL` 或 Info.plist `ModelManifestURL` 覆寫。
   打包：`hotupdate/model_pack.py pack/verify`（見其 docstring，
-  draft release 先傳資產、最後 publish）。dist repo/release
+  draft release 先傳資產、最後 publish；`verify` 要求
+  `--manifest` 與 assets 目錄內 `model-manifest.json`
+  **逐 byte 相同**，驗的必須是將發布的那份）。dist repo/release
   尚未建立前下載失敗、誠實維持內建版，不可宣稱已部署。尚未部署的原因：`hotupdate-dist/` 還沒
   推送，且 raw 未登入存取要求 repo 公開——repo 目前 private，託管
   三選項待 Howard 拍板：(a) 公開整個 repo（整個 git 歷史含已刪檔案
@@ -136,6 +153,14 @@ pedestrian-native/
   `python3 hotupdate/hotupdate.py verify-dist --dist hotupdate-dist`
   （預設殼內信任錨驗簽）→ push →
   未登入 curl 驗 raw URL → App 確認）見 `hotupdate/README.md`。
+- **模型介面驗證 `Int.min` 哨兵（已修、待真機確認）**：真機曾因
+  偵測輸出 shape/range 呈現與 macOS CI 不同（shape `[0,80]`、
+  row range `{0, Int.min}`）被介面驗證誤拒、模型載入失敗。
+  `Detector.swift` 已認 `length<0`（含 `Int.min`）/`Int.max` 為
+  無界上界哨兵、負 `location` 為下界未定哨兵（有限 length 時
+  上界仍以原始 `location+length` 計，不憑空放大）；smoke 實際
+  形狀把關（`[N,4]`/`[N,80]`、N≤4096、有限值）不放寬。此修復
+  尚待新版 IPA 真機確認模型確實載入，不可先宣稱已修好。
 
 ## 施工步驟（在 Mac + Xcode 上，本機備援；日常走下方 CI unsigned + 自簽）
 
@@ -145,8 +170,8 @@ pedestrian-native/
    `project.yml` 定義並由 CI 斷言；自簽 profile 須對應此 Bundle ID，
    改 ID 等於另一個 App。（PiP 視訊預覽背景續跑靠多工相機存取
    （`isMultitaskingCameraAccessSupported`）；entitlement/profile
-   是否需含多工相機權限未真機驗證，不支援即降級暫停偵測，
-   不可宣稱任一裝置/profile 都能背景續跑。）
+   是否需含多工相機權限：Howard 當時裝置/profile 已真機浮起
+   成功，其他裝置/profile 不保證，不支援即降級暫停偵測。）
 2. **原始碼**：`App/`、`Sources/`、`WebUI/`、`Models/` 已由 `project.yml`
    明列進 target，不需拖檔；`App/Info.plist` 只是與 `project.yml`
    info.properties 同步的片段（CI 預檢斷言兩者一致），實際 Info.plist
@@ -228,26 +253,31 @@ pedestrian-native/
   預覽窗，浮起時相機與偵測繼續、浮窗顯示警告橫幅；收起浮窗
   即暫停偵測，不支援多工相機/浮起失敗/被系統收起降級暫停，
   背景已暫停者回前景不自動恢復、須手動重新啟動鏡頭。背景
-  推論/震動是否被系統節流或回收、耗電發熱均未真機驗證；
-  驗證前不可宣稱背景偵測可靠持續。
+  基本浮起 Howard 已真機回報正常（2026-12-20 凌晨那版）；
+  長時間推論/震動是否被系統節流或回收、耗電發熱未量測，
+  不可擴大宣稱背景偵測可靠持續。
 - **PiP/voip 邊界**：PiP controller 強引用存 property、實作
   `AVPictureInPictureControllerDelegate`、編入正式 build 由運行時
   開關控制（無 build-flag 閘門、預設關）；`UIBackgroundModes=
   [audio, voip]` 的 voip 供視訊預覽浮窗與背景相機/偵測續跑
-  保活，非通話（靠多工相機存取，entitlement/profile 條件
-  未真機驗證）。收起 PiP 窗即暫停偵測；浮起失敗/不支援多工
+  保活，非通話（靠多工相機存取；Howard 當時裝置/profile
+  已真機浮起成功，其他不保證）。視訊預覽窗取代舊「偵測已
+  暫停」靜態卡片。收起 PiP 窗即暫停偵測；浮起失敗/不支援多工
   相機/其他 App 搶鏡頭/來電都必須誠實降級暫停。非通話宣告
   voip 上架審核高風險（Guideline 2.5.4），自用側載前提；
   上架版須移除 voip 並停用浮窗，**但目前無 build-flag 切分，
   產不出無 voip 的上架版（殘留）**。開啟 PiP 的代價須揭露：
   背景相機+推論續跑長時間浮窗明顯增加耗電/發熱（未真機
   量測）；開關文案與本文件都應明示此代價，不可只講好處。
-  PiP 浮起/預覽與警告橫幅呈現/還原/收起即暫停/鎖屏/耗電
-  保活行為尚未真機驗證（見下清單）。
+  PiP 基本浮起已真機回報正常；預覽/橫幅細節、還原、收起即
+  暫停、鎖屏與耗電保活仍待逐項真機確認（見下清單）。
 
-## 真機待驗證清單（全部未驗證，驗完才可改口）
+## 真機待驗證清單（除 PiP 基本浮起外，驗完才可改口）
 
-以下每一項目前都**沒有**真機/CI 證據，不可寫成已驗證：
+- [x] PiP 基本浮起：Howard 安裝 2026-12-20 凌晨那版後真機回報
+      「Pip是正常的」。僅證明該版該裝置基本浮起；下方 PiP
+      細項（鎖屏/來電/長時間耗電等）仍未驗。
+以下其餘每一項目前都**沒有**足夠真機/CI 證據，不可寫成已驗證：
 
 - [ ] 實際 fps：推論上限節流 12fps、fps<3 降級；真機 sustained fps、
       過熱降載後的 fps、深度圖節奏（nominal 約每 0.7s 一張、
@@ -274,7 +304,7 @@ pedestrian-native/
       stabilization，須真機確認實際行為）。
 - [ ] 背景 haptics 完成：切背景時暫停震動能否完整播完不被系統截斷
       （延遲 teardown 設計未真機驗證）；背景中 engine 被停後的送達判定。
-- [ ] PiP 視訊預覽浮窗/背景續跑（全部未驗證）：
+- [ ] PiP 視訊預覽浮窗/背景續跑細項（基本浮起已真機正常，下列未驗）：
       預設關（全新安裝/清設定後）偵測中切背景不浮窗、偵測暫停；
       開啟當下誠實提示切背景浮起預覽窗續跑＋收起即暫停＋不支援
       多工相機降級暫停＋耗電/發熱與 voip 自用側載審核風險。

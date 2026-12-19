@@ -16,7 +16,9 @@
 // 另斷言：恰一路 image 輸入、無必填非 image 輸入（App 不會代填）、
 // 輸出浮點型別與形狀（-1 為彈性維度，見 DepthEstimator 形狀規則）。
 // 介面通過後再做合成推論（灰階圖、CPU only 求可重現）：輸出須存在、
-// 形狀與宣告相符（彈性維度以實際值驗）、數值全有限；深度另須有正值
+// 形狀與宣告相符（彈性維度以實際值驗）、數值全有限；偵測兩路實際
+// 列數 N 須相等且 <= 4096（宣告彈性時只有實際值能證明，NMS 兩路
+// 列數不一致或爆量真機配對必錯）；深度另須有正值
 // （全零/NaN 深度圖介面再對也是壞模型）。只驗介面擋不住權重損壞到
 // 輸出 NaN 的模型，故推論檢查不可省。
 // .mlpackage/.mlmodel 必須先 MLModel.compileModel(at:) 編成 .mlmodelc
@@ -223,6 +225,7 @@ func syntheticInference(base: String, model: MLModel, expect: Expect) {
             + "\(result.featureNames.sorted()) != declared "
             + "\(declared.keys.sorted())")
     }
+    var actualShapes: [String: [Int]] = [:]
     for name in result.featureNames.sorted() {
         guard let value = result.featureValue(for: name),
               value.type == .multiArray,
@@ -231,6 +234,7 @@ func syntheticInference(base: String, model: MLModel, expect: Expect) {
             continue
         }
         let shape = array.shape.map { $0.intValue }
+        actualShapes[name] = shape
         checkShape(base: base, name: name, shape: shape,
                    expect: expect, declared: false)
         // 實際末維須恰為契約值（宣告彈性 0/-1 不算數）。
@@ -286,6 +290,35 @@ func syntheticInference(base: String, model: MLModel, expect: Expect) {
         }
         print("[infer] \(base).\(name): shape=\(shape) "
             + "count=\(array.count) min=\(minValue) max=\(maxValue)")
+    }
+    if !expect.isDepth {
+        // 兩路實際列數 N 必須相等且 <= 4096：宣告形狀彈性
+        // （-1/0）時介面檢查證明不了，逐路形狀檢查也看不到
+        // 跨路不一致；N 不等代表 NMS 配對壞掉、N 爆量代表
+        // NMS 未烘入/參數錯，都要在 archive 前擋下。
+        let coordShape = actualShapes["coordinates"]
+        let confShape = actualShapes["confidence"]
+        if let coordShape, let confShape,
+           coordShape.count == 2, confShape.count == 2 {
+            if coordShape[0] != confShape[0] {
+                fail("\(base): actual row counts differ "
+                    + "coordinates=\(coordShape) "
+                    + "confidence=\(confShape) "
+                    + "(nms output contract broken)")
+            }
+            for (name, shape) in [("coordinates", coordShape),
+                                  ("confidence", confShape)]
+            where shape[0] < 0 || shape[0] > 4096 {
+                fail("\(base): output '\(name)' actual row count "
+                    + "\(shape[0]) outside 0...4096 "
+                    + "(shape \(shape))")
+            }
+        } else {
+            fail("\(base): actual coordinates/confidence shapes "
+                + "missing or not rank-2 "
+                + "(coordinates=\(String(describing: coordShape)) "
+                + "confidence=\(String(describing: confShape)))")
+        }
     }
 }
 

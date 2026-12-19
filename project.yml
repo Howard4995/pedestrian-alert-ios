@@ -99,6 +99,7 @@ targets:
         CFBundleIdentifier: $(PRODUCT_BUNDLE_IDENTIFIER)
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)   # CI 注入 build number（github.run_number）
+        LSRequiresIPhoneOS: true   # 安裝鍵明示（CI bundle/IPA 斷言恰 true；須與 App/Info.plist 片段一致）
         UILaunchScreen: {}
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false

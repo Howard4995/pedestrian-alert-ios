@@ -456,6 +456,33 @@ final class DepthEstimator {
         return model != nil
     }
 
+    /// 卸載目前模型（成對載入任一顆失敗時由 WarningEngine
+    /// 雙顆一起呼叫，禁止成功的那顆留著與退回版混搭）：
+    /// 清模型/版本/輸入輸出名，isReady 立即 false，尺度與
+    /// 校準宣稱、掃描閘門、凍結指紋一併作廢（退回版重載
+    /// 時由 load 重新建立，不沿用被卸版的狀態）。在途
+    /// estimate 持舊模型快照跑完該張，新圖誠實回 nil。
+    /// loadLock 串行化避免與並行 load 交錯。
+    func unload() {
+        loadLock.lock()
+        defer { loadLock.unlock() }
+        stateLock.lock()
+        model = nil
+        versionStorage = "none"
+        plainVersionStorage = "none"
+        inputName = nil
+        outputName = nil
+        scaleStorage = 1.0
+        calibratedStorage = false
+        calibratedScaleStorage = nil
+        calibratedIdentityStorage = nil
+        lastUnknownScanCaptureT = -.infinity
+        lastUnknownScanSession = nil
+        lastEstimateCaptureT = -.infinity
+        lastEstimateFingerprint = nil
+        stateLock.unlock()
+    }
+
     /// 深度圖：row-major 公尺值（已乘 scale），附寬高與擷取時間。
     /// validRect：letterbox 後原圖內容在深度圖中的正規化區域
     /// （原點左上，0–1）。720×1280 → 640×640 時內容為中央

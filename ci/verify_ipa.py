@@ -9,7 +9,10 @@
   無巢狀 .ipa / 第二個 .app
 - .app 內必要檔齊全：執行檔（與 .app 同名、具執行位元）、Info.plist、
   Assets.car（icon）、PrivacyInfo.xcprivacy、兩顆 .mlmodelc 的
-  coremldata.bin + 模型定義 + 權重（最低大小，與 workflow 一致）、
+  coremldata.bin + 模型定義 + 權重（最低大小，與 workflow 一致；
+  偵測模型為 pipeline 佈局 model0/model.mil + model0/weights/*.bin
+  + model1/coremldata.bin（NMS 段），深度為單模型 model.mil +
+  weights/weight.bin，舊 espresso 佈局亦接受）、
   WebUI 三檔 + version.json bundle 版號標記（YYYY.MM.DD-<seq>，
   熱更新包 seq>=1 數值比較勝出；標記缺失/格式壞一律拒）
 - 無重複 zip entry（同名 entry 後者遮蔽前者，驗到的不是裝到的）、
@@ -106,6 +109,70 @@ def macho_errors(data: bytes) -> list:
             f"LC_BUILD_VERSION platform/minos={found}, "
             "expected iOS (2) / 18.0")
     return errs
+
+
+def _weight_errors(infos: dict, weights: str, weight_min: int) -> list:
+    """單一權重檔存在且達最低大小（擋截斷/佔位模型）。"""
+    winfo = infos.get(weights)
+    if winfo is None:
+        return [f"missing {weights}"]
+    if winfo.file_size < weight_min:
+        return [f"{weights} is {winfo.file_size} bytes "
+                f"(< {weight_min}); truncated/placeholder model"]
+    return []
+
+
+def mlmodelc_errors(infos: dict, base: str, weight_min: int) -> list:
+    """一顆 .mlmodelc 的定義+權重斷言（base 以 / 結尾）。
+
+    三種佈局擇一，定義檔須非空（空檔等於沒有）：
+    - 單模型 ML Program：model.mil + weights/weight.bin
+    - pipeline（偵測 NMS 烘入的真實佈局）：model0/model.mil +
+      model0/weights/*.bin（coremlc 可能命名 weight.bin 或
+      0-weight.bin，取最大一檔驗最低大小）+ model1/coremldata.bin
+      （NMS 段；缺了等於 pipeline 第二段被砍，輸出契約必壞）
+    - 舊 espresso：model.espresso.net/.shape + .weights
+    """
+    def nonempty(name):
+        info = infos.get(base + name)
+        return info is not None and info.file_size > 0
+
+    if nonempty("model.mil"):
+        return _weight_errors(
+            infos, base + "weights/weight.bin", weight_min)
+    if nonempty("model0/model.mil"):
+        errs = []
+        weights_dir = base + "model0/weights/"
+        candidates = [
+            info for name, info in infos.items()
+            if name.startswith(weights_dir)
+            and name.endswith(".bin")
+            and "/" not in name[len(weights_dir):]]
+        if not candidates:
+            errs.append(f"missing {weights_dir}*.bin "
+                        "(pipeline model0 weights)")
+        else:
+            biggest = max(candidates, key=lambda i: i.file_size)
+            if biggest.file_size < weight_min:
+                errs.append(
+                    f"{biggest.filename} is {biggest.file_size} "
+                    f"bytes (< {weight_min}); "
+                    "truncated/placeholder model")
+        if not nonempty("model1/coremldata.bin"):
+            errs.append(
+                f"missing or empty {base}model1/coremldata.bin "
+                "(pipeline NMS stage model1)")
+        return errs
+    if nonempty("model.espresso.net"):
+        errs = []
+        if not nonempty("model.espresso.shape"):
+            errs.append(f"missing {base}model.espresso.shape")
+        errs += _weight_errors(
+            infos, base + "model.espresso.weights", weight_min)
+        return errs
+    return [f"missing model definition in {base} "
+            "(neither model.mil, pipeline model0/model.mil, "
+            "nor model.espresso.net)"]
 
 
 def main() -> int:
@@ -300,28 +367,12 @@ def main() -> int:
         elif not (mode & 0o111):
             errors.append("executable entry has no execute bit")
     # .mlmodelc 不只 coremldata.bin：定義與權重須在、權重達最低大小
-    # （與 workflow bundle 斷言同標準，IPA 單獨驗也要擋空殼模型）。
+    # （與 workflow bundle 斷言同標準，IPA 單獨驗也要擋空殼模型；
+    # 偵測 pipeline 佈局 model0/model.mil+weights+model1 NMS 見
+    # mlmodelc_errors）。
     for mlmodelc, weight_min in MLMODELC_WEIGHT_MIN.items():
-        base = prefix + mlmodelc + "/"
-        if base + "model.mil" in infos:
-            weights = base + "weights/weight.bin"
-        elif base + "model.espresso.net" in infos:
-            if base + "model.espresso.shape" not in infos:
-                errors.append(
-                    f"missing {base}model.espresso.shape")
-            weights = base + "model.espresso.weights"
-        else:
-            errors.append(
-                f"missing model definition in {mlmodelc} "
-                "(neither model.mil nor model.espresso.net)")
-            continue
-        winfo = infos.get(weights)
-        if winfo is None:
-            errors.append(f"missing {weights}")
-        elif winfo.file_size < weight_min:
-            errors.append(
-                f"{weights} is {winfo.file_size} bytes "
-                f"(< {weight_min}); truncated/placeholder model")
+        errors += mlmodelc_errors(
+            infos, prefix + mlmodelc + "/", weight_min)
     if errors:
         for err in errors:
             print(f"::error::IPA structure: {err}")

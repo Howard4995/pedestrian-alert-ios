@@ -38,14 +38,42 @@ import os
 /// 一律拒絕；同版同 canonical 雜湊且本機檔案損壞時
 /// 允許重下修復，同版異內容拒絕（須升版號）。安裝保留
 /// 目前版 + 上一版兩份，active 損壞時先退上一版下載版，
-/// 再退 bundled。
+/// 再退 bundled。最高已見記錄損壞/遺失（已有已裝指標
+/// 卻無高水位）一律 fail-closed：離線不選下載版、
+/// 線上不下載，不把損壞當「從未見過」洗白舊包。
+///
+/// 健康確認（P0）：雜湊/簽章只證明檔案完整，不證明
+/// CoreML 介面可用。切換 active 前可由呼叫端以
+/// healthCheck 對 staging 雙模型做成對載入 smoke，
+/// 失敗即隔離該版（failed 集合 + 刪目錄）且不切換；
+/// 切換後該版進入 pendingHealth 試用狀態，呼叫端
+/// 成對載入成功必須 confirmVersionHealthy，任一顆
+/// 失敗必須 quarantineFailedVersion 後成對退回
+/// 上一版/bundled（見兩 API 註解，WarningEngine 接線
+/// 契約）。未確認即結束程序者，下次程序選到該版時
+/// 直接隔離並退回，不讓壞包 crash-loop 或被
+/// alreadyCurrent 留置。failed 版離線永不選、線上
+/// 永不重裝，修復必須發新版號。
 enum ModelDownloadOutcome: Equatable {
     case notChecked
     /// 新版已下載、驗證、安裝（下次載入模型時生效；
     /// 呼叫端閒置時可立即 reload）。
     case installed(String)
-    /// 伺服器版即本機已裝版且本機檔案重驗通過。
+    /// 伺服器版即本機已裝版、本機檔案重驗通過、且該版
+    /// 已通過切換後健康確認（pending 未確認者不回此值，
+    /// 壞包不得被 alreadyCurrent 留置）。
     case alreadyCurrent(String)
+    /// 伺服器版即本機 active 版且檔案完好，但切換後
+    /// 健康確認尚未完成：呼叫端須成對載入後
+    /// confirmVersionHealthy / quarantineFailedVersion。
+    case pendingHealthConfirmation(String)
+    /// 該版已被判失敗隔離，永不重裝（修復須升版號）。
+    case failedVersionBlocked(String)
+    /// 切換前 healthCheck 成對載入失敗：該版已隔離、
+    /// active 指標未動。
+    case healthCheckFailed(String)
+    /// 最高已見記錄損壞：fail-closed 不下載、不洗白。
+    case highestSeenCorrupt
     case busy
     case disabled
     case invalidManifestURL
@@ -65,6 +93,10 @@ struct DownloadedModels {
     var version: String
     var detectorURL: URL   // .../model/YOLO26n.mlpackage
     var depthURL: URL      // .../model/YOLO26nDepth.mlpackage
+    /// manifest canonical SHA-256（內容身分，健康確認/
+    /// 隔離以 version 為鍵、此值供呼叫端核對載入對象）。
+    var canonicalHash: String
+    var minShellVersion: String
 }
 
 final class ModelStore {
@@ -81,7 +113,14 @@ final class ModelStore {
     static let activeVersionKey = "modelStore.activeVersion"
     static let activeHashKey = "modelStore.activeCanonicalHash"
     static let previousVersionKey = "modelStore.previousVersion"
+    static let previousHashKey = "modelStore.previousCanonicalHash"
     static let highestSeenKey = "modelStore.highestSeenVersion"
+    /// 已判失敗隔離的版號集合（[String]，精確比對；
+    /// 離線永不選、線上永不重裝，修復須升版號）。
+    static let failedVersionsKey = "modelStore.failedVersions"
+    /// 切換後待健康確認的試用記錄（"version|attempts"；
+    /// attempts = 已在幾個程序被選中試用仍未確認）。
+    static let pendingHealthKey = "modelStore.pendingHealthVersion"
     /// 雙模型約 15MB；慢速網路給 600 秒整體 deadline，
     /// 單一請求 30 秒無資料即逾時（session 設定）。
     static let overallDeadlineSeconds: TimeInterval = 600
@@ -161,43 +200,296 @@ final class ModelStore {
         return version
     }
 
-    /// 離線入口：重驗已裝下載版（簽章 + 逐檔雜湊 + 目錄
-    /// 精確比對）才回傳；active 損壞退上一版；皆不可用
-    /// 回 nil，呼叫端退 bundled。每次呼叫全量雜湊約 15MB，
-    /// 只在載入模型時呼叫，不可逐幀。
-    static func verifiedInstalledModels(
-        defaults: UserDefaults = .standard) -> DownloadedModels? {
-        guard HotUpdater.isActivationAllowed,
-              let base = try? modelsBaseDirectory() else { return nil }
-        var candidates: [(version: String, hash: String?)] = []
-        if let active = activeVersion(defaults: defaults) {
-            candidates.append(
-                (active, defaults.string(forKey: activeHashKey)))
+    // MARK: - 失敗隔離 / 健康確認狀態
+
+    /// 指標/試用/失敗集合的 defaults 寫入互斥（雜湊重驗
+    /// 不持鎖，只鎖狀態讀寫的短臨界區）。
+    private static let storeLock = NSLock()
+    /// 本程序已選中試用中的版號：同程序重複
+    /// verifiedInstalledModels（loadModels 重試）不重複
+    /// 計 attempts；跨程序未確認才隔離。
+    private static var trialAttemptedThisProcess: Set<String> = []
+
+    /// failed 集合記錄是否損壞（鍵存在但型別非 [String]）：
+    /// 損壞時視為全部失敗，fail-closed 不選下載版。
+    static func failedRecordCorrupt(
+        defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: failedVersionsKey) != nil
+            && defaults.stringArray(forKey: failedVersionsKey) == nil
+    }
+
+    static func failedVersions(
+        defaults: UserDefaults = .standard) -> Set<String> {
+        Set(defaults.stringArray(forKey: failedVersionsKey) ?? [])
+    }
+
+    /// 版號是否已被隔離。版號無法解析、或 failed 記錄
+    /// 損壞，一律 fail-closed 視為失敗。
+    static func isFailedVersion(
+        _ version: String,
+        defaults: UserDefaults = .standard) -> Bool {
+        guard HotUpdater.packVersionKey(version) != nil else {
+            return true
         }
-        if let previous = defaults.string(forKey: previousVersionKey),
-           HotUpdater.packVersionKey(previous) != nil,
-           previous != candidates.first?.version {
-            candidates.append((previous, nil))
-        }
-        for candidate in candidates {
-            let dir = base.appending(path: candidate.version,
-                                     directoryHint: .isDirectory)
-            if let models = verifyInstalledDirectory(
-                dir, version: candidate.version,
-                expectedCanonicalHash: candidate.hash) {
-                return models
+        if failedRecordCorrupt(defaults: defaults) { return true }
+        return failedVersions(defaults: defaults).contains(version)
+    }
+
+    private struct PendingHealth {
+        var version: String
+        var attempts: Int
+    }
+
+    private static func pendingHealth(
+        defaults: UserDefaults) -> PendingHealth? {
+        guard let raw = defaults.string(forKey: pendingHealthKey)
+        else { return nil }
+        let parts = raw.split(separator: "|",
+                              omittingEmptySubsequences: false)
+        guard parts.count == 2,
+              HotUpdater.packVersionKey(String(parts[0])) != nil,
+              let attempts = Int(parts[1]), attempts >= 0
+        else { return nil }
+        return PendingHealth(version: String(parts[0]),
+                             attempts: attempts)
+    }
+
+    /// pending 記錄損壞（鍵存在但無法解析/型別錯誤）：
+    /// 可能藏著未確認的壞包試用，離線 fail-closed。
+    private static func pendingHealthCorrupt(
+        defaults: UserDefaults) -> Bool {
+        defaults.object(forKey: pendingHealthKey) != nil
+            && pendingHealth(defaults: defaults) == nil
+    }
+
+    /// 目前待健康確認的版號（供 UI/呼叫端呈現試用狀態）。
+    static func pendingHealthVersion(
+        defaults: UserDefaults = .standard) -> String? {
+        pendingHealth(defaults: defaults)?.version
+    }
+
+    /// 記錄失敗版號（呼叫端須持 storeLock）。集合上限
+    /// 256，淘汰最舊版號；最高已見高水位仍擋其重裝，
+    /// 淘汰不會復活舊壞包。
+    private static func recordFailedVersionLocked(
+        _ version: String, defaults: UserDefaults) {
+        guard HotUpdater.packVersionKey(version) != nil,
+              !failedRecordCorrupt(defaults: defaults)
+        else { return }   // 損壞記錄不覆寫洗白（全域 fail-closed）
+        var set = failedVersions(defaults: defaults)
+        set.insert(version)
+        if set.count > 256 {
+            let sorted = set.sorted {
+                HotUpdater.keyCompare(
+                    HotUpdater.packVersionKey($0) ?? [],
+                    HotUpdater.packVersionKey($1) ?? []) > 0
             }
-            log.error("downloaded models \(candidate.version, privacy: .public) failed re-verification; falling back")
+            set = Set(sorted.prefix(256))
+        }
+        defaults.set(Array(set), forKey: failedVersionsKey)
+    }
+
+    /// 切換後健康確認成功：呼叫端（WarningEngine）成對
+    /// 載入 downloaded 雙模型且兩顆皆 smoke 通過後呼叫。
+    /// 只清相符版號的 pending；已隔離版不得藉確認復活。
+    /// 回傳是否確實清除了該版的 pending（無 pending 或
+    /// 版號不符回 false，呼叫端不得據此宣稱已確認）。
+    @discardableResult
+    static func confirmVersionHealthy(
+        _ version: String,
+        defaults: UserDefaults = .standard) -> Bool {
+        storeLock.lock(); defer { storeLock.unlock() }
+        guard !isFailedVersion(version, defaults: defaults),
+              pendingHealth(defaults: defaults)?.version == version
+        else { return false }
+        defaults.removeObject(forKey: pendingHealthKey)
+        trialAttemptedThisProcess.remove(version)
+        _ = defaults.synchronize()
+        log.info("downloaded models \(version, privacy: .public) confirmed healthy")
+        return true
+    }
+
+    /// 隔離失敗版（切換前 healthCheck 失敗、切換後成對
+    /// 載入任一顆失敗、或未確認試用跨程序重現時呼叫）：
+    /// 記入 failed 集合、清 pending、刪除該版目錄；
+    /// 若它正是 active，指標退回 previous（previous
+    /// 須未失敗且其 canonical 雜湊合法，否則清 active
+    /// 退 bundled，previous 仍留作離線候選）；若它正是
+    /// previous，清 previous 指標。呼叫端契約
+    /// （WarningEngine 成對退回）：偵測/深度任一顆載入
+    /// downloaded 版失敗即整對不用——先呼叫本函式，
+    /// 再重新 verifiedInstalledModels() 取上一版雙模型
+    /// 成對載入，取不到則兩顆皆退 bundled；不得一顆
+    /// 新版一顆舊版/bundled 混搭服役。
+    static func quarantineFailedVersion(
+        _ version: String,
+        defaults: UserDefaults = .standard) {
+        guard HotUpdater.packVersionKey(version) != nil else { return }
+        storeLock.lock()
+        recordFailedVersionLocked(version, defaults: defaults)
+        if pendingHealth(defaults: defaults)?.version == version {
+            defaults.removeObject(forKey: pendingHealthKey)
+        }
+        trialAttemptedThisProcess.remove(version)
+        if activeVersion(defaults: defaults) == version {
+            let previous = defaults.string(
+                forKey: previousVersionKey)
+            let previousHash = defaults.string(
+                forKey: previousHashKey)
+            if let previous,
+               HotUpdater.packVersionKey(previous) != nil,
+               previous != version,
+               !isFailedVersion(previous, defaults: defaults),
+               let previousHash,
+               HotUpdater.isLowercaseHex64(previousHash) {
+                defaults.set(previous, forKey: activeVersionKey)
+                defaults.set(previousHash, forKey: activeHashKey)
+                defaults.removeObject(forKey: previousVersionKey)
+                defaults.removeObject(forKey: previousHashKey)
+            } else {
+                defaults.removeObject(forKey: activeVersionKey)
+                defaults.removeObject(forKey: activeHashKey)
+            }
+        }
+        if defaults.string(forKey: previousVersionKey) == version {
+            defaults.removeObject(forKey: previousVersionKey)
+            defaults.removeObject(forKey: previousHashKey)
+        }
+        _ = defaults.synchronize()
+        storeLock.unlock()
+        // 目錄刪除在鎖外：failed 集合已先落盤，即使刪除
+        // 失敗/程序被殺，該版離線永不選、線上永不重裝。
+        if let base = try? modelsBaseDirectory() {
+            try? FileManager.default.removeItem(
+                at: base.appending(path: version,
+                                   directoryHint: .isDirectory))
+        }
+        log.error("downloaded models \(version, privacy: .public) quarantined as failed")
+    }
+
+    /// 目前殼版號：呼叫端明傳優先，nil 時讀 bundle
+    /// CFBundleShortVersionString；讀不到/格式不合法
+    /// 回 nil（minShell 檢查 fail-closed，不猜版號）。
+    static func resolvedShellVersion(
+        _ provided: String?, bundle: Bundle = .main) -> String? {
+        let shell = provided ?? bundle.object(
+            forInfoDictionaryKey: "CFBundleShortVersionString")
+            as? String
+        guard let shell,
+              HotUpdater.shellVersionParts(shell) != nil
+        else { return nil }
+        return shell
+    }
+
+    /// 離線入口：重驗已裝下載版（簽章 + 逐檔雜湊 + 目錄
+    /// 精確比對 + minShell 對目前殼版號）才回傳；active
+    /// 損壞/已隔離/activeHash 缺失或非法退上一版；
+    /// highestSeen/failed/pending 記錄損壞一律不選
+    /// 下載版。皆不可用回 nil，呼叫端退 bundled。
+    /// pending 試用版首次被選中即記 attempts；未經
+    /// confirmVersionHealthy 就在新程序再次被選中者，
+    /// 先隔離該版再退上一版/bundled（壞包不 crash-loop）。
+    /// 每次呼叫全量雜湊約 15MB，只在載入模型時呼叫，
+    /// 不可逐幀。呼叫端成對載入後必須 confirm/quarantine
+    /// （見 quarantineFailedVersion 契約）。
+    static func verifiedInstalledModels(
+        shellVersion: String? = nil,
+        defaults: UserDefaults = .standard,
+        bundle: Bundle = .main) -> DownloadedModels? {
+        guard HotUpdater.isActivationAllowed,
+              let shell = resolvedShellVersion(
+                  shellVersion, bundle: bundle),
+              let base = try? modelsBaseDirectory() else { return nil }
+        // 隔離未確認試用後重選上一版，最多兩輪
+        // （active 被隔離 → previous；previous 不可能是
+        // pending 版，pending 只綁切換後的 active）。
+        for _ in 0..<2 {
+            guard !highestSeenCorrupt(defaults: defaults),
+                  !failedRecordCorrupt(defaults: defaults),
+                  !pendingHealthCorrupt(defaults: defaults)
+            else {
+                log.error("model store state record corrupt; refusing downloaded models offline")
+                return nil
+            }
+            var candidates: [(version: String, hash: String?)] = []
+            if let active = activeVersion(defaults: defaults) {
+                // activeHash 缺失/非法：內容身分無從綁定，
+                // 拒選 active（不因格式錯誤就略過雜湊檢查）。
+                if let hash = defaults.string(forKey: activeHashKey),
+                   HotUpdater.isLowercaseHex64(hash) {
+                    candidates.append((active, hash))
+                } else {
+                    log.error("active model hash missing/illegal; refusing active \(active, privacy: .public)")
+                }
+            }
+            if let previous = defaults.string(
+                    forKey: previousVersionKey),
+               HotUpdater.packVersionKey(previous) != nil,
+               previous != candidates.first?.version {
+                let hash = defaults.string(forKey: previousHashKey)
+                // previousHash 有記錄但非法同樣拒選；無記錄
+                // 為舊版安裝遺留，靠簽章+最高已見綁定，
+                // 且不得被提升為 active（見 quarantine）。
+                if hash.map(HotUpdater.isLowercaseHex64) ?? true {
+                    candidates.append((previous, hash))
+                }
+            }
+            var selected: DownloadedModels?
+            for candidate in candidates
+            where !isFailedVersion(candidate.version,
+                                   defaults: defaults) {
+                let dir = base.appending(
+                    path: candidate.version,
+                    directoryHint: .isDirectory)
+                if let models = verifyInstalledDirectory(
+                    dir, version: candidate.version,
+                    expectedCanonicalHash: candidate.hash,
+                    shellVersion: shell, defaults: defaults) {
+                    selected = models
+                    break
+                }
+                log.error("downloaded models \(candidate.version, privacy: .public) failed re-verification; falling back")
+            }
+            guard let selected else { return nil }
+            // 試用閘門：pending 版跨程序未確認重現 → 隔離。
+            guard let pending = pendingHealth(defaults: defaults),
+                  pending.version == selected.version
+            else { return selected }
+            storeLock.lock()
+            if trialAttemptedThisProcess.contains(selected.version) {
+                storeLock.unlock()
+                return selected
+            }
+            if pending.attempts >= 1 {
+                storeLock.unlock()
+                log.error("downloaded models \(selected.version, privacy: .public) never confirmed healthy; quarantining")
+                quarantineFailedVersion(selected.version,
+                                        defaults: defaults)
+                continue
+            }
+            trialAttemptedThisProcess.insert(selected.version)
+            defaults.set("\(selected.version)|1",
+                         forKey: pendingHealthKey)
+            _ = defaults.synchronize()
+            storeLock.unlock()
+            return selected
         }
         return nil
     }
 
     /// 目錄重驗：complete.json 標記綁 manifest 雜湊，
-    /// manifest 驗簽 + 內容契約，逐檔 size/串流 SHA-256，
-    /// 目錄檔案集合精確比對（額外/隱藏/symlink 一律拒）。
+    /// manifest 驗簽 + 內容契約 + minShell 對目前殼版號
+    /// （離線亦查：殼降版/換殼後舊下載版不得續用），
+    /// 逐檔 size/串流 SHA-256，目錄檔案集合精確比對
+    /// （額外/隱藏/symlink 一律拒）。expectedCanonicalHash
+    /// 有給但格式非法一律拒（不得略過綁定）；該版已隔離、
+    /// 最高已見記錄損壞/遺失、版號高於最高已見、或同版
+    /// 內容與最高已見雜湊不符，一律拒。
     static func verifyInstalledDirectory(
         _ dir: URL, version: String,
-        expectedCanonicalHash: String? = nil) -> DownloadedModels? {
+        expectedCanonicalHash: String? = nil,
+        shellVersion: String,
+        defaults: UserDefaults = .standard) -> DownloadedModels? {
         guard let dirValues = try? dir.resourceValues(
                 forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
               dirValues.isDirectory == true,
@@ -217,14 +509,34 @@ final class ModelStore {
               (try? HotUpdater.verifySignatureOnly(manifest)) != nil,
               validateModelManifest(manifest),
               HotUpdater.isSanePackVersion(manifest.version),
-              HotUpdater.isAtOrAboveReplayFloor(manifest.version)
+              HotUpdater.isAtOrAboveReplayFloor(manifest.version),
+              HotUpdater.shellVersionParts(shellVersion) != nil,
+              HotUpdater.version(
+                  shellVersion, isAtLeast: manifest.minShellVersion),
+              !isFailedVersion(version, defaults: defaults)
         else { return nil }
-        if let expectedCanonicalHash,
-           HotUpdater.isLowercaseHex64(expectedCanonicalHash),
-           HotUpdater.sha256Hex(HotUpdater.canonicalData(manifest))
-               != expectedCanonicalHash {
-            return nil
+        let canonicalHash = HotUpdater.sha256Hex(
+            HotUpdater.canonicalData(manifest))
+        if let expectedCanonicalHash {
+            guard HotUpdater.isLowercaseHex64(expectedCanonicalHash),
+                  canonicalHash == expectedCanonicalHash
+            else { return nil }
         }
+        // 最高已見綁定：安裝流程在切換前必先記錄高水位，
+        // 故已裝目錄重驗時記錄缺失/損壞 = 證據遺失，
+        // fail-closed；版號不得高於已見，同版內容須與
+        // 已見雜湊一致（已見雜湊為空為舊記錄，靠簽章與
+        // activeHash 綁定，不在此放寬同版異內容線上重裝）。
+        guard !highestSeenCorrupt(defaults: defaults),
+              let seen = highestSeenRecord(defaults: defaults),
+              let seenKey = HotUpdater.packVersionKey(seen.version),
+              let versionKey = HotUpdater.packVersionKey(version)
+        else { return nil }
+        let seenOrder = HotUpdater.keyCompare(versionKey, seenKey)
+        guard seenOrder <= 0,
+              seenOrder < 0 || seen.hash == nil
+                  || seen.hash == canonicalHash
+        else { return nil }
         guard directoryContentsMatch(dir: dir, manifest: manifest)
         else { return nil }
         let resolvedDir = dir.resolvingSymlinksInPath()
@@ -250,7 +562,9 @@ final class ModelStore {
         return DownloadedModels(
             version: version,
             detectorURL: packageURL(detectorPackagePath),
-            depthURL: packageURL(depthPackagePath))
+            depthURL: packageURL(depthPackagePath),
+            canonicalHash: canonicalHash,
+            minShellVersion: manifest.minShellVersion)
     }
 
     private struct CompleteMarker {
@@ -395,14 +709,34 @@ final class ModelStore {
                 parts[1].isEmpty ? nil : String(parts[1]))
     }
 
+    /// 最高已見鍵存在但無法解析/型別錯誤：證據損壞，
+    /// 線上不下載、離線不選下載版，且不得覆寫洗白。
+    static func highestSeenCorrupt(
+        defaults: UserDefaults = .standard) -> Bool {
+        guard defaults.object(forKey: highestSeenKey) != nil
+        else { return false }
+        return highestSeenRecord(defaults: defaults) == nil
+    }
+
     private static func recordHighestSeen(
         version: String, canonicalHash: String,
         defaults: UserDefaults) {
+        guard HotUpdater.isLowercaseHex64(canonicalHash),
+              let newKey = HotUpdater.packVersionKey(version)
+        else { return }
+        storeLock.lock(); defer { storeLock.unlock() }
+        if highestSeenCorrupt(defaults: defaults) {
+            return   // 損壞記錄不覆寫、不洗白
+        }
         if let existing = highestSeenRecord(defaults: defaults),
-           let existingKey = HotUpdater.packVersionKey(existing.version),
-           let newKey = HotUpdater.packVersionKey(version),
-           HotUpdater.keyCompare(newKey, existingKey) < 0 {
-            return   // 單調不降
+           let existingKey = HotUpdater.packVersionKey(existing.version) {
+            let order = HotUpdater.keyCompare(newKey, existingKey)
+            if order < 0 { return }   // 單調不降
+            if order == 0 {
+                // 同版只補未知雜湊；異內容保留先見者，
+                // 後來者由防重播檢查拒絕，不改寫歷史。
+                guard existing.hash == nil else { return }
+            }
         }
         defaults.set("\(version)|\(canonicalHash)",
                      forKey: highestSeenKey)
@@ -414,11 +748,26 @@ final class ModelStore {
     /// 結果見回傳值與 lastOutcome。偵測進行中呼叫端不應
     /// 立即 reload 模型（下載本身不碰服役中模型，安裝只
     /// 換目錄指標），停止偵測後再 reload。
+    ///
+    /// healthCheck（切換前健康確認）：staging 全量重驗
+    /// 通過後、rename 與 active 指標切換前呼叫，傳入
+    /// staging 雙模型路徑；呼叫端須成對載入 smoke
+    /// （偵測+深度兩顆皆通過才回 true）。回 false 即
+    /// 隔離該版、刪 staging、active 不動，回
+    /// .healthCheckFailed。注意 healthCheck 若已把
+    /// staging 模型載入服役物件，失敗時呼叫端須自行
+    /// 成對退回舊模型/bundled（ModelStore 只管指標
+    /// 與隔離，不管服役中物件）。未提供 healthCheck
+    /// 時靠切換後 pending 試用把關：安裝回 .installed
+    /// 後呼叫端 reload 成對載入，成功
+    /// confirmVersionHealthy、任一失敗
+    /// quarantineFailedVersion 後成對退回。
     @discardableResult
     static func checkAndDownload(
         shellVersion: String,
-        defaults: UserDefaults = .standard) async
-        -> ModelDownloadOutcome {
+        defaults: UserDefaults = .standard,
+        healthCheck: ((DownloadedModels) async -> Bool)? = nil)
+        async -> ModelDownloadOutcome {
         func finish(_ outcome: ModelDownloadOutcome)
             -> ModelDownloadOutcome {
             setOutcome(outcome)
@@ -499,9 +848,43 @@ final class ModelStore {
             }
             let canonicalHash = HotUpdater.sha256Hex(
                 HotUpdater.canonicalData(manifest))
+            // 狀態記錄損壞 fail-closed：最高已見損壞不得
+            // 當從未見過放行/洗白；failed 集合損壞不得
+            // 放行已隔離版重裝。
+            guard !highestSeenCorrupt(defaults: defaults) else {
+                return finish(.highestSeenCorrupt)
+            }
+            guard !failedRecordCorrupt(defaults: defaults) else {
+                return finish(.verificationFailed)
+            }
+            // 已隔離版永不重裝（含同版同內容修復）：健康
+            // 確認失敗證明該內容不可用，修復必須升版號。
+            guard !isFailedVersion(manifest.version,
+                                   defaults: defaults) else {
+                return finish(.failedVersionBlocked(manifest.version))
+            }
+            // 未確認試用跨程序重現：active 正是 pending 版
+            // 且已在先前程序被選中試用仍未確認（本程序
+            // 尚未選中它），視同健康確認失敗先隔離，
+            // 不得靠重下同版重置試用計數續命壞包。
+            if let pending = pendingHealth(defaults: defaults),
+               pending.version == manifest.version,
+               pending.attempts >= 1,
+               activeVersion(defaults: defaults) == manifest.version {
+                storeLock.lock()
+                let attemptedHere = trialAttemptedThisProcess
+                    .contains(manifest.version)
+                storeLock.unlock()
+                if !attemptedHere {
+                    quarantineFailedVersion(manifest.version,
+                                            defaults: defaults)
+                    return finish(
+                        .failedVersionBlocked(manifest.version))
+                }
+            }
             // 防降版/重播：低於曾見最高或已裝版一律拒；
-            // 同版異內容拒；同版同內容且本機完好 = 已最新，
-            // 本機損壞則允許重下修復。
+            // 同版異內容拒；同版同內容且本機完好且已確認
+            // 健康 = 已最新，本機損壞則允許重下修復。
             let active = activeVersion(defaults: defaults)
             if let seen = highestSeenRecord(defaults: defaults),
                let seenKey = HotUpdater.packVersionKey(seen.version),
@@ -527,11 +910,26 @@ final class ModelStore {
             }
             if active == manifest.version,
                defaults.string(forKey: activeHashKey) == canonicalHash,
-               verifiedInstalledModels(defaults: defaults)?.version
-                   == manifest.version {
+               !pendingHealthCorrupt(defaults: defaults),
+               let base = try? modelsBaseDirectory(),
+               verifyInstalledDirectory(
+                   base.appending(path: manifest.version,
+                                  directoryHint: .isDirectory),
+                   version: manifest.version,
+                   expectedCanonicalHash: canonicalHash,
+                   shellVersion: shellVersion,
+                   defaults: defaults) != nil {
                 recordHighestSeen(version: manifest.version,
                                   canonicalHash: canonicalHash,
                                   defaults: defaults)
+                // 檔案完好但健康未確認：不得回 alreadyCurrent
+                // 把未 smoke 的包當最新留置；呼叫端須成對
+                // 載入後 confirm/quarantine。
+                if pendingHealth(defaults: defaults)?.version
+                    == manifest.version {
+                    return finish(.pendingHealthConfirmation(
+                        manifest.version))
+                }
                 return finish(.alreadyCurrent(manifest.version))
             }
             recordHighestSeen(version: manifest.version,
@@ -541,11 +939,13 @@ final class ModelStore {
             let base = try modelsBaseDirectory()
             try FileManager.default.createDirectory(
                 at: base, withIntermediateDirectories: true)
-            // 清崩潰殘留 staging（busy 旗標保證無並行下載）。
+            // 清崩潰殘留 staging/corrupt（busy 旗標保證
+            // 無並行下載）。
             if let entries = try? FileManager.default
                 .contentsOfDirectory(atPath: base.path) {
                 for entry in entries
-                where entry.hasPrefix(".staging-") {
+                where entry.hasPrefix(".staging-")
+                    || entry.hasPrefix(".corrupt-") {
                     try? FileManager.default.removeItem(
                         at: base.appending(path: entry))
                 }
@@ -624,10 +1024,31 @@ final class ModelStore {
             try Data(markerText.utf8).write(
                 to: staging.appending(path: "complete.json"),
                 options: .atomic)
-            guard verifyInstalledDirectory(
+            guard let stagingModels = verifyInstalledDirectory(
                     staging, version: manifest.version,
-                    expectedCanonicalHash: canonicalHash) != nil
-            else { return finish(.verificationFailed) }
+                    expectedCanonicalHash: canonicalHash,
+                    shellVersion: shellVersion,
+                    defaults: defaults)
+            else {
+                try? FileManager.default.removeItem(at: staging)
+                stagingDir = nil
+                return finish(.verificationFailed)
+            }
+            // 切換前健康確認：成對載入 smoke 失敗即隔離
+            // 該版（failed 集合 + 刪同版目錄/退指標），
+            // staging 一併刪除，active 不切換。
+            var stagingHealthy = true
+            if let healthCheck {
+                stagingHealthy = await healthCheck(stagingModels)
+            }
+            if !stagingHealthy {
+                try? FileManager.default.removeItem(at: staging)
+                stagingDir = nil
+                quarantineFailedVersion(manifest.version,
+                                        defaults: defaults)
+                return finish(.healthCheckFailed(manifest.version))
+            }
+            if Task.isCancelled { throw HotUpdateError.cancelled }
 
             // 安裝：rename 進版號目錄（同卷原子）。既有同版
             // 目錄完好則保留它、丟 staging；損壞則先移開，
@@ -638,7 +1059,9 @@ final class ModelStore {
             if FileManager.default.fileExists(atPath: dest.path) {
                 if verifyInstalledDirectory(
                     dest, version: manifest.version,
-                    expectedCanonicalHash: canonicalHash) != nil {
+                    expectedCanonicalHash: canonicalHash,
+                    shellVersion: shellVersion,
+                    defaults: defaults) != nil {
                     try? FileManager.default.removeItem(at: staging)
                     stagingDir = nil
                 } else {
@@ -660,13 +1083,47 @@ final class ModelStore {
             if let aside {
                 try? FileManager.default.removeItem(at: aside)
             }
-            // 指標切換：上一版保留作備援，其餘舊版修剪。
-            if let active, active != manifest.version {
+            // 切換前最後重驗 dest 本身（rename 後的實體
+            // 目錄，非 staging）：失敗即隔離該版、不切換，
+            // active 維持舊版/previous/bundled。
+            guard verifyInstalledDirectory(
+                    dest, version: manifest.version,
+                    expectedCanonicalHash: canonicalHash,
+                    shellVersion: shellVersion,
+                    defaults: defaults) != nil
+            else {
+                quarantineFailedVersion(manifest.version,
+                                        defaults: defaults)
+                return finish(.verificationFailed)
+            }
+            // 指標切換：上一版（未隔離者）保留作備援並綁
+            // 其 canonical 雜湊，其餘舊版修剪。新版進入
+            // pending 試用（attempts=0），呼叫端成對載入
+            // 成功 confirm、失敗 quarantine 成對退回。
+            storeLock.lock()
+            if let active, active != manifest.version,
+               !isFailedVersion(active, defaults: defaults) {
                 defaults.set(active, forKey: previousVersionKey)
+                if let activeHash = defaults.string(
+                        forKey: activeHashKey),
+                   HotUpdater.isLowercaseHex64(activeHash) {
+                    defaults.set(activeHash,
+                                 forKey: previousHashKey)
+                } else {
+                    defaults.removeObject(forKey: previousHashKey)
+                }
+            } else if let active, active != manifest.version {
+                // 舊 active 已隔離：不得留作備援。
+                defaults.removeObject(forKey: previousVersionKey)
+                defaults.removeObject(forKey: previousHashKey)
             }
             defaults.set(manifest.version, forKey: activeVersionKey)
             defaults.set(canonicalHash, forKey: activeHashKey)
+            defaults.set("\(manifest.version)|0",
+                         forKey: pendingHealthKey)
+            trialAttemptedThisProcess.remove(manifest.version)
             _ = defaults.synchronize()
+            storeLock.unlock()
             pruneOldVersions(base: base, defaults: defaults)
             log.info("models \(manifest.version, privacy: .public) downloaded and installed")
             return finish(.installed(manifest.version))
@@ -713,7 +1170,8 @@ final class ModelStore {
             .contentsOfDirectory(atPath: base.path) else { return }
         for entry in entries
         where HotUpdater.packVersionKey(entry) != nil
-            && !keep.contains(entry) {
+            && (!keep.contains(entry)
+                || isFailedVersion(entry, defaults: defaults)) {
             try? FileManager.default.removeItem(
                 at: base.appending(path: entry))
         }

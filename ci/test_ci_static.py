@@ -92,11 +92,34 @@ def build_ipa(path, exec_data=None, exec_mode=0o100755, plist=None,
         prefix + "WebUI/version.json": (
             b'{"version": "2026.12.19-1"}', 0o100644),
     }
-    for name, wmin in verify_ipa.MLMODELC_WEIGHT_MIN.items():
-        entries[prefix + name + "/coremldata.bin"] = (b"x" * 100, 0o100644)
-        entries[prefix + name + "/model.mil"] = (b"mil", 0o100644)
-        entries[prefix + name + "/weights/weight.bin"] = (
-            b"\x00" * (wmin + 10), 0o100644)
+    # 真實 .mlmodelc 佈局：偵測模型 NMS 烘入為 pipeline
+    # （model0/model.mil + model0/weights/weight.bin +
+    # model1/coremldata.bin NMS 段），深度為單模型
+    # （model.mil + weights/weight.bin）；兩者皆有根與
+    # analytics coremldata.bin。fixture 不得用假佈局把
+    # verify_ipa 的 pipeline 路徑測成沒測到。
+    detect_wmin = verify_ipa.MLMODELC_WEIGHT_MIN["YOLO26n.mlmodelc"]
+    depth_wmin = verify_ipa.MLMODELC_WEIGHT_MIN[
+        "YOLO26nDepth.mlmodelc"]
+    for rel, data in [
+            ("YOLO26n.mlmodelc/coremldata.bin", b"x" * 100),
+            ("YOLO26n.mlmodelc/analytics/coremldata.bin", b"x" * 50),
+            ("YOLO26n.mlmodelc/model0/coremldata.bin", b"x" * 100),
+            ("YOLO26n.mlmodelc/model0/model.mil", b"mil"),
+            ("YOLO26n.mlmodelc/model0/analytics/coremldata.bin",
+             b"x" * 50),
+            ("YOLO26n.mlmodelc/model0/weights/weight.bin",
+             b"\x00" * (detect_wmin + 10)),
+            ("YOLO26n.mlmodelc/model1/coremldata.bin", b"x" * 100),
+            ("YOLO26n.mlmodelc/model1/analytics/coremldata.bin",
+             b"x" * 50),
+            ("YOLO26nDepth.mlmodelc/coremldata.bin", b"x" * 100),
+            ("YOLO26nDepth.mlmodelc/analytics/coremldata.bin",
+             b"x" * 50),
+            ("YOLO26nDepth.mlmodelc/model.mil", b"mil"),
+            ("YOLO26nDepth.mlmodelc/weights/weight.bin",
+             b"\x00" * (depth_wmin + 10))]:
+        entries[prefix + rel] = (data, 0o100644)
     entries.update(extra or {})
     # ZIP_STORED：合成權重是零 bytes，壓縮後 IPA 會小於
     # MIN_IPA_BYTES 而誤觸大小下限，掩蓋要測的斷言。
@@ -217,6 +240,28 @@ class VerifyIpaTests(unittest.TestCase):
             "Payload/Pedestrian.app/YOLO26nDepth.mlmodelc"
             "/weights/weight.bin",))
         self.assertEqual(code, 1, out)
+
+    def test_missing_pipeline_nms_stage_fails(self):
+        # pipeline 第二段（model1 NMS）被砍必須紅，不得只驗
+        # model0 就放行（輸出契約靠 NMS 段成立）
+        code, out = self.run_verify(omit=(
+            "Payload/Pedestrian.app/YOLO26n.mlmodelc"
+            "/model1/coremldata.bin",))
+        self.assertEqual(code, 1, out)
+        self.assertIn("model1", out)
+
+    def test_missing_pipeline_model0_definition_fails(self):
+        code, out = self.run_verify(omit=(
+            "Payload/Pedestrian.app/YOLO26n.mlmodelc"
+            "/model0/model.mil",))
+        self.assertEqual(code, 1, out)
+
+    def test_truncated_pipeline_weight_fails(self):
+        code, out = self.run_verify(extra={
+            "Payload/Pedestrian.app/YOLO26n.mlmodelc"
+            "/model0/weights/weight.bin": (b"\x00" * 10, 0o100644)})
+        self.assertEqual(code, 1, out)
+        self.assertIn("model0/weights", out)
 
 
 class ModelShapeTests(unittest.TestCase):

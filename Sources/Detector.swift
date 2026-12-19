@@ -169,6 +169,29 @@ final class Detector {
         return lastLoadFailureStorage
     }
 
+    /// 卸載目前模型（成對載入任一顆失敗時由 WarningEngine
+    /// 雙顆一起呼叫，禁止成功的那顆留著與退回版混搭）：
+    /// 清模型參照與版本，isReady 立即 false；lastLoadFailure
+    /// 保留供 UI 診斷。在途 detect 持舊模型快照跑完該幀，
+    /// 新幀因 model/mlModel 皆 nil 誠實回 nil（fail-closed）。
+    /// loadLock 串行化避免與並行 load 交錯成卸載後被舊
+    /// load 覆寫回來。
+    func unload() {
+        loadLock.lock()
+        defer { loadLock.unlock() }
+        stateLock.lock()
+        let oldTemp = compiledTempStorage
+        model = nil
+        mlModelStorage = nil
+        useDirectStorage = false
+        versionStorage = "none"
+        pixelFormatStorage = kCVPixelFormatType_32BGRA
+        compiledTempStorage = nil
+        lastSaturatedStorage = true
+        stateLock.unlock()
+        Self.removeCompiledTemp(oldTemp)
+    }
+
     private func recordLoadFailure(_ reason: String) {
         stateLock.lock()
         lastLoadFailureStorage = String(reason.prefix(120))

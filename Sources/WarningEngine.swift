@@ -637,7 +637,7 @@ final class WarningEngine: ObservableObject {
     /// 一致、alreadyActive 未經 started 確認不算、armed
     /// 須 possible==true（false/nil 撤 armed 資格；active
     /// 已浮起不因 possible 變化撤）、preview attach 須
-    /// 驗證通過、多工相機支援/啟用與相機 ready/未中斷/
+    /// 驗證通過、active 須 pip.isActive 即時為真、多工相機支援/啟用與相機 ready/未中斷/
     /// 預覽未凍結皆查 CameraSession 當下真值。任一不
     /// 成立切背景照舊 suspend，不無浮窗背景續跑。
     private var pipBackgroundContinuationEligible: Bool {
@@ -655,7 +655,10 @@ final class WarningEngine: ObservableObject {
               !cameraInterrupted, !previewFrozen
         else { return false }
         switch pipPhase {
-        case .active: return true
+        // active 資格查 controller 即時 isActive，不只信
+        // pipPhase 快取：系統已收窗/浮窗已停但 stopped 事件
+        // 未到/遺失時，phase 仍 active 會無浮窗背景續跑。
+        case .active: return pip?.isActive == true
         case .armed: return pipPossible == true
         case .idle, .failed, .dismissed: return false
         }
@@ -967,45 +970,175 @@ final class WarningEngine: ObservableObject {
     }
     nonisolated private let detector = Detector()
     nonisolated private let depth = DepthEstimator()
+    /// 成對載入互斥：detector/depth 各自的 loadLock 只保
+    /// 單顆原子性，不保「兩顆同版」；並行 loadModels
+    /// （start 主執行緒＋watchdog/heal 背景）交錯時可
+    /// 出現偵測新版＋深度舊版混搭服役，故整對載入
+    /// （含 quarantine 後重取退回）在此鎖內一次完成。
+    nonisolated private let modelPairLoadLock = NSLock()
+    /// 成對換版原子閘門：modelPairLoadLock 只串行化載入
+    /// 者，不擋推論——載入中 detector 已換新版、depth
+    /// 還在 compile 的窗口，processFrame 會拿新偵測框
+    /// 融合舊深度圖（瞬時混搭服役）。loadModels 開始即
+    /// 進入 swapping（世代+1、清舊深度圖、作廢在途深度
+    /// 嘗試），processFrame 在 swapping 期間誠實暫停、
+    /// 世代已變的在途幀在 detect 後與 publish 前中止；
+    /// 換版完成（成功或全敗卸載）才解除。
+    nonisolated private let modelSwapLock = NSLock()
+    nonisolated(unsafe) private var modelSwapGeneration = 0
+    nonisolated(unsafe) private var modelSwapping = false
+    nonisolated private func beginModelSwap() {
+        modelSwapLock.lock()
+        modelSwapGeneration += 1
+        modelSwapping = true
+        modelSwapLock.unlock()
+        depthLock.lock()
+        lastDepthSnapshot = nil
+        depthAttemptID += 1
+        depthInFlight = false
+        depthLock.unlock()
+        // 追蹤/未知狀態不跨版本殘留：舊模型 track 不得
+        // 在新版首幀 coasting 或與新偵測混算平滑距離。
+        // 排 inferenceQueue 與 processFrame 串行——融合
+        // 中途被換版打斷的幀先寫完、清理隨後抹除。
+        busyLock.lock()
+        let queue = inferenceQueue
+        busyLock.unlock()
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.tracks = []
+            self.unknownTracks = []
+            self.unknownCoast = []
+            self.unknownCached = []
+            self.unknownScanSaturated = false
+            self.unknownLaneUnevaluableLeft = false
+            self.unknownLaneUnevaluableRight = false
+            self.unknownDropOffUnevaluable = false
+            self.unknownScannedCaptureT = -1
+            self.pendingEntries = []
+        }
+        // ready 旗標與已發布狀態窗口期誠實失效；仍在
+        // swapping 才動，避免排隊的 Task 在載入完成
+        // 回呼設 true 後誤清。偵測中同步轉 notReady，
+        // 不留舊 clear 可見到下一幀/watchdog。
+        Task { @MainActor in
+            guard self.currentModelSwapState().swapping else { return }
+            self.detectorReady = false
+            self.depthReady = false
+            if self.isRunning {
+                self.applyNotReady("模型切換中，警告暫停")
+            }
+        }
+    }
+    nonisolated private func endModelSwap() {
+        depthLock.lock()
+        lastDepthSnapshot = nil
+        depthAttemptID += 1
+        depthInFlight = false
+        depthLock.unlock()
+        modelSwapLock.lock()
+        modelSwapping = false
+        modelSwapLock.unlock()
+    }
+    nonisolated private func currentModelSwapState()
+        -> (generation: Int, swapping: Bool) {
+        modelSwapLock.lock(); defer { modelSwapLock.unlock() }
+        return (modelSwapGeneration, modelSwapping)
+    }
+    /// 背景成對載入完成回呼：ready 雙側同步寫入，但
+    /// 世代已變/新一輪 swapping 中時不寫回 true，避免
+    /// 舊回呼在換版窗口宣稱就緒。modelRetryInFlight
+    /// 一律清，避免旗標卡死擋住後續重試。
+    private func applyModelLoadResult(
+        _ loaded: (detector: Bool, depth: Bool),
+        swapGeneration: Int) {
+        modelRetryInFlight = false
+        let swapNow = currentModelSwapState()
+        guard !swapNow.swapping,
+              swapNow.generation == swapGeneration else { return }
+        detectorReady = loaded.detector
+        detectorLoadFailure = loaded.detector
+            ? nil : detector.lastLoadFailureReason
+        depthReady = loaded.depth
+    }
 
-    /// 模型載入單一入口（下載式）：已驗證下載版優先
-    /// （ModelStore 離線重驗簽章+雜湊），載入 smoke 失敗
-    /// 且無舊模型時退 bundle 內建備援；已有服役中模型時
-    /// 新下載版 smoke 失敗保留舊模型，不降級換 bundled。
-    /// 回傳值反映「有可用模型」（load 失敗保留舊模型）。
+    /// 模型載入單一入口（下載式，ModelStore 接線契約）：
+    /// downloaded 雙模型一律成對載入——即使呼叫端只缺
+    /// 一顆（watchdog/heal 的 needDetector/needDepth
+    /// partial 重試）也兩顆一起載，禁止一顆 downloaded
+    /// 一顆舊版/bundled 混搭。任一顆載入失敗即
+    /// quarantineFailedVersion 隔離該版，再重新
+    /// verifiedInstalledModels() 取 previous 成對載入
+    /// （previous 亦失敗同樣隔離續退），取不到下載版
+    /// 才兩顆皆退 bundled 成對載入。成對成功必須
+    /// confirmVersionHealthy 清 pendingHealth，否則
+    /// 下次程序該版會被當未確認試用隔離。
+    /// 不混搭（硬規則）：任一版成對載入任一顆失敗，
+    /// 先 unload 雙顆（成功的那顆、以及 load() 失敗
+    /// 時保留的舊模型一併卸下，isReady 雙 false），
+    /// 才退下一版成對重載；退回版（previous/bundled）
+    /// 任一顆再失敗同樣 unload 雙顆，bundled 亦失敗
+    /// 回 (false, false) 誠實未就緒，絕不留一顆新版
+    /// 配一顆舊版/bundled 服役。
     /// 全量雜湊+compile 可能數秒，呼叫端須在背景執行緒
     /// （prepare 首次載入除外，與原 loadBundled 同位置）。
     nonisolated func loadModels(needDetector: Bool = true,
                                 needDepth: Bool = true)
         -> (detector: Bool, depth: Bool) {
-        let downloaded = (needDetector || needDepth)
-            ? ModelStore.verifiedInstalledModels() : nil
-        var detectorOK = detector.isReady
-        var depthOK = depth.isReady
-        if needDetector {
-            if let downloaded,
-               detector.load(modelURL: downloaded.detectorURL,
-                             version: "downloaded-\(downloaded.version)") {
-                detectorOK = true
-            } else if detector.isReady {
-                detectorOK = true
-            } else {
-                detectorOK = detector.loadBundled()
-                    || detector.isReady
-            }
+        guard needDetector || needDepth else {
+            return (detector.isReady, depth.isReady)
         }
-        if needDepth {
-            if let downloaded,
-               depth.load(modelURL: downloaded.depthURL,
-                          version: "downloaded-\(downloaded.version)") {
-                depthOK = true
-            } else if depth.isReady {
-                depthOK = true
-            } else {
-                depthOK = depth.loadBundled() || depth.isReady
+        modelPairLoadLock.lock()
+        defer { modelPairLoadLock.unlock() }
+        beginModelSwap()
+        defer { endModelSwap() }
+        // 最多試 active＋previous 兩版下載版（外加防
+        // verified 回傳同版的保險上限）：每版成對試載，
+        // 任一失敗隔離後重取下一版，不混搭、不留壞版。
+        var attemptedVersions = Set<String>()
+        for _ in 0..<4 {
+            guard let downloaded =
+                    ModelStore.verifiedInstalledModels(),
+                  !attemptedVersions.contains(downloaded.version)
+            else { break }
+            attemptedVersions.insert(downloaded.version)
+            let version = "downloaded-\(downloaded.version)"
+            // 兩顆都試（不因第一顆失敗跳過第二顆的
+            // 判定資訊，也不因第一顆成功就宣稱成對）。
+            let detectorOK = detector.load(
+                modelURL: downloaded.detectorURL, version: version)
+            let depthOK = depth.load(
+                modelURL: downloaded.depthURL, version: version)
+            if detectorOK, depthOK {
+                ModelStore.confirmVersionHealthy(downloaded.version)
+                return (true, true)
             }
+            // 任一失敗整對不用：先 unload 雙顆——成功
+            // 的那顆已換上本版、失敗的那顆還留著舊版，
+            // 不卸就已是混搭，且退回版若再有一顆失敗
+            // 會把混搭留下來服役。卸完才隔離本版、
+            // 重取 previous 成對重載。
+            detector.unload()
+            depth.unload()
+            Self.log.error(
+                "downloaded models \(downloaded.version, privacy: .public) paired load failed (detector=\(detectorOK, privacy: .public) depth=\(depthOK, privacy: .public)); unloaded both, quarantining and falling back as a pair")
+            ModelStore.quarantineFailedVersion(downloaded.version)
         }
-        return (detectorOK, depthOK)
+        // 無可用下載版（或皆已隔離）：bundled 雙模型
+        // 成對載入，兩顆都試、不短路。任一顆失敗
+        // unload 雙顆回 (false, false)：成功的那顆
+        // bundled 不得單獨服役、更不得與先前殘留
+        // 的下載版混搭，誠實未就緒等 watchdog 重試。
+        let detectorOK = detector.loadBundled()
+        let depthOK = depth.loadBundled()
+        guard detectorOK, depthOK else {
+            detector.unload()
+            depth.unload()
+            Self.log.error(
+                "bundled models paired load failed (detector=\(detectorOK, privacy: .public) depth=\(depthOK, privacy: .public)); unloaded both, models not ready")
+            return (false, false)
+        }
+        return (true, true)
     }
 
     /// 目前偵測模型版本（downloaded-<版號> / bundled-… /
@@ -1014,19 +1147,18 @@ final class WarningEngine: ObservableObject {
     var depthModelVersion: String { depth.modelVersion }
 
     /// 模型下載完成後閒置 reload（偵測中不換模型）：
-    /// 背景載入下載版，失敗保留舊模型/bundled 備援。
+    /// 背景成對載入下載版，任一失敗卸雙顆、隔離該版
+    /// 後成對退 previous/bundled，不混搭。
     func reloadModelsFromStoreIfIdle() {
         guard !isRunning, !modelRetryInFlight else { return }
         modelRetryInFlight = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
             let loaded = self.loadModels()
+            let swapGen = self.currentModelSwapState().generation
             Task { @MainActor in
-                self.modelRetryInFlight = false
-                self.detectorReady = loaded.detector
-                self.detectorLoadFailure = loaded.detector
-                    ? nil : self.detector.lastLoadFailureReason
-                self.depthReady = loaded.depth
+                self.applyModelLoadResult(
+                    loaded, swapGeneration: swapGen)
             }
         }
     }
@@ -1310,21 +1442,38 @@ final class WarningEngine: ObservableObject {
         tiltBiasDeg = Self.sanitizedSetting(
             d.object(forKey: "tiltBiasDeg") as? Double ?? 0,
             -10...10, fallback: 0)
-        geometryCalibrated =
-            d.object(forKey: "geometryCalibrated") as? Bool ?? false
-        // 校準紀錄載入（第5輪整合）：欄位缺失/未宣稱時不
-        // 造紀錄，geometry 維持未校準降級（fail-closed）。
-        if geometryCalibrated,
-           let recBias = d.object(forKey: "geoCalTiltBiasDeg") as? Double,
-           let recFov = d.object(forKey: "geoCalLongEdgeFovDeg") as? Double,
-           let recHeight = d.object(forKey: "geoCalPhoneHeightM") as? Double,
-           let recHoldout = d.object(forKey: "geoCalHoldoutRelErr") as? Double {
-            geometryCalibrationRecord = GeometryCalibration(
+        // 校準紀錄載入（第5輪整合）：旗標與有效紀錄成對才
+        // 成立。欄位缺失、紀錄未通過 isVerified（holdout
+        // 缺失/超限、bias/FOV/高度非有限或越界）、或紀錄
+        // 高度與現行設定差 >2cm（Geometry
+        // .isCalibrationVerified 同判準）時，旗標一律降
+        // false 且不保留紀錄——舊版只載旗標、紀錄缺失時
+        // geometryCalibrated 仍 true，UI/bridge/lat 不確定性
+        // 會以已校準呈現（fail-closed 破口）。未宣稱時亦
+        // 不造紀錄，避免舊紀錄日後被誤開旗標復活。
+        let savedGeometryRecord: GeometryCalibration? = {
+            guard d.object(forKey: "geometryCalibrated") as? Bool ?? false,
+                  let recBias = d.object(
+                      forKey: "geoCalTiltBiasDeg") as? Double,
+                  let recFov = d.object(
+                      forKey: "geoCalLongEdgeFovDeg") as? Double,
+                  let recHeight = d.object(
+                      forKey: "geoCalPhoneHeightM") as? Double,
+                  let recHoldout = d.object(
+                      forKey: "geoCalHoldoutRelErr") as? Double
+            else { return nil }
+            let rec = GeometryCalibration(
                 tiltBiasDeg: recBias, longEdgeFovDeg: recFov,
                 phoneHeightM: recHeight,
                 holdoutMaxRelativeError: recHoldout,
                 holdoutSampleCount: 1)
-        }
+            guard rec.isVerified,
+                  abs(phoneHeightM - rec.phoneHeightM) <= 0.02
+            else { return nil }
+            return rec
+        }()
+        geometryCalibrationRecord = savedGeometryRecord
+        geometryCalibrated = savedGeometryRecord != nil
         previewOn = d.object(forKey: "previewOn") as? Bool ?? true
         soundOn = d.object(forKey: "soundOn") as? Bool ?? true
         vibrationOn = d.object(forKey: "vibrationOn") as? Bool ?? true
@@ -1605,12 +1754,22 @@ final class WarningEngine: ObservableObject {
                 .longEdgeFovDeg ?? longEdgeFovDeg)
     }
 
+    /// 幾何校準有效宣稱：旗標＋有效紀錄（isVerified 且
+    /// 高度未改）才成立；旗標 true 但紀錄缺失/失效一律
+    /// false，不進幾何/lat 不確定性（fail-closed）。
+    var effectiveGeometryCalibrated: Bool {
+        guard geometryCalibrated,
+              let rec = geometryCalibrationRecord,
+              rec.isVerified else { return false }
+        return abs(phoneHeightM - rec.phoneHeightM) <= 0.02
+    }
+
     /// 幾何快照：串流為直向緩衝 720×1280（1280×720 preset 旋轉 90°）。
     private func geometrySnapshot(width: Double = 720, height: Double = 1280) -> GroundGeometry {
         var g = GroundGeometry(config: GeometryConfig(
             phoneHeightM: phoneHeightM, longEdgeFovDeg: longEdgeFovDeg,
             tiltBiasDeg: tiltBiasDeg,
-            calibrated: geometryCalibrated,
+            calibrated: effectiveGeometryCalibrated,
             calibration: geometryCalibrationRecord,
             fovKnowledge: currentFovKnowledge,
             hardwareLongEdgeFovDeg: hardwareFovDeg))
@@ -2058,20 +2217,13 @@ final class WarningEngine: ObservableObject {
                             let loaded = self.loadModels(
                                 needDetector: needDetector,
                                 needDepth: needDepth)
-                            let detOK = needDetector
-                                ? loaded.detector : nil
-                            let depOK = needDepth
-                                ? loaded.depth : nil
+                            // 成對載入/卸載，ready 雙側同步
+                            // 且世代核對（applyModelLoadResult）。
+                            let swapGen =
+                                self.currentModelSwapState().generation
                             Task { @MainActor in
-                                self.modelRetryInFlight = false
-                                if let detOK {
-                                    self.detectorReady = detOK
-                                    self.detectorLoadFailure = detOK
-                                        ? nil
-                                        : self.detector
-                                            .lastLoadFailureReason
-                                }
-                                if let depOK { self.depthReady = depOK }
+                                self.applyModelLoadResult(
+                                    loaded, swapGeneration: swapGen)
                             }
                         }
                     }
@@ -3520,13 +3672,12 @@ final class WarningEngine: ObservableObject {
             modelRetryInFlight = true
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 guard let self else { return }
-                let ok = self.loadModels(
-                    needDetector: true, needDepth: false).detector
+                let loaded = self.loadModels(
+                    needDetector: true, needDepth: false)
+                let swapGen = self.currentModelSwapState().generation
                 Task { @MainActor in
-                    self.modelRetryInFlight = false
-                    self.detectorReady = ok
-                    self.detectorLoadFailure = ok
-                        ? nil : self.detector.lastLoadFailureReason
+                    self.applyModelLoadResult(
+                        loaded, swapGeneration: swapGen)
                 }
             }
         }
@@ -3616,7 +3767,7 @@ final class WarningEngine: ObservableObject {
                  motionSample.tilt, motionSample.roll,
                  phoneHeightM, longEdgeFovDeg, depthScale,
                  depthScaleCalibrated, depthScaleCalibratedModelVersion,
-                 geometryCalibrated, tiltBiasDeg,
+                 effectiveGeometryCalibrated, tiltBiasDeg,
                  motionSample.yaw, yawRateDegPerSec,
                  walkSpeed, depthOn, hotParameters,
                  currentFovKnowledge, geometryCalibrationRecord,
@@ -3628,6 +3779,19 @@ final class WarningEngine: ObservableObject {
         guard isCurrentInferenceEpoch(epoch) else { return }
         guard snap.running, !snap.interrupted,
               snap.generation == frame.generation else { return }
+        // 成對換版原子閘門：swapping 期間不推論（防新
+        // 偵測框融合舊深度圖的瞬時混搭）；本幀綁定換版
+        // 世代，detect 後/publish 前世代已變即中止。
+        let swapState = currentModelSwapState()
+        guard !swapState.swapping else {
+            Task { @MainActor in
+                guard self.currentGeneration() == frame.generation,
+                      self.isRunning else { return }
+                self.applyNotReady("模型切換中，警告暫停")
+            }
+            return
+        }
+        let swapGeneration = swapState.generation
         // NaN 設定 fail-closed（第5輪P1）：任一幾何輸入
         // 非有限值不進運算（NaN 比較恆 false 會靜默放行）。
         guard snap.tilt.isFinite, snap.roll.isFinite,
@@ -3674,6 +3838,18 @@ final class WarningEngine: ObservableObject {
         // epoch，被自癒放棄者丟棄結果、不排深度、不改
         // tracks、不 publish，新管線已接手。
         guard isCurrentInferenceEpoch(epoch) else { return }
+        // detect 期間成對換版已開始/完成：本幀偵測框屬
+        // 舊世代，不得與新版深度圖融合或 publish。
+        let swapAfterDetect = currentModelSwapState()
+        guard !swapAfterDetect.swapping,
+              swapAfterDetect.generation == swapGeneration else {
+            Task { @MainActor in
+                guard self.currentGeneration() == frame.generation,
+                      self.isRunning else { return }
+                self.applyNotReady("模型切換中，警告暫停")
+            }
+            return
+        }
         guard let detectedBatch else {
             // P0：推論失敗 != 前方無障礙，fail-closed。舊 generation 的
             // 失敗也不可打掉新 session 的狀態。
@@ -3756,8 +3932,12 @@ final class WarningEngine: ObservableObject {
         // 快速接近目標進警告區時已有 track，不冷啟動遲到。
         // 中央欄盲區供降級判定（走廊中心）；框底裁切上限另用
         // 框所在欄（columnBlindM）。
+        // 盲區 NaN/inf 一律視為算不出（nil→下游 99 哨兵
+        // 降級），不可讓 NaN 進 max/min 比較靜默失效
+        // （Swift max(NaN, x) 回 NaN、> 門檻恆 false）。
         let blindM = geo.blindZoneM(tiltDeg: snap.tilt,
                                     rollDeg: snap.roll, uCenter: 0.5)
+            .flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
         // 逐框 minVBottom（第5輪整合，Geometry 新 API）：
         // 框 u 範圍內最寬鬆欄的 10m 地面 v 為下限；nil =
         // 幾何不可評估，該框不進候選（fail-closed，
@@ -3768,9 +3948,54 @@ final class WarningEngine: ObservableObject {
                            tiltDeg: snap.tilt, rollDeg: snap.roll,
                            maxDistanceM: TrackingConfig.maxDistanceM)
         }
+        // 近距低信心/tooClose 被丟棄不可沉默（fail-closed）：
+        // 丟棄前先判近距證據，成立即標 obstacleSaturated，
+        // publish 降級擋綠＋擋閃避方向（方向轉 stop 並明示
+        // 理由，不給方向也不沉默）。近距代理：tooClose/
+        // 框底裁切本身即貼近證據；尚無距離時以大框代理
+        // （高≥0.4 或寬≥0.6 的框在窄 hfov 下必為近物或
+        // 大型近物，遠距小框低信心維持丟棄不擾民）。
+        func markSaturatedIfNearDiscard(_ det: Detection,
+                                        nearM: Double? = nil) {
+            if det.tooClose || det.clippedBottom
+                || (nearM.map { $0 <= 2.5 } ?? false)
+                || det.bbox.height >= 0.4
+                || det.bbox.width >= 0.6 {
+                obstacleSaturated = true
+            }
+        }
         for det in detections {
-            // 只以續命門檻粗篩；進場門檻在關聯後判斷（新物體才需要）
-            guard det.score >= TrackingConfig.sustainScore else { continue }
+            // 框底裁切證據（Detector 旗標＋幾何貼邊判定，
+            // 任一成立即裁切，fail-closed）：在此先算，
+            // 供下方所有丟棄點共用，不可等距離融合段才
+            // 知道而在前面先被信心/形狀門檻丟掉。
+            let bottomClippedEvidence = det.clippedBottom
+                || geo.isBottomClipped(
+                    vBottom: Double(det.bbox.maxY))
+            // tooClose/bottomClipped 本身即無條件近距證據
+            // （真實距離 ≤ 盲區）：低信心亦然，不受續命/
+            // 形狀/minV/wideFlat/進場門檻丟棄，一律進
+            // 候選、未關聯時以 provisional 發出（見進場
+            // 段 lowConfidenceClipped）。只標飽和降級
+            // 不夠——近物在眼前須有障礙物進清單擋車道
+            // 並給聲震，不可只有降級文案。
+            let clippedNearEvidence = det.tooClose
+                || bottomClippedEvidence
+            // score 非有限值是損壞偵測，不是低信心：
+            // fail-closed 標飽和丟棄，不進 provisional。
+            guard det.score.isFinite else {
+                markSaturatedIfNearDiscard(det)
+                continue
+            }
+            // 只以續命門檻粗篩；進場門檻在關聯後判斷（新物體才需要）。
+            // 低於續命門檻的近距框丟棄前標飽和，不可近距
+            // 低信心直接消失還給綠/給方向；tooClose/
+            // bottomClipped 豁免續命門檻（無條件近距證據）。
+            guard det.score >= TrackingConfig.sustainScore
+                    || clippedNearEvidence else {
+                markSaturatedIfNearDiscard(det)
+                continue
+            }
             // 框合理性：太扁/太寬多半是地面紋理。框底邊下限改傾角感知
             // （P0 #6）：舊寫死 maxY > 0.25 在 tilt=58° 把最遠警告截在
             // 約 3.6m，4.5m 接近警告永遠等不到框；反推下限後 58° 看到
@@ -3796,12 +4021,26 @@ final class WarningEngine: ObservableObject {
             // bw 下限同樣豁免 tooClose（第4輪A P1-1）：高飽和
             // 貼臉窄物（柱子/門框寬 <0.02）舊版在此被丟棄，
             // 第3輪只豁免了 bh/bw 上限/寬扁比、漏了寬下限。
-            guard det.tooClose || bw >= 0.02,
-                  det.tooClose || bh >= 0.025,
-                  det.tooClose || bw < 0.98,
-                  det.tooClose || pixelAspect < 10,
-                  let minV = minVBottomFor(det: det),
-                  Double(det.bbox.maxY) >= minV else { continue }
+            // 形狀/minV 豁免擴及 bottomClipped（不只
+            // tooClose）：裁切框底在畫面下緣，形狀與
+            // minV（10m 地面線）皆不帶距離資訊，距離
+            // 只知 ≤ 盲區；minV 算不出（幾何不可評估）
+            // 亦不可丟棄近距證據，改以盲區上限/danger
+            // 半徑上限進 provisional（見融合段 cap）。
+            let minV = minVBottomFor(det: det)
+            guard clippedNearEvidence || bw >= 0.02,
+                  clippedNearEvidence || bh >= 0.025,
+                  clippedNearEvidence || bw < 0.98,
+                  clippedNearEvidence || pixelAspect < 10,
+                  clippedNearEvidence
+                    || (minV.map {
+                        Double(det.bbox.maxY) >= $0
+                    } ?? false) else {
+                // 形狀/minV 丟棄：近距大框標飽和擋綠/
+                // 擋方向，不沉默丟棄。
+                markSaturatedIfNearDiscard(det)
+                continue
+            }
 
             // 框底接觸估計（P0 修復 bottomEdgeEstimate）：
             // roll 接觸線斜率補償＋同點取樣——舊版沿軸對齊
@@ -3822,8 +4061,13 @@ final class WarningEngine: ObservableObject {
                 maxPlausibleHeightM: contact.maxHeightM,
                 minHeightWidthRatio: contact.minRatio)
             let geoRaw: Double? = geoEst?.forwardM
-            let geoDist = geoRaw.map {
-                $0 * (det.superClass == .static ? 0.92 : 0.88)
+            // 距離 NaN/inf/負值 fail-closed 視為無此來源
+            // （nil→另一來源或距離未知 caution），不可
+            // 進融合/min/max/平滑/歷史毒化後續幀。
+            let geoDist = geoRaw.flatMap {
+                $0.isFinite && $0 > 0
+                    ? $0 * (det.superClass == .static ? 0.92 : 0.88)
+                    : nil
             }
             var depthDist: Double?
             var rawDepthDist: Double?
@@ -3851,9 +4095,10 @@ final class WarningEngine: ObservableObject {
                 // 後若歷史證明靜止/未接近，重算段會撤銷補償
                 // （靜止棘輪防護保留在有證據時，見重算段），
                 // 無歷史者維持全額、不假設靜止。
-                if let rawDepth {
+                if let rawDepth, rawDepth.isFinite, rawDepth > 0 {
                     rawDepthDist = rawDepth
                     depthAge = max(0, now - depthMap.captureT)
+                    if !depthAge.isFinite { depthAge = 0 }
                     let comp = min(snap.walk * depthAge,
                                    rawDepth * 0.6)
                     depthDist = max(0.2, rawDepth - comp)
@@ -3879,15 +4124,22 @@ final class WarningEngine: ObservableObject {
             // 不是等於盲區。融合值（深度中位數可能量到較遠的身體）
             // 一律壓到盲區為上限；tilt 偏直盲區 >1.2m 時舊版把裁切
             // 當盲區距離，純幾何永遠產不出 danger。
-            // 框底裁切讀 Detector 旗標（第5輪整合）＋幾何
-            // 貼邊判定，任一成立即裁切（fail-closed）。
-            let bottomClipped = det.clippedBottom
-                || geo.isBottomClipped(vBottom: Double(det.bbox.maxY))
+            // 框底裁切證據已在迴圈頭算好（供低信心無
+            // 條件放行共用同一判定，不另算一份分歧）。
+            let bottomClipped = bottomClippedEvidence
             // 裁切上限用框所在欄的盲區（roll 時左右欄不同，
             // 中央/最小盲區都會錯估該欄上限，第2輪A P1-18）。
+            // 盲區 NaN/inf 視為算不出，退中央欄盲區，
+            // 皆不可算時下方 cap 退 danger 半徑。
             let columnBlindM = geo.blindZoneM(
                 tiltDeg: snap.tilt, rollDeg: snap.roll,
-                uCenter: Double(det.bbox.midX)) ?? blindM
+                uCenter: Double(det.bbox.midX))
+                .flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+                ?? blindM
+            // 融合結果非有限值（溢位/NaN 傳播）視為
+            // 距離未知；裁切/貼臉者下方 cap 以盲區上限
+            // 補上，不讓 min(NaN, cap)=NaN 穿透。
+            if let d = dist, !d.isFinite || d <= 0 { dist = nil }
             // 框頂裁切（第5輪整合讀 clippedTop）：物體高出
             // 畫面上緣，高度不帶距離資訊，誠實標示來源；
             // 距離仍以框底/深度為準，不另造假值。
@@ -3899,8 +4151,13 @@ final class WarningEngine: ObservableObject {
                 src = src.isEmpty ? "深度圖姿態差過大未套用，距離不確定"
                     : src + "；深度圖姿態差過大未套用，距離不確定"
             }
-            if bottomClipped, let blindM = columnBlindM {
-                dist = min(dist ?? blindM, blindM)
+            if bottomClipped {
+                // 盲區算不出時以 danger 半徑為上限
+                // （比照 tooClose），不可保留融合遠值
+                // 或距離未知讓裁切近物被當遠物。
+                let cap = columnBlindM
+                    ?? GroundGeometry.dangerDistM
+                dist = min(dist ?? cap, cap)
                 src = src.isEmpty ? "框底裁切，距離不超過盲區"
                     : src + "；框底裁切，距離不超過盲區"
             }
@@ -3920,7 +4177,7 @@ final class WarningEngine: ObservableObject {
             // 閘門擋下深度時證據是「不可得」不是「無近物」，
             // 不可據此丟棄真障礙（轉頭時長椅/橫停機車被當
             // 地面紋理），退回幾何距離＋不確定標註保留。
-            if wideFlat, !det.tooClose {
+            if wideFlat, !clippedNearEvidence {
                 let depthConfirms = depthDist != nil
                     && depthDist! <= (geoDist ?? depthDist!) * 1.25
                 let enterThreshold = Self.effectiveEnterThreshold(
@@ -3950,7 +4207,13 @@ final class WarningEngine: ObservableObject {
                 guard depthConfirms || depthPoseGated
                         || det.score >= enterThreshold + 0.15
                         || nearLowConfidenceWideFlat
-                else { continue }
+                else {
+                    // 寬扁近距低信心被丟棄（信心低於進場
+                    // −0.15 或距離 2–2.5m）：標飽和擋綠/擋
+                    // 方向，不沉默。
+                    markSaturatedIfNearDiscard(det, nearM: nearEvidenceM)
+                    continue
+                }
             }
             // 區間精確度：距離含深度成分且該圖尺度未校準 → 顯示
             // 區間放寬；純幾何距離不因深度未校準被放寬（幾何未校準
@@ -3990,7 +4253,8 @@ final class WarningEngine: ObservableObject {
             }()
             var lat: Double?
             if let dist {
-                if let geoEst, geoEst.forwardM > 0 {
+                if let geoEst, geoEst.forwardM > 0,
+                   geoEst.forwardM.isFinite {
                     lat = geoEst.latM * dist / geoEst.forwardM
                 } else {
                     lat = geo.lateralIfEvaluable(
@@ -4000,6 +4264,12 @@ final class WarningEngine: ObservableObject {
                         tiltDeg: snap.tilt, rollDeg: snap.roll)
                 }
             }
+            // lat/bearing NaN fail-closed：lat 視為未知
+            // （走廊判定退 bearing、方向擋 stop），
+            // bearing 視為正前方 0（進走廊警告），
+            // 不可讓 NaN 比較恆 false 把近物判走廊外。
+            if let l = lat, !l.isFinite { lat = nil }
+            let bearingFinite = bearing.isFinite ? bearing : 0
             // 等級不確定性折減不疊加（第2輪A P1-16）：幾何距離
             // 已含接觸折減（0.88/0.92）、融合已偏近（min+15%），
             // 再乘完整 0.85/0.78 是重複保守、danger 門檻被
@@ -4048,10 +4318,14 @@ final class WarningEngine: ObservableObject {
             }()
             candidates.append(TrackCandidate(
                 det: det, dist: dist, lat: lat,
-                bearing: bearing, src: src,
+                bearing: bearingFinite, src: src,
                 bottomClipped: bottomClipped,
                 rangeCalibrated: rangeCalibrated,
-                levelDistFactor: min(levelFactor, 1.0),
+                // levelFactor NaN（保守下界比值損壞等）
+                // fail-closed 用最保守折減 0.70，
+                // 不可讓 effDist=NaN 洗掉等級。
+                levelDistFactor: levelFactor.isFinite
+                    ? min(max(levelFactor, 0.1), 1.0) : 0.70,
                 geoDist: geoDist, rawDepthDist: rawDepthDist,
                 depthAge: depthAge,
                 possiblyNonGround: possiblyNonGround,
@@ -4177,8 +4451,28 @@ final class WarningEngine: ObservableObject {
                     cand.det.score >= enterThreshold - 0.151
                     && (nearEvidenceM.map { $0 <= 2.0 }
                         ?? cand.det.tooClose)
+                // tooClose/bottomClipped 低信心無條件
+                // 近距證據：信心多低、盲區上限多遠
+                // （tilt 偏直 cap 可 >2m）都不丟棄，
+                // 一律進下方 provisional 發出（首幀
+                // emitProvisional、次幀 pending 確認
+                // 才建 track，見 immediate 排除），
+                // 不可只標飽和降級就讓貼臉/裁切近物
+                // 不進障礙清單、無聲震。
+                let lowConfidenceClipped =
+                    (cand.det.tooClose || cand.bottomClipped)
+                    && cand.det.score < enterThreshold
                 guard cand.det.score >= enterThreshold
-                        || nearLowConfidence else { continue }
+                        || nearLowConfidence
+                        || lowConfidenceClipped else {
+                    // 近距/tooClose 低信心未過進場且不在
+                    // nearLowConfidence 放行窗：丟棄前標飽和，
+                    // publish 降級擋綠＋方向 stop 明示，
+                    // 不可近物在眼前卻綠燈/照給閃避方向。
+                    markSaturatedIfNearDiscard(
+                        cand.det, nearM: nearEvidenceM)
+                    continue
+                }
                 // 進場時間累積（P0-13）：單幀高信心誤報不建 track
                 // （建了還會 coasting 0.9 秒假警告）。須 2 幀確認，
                 // 除非信心遠超門檻或已在 danger 距離（遲到更危險）。
@@ -4214,8 +4508,13 @@ final class WarningEngine: ObservableObject {
                         superClass: cand.det.superClass,
                         areaGrowth: 0, growing: false,
                         hot: snap.hot))
-                    if (cand.bottomClipped || cand.det.tooClose), corr {
-                        lvl = .danger
+                    if cand.bottomClipped || cand.det.tooClose {
+                        // 走廊內 danger、走廊外至少 caution
+                        // （比照 track 等級下限）：裁切/貼臉
+                        // provisional 不可因 cap 距離較遠
+                        // 在走廊外被壓成 clear 沉默。
+                        lvl = corr ? .danger
+                            : max(lvl, .caution)
                     }
                     result.append(Obstacle(
                         id: "provisional-\(ci)",
@@ -4255,14 +4554,26 @@ final class WarningEngine: ObservableObject {
                 var seedFirstSeen = now
                 var seedFirstArea = Double(cand.det.bbox.width
                                            * cand.det.bbox.height)
-                let immediate = cand.det.score >= Self.effectiveEnterThreshold(cand.det, hot: snap.hot) + 0.15
+                // 低信心 clipped 只進 provisional：
+                // 不因裁切/貼臉/danger 距離 immediate
+                // 建 track（單幀低信心誤報不可 coasting
+                // 0.9 秒），須次幀 pending 確認；但首幀
+                // provisional 已擋車道/綠燈並給聲震。
+                let immediate = !lowConfidenceClipped
+                    && (cand.det.score >= Self.effectiveEnterThreshold(cand.det, hot: snap.hot) + 0.15
                     || (cand.dist ?? 99) <= GroundGeometry.dangerDistM
-                    || cand.bottomClipped || cand.det.tooClose
+                    || cand.bottomClipped || cand.det.tooClose)
                 // 與本幀已發出框重疊者是同一物重複偵測，不進
                 // pending 灌計數（第2輪A P1-10）。
                 guard !emittedBoxes.contains(where: {
                     iou($0.bbox, cand.det.bbox) >= 0.5
-                }) else { continue }
+                }) else {
+                    // 重複框抑制：已發出者若為 clear 且本框
+                    // 近距/tooClose，仍標飽和擋綠/擋方向。
+                    markSaturatedIfNearDiscard(
+                        cand.det, nearM: nearEvidenceM)
+                    continue
+                }
                 if !immediate {
                     pendingEntries.removeAll { now - $0.t > 0.6 }
                     // 確認關聯容忍橫移/快速接近：只看 IoU≥0.25
@@ -4327,7 +4638,11 @@ final class WarningEngine: ObservableObject {
                         // 同幀灌水防護（P1-10）：同一幀的第二個
                         // 重疊候選不可把「2 幀確認」灌成 1 幀。
                         // pending 的 t 與本幀 now 相同即同幀計過。
-                        guard pendingEntries[idx].t < now else { continue }
+                        guard pendingEntries[idx].t < now else {
+                            markSaturatedIfNearDiscard(
+                                cand.det, nearM: nearEvidenceM)
+                            continue
+                        }
                         pendingEntries[idx].count += 1
                         pendingEntries[idx].bbox = cand.det.bbox
                         pendingEntries[idx].t = now
@@ -5728,8 +6043,13 @@ final class WarningEngine: ObservableObject {
         let fpsNow: Double = {
             guard frameTimes.count >= 2,
                   let first = frameTimes.first,
-                  now > first else { return 0 }
-            return Double(frameTimes.count - 1) / (now - first)
+                  now > first, now.isFinite, first.isFinite
+            else { return 0 }
+            let fps = Double(frameTimes.count - 1) / (now - first)
+            // fps NaN/inf fail-closed 回 0，publish 以
+            // 「辨識速度過慢」降級，不可 NaN 比較恆
+            // false 靜默給綠。
+            return fps.isFinite && fps >= 0 ? fps : 0
         }()
         // depthFresh 語意拆分（P0-4）：有圖≠未過期≠已掃描
         // 可評估。publish 以 captureT 當下重驗年齡、以
@@ -5753,6 +6073,17 @@ final class WarningEngine: ObservableObject {
         }
         let final = result
         Task { @MainActor in
+            // 融合期間成對換版已開始/完成：舊世代結果不
+            // publish，誠實暫停等新版第一幀。
+            let swapAtPublish = self.currentModelSwapState()
+            guard !swapAtPublish.swapping,
+                  swapAtPublish.generation == swapGeneration else {
+                if self.currentGeneration() == frame.generation,
+                   self.isRunning {
+                    self.applyNotReady("模型切換中，警告暫停")
+                }
+                return
+            }
             // 傾角/roll/gyro 不傳快照值：publish 以當下值重驗（P0 #7），
             // 推論期間傾出範圍不可用舊傾角發布 clear。
             self.publish(obstacles: final, frame: frame,
@@ -5768,8 +6099,10 @@ final class WarningEngine: ObservableObject {
                          laneBlockedRight: unknownLaneUnevaluableRight,
                          dropOffUnevaluable: unknownDropOffUnevaluable,
                          frameTilt: snap.tilt, frameRoll: snap.roll,
+                         frameYaw: snap.yaw,
                          frameYawRate: snap.yawRate,
-                         yawMeasured: snap.yaw != nil)
+                         yawMeasured: snap.yaw != nil,
+                         swapGeneration: swapGeneration)
         }
     }
 
@@ -5781,7 +6114,12 @@ final class WarningEngine: ObservableObject {
     private nonisolated func freshDepthSnapshot(
         now: TimeInterval) -> DepthMapSnapshot? {
         depthLock.lock(); defer { depthLock.unlock() }
-        guard let snapshot = lastDepthSnapshot,
+        // 換版後舊版深度圖不得融合：圖的 modelVersion
+        // 須與現行深度模型一致（begin/endModelSwap 亦
+        // 清快照，此為在途寫回的第二道閘門）。
+        guard !currentModelSwapState().swapping,
+              let snapshot = lastDepthSnapshot,
+              snapshot.map.modelVersion == depth.modelVersion,
               snapshot.map.isFresh(now: now) else { return nil }
         return snapshot
     }
@@ -5806,6 +6144,9 @@ final class WarningEngine: ObservableObject {
         scale: Double, scaleCalibrated: Bool,
         scaleCalibratedModelVersion: String?,
         pose: DepthCapturePose, generation: Int) {
+        // 成對換版中不排深度：舊版在途結果會被作廢，
+        // 排了也只是浪費推論與混搭風險。
+        guard !currentModelSwapState().swapping else { return }
         depthLock.lock()
         // 在途逾時作廢（第4輪A P1-12 修訂）：推論卡死超過
         // 10 秒，序號遞增作廢其結果（晚完成不覆寫快照/退避、
@@ -5869,6 +6210,12 @@ final class WarningEngine: ObservableObject {
             }
             self.depthInFlight = false
             guard generation == self.currentGeneration() else {
+                self.depthLock.unlock(); return
+            }
+            // 換版期間/換版後完成的舊版深度圖不寫回快照。
+            if let map,
+               self.currentModelSwapState().swapping
+                || map.modelVersion != self.depth.modelVersion {
                 self.depthLock.unlock(); return
             }
             if let map {
@@ -6001,6 +6348,20 @@ final class WarningEngine: ObservableObject {
     /// 進走廊或歷史成熟後由 levelFor 判定，不假警告）。
     /// dist 用原始距離（v24 門檻語意）；不確定性折減已在
     /// levelFor 的 effDist 計入，兩者取 max 不重複折減。
+    /// 快速車輛放寬（cold/provisional TTC 遲警修復）：
+    /// 車輛速度可達步速數倍，3.5m danger 距離上限與
+    /// 6.5m caution 上限使 8m/s 車在 7–10m（真 TTC
+    /// 0.9–1.25s）cold 期間只有 caution 甚至 clear，
+    /// 等實測 TTC 成熟已逼近。車輛改：growthTtc<dangerTtc
+    /// 不設距離上限（至追蹤上限 10m）即 danger；
+    /// growthTtc<cautionTtc×1.5 即 caution（不設 6.5m
+    /// 上限）；走廊內車輛 ≤10m cold 期間至少 caution
+    /// （首幀 provisional 無成長證據亦然，歷史成熟後
+    /// 由 levelFor 實測接手、靜止車隨即降回，不假綠
+    /// 也不長期假警告）；走廊外快速車輛（growthTtc
+    /// <cautionTtc）保留 caution 不壓 clear，側向切入
+    /// 不沉默。danger 門檻仍用 hot 設定值，不憑先驗
+    /// 造 danger。
     private nonisolated static func coldLevel(
         dist: Double?, inCorridor: Bool, bearing: Double,
         superClass: SuperClass, areaGrowth: Double,
@@ -6011,13 +6372,25 @@ final class WarningEngine: ObservableObject {
         }
         let growthTtc: Double? = areaGrowth > 0.2
             ? 2 / areaGrowth : nil
+        let isVehicle = superClass == .vehicle
         var level: WarningLevel = .clear
         if inCorridor, (dist <= GroundGeometry.dangerDistM
             || (growthTtc != nil
                 && growthTtc! < hot.dangerTtcSeconds
-                && dist <= 3.5)) {
+                && dist <= (isVehicle
+                    ? TrackingConfig.maxDistanceM : 3.5))) {
             level = .danger
         } else if inCorridor, dist <= 4.5 {
+            level = .caution
+        } else if isVehicle, inCorridor,
+                  dist <= TrackingConfig.maxDistanceM {
+            // 走廊內車輛 cold/provisional 至少 caution
+            // （含首幀無成長證據）：快速車不等歷史成熟
+            // 才出聲；成熟後 levelFor 接手。
+            level = .caution
+        } else if isVehicle, growthTtc != nil,
+                  growthTtc! < hot.cautionTtcSeconds * 1.5,
+                  dist <= TrackingConfig.maxDistanceM {
             level = .caution
         } else if areaGrowth > 0.35, dist <= 6.5 {
             level = .caution
@@ -6029,7 +6402,13 @@ final class WarningEngine: ObservableObject {
         if !inCorridor {
             if level == .danger { level = .caution }
             else if level == .caution, dist > 2.5 {
-                level = .clear
+                // 走廊外快速車輛保留 caution（側向切入
+                // 不沉默）；其餘照舊壓 clear。
+                let fastVehicle = isVehicle
+                    && (growthTtc.map {
+                        $0 < hot.cautionTtcSeconds
+                    } ?? false)
+                if !fastVehicle { level = .clear }
             }
         }
         return level
@@ -6040,7 +6419,7 @@ final class WarningEngine: ObservableObject {
     private nonisolated static func fmtColdDist(
         _ d: Double?, tooClose: Bool) -> String {
         if tooClose { return "太近" }
-        guard let d else { return "距離未知" }
+        guard let d, d.isFinite else { return "距離未知" }
         if d < 1.5 { return "很近" }
         if d < 3 { return "約2–3公尺" }
         if d < 5 { return "約3–5公尺" }
@@ -6099,7 +6478,7 @@ final class WarningEngine: ObservableObject {
 
     private nonisolated static func fmtDist(_ d: Double?, tooClose: Bool) -> String {
         if tooClose { return "太近" }
-        guard let d else { return "距離未知" }
+        guard let d, d.isFinite else { return "距離未知" }
         if d > 6 { return "6公尺以上" }
         if d >= 4 { return "約\(String(format: "%.1f", (d * 2).rounded() / 2))公尺" }
         return "約\(String(format: "%.1f", d))公尺"
@@ -6112,7 +6491,7 @@ final class WarningEngine: ObservableObject {
                                              geo: GroundGeometry,
                                              calibrated: Bool) -> String {
         if tooClose { return "太近（盲區內）" }
-        guard let d else { return "距離未知" }
+        guard let d, d.isFinite else { return "距離未知" }
         return geo.displayRange(distanceM: d,
                                 depthScaleCalibrated: calibrated)
     }
@@ -6152,8 +6531,24 @@ final class WarningEngine: ObservableObject {
                          dropOffUnevaluable: Bool = false,
                          frameTilt: Double? = nil,
                          frameRoll: Double? = nil,
+                         frameYaw: Double? = nil,
                          frameYawRate: Double = 0,
-                         yawMeasured: Bool = false) {
+                         yawMeasured: Bool = false,
+                         swapGeneration: Int? = nil) {
+        // 成對換版發布邊界重驗：呼叫端核對與 publish
+        // 執行之間 beginModelSwap 可插入（背景執行緒，
+        // 不需 MainActor），舊世代結果不得在 swapping
+        // 窗口發布 clear/聲震。
+        if let swapGeneration {
+            let swapNow = currentModelSwapState()
+            guard !swapNow.swapping,
+                  swapNow.generation == swapGeneration else {
+                if isRunning {
+                    applyNotReady("模型切換中，警告暫停")
+                }
+                return
+            }
+        }
         // P0 #7 發布時重驗新鮮度（舊版只查 isRunning）：推論期間相機
         // 中斷/傾出範圍/stop→restart，舊幀 clear 會蓋回 notReady 或
         // 污染新 session。任一不過直接丟棄，且不更新擷取錨點，
@@ -6177,7 +6572,10 @@ final class WarningEngine: ObservableObject {
             return
         }
         lastPublishCaptureUptime = captureUptime
-        fps = fpsNow
+        // fps NaN/inf/負值 fail-closed 顯示 0 並在
+        // 下方 degraded 明示，不把 NaN 寫進 Published
+        // 讓 UI/bridge 比較全失效。
+        fps = fpsNow.isFinite && fpsNow >= 0 ? fpsNow : 0
         // 傾角/roll/gyro 用發布當下值，不用推論開始的快照。
         let tilt = tiltDeg
         let roll = rollDeg
@@ -6185,6 +6583,47 @@ final class WarningEngine: ObservableObject {
             applyNotReady("陀螺儀無資料，警告暫停")
             return
         }
+        // 障礙物數值 NaN/inf fail-closed（發布邊界
+        // 最後防線，含未知/coasting 層）：dist 非有限
+        // 視為距離未知（擋綠）、lat 視為未知、bearing
+        // 視為正前方、ttc 作廢、半寬/不確定性給保守
+        // 值，等級至少 caution；下方 degraded 明示
+        // 並擋方向。不可讓 NaN 進排序/min/走廊判定
+        // （比較恆 false）把近物洗成 clear/排到最後。
+        var sanitizedObstacles = newObstacles
+        var obstacleNumericInvalid = false
+        for i in sanitizedObstacles.indices {
+            var o = sanitizedObstacles[i]
+            var invalid = false
+            if let d = o.dist, !d.isFinite || d <= 0 {
+                o.dist = nil; invalid = true
+            }
+            if let l = o.lat, !l.isFinite {
+                o.lat = nil; invalid = true
+            }
+            if !o.bearing.isFinite {
+                o.bearing = 0; invalid = true
+            }
+            if let t = o.ttc, !t.isFinite || t < 0 {
+                o.ttc = nil; o.ttcIsMeasured = false
+                invalid = true
+            }
+            if !o.halfWidth.isFinite || o.halfWidth < 0 {
+                o.halfWidth = 0.6; invalid = true
+            }
+            if !o.latUncertainty.isFinite
+                || o.latUncertainty < 0 {
+                o.latUncertainty = 0.5; invalid = true
+            }
+            if invalid {
+                obstacleNumericInvalid = true
+                if o.level < .caution { o.level = .caution }
+            }
+            sanitizedObstacles[i] = o
+        }
+        // 下方全程用消毒後清單（同名遮蔽，防漏改一處
+        // 又讀到 NaN 原清單）。
+        let newObstacles = sanitizedObstacles
         obstacles = newObstacles
         lastDepthCaptureT = depthCaptureT
         // 傾角閘門改 Geometry tiltGate（第5輪整合，含 bias
@@ -6192,6 +6631,25 @@ final class WarningEngine: ObservableObject {
         // hysteresisHold 降級明示、不可 clear（幾何回 nil）；
         // paused 暫停。roll 上限用單一真相常數。
         let publishGeo = geometrySnapshot()
+        // 有效盲區（傾角閘門前先算，暫停路徑亦同步）：
+        // 取幀值 blind、發布當下 tilt/roll 重算值、
+        // 與 raw blindZoneM（motion handler 最近寫入
+        // 者）三者最大——任一來源顯示盲區較大都不可
+        // 被其他來源洗小給綠。NaN/inf/負值一律以 99
+        // 哨兵計 fail-closed（max(NaN, x)=NaN 會讓
+        // > danger 門檻恆 false 靜默給綠）。算完寫回
+        // blindZoneM，UI/bridge 顯示與降級判定同源；
+        // motion handler 持續以當下幾何覆寫 raw 值，
+        // 寫回不會永久 latch 大盲區。
+        func sanitizedBlind(_ v: Double) -> Double {
+            v.isFinite && v >= 0 ? v : 99
+        }
+        let currentBlind = publishGeo.blindZoneM(
+            tiltDeg: tilt, rollDeg: roll, uCenter: 0.5) ?? 99
+        let effectiveBlind = max(sanitizedBlind(blind),
+                                 sanitizedBlind(currentBlind),
+                                 sanitizedBlind(blindZoneM))
+        blindZoneM = effectiveBlind
         let gate = publishGeo.tiltGate(rawTiltDeg: tilt,
                                        wasInRange: tiltInRange)
         tiltInRange = gate != .paused
@@ -6299,8 +6757,8 @@ final class WarningEngine: ObservableObject {
             directionBlocked.append("深度輔助已關閉")
         }
         if obstacleSaturated {
-            degraded.append("障礙物過多，部分可能未列入")
-            directionBlocked.append("障礙物過多")
+            degraded.append("障礙物過多或近距目標未確認，部分可能未列入")
+            directionBlocked.append("障礙物過多或近距目標未確認")
         }
         // 分車道/落差降級（整合接線）：只在深度圖新鮮且
         // 掃描可評估時呈現（過期/unevaluable 已由上方
@@ -6327,27 +6785,54 @@ final class WarningEngine: ObservableObject {
         if !yawMeasured {
             degraded.append("轉向未量測，橫向位置可能偏差")
             directionBlocked.append("轉向未量測")
-        } else if abs(frameYawRate) > 35 {
+        } else if !frameYawRate.isFinite
+                    || abs(frameYawRate) > 35 {
             degraded.append("轉向中，橫向位置重新確認")
             directionBlocked.append("轉向中")
         }
-        // 幀姿態與發布姿態差過大：車道以幀姿態算已不
-        // 代表現在，擋方向（車道可見範圍用幀姿態，P1）。
-        if let frameTilt, abs(frameTilt - tilt) > 6 {
+        // 幀姿態與發布當下姿態差 >6°（tilt/roll/yaw
+        // 任一，yaw 差環繞 ±180 展開）：障礙 lat/車道
+        // 以幀姿態算已不代表現在，同步進 degraded
+        // （擋綠）並擋方向，不可只擋方向卻仍給 clear。
+        // 幀姿態缺失/非有限、當下 yaw 缺失/非有限，
+        // 無法證明同步，同樣 fail-closed 降級。
+        var poseChanged = false
+        if let frameTilt, frameTilt.isFinite, tilt.isFinite {
+            if abs(frameTilt - tilt) > 6 { poseChanged = true }
+        } else { poseChanged = true }
+        if let frameRoll, frameRoll.isFinite, roll.isFinite {
+            if abs(frameRoll - roll) > 6 { poseChanged = true }
+        } else { poseChanged = true }
+        if let frameYaw, frameYaw.isFinite,
+           let currentYaw = yawDeg, currentYaw.isFinite {
+            var dYaw = currentYaw - frameYaw
+            while dYaw > 180 { dYaw -= 360 }
+            while dYaw < -180 { dYaw += 360 }
+            if abs(dYaw) > 6 { poseChanged = true }
+        } else { poseChanged = true }
+        if poseChanged {
+            degraded.append("姿態變化中，橫向位置重新確認")
             directionBlocked.append("姿態變化中")
         }
-        if let frameRoll, abs(frameRoll - roll) > 6 {
-            directionBlocked.append("姿態變化中")
+        if obstacleNumericInvalid {
+            degraded.append("障礙物距離數值異常，無法確認前方是否安全")
+            directionBlocked.append("障礙物距離數值異常")
         }
         // P0 #6：降級門檻是 danger 半徑不是 1.4m。盲區 >1.2m 時
         // danger 範圍整段看不見，舊門檻讓 tilt 約 77.5–81.8° 仍可
         // 給綠；上限角度由盲區反推（maxTiltDeg），提示使用者傾斜。
         // blind=99 是算不出（tilt 超出幾何範圍）的哨兵，不可當公尺顯示。
-        if blind > GroundGeometry.dangerDistM {
+        // effectiveBlind 已在傾角閘門前算好（含 raw
+        // blindZoneM、NaN 以 99 計）並寫回 blindZoneM。
+        // maxTiltDeg NaN 時 Int() 轉換會 trap，消毒後
+        // 才進文案。
+        let safeMaxTiltDeg = maxTiltDeg.isFinite
+            ? min(max(maxTiltDeg, 0), 90) : 90
+        if effectiveBlind > GroundGeometry.dangerDistM {
             directionBlocked.append("近距離盲區過大")
-            degraded.append(blind < 90
-                ? "角度太直，近距離盲區約\(String(format: "%.1f", blind))公尺，請傾斜手機（上限約\(Int(maxTiltDeg.rounded()))°）"
-                : "角度太直，近距離盲區無法估算，請傾斜手機（上限約\(Int(maxTiltDeg.rounded()))°）")
+            degraded.append(effectiveBlind < 90
+                ? "角度太直，近距離盲區約\(String(format: "%.1f", effectiveBlind))公尺，請傾斜手機（上限約\(Int(safeMaxTiltDeg.rounded()))°）"
+                : "角度太直，近距離盲區無法估算，請傾斜手機（上限約\(Int(safeMaxTiltDeg.rounded()))°）")
         }
         // 近距離橫向盲區（P0-8）：danger 距離處可見橫向範圍
         // （含 tilt/roll，第2輪A P0-2）任一側 < 走廊半寬時，
@@ -6416,7 +6901,7 @@ final class WarningEngine: ObservableObject {
             directionBlocked.append("警告聲音與震動皆不可用")
         }
         // P0：辨識太慢時畫面狀態已過期（步行 1.4m/s），不可給綠。
-        if fpsNow < 3 {
+        if !fpsNow.isFinite || fpsNow < 3 {
             degraded.append("辨識速度過慢")
             directionBlocked.append("辨識速度過慢")
         }

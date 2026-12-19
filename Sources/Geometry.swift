@@ -70,9 +70,12 @@ enum FOVKnowledge: Equatable {
 ///   holdoutSampleCount = holdout 點數。兩者缺一、誤差 >15% 或
 ///   參數越界，isVerified = false，GeometryConfig 不可宣稱校準、
 ///   degradedReason 非 nil（fail-closed）。
-/// - 校準後改 phoneHeightM（與紀錄差 >2cm）即失效；改 bias/FOV
-///   設定值不影響——calibration 存在時 bias/FOV 以紀錄為權威來源，
-///   config 的 tiltBiasDeg/longEdgeFovDeg 被忽略（見 effective*）。
+/// - 校準後改 phoneHeightM（與紀錄差 >2cm）即失效。effective
+///   bias/FOV 只採用 isVerified 且高度未改（≤2cm）的紀錄
+///   （GeometryConfig.usableCalibration）；未驗證、高度已改或
+///   欄位損壞的紀錄一律忽略、退回設定值（FOV 仍硬體優先），
+///   不可讓未驗證紀錄悄悄進焦距/bias 計算、也不因紀錄損壞
+///   整份設定失效——忽略後以未校準降級呈現。
 /// - 換手機/鏡頭/串流格式（長邊 FOV 改變）必須重校，舊紀錄不可沿用。
 struct GeometryCalibration {
     var tiltBiasDeg: Double
@@ -108,8 +111,10 @@ struct GeometryConfig {
     /// 否則 isCalibrationVerified = false、degradedReason 非 nil
     /// （第5輪：舊版旗標可無證據宣稱、bias 又無呼叫端傳入是死碼）。
     var calibrated: Bool = false
-    /// 校準紀錄（bias＋長邊 FOV＋holdout 誤差）。bias 以此為
-    /// 權威來源；FOV 僅在無硬體回報時以此為準（硬體優先）。
+    /// 校準紀錄（bias＋長邊 FOV＋holdout 誤差）。僅
+    /// usableCalibration（isVerified 且高度未改）才是 bias
+    /// 權威來源、FOV 在無硬體回報時的依據（硬體優先）；
+    /// 其餘紀錄視同不存在（見 usableCalibration）。
     var calibration: GeometryCalibration? = nil
     /// FOV 知識狀態，預設 .assumed（設定值未核對）。呼叫端整合：
     /// 硬體回報已知傳 hardwareLongEdgeFovDeg（計算直接用它、
@@ -124,20 +129,55 @@ struct GeometryConfig {
     /// 差 5° 還標 hardwareVerified——標籤與計算脫鉤（P0）。
     var hardwareLongEdgeFovDeg: Double? = nil
 
-    /// 有效 bias 單一來源：calibration 優先，否則設定值。
+    /// 可進計算的校準紀錄：isVerified（holdout 通過、參數
+    /// 有界）且現行 phoneHeightM 與紀錄差 ≤2cm 才成立。
+    /// 未驗證、高度已改、欄位 NaN/越界的紀錄回 nil——
+    /// effective bias/FOV、fovMismatchDeg、降級判定一律
+    /// 忽略它，退回設定值＋未校準降級（fail-closed 宣稱、
+    /// 不讓未驗證參數進計算）。calibrated 旗標只管宣稱
+    /// （isCalibrationVerified），不決定紀錄是否可進計算：
+    /// 已驗證紀錄可用於計算，但旗標未開時仍降級呈現。
+    var usableCalibration: GeometryCalibration? {
+        guard let calibration, calibration.isVerified,
+              phoneHeightM.isFinite,
+              // +1e-9：1.12−1.10 在 Double 略大於 0.02，
+              // 恰改 2cm 不應因浮點表示被判失效。
+              abs(phoneHeightM - calibration.phoneHeightM)
+                  <= 0.02 + 1e-9
+        else { return nil }
+        return calibration
+    }
+
+    /// 有效 bias 單一來源：usableCalibration 優先，否則設定值。
+    /// 未驗證/高度已改的紀錄 bias 不進計算。
     var effectiveTiltBiasDeg: Double {
-        calibration?.tiltBiasDeg ?? tiltBiasDeg
+        usableCalibration?.tiltBiasDeg ?? tiltBiasDeg
     }
     /// 有效 FOV 單一來源：硬體值（欄位或 .mismatched payload）
-    /// 優先，其次校準紀錄，最後才是未驗證的設定值。校準
-    /// bias 仍套用；校準 FOV 與硬體差 > 容忍值時 degradedReason
-    /// 明示需重校（bias 是在舊 FOV 下擬合的，組合未驗證）。
+    /// 優先，其次 usableCalibration，最後才是未驗證的設定值。
+    /// 校準 FOV 與硬體差 > 容忍值（2°）時 degradedReason
+    /// 明示需重校（bias 是在舊 FOV 下擬合的，組合未驗證），
+    /// 不確定性另加寬（見 relativeDistanceUncertainty）。
     var effectiveLongEdgeFovDeg: Double {
         if let hw = hardwareLongEdgeFovDeg, hw.isFinite,
            (30...100).contains(hw) { return hw }
         if case .mismatched(let hw) = fovKnowledge,
            hw.isFinite, (30...100).contains(hw) { return hw }
-        return calibration?.longEdgeFovDeg ?? longEdgeFovDeg
+        return usableCalibration?.longEdgeFovDeg ?? longEdgeFovDeg
+    }
+    /// usableCalibration 的 FOV 與硬體 FOV 差（度，絕對值）；
+    /// 無可用紀錄或無硬體值回 nil。> fovMismatchToleranceDeg
+    /// （2°）即降級：焦距雖以硬體值算，bias 卻是在校準
+    /// FOV 下擬合的，兩者組合未經 holdout 驗證。
+    var calibrationHardwareFovDiffDeg: Double? {
+        guard let cal = usableCalibration, hasHardwareFov
+        else { return nil }
+        return abs(effectiveLongEdgeFovDeg - cal.longEdgeFovDeg)
+    }
+    var calibrationFovMismatchesHardware: Bool {
+        guard let diff = calibrationHardwareFovDiffDeg
+        else { return false }
+        return diff > GroundGeometry.fovMismatchToleranceDeg
     }
     /// 是否有可用硬體 FOV 進計算（欄位或 mismatched payload）。
     var hasHardwareFov: Bool {
@@ -163,16 +203,11 @@ struct GeometryConfig {
               effectiveTiltBiasDeg.isFinite,
               (-10...10).contains(effectiveTiltBiasDeg)
         else { return false }
-        if let calibration {
-            // 紀錄本身欄位損壞（NaN/越界）整份不可信，不可只忽略
-            // holdout 繼續用它的 bias/FOV 算距離。
-            guard calibration.tiltBiasDeg.isFinite,
-                  calibration.longEdgeFovDeg.isFinite,
-                  calibration.phoneHeightM.isFinite,
-                  calibration.holdoutSampleCount >= 0,
-                  calibration.holdoutMaxRelativeError?.isFinite ?? true
-            else { return false }
-        }
+        // 校準紀錄損壞/未驗證/高度已改不使整份設定失效：
+        // usableCalibration 為 nil、紀錄被忽略，effective
+        // bias/FOV 退回設定值並以未校準降級（上方已驗證
+        // effective 值本身有界）。不可反過來用損壞紀錄的
+        // bias/FOV 算距離——effective* 只讀 usableCalibration。
         if case .mismatched(let hw) = fovKnowledge {
             guard hw.isFinite, (30...100).contains(hw) else { return false }
         }
@@ -193,11 +228,10 @@ struct GeometryConfig {
         return bias.isFinite ? min(max(bias, -10), 10) : 0
     }
 
-    /// 校準宣稱是否成立：旗標＋驗證過的紀錄＋高度未改（>2cm 失效）。
+    /// 校準宣稱是否成立：旗標＋usableCalibration（isVerified
+    /// 且高度未改）＋設定有效。旗標單獨成立不構成宣稱。
     var isCalibrationVerified: Bool {
-        guard calibrated, isValid, let calibration,
-              calibration.isVerified else { return false }
-        return abs(phoneHeightM - calibration.phoneHeightM) <= 0.02
+        calibrated && isValid && usableCalibration != nil
     }
 
     /// 實際生效的 FOV 知識狀態：explicit 的 unknown/mismatched
@@ -229,10 +263,10 @@ struct GeometryConfig {
         case .calibrated, .hardwareVerified, .assumed:
             break
         }
-        if isCalibrationVerified, hasHardwareFov,
-           let cal = calibration,
-           abs(effectiveLongEdgeFovDeg - cal.longEdgeFovDeg)
-               > GroundGeometry.fovMismatchToleranceDeg {
+        // 校準 FOV 與硬體差 >2° 降級（不論 calibrated 旗標：
+        // usableCalibration 的 bias 實際進了計算，組合未驗證
+        // 就必須明示；旗標未開時此訊息比「未校準」更具體）。
+        if calibrationFovMismatchesHardware {
             return "校準視野角與鏡頭規格不符，需重新捲尺校準，距離僅供參考"
         }
         if !isCalibrationVerified {
@@ -286,8 +320,14 @@ struct GroundGeometry {
     /// 射線數學 roll 上限：25–45° 幾何仍可算（供降級文案/盲區提示），
     /// 但警告閘門已暫停，不可拿來給方向/clear。
     static let maxRollDegForRay: Double = 45
-    /// 硬體 FOV 與設定差容忍值（度）：超過視為 mismatched。
-    static let fovMismatchToleranceDeg: Double = 5
+    /// 校準 FOV 與硬體 FOV 差容忍值（度）：超過即降級需重校
+    /// （bias 在校準 FOV 下擬合、焦距以硬體值算，組合未
+    /// 驗證）。2° 約對應焦距 ~3–4% 偏差，再大不可沿用
+    /// holdout 誤差宣稱。呼叫端共用此常數，禁止另寫死。
+    static let fovMismatchToleranceDeg: Double = 2
+    /// 行走走廊半寬（公尺）：blindZoneM 預設（走廊語意）與
+    /// 近距離可見範圍檢查共用，禁止各寫死 0.6。
+    static let corridorHalfWidthM: Double = 0.6
     /// 可評估 forward 上限（公尺）： 超過此值一律 nil，不外推。
     static let maxEvaluableForwardM: Double = 50
 
@@ -385,14 +425,15 @@ struct GroundGeometry {
     }
 
     /// 硬體 FOV 與設定/校準 FOV 的差（度，帶號，僅供文案/
-    /// 重校提示）；硬體值無效回 nil。計算一律用硬體值，
-    /// 此差不再決定標籤或降級（校準差 > 容忍值另由
-    /// degradedReason 明示需重校）。
+    /// 重校提示）；硬體值無效回 nil。計算一律用硬體值；
+    /// 校準差 > 容忍值（2°）由 degradedReason 明示需重校。
+    /// 只比 usableCalibration——未驗證/高度已改的紀錄 FOV
+    /// 已被忽略，不可拿它當「校準 FOV」比對或提示。
     func fovMismatchDeg(hardwareLongEdgeFovDeg: Double) -> Double? {
         guard hardwareLongEdgeFovDeg.isFinite,
               (30...100).contains(hardwareLongEdgeFovDeg),
               config.isValid else { return nil }
-        let configured = config.calibration?.longEdgeFovDeg
+        let configured = config.usableCalibration?.longEdgeFovDeg
             ?? config.longEdgeFovDeg
         return hardwareLongEdgeFovDeg - configured
     }
@@ -798,22 +839,86 @@ struct GroundGeometry {
         return (left: left, right: right)
     }
 
-    /// 盲區：畫面下緣最近地面距離（roll 補償，bias 已套用）。
-    /// uCenter 給定時算該欄的盲區（框底裁切上限須用框所在欄，
-    /// roll 時左右欄盲區不同，中央欄會高估低側的上限）；
-    /// 未給時取下緣多欄最小值——盲區定義是「最近看得見的地面」，
-    /// roll 時低側更近，只算中央欄會高估盲區、誤降級（P1-18）。
+    /// 走廊盲區（保守語意，降級判定用）：畫面下緣地面交點中
+    /// lat 落在走廊 ±corridorHalfWidthM 內者，forward 的
+    /// 最大值——走廊內任一橫向位置的地面要到此距離外才
+    /// 看得見。roll 時走廊高側盲區明顯大於中央欄（例
+    /// tilt80/roll25°：走廊 1.55m、中央欄 1.43m、下緣最小
+    /// 1.16m），舊版多欄取最小（「最近看得見的地面」）或
+    /// 只算中央欄都會低估走廊盲區、danger 範圍一側看不見
+    /// 仍不降級。注意此值不保證走廊 ±0.6m 橫向全覆蓋
+    /// （窄 hfov 下近處本就覆蓋不滿），橫向覆蓋另以
+    /// visibleLatRangeM 逐側檢查，兩者不可互相替代。
+    /// 走廊段在下緣完全不可見（無交點 lat 落入走廊）或
+    /// 中央欄不可評估回 nil（fail-closed，呼叫端以哨兵
+    /// 降級，不可當 0）。
+    func corridorBlindZoneM(tiltDeg: Double, rollDeg: Double = 0,
+                            corridorHalfWidthM: Double
+                                = GroundGeometry.corridorHalfWidthM)
+        -> Double? {
+        guard corridorHalfWidthM.isFinite,
+              corridorHalfWidthM > 0, corridorHalfWidthM <= 2,
+              groundPoint(u: 0.5, v: 1.0, tiltDeg: tiltDeg,
+                          rollDeg: rollDeg) != nil
+        else { return nil }
+        var worst: Double? = nil
+        var validCount = 0
+        let sampleCount = 257
+        for i in 0..<sampleCount {
+            let u = Double(i) / Double(sampleCount - 1)
+            guard let p = groundPoint(u: u, v: 1.0,
+                                      tiltDeg: tiltDeg,
+                                      rollDeg: rollDeg)
+            else { continue }
+            validCount += 1
+            if abs(p.lat) <= corridorHalfWidthM {
+                worst = max(worst ?? p.forward, p.forward)
+            }
+        }
+        // 下緣過半欄位不可評估時取樣不可信，不給部分結果。
+        guard validCount >= sampleCount / 2 else { return nil }
+        return worst
+    }
+
+    /// 盲區。未給 uCenter（預設）= 走廊盲區
+    /// （corridorBlindZoneM，保守最大值，降級判定用）；
+    /// 給定 uCenter = 該欄下緣地面距離，僅供框底裁切上限
+    /// （框所在欄），不可拿中央欄（uCenter: 0.5）當走廊
+    /// 盲區做降級判定——roll 時系統性低估（見上）。
     func blindZoneM(tiltDeg: Double, rollDeg: Double = 0,
                     uCenter: Double? = nil) -> Double? {
         if let uCenter {
             return distance(vBottom: 1.0, tiltDeg: tiltDeg,
                             uCenter: uCenter, rollDeg: rollDeg)
         }
-        let cols: [Double] = [0, 0.25, 0.5, 0.75, 1]
-        return cols.compactMap {
-            distance(vBottom: 1.0, tiltDeg: tiltDeg,
-                     uCenter: $0, rollDeg: rollDeg)
-        }.min()
+        return corridorBlindZoneM(tiltDeg: tiltDeg, rollDeg: rollDeg)
+    }
+
+    /// 框底裁切距離上限（保守）：框底邊 uLeft...uRight 各欄
+    /// 下緣盲區的最小值。裁切框真實接觸欄未知，用框中心欄
+    /// 在 roll 高側會把上限放太遠、danger 被上限吞掉；取
+    /// 框寬內最小值是警告保守方向（可能高估貼近、不可
+    /// 當量測值顯示）。整合時取代 blindZoneM(uCenter:
+    /// 框中心欄) 做裁切/tooClose 上限。輸入無效或框寬內
+    /// 無可評估欄回 nil（呼叫端 fail-closed 以 danger
+    /// 半徑為上限，不可退回中央欄）。
+    func clippedBottomCapM(uLeft: Double, uRight: Double,
+                           tiltDeg: Double, rollDeg: Double = 0)
+        -> Double? {
+        guard uLeft.isFinite, uRight.isFinite,
+              (0...1).contains(uLeft), (0...1).contains(uRight),
+              uLeft <= uRight else { return nil }
+        let sampleCount = 33
+        var cap: Double? = nil
+        for i in 0..<sampleCount {
+            let u = uLeft + (uRight - uLeft) * Double(i)
+                / Double(sampleCount - 1)
+            guard let d = distance(vBottom: 1.0, tiltDeg: tiltDeg,
+                                   uCenter: u, rollDeg: rollDeg)
+            else { continue }
+            cap = min(cap ?? d, d)
+        }
+        return cap
     }
 
     /// 有效傾角上限由盲區反推（roll=0 公式；roll 非零時盲區另以
@@ -964,13 +1069,20 @@ struct GroundGeometry {
     func relativeDistanceUncertainty(atForwardM d: Double) -> Double? {
         guard d.isFinite, d > 0, d <= Self.maxEvaluableForwardM,
               config.isValid else { return nil }
-        let base: Double
+        var base: Double
         if config.isCalibrationVerified,
-           let holdout = config.calibration?.holdoutMaxRelativeError {
+           let holdout = config.usableCalibration?
+               .holdoutMaxRelativeError {
             base = min(0.25, max(holdout, 0.05)
                        + max(0, d - 3) * 0.01)
         } else {
             base = min(0.40, 0.15 + max(0, d - 3) * 0.05)
+        }
+        // 校準 FOV 與硬體差 >2°：bias＋硬體焦距組合未驗證，
+        // holdout 誤差不可沿用，不確定性加寬（degradedReason
+        // 同步降級需重校）。
+        if config.calibrationFovMismatchesHardware {
+            base = min(0.45, base + 0.10)
         }
         switch config.effectiveFOVKnowledge {
         case .unknown:
