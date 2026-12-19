@@ -570,7 +570,7 @@ struct WebUIView: UIViewRepresentable {
     final class Coordinator: NSObject, WKNavigationDelegate {
         private let engine: WarningEngine
         let messageHandler: WebMessageHandler
-        let messageGate: WebMessageGate
+        fileprivate let messageGate: WebMessageGate
         private weak var webView: WKWebView?
         private var timer: Timer?
         /// 去重指紋（不含 seq/tsMs/stateAgeMs）：lastPayloadJSON 為
@@ -1894,8 +1894,11 @@ struct WebUIView: UIViewRepresentable {
         private func handleLoadFailure(_ error: Error) {
             let nsError = error as NSError
             if nsError.code == NSURLErrorCancelled { return }
+            // 102 = WebKitErrorDomain 的 frame load interrupted
+            // （政策取消導航）；WKError.Code 無此 case（其值為
+            // 1 起的小整數），只能以 domain＋字面值判定。
             if nsError.domain == WKError.errorDomain,
-               nsError.code == WKError.Code.frameLoadInterruptedByPolicyChange.rawValue {
+               nsError.code == 102 {
                 return
             }
             recoverFromDeadBridge(cause: .navigationFailure)

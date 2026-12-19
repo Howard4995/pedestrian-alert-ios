@@ -1771,8 +1771,8 @@ struct ContentView: View {
     @State private var lastNonIdlePiPPhase: WarningEngine.PiPPhase?
     /// chip 尺寸跟隨動態字體（上限見 pipAnchorChip，窄寬
     /// 不與右上預覽重疊）。
-    @ScaledMetric(relativeTo: .caption1) private var pipChipHeight: CGFloat = 44
-    @ScaledMetric(relativeTo: .caption1) private var pipChipWidth: CGFloat = 150
+    @ScaledMetric(relativeTo: .caption) private var pipChipHeight: CGFloat = 44
+    @ScaledMetric(relativeTo: .caption) private var pipChipWidth: CGFloat = 150
     /// 熱更新狀態全在 HotUpdateSession（PedestrianApp 持有），
     /// 本檔不另存 @State 副本，避免雙份/重建遺失。
     var body: some View {

@@ -5,6 +5,7 @@ import CoreMedia
 import CoreMotion
 import CoreVideo
 import Foundation
+import Darwin
 import os
 
 /// 警告等級。綠色 clear 只在「全齊備」時出現（相機/模型/傾角就緒、
@@ -3949,7 +3950,7 @@ final class WarningEngine: ObservableObject {
                                          * track.bbox.height), 1e-6)
                 let newArea = max(Double(cand.det.bbox.width
                                          * cand.det.bbox.height), 1e-6)
-                let sr = 0.5 * log(newArea / oldArea) / trackDt
+                let sr = 0.5 * Darwin.log(newArea / oldArea) / trackDt
                 track.scaleRate = track.scaleRate * 0.5
                     + min(max(sr, -1.5), 1.5) * 0.5
             }
@@ -4064,7 +4065,7 @@ final class WarningEngine: ObservableObject {
                 let growing = track.firstArea > 0
                     && areaNow > track.firstArea * 1.25
                 let endpointGrowth = track.firstArea > 0
-                    ? log(max(0.2, areaNow / track.firstArea))
+                    ? Darwin.log(max(0.2, areaNow / track.firstArea))
                         / max(0.05, now - track.firstSeen)
                     : 0
                 level = max(level, Self.coldLevel(
@@ -5442,6 +5443,9 @@ final class WarningEngine: ObservableObject {
         // caution 卻無聲震，確認關聯一斷軌就沉默到近距。
         // 遠距 provisional 方向保守 stop（下方把關），
         // 不憑單幀/單圖給閃避方向，但不可沉默。
+        // sorted closure 內的 nested func 不繼承 MainActor 隔離，
+        // 步速先在隔離內快照，排序全程用同一值（語意不變）。
+        let currentWalkSpeed = walkSpeed
         let warnTarget = newObstacles
             .filter { $0.level >= .caution && $0.inCorridor }
             .sorted {
@@ -5450,7 +5454,7 @@ final class WarningEngine: ObservableObject {
                 // （實測 ttc×步速、先驗即距離），小者先。
                 func urgency(_ o: Obstacle) -> Double {
                     if o.ttcIsMeasured, let t = o.ttc {
-                        return min(o.dist ?? 99, t * max(walkSpeed, 0.6))
+                        return min(o.dist ?? 99, t * max(currentWalkSpeed, 0.6))
                     }
                     return o.dist ?? 99
                 }

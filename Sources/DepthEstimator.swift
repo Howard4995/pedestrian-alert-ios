@@ -785,7 +785,7 @@ final class DepthEstimator {
         -> (buffer: CVPixelBuffer, validRect: CGRect)? {
         let sw = CVPixelBufferGetWidth(src), sh = CVPixelBufferGetHeight(src)
         guard sw > 0, sh > 0 else {
-            Self.Self.log.error("letterbox: source buffer has zero dimension \(sw)x\(sh)")
+            Self.log.error("letterbox: source buffer has zero dimension \(sw)x\(sh)")
             return nil
         }
         // 固定尺寸模型（bundled 640×640，validateInterface 已

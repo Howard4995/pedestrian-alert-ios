@@ -752,7 +752,7 @@ final class Haptics {
         // 關閉閒置自動關閉：否則 engine 閒置被系統停掉會觸發
         // stoppedHandler 把正常狀態誤標失效、無故降級。關閉後
         // stopped 只剩中斷/背景/系統錯誤等真失效，標記才可信。
-        newEngine.autoShutdownEnabled = false
+        newEngine.isAutoShutdownEnabled = false
         // pattern 只有觸覺事件：playsHapticsOnly 避免 engine
         // 啟用/干擾音訊 session（duck 由 WarningSound 統一管理，
         // P1-3），震動通道不擅自壓低使用者音樂。
