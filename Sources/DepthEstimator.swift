@@ -1,5 +1,7 @@
+import CoreGraphics
 import CoreML
 import CoreVideo
+import Foundation
 
 /// YOLO26n-depth：metric 公尺深度圖（自用 AGPL）。
 /// 兩個用途：
@@ -19,7 +21,10 @@ final class DepthEstimator {
         do {
             let config = MLModelConfiguration()
             config.computeUnits = .cpuAndNeuralEngine
-            model = try MLModel(contentsOf: modelURL, configuration: config)
+            // 熱更新下載的 .mlpackage/.mlmodel 需先 compileModel 才能載入
+            let compiledURL = ["mlpackage", "mlmodel"].contains(modelURL.pathExtension)
+                ? try MLModel.compileModel(at: modelURL) : modelURL
+            model = try MLModel(contentsOf: compiledURL, configuration: config)
             modelVersion = version
             return true
         } catch {
@@ -31,8 +36,9 @@ final class DepthEstimator {
 
     @discardableResult
     func loadBundled() -> Bool {
-        guard let url = Bundle.main.url(forResource: "YOLO26nDepth", withExtension: "mlpackage")
-                ?? Bundle.main.url(forResource: "YOLO26nDepth", withExtension: "mlmodelc")
+        // Xcode 會把 .mlpackage 編成 .mlmodelc 放進 bundle，優先找編譯版
+        guard let url = Bundle.main.url(forResource: "YOLO26nDepth", withExtension: "mlmodelc")
+                ?? Bundle.main.url(forResource: "YOLO26nDepth", withExtension: "mlpackage")
         else { return false }
         return load(modelURL: url, version: "bundled-yolo26n-depth")
     }
@@ -62,13 +68,46 @@ final class DepthEstimator {
             ])
             let out = try model.prediction(from: input)
             guard let arr = out.featureValue(for: outputName)?.multiArrayValue else { return nil }
-            // 形狀 [1,H,W] 或 [H,W]，取最後兩維
+            // 形狀 [1,H,W] 或 [1,1,H,W] 或 [H,W]，取最後兩維。
+            // 注意：convert_models.py 以 half=True 匯出，輸出可能是
+            // Float16，不可假設 dataPointer 是 Float32（舊版會讀到垃圾值）；
+            // 依 dataType 分支，並用 strides 處理非連續排列。
             let shape = arr.shape.map { $0.intValue }
+            let strides = arr.strides.map { $0.intValue }
             guard shape.count >= 2 else { return nil }
             let h = shape[shape.count - 2], w = shape[shape.count - 1]
+            guard h > 0, w > 0 else { return nil }
+            let rowStride = strides[strides.count - 2]
+            let colStride = strides[strides.count - 1]
+            // 前導維度（batch/channel）只取第一張圖，偏移為 0
+            let base = 0
             var values = [Float](repeating: 0, count: w * h)
-            let ptr = arr.dataPointer.bindMemory(to: Float.self, capacity: w * h)
-            for i in 0..<(w * h) { values[i] = ptr[i] * Float(scale) }
+            let s = Float(scale)
+            switch arr.dataType {
+            case .float32:
+                let ptr = arr.dataPointer.bindMemory(to: Float.self, capacity: arr.count)
+                for y in 0..<h {
+                    for x in 0..<w {
+                        values[y * w + x] = ptr[base + y * rowStride + x * colStride] * s
+                    }
+                }
+            case .float16:
+                let ptr = arr.dataPointer.bindMemory(to: UInt16.self, capacity: arr.count)
+                for y in 0..<h {
+                    for x in 0..<w {
+                        values[y * w + x] = Float(Float16(bitPattern: ptr[base + y * rowStride + x * colStride])) * s
+                    }
+                }
+            case .double:
+                let ptr = arr.dataPointer.bindMemory(to: Double.self, capacity: arr.count)
+                for y in 0..<h {
+                    for x in 0..<w {
+                        values[y * w + x] = Float(ptr[base + y * rowStride + x * colStride]) * s
+                    }
+                }
+            default:
+                return nil   // int32 等非深度型別：誠實回 nil，不猜
+            }
             return DepthMap(values: values, width: w, height: h, captureT: captureT)
         } catch {
             return nil
@@ -81,8 +120,12 @@ final class DepthEstimator {
         let y0 = Int((bbox.minY + bbox.height * 0.5) * CGFloat(map.height))
         let y1 = Int(bbox.maxY * CGFloat(map.height))
         var samples: [Float] = []
-        for y in max(0, y0)..<min(map.height, y1) {
-            for x in max(0, x0)..<min(map.width, x1) {
+        // bbox 可能超出 0–1，先夾範圍，避免 lowerBound > upperBound 崩潰
+        let yLo = max(0, min(map.height, y0)), yHi = max(0, min(map.height, y1))
+        let xLo = max(0, min(map.width, x0)), xHi = max(0, min(map.width, x1))
+        guard yLo < yHi, xLo < xHi else { return nil }
+        for y in yLo..<yHi {
+            for x in xLo..<xHi {
                 let v = map.values[y * map.width + x]
                 if v.isFinite, v > 0.1, v < 30 { samples.append(v) }
             }
@@ -107,7 +150,7 @@ final class DepthEstimator {
                 let v = Double(map.values[y * map.width + x])
                 if v.isFinite, v > 0.2, v < expected * 0.75 {
                     columnHits[x] += 1
-                    if best == nil || v < best!.distance {
+                    if best.map({ v < $0.distance }) ?? true {
                         best = (v, Double(x) / Double(map.width) * 2 - 1)
                     }
                 }

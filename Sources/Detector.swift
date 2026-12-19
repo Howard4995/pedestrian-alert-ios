@@ -1,5 +1,6 @@
 import CoreML
 import CoreVideo
+import Foundation
 import Vision
 
 /// 超類別：警告只需要「有東西、在哪、多近」，不需要細分類。
@@ -37,7 +38,10 @@ final class Detector {
         do {
             let config = MLModelConfiguration()
             config.computeUnits = .cpuAndNeuralEngine
-            let mlModel = try MLModel(contentsOf: modelURL, configuration: config)
+            // 熱更新下載的 .mlpackage/.mlmodel 需先 compileModel 才能載入
+            let compiledURL = ["mlpackage", "mlmodel"].contains(modelURL.pathExtension)
+                ? try MLModel.compileModel(at: modelURL) : modelURL
+            let mlModel = try MLModel(contentsOf: compiledURL, configuration: config)
             model = try VNCoreMLModel(for: mlModel)
             modelVersion = version
             return true
@@ -51,8 +55,9 @@ final class Detector {
     /// 載入 bundle 保底模型 Models/YOLO26n.mlpackage。
     @discardableResult
     func loadBundled() -> Bool {
-        guard let url = Bundle.main.url(forResource: "YOLO26n", withExtension: "mlpackage")
-                ?? Bundle.main.url(forResource: "YOLO26n", withExtension: "mlmodelc")
+        // Xcode 會把 .mlpackage 編成 .mlmodelc 放進 bundle，優先找編譯版
+        guard let url = Bundle.main.url(forResource: "YOLO26n", withExtension: "mlmodelc")
+                ?? Bundle.main.url(forResource: "YOLO26n", withExtension: "mlpackage")
         else { return false }
         return load(modelURL: url, version: "bundled-yolo26n")
     }

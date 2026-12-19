@@ -2,6 +2,8 @@ import SwiftUI
 import UIKit
 import AVFoundation
 import CoreMotion
+import CoreVideo
+import Foundation
 
 /// 警告等級。綠色 clear 只在「全齊備」時出現（相機/模型/傾角/聲音就緒、
 /// 未降級、未靜音）；任何一項缺失 → degraded 黃色，禁止假安全。
@@ -67,14 +69,19 @@ final class WarningEngine: ObservableObject {
     private var lockedDirection: String?       // "left" / "right" / "stop"
     private var directionLockUntil: Date = .distantPast
 
+    private var prepared = false
+
     func prepare() {
-        camera.prepare()
+        guard !prepared else { return }   // onAppear 會重複觸發，模型只載一次
+        prepared = true
+        // 先設回呼再 prepare，否則 prepare 內同步回報的錯誤會被丟掉
         camera.onInterruption = { [weak self] interrupted, reason in
             Task { @MainActor in
                 self?.cameraInterrupted = interrupted
                 if interrupted { self?.applyNotReady(reason ?? "相機中斷") }
             }
         }
+        camera.prepare()
         #if FEATURE_PIP
         pip.onPiPActive = { [weak self] active in
             Task { @MainActor in
@@ -124,9 +131,12 @@ final class WarningEngine: ObservableObject {
         guard motion.isDeviceMotionAvailable else { return }
         motion.deviceMotionUpdateInterval = 1.0 / 30
         motion.startDeviceMotionUpdates(to: .main) { [weak self] data, _ in
-            guard let self, let gravity = data?.gravity else { return }
+            guard let gravity = data?.gravity else { return }
             // 直立握持 gravity.y ≈ -1 → tilt 90°；前傾俯視變小。
-            self.tiltDeg = atan2(-gravity.y, -gravity.z) * 180 / .pi
+            // queue 是 .main，用 assumeIsolated 寫 @MainActor 屬性（Swift 6 安全）。
+            MainActor.assumeIsolated {
+                self?.tiltDeg = atan2(-gravity.y, -gravity.z) * 180 / .pi
+            }
         }
     }
 

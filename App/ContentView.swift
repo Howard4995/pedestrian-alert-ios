@@ -72,7 +72,7 @@ struct ContentView: View {
     private var controls: some View {
         HStack(spacing: 16) {
             Button(engine.isRunning ? "停止" : "開始偵測") {
-                engine.isRunning ? engine.stop() : engine.start()
+                if engine.isRunning { engine.stop() } else { engine.start() }
             }
             .font(.title3.bold())
             .frame(maxWidth: .infinity)

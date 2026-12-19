@@ -1,6 +1,7 @@
 // PiP 先不做：FEATURE_PIP 預設關，程式碼保留。啟用需同時加 voip 背景模式。
 #if FEATURE_PIP
 import AVKit
+import QuartzCore
 import UIKit
 
 /// 視訊通話型 PiP：切出 App 時自動浮起，相機不斷線（搭配 voip 背景模式

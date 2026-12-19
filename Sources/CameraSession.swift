@@ -67,6 +67,27 @@ final class CameraSession: NSObject {
     }
 
     func start() {
+        // 相機授權：未決定先請求（骨架舊版從未請求，首次啟動會黑畫面）；
+        // 被拒絕誠實回報 not-ready，不假裝在看。
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            startRunning()
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+                if granted {
+                    self?.startRunning()
+                } else {
+                    DispatchQueue.main.async {
+                        self?.onInterruption?(true, "相機授權被拒絕，請到設定開啟")
+                    }
+                }
+            }
+        default:
+            onInterruption?(true, "相機授權被拒絕，請到設定開啟")
+        }
+    }
+
+    private func startRunning() {
         #if FEATURE_PIP
         // 關鍵順序：先開多工權限，再 startRunning。
         if session.isMultitaskingCameraAccessSupported {

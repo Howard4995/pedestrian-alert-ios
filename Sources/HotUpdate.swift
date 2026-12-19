@@ -76,7 +76,7 @@ final class HotUpdater {
         let base = try FileManager.default.url(
             for: .applicationSupportDirectory, in: .userDomainMask,
             appropriateFor: nil, create: true)
-        return base.appendingPathComponent("HotUpdate/\(slot)", isDirectory: true)
+        return base.appending(path: "HotUpdate/\(slot)", directoryHint: .isDirectory)
     }
 
     private var activeSlot: String {
@@ -129,7 +129,7 @@ final class HotUpdater {
         else { throw HotUpdateError.badSignature }
 
         // 2. 相容與防降版
-        guard shellVersion >= manifest.minShellVersion else {
+        guard Self.version(shellVersion, isAtLeast: manifest.minShellVersion) else {
             throw HotUpdateError.incompatibleShell
         }
         guard activeVersion == "bundled" || manifest.version > activeVersion else {
@@ -144,14 +144,65 @@ final class HotUpdater {
         }
     }
 
-    /// 簽章涵蓋的 canonical 內容（施工：與簽發端約定同一序列化方式，
-    /// 例：sortedKeys JSON 且不含 signature 欄位）。
+    /// 簽章涵蓋的 canonical 位元組，規格見 hotupdate/README.md §3，
+    /// 與簽發端 hotupdate.py canonical_bytes() 逐位元組一致：
+    /// sorted keys、無空白、signature 存在但為空字串、"/" 不跳脫、
+    /// 參數數字最多 4 位小數去尾零（整數不帶小數點）。
+    /// 不可用 JSONEncoder 重序列化：Foundation 會跳脫 "/" 且
+    /// Double 格式不保證一致，驗簽必失敗（骨架舊版的已知缺陷）。
     private func canonicalData(_ manifest: HotUpdateManifest) -> Data {
-        var copy = manifest
-        copy.signature = ""
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        return (try? encoder.encode(copy)) ?? Data()
+        let files = manifest.files.map { f in
+            "{\"path\":\(Self.jsonString(f.path)),\"sha256\":\(Self.jsonString(f.sha256)),\"size\":\(f.size)}"
+        }.joined(separator: ",")
+        let params = manifest.parameters.keys.sorted().map { k in
+            "\(Self.jsonString(k)):\(Self.fmtNumber(manifest.parameters[k] ?? 0))"
+        }.joined(separator: ",")
+        let text = "{\"files\":[\(files)],\"minShellVersion\":\(Self.jsonString(manifest.minShellVersion)),"
+            + "\"parameters\":{\(params)},\"signature\":\"\",\"version\":\(Self.jsonString(manifest.version))}"
+        return Data(text.utf8)
+    }
+
+    /// 與 hotupdate.py _json_string 相同：只跳脫 " \ 與控制字元，"/" 原樣。
+    private static func jsonString(_ s: String) -> String {
+        var out = "\""
+        for scalar in s.unicodeScalars {
+            switch scalar {
+            case "\"": out += "\\\""
+            case "\\": out += "\\\\"
+            case "\n": out += "\\n"
+            case "\r": out += "\\r"
+            case "\t": out += "\\t"
+            default:
+                if scalar.value < 0x20 {
+                    out += String(format: "\\u%04x", scalar.value)
+                } else {
+                    out.unicodeScalars.append(scalar)
+                }
+            }
+        }
+        out += "\""
+        return out
+    }
+
+    /// 與 hotupdate.py _fmt_number 相同：4 位小數、去尾零、-0 → 0。
+    private static func fmtNumber(_ v: Double) -> String {
+        guard v.isFinite else { return "0" }   // 非有限值參數驗證會先擋下
+        var s = String(format: "%.4f", v)
+        while s.hasSuffix("0") { s.removeLast() }
+        if s.hasSuffix(".") { s.removeLast() }
+        return (s == "-0" || s.isEmpty) ? "0" : s
+    }
+
+    /// 版本字串數值比較（"1.10" > "1.9"），逐段比整數，缺段補 0。
+    private static func version(_ a: String, isAtLeast b: String) -> Bool {
+        let pa = a.split(separator: ".").map { Int($0) ?? 0 }
+        let pb = b.split(separator: ".").map { Int($0) ?? 0 }
+        for i in 0..<max(pa.count, pb.count) {
+            let x = i < pa.count ? pa[i] : 0
+            let y = i < pb.count ? pb[i] : 0
+            if x != y { return x > y }
+        }
+        return true
     }
 
     private func downloadFiles(_ manifest: HotUpdateManifest,
@@ -166,7 +217,7 @@ final class HotUpdater {
                 throw HotUpdateError.hashMismatch(file.path)
             }
             let url = manifestURL.deletingLastPathComponent()
-                .appendingPathComponent(file.path)
+                .appending(path: file.path)
             let (data, response) = try await URLSession.shared.data(from: url)
             guard (response as? HTTPURLResponse)?.statusCode == 200,
                   data.count == file.size else {
@@ -177,7 +228,7 @@ final class HotUpdater {
             guard digest == file.sha256.lowercased() else {
                 throw HotUpdateError.hashMismatch(file.path)
             }
-            let dest = dir.appendingPathComponent(file.path)
+            let dest = dir.appending(path: file.path)
             try FileManager.default.createDirectory(
                 at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
             try data.write(to: dest, options: .atomic)

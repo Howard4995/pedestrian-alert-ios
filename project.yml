@@ -25,14 +25,17 @@ targets:
       - path: App
         excludes:
           - Info.plist                 # 由 info.properties 生成，避免重複
+          - Generated-Info.plist       # XcodeGen 產生的 Info.plist，不進 build phase
       - path: Sources
       - path: Models                   # YOLO26n.mlpackage / YOLO26nDepth.mlpackage（CI 轉換產出）
-        optional: true                 # unsigned 驗編譯時可缺模型；簽名版 CI 會先轉換放入
+        optional: true
+        excludes:
+          - .gitkeep
     info:
       path: App/Generated-Info.plist
       properties:
         CFBundleDisplayName: 行人障礙警告
-        UILaunchStoryboardName: ""
+        UILaunchScreen: {}
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations:
@@ -51,5 +54,14 @@ targets:
         CODE_SIGN_STYLE: Manual
         CODE_SIGNING_ALLOWED: YES                           # unsigned job 以參數覆寫 NO
         SWIFT_EMIT_LOC_STRINGS: YES
-        # PiP build flag：預設關。啟用時改為 "FEATURE_PIP" 並在上方加回 voip 背景模式。
-        SWIFT_ACTIVE_COMPILATION_CONDITIONS: ""
+        # PiP build flag：預設關。啟用時改為 "$(inherited) FEATURE_PIP"
+        # 並在上方加回 voip 背景模式。不可設空字串，會吃掉 Debug 的 DEBUG。
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited)"
+
+schemes:
+  Pedestrian:
+    build:
+      targets:
+        Pedestrian: all
+    archive:
+      config: Release
