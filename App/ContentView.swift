@@ -2134,7 +2134,10 @@ struct ContentView: View {
             }
         }
         if !engine.detectorReady {
-            reasons.append("辨識模型尚未就緒（載入中或載入失敗）")
+            reasons.append("辨識模型尚未就緒（載入中或載入失敗"
+                + (engine.detectorLoadFailure.map { "：\($0)" }
+                   ?? "")
+                + "）")
         }
         if engine.isRunning, stateStale {
             reasons.append("偵測結果已超過1.2秒未更新（狀態凍結），"
@@ -2192,7 +2195,11 @@ struct ContentView: View {
 
     private var modelText: String {
         let detector = engine.detectorReady
-            ? "辨識模型：已載入" : "辨識模型：尚未就緒（載入中或載入失敗）"
+            ? "辨識模型：已載入"
+            : "辨識模型：尚未就緒（載入中或載入失敗"
+                + (engine.detectorLoadFailure.map { "：\($0)" }
+                   ?? "")
+                + "）"
         let depth = !engine.depthOn
             ? "深度輔助：已關閉"
             : (engine.depthReady ? "深度模型：已載入"

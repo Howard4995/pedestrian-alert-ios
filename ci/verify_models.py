@@ -21,7 +21,7 @@ image 輸入、無必填非 image 輸入、輸出集合不多不少、浮點型�
 防 imgsz 轉錯、兩顆模型互換、nms 沒烘進去這類「大小正常但介面錯」的壞模型。
 --write：故意換模型後重寫 model_hashes.json（須與模型同 commit）。
 """
-import hashlib, json, sys
+import hashlib, json, re, sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -97,7 +97,9 @@ def _shape_errors(model: str, out_name: str, shape: list,
     if not shape:
         return [f"{model}: output '{out_name}' has empty shape"]
     for dim in shape:
-        if dim == 0 or dim < -1:
+        # 偵測彈性維可呈現 0（shapeRange 下界）/-1，與
+        # Detector 同規則；深度固定形狀 0 不合法。
+        if dim < -1 or (dim == 0 and depth_shape):
             errors.append(
                 f"{model}: output '{out_name}' has invalid shape {shape}")
             return errors
@@ -118,12 +120,12 @@ def _shape_errors(model: str, out_name: str, shape: list,
                         f"{model}: depth output '{out_name}' spatial dims "
                         f"must be 640, shape {shape} (wrong imgsz?)")
     elif out_name == "coordinates":
-        if len(shape) != 2 or shape[-1] not in (4, -1):
+        if len(shape) != 2 or shape[-1] not in (4, -1, 0):
             errors.append(
                 f"{model}: 'coordinates' shape {shape}, "
                 "expected [N,4] (x,y,w,h)")
     elif out_name == "confidence":
-        if len(shape) != 2 or shape[-1] not in (80, -1):
+        if len(shape) != 2 or shape[-1] not in (80, -1, 0):
             errors.append(
                 f"{model}: 'confidence' shape {shape}, "
                 "expected [N,80] (COCO 80 classes)")
@@ -177,11 +179,24 @@ def _spec_string_vectors(spec) -> list:
 
 def _class_label_errors(model: str, spec, expected: list) -> list:
     """classLabels 須恰為 expected 順序（比對鏡像 Detector：
-    lower + strip 後逐一相等，CI 不比真機嚴也不鬆）。"""
+    lower + strip 後逐一相等，CI 不比真機嚴也不鬆）。
+    classLabels 缺失（無同長字串向量）時才退 metadata
+    names（索引恰 0..79 依序）；已有同長向量但錯序是
+    矛盾即拒，不退 metadata。"""
     vectors = _spec_string_vectors(spec)
     for vec in vectors:
         if [v.strip().lower() for v in vec] == expected:
             return []
+    if not any(len(v) == len(expected) for v in vectors):
+        try:
+            names = spec.description.metadata.userDefined["names"]
+        except Exception:
+            names = None
+        if names:
+            pairs = re.findall(r"(\d+)\s*:\s*'([^']*)'", names)
+            if [int(k) for k, _ in pairs] == list(range(len(expected))) \
+                    and [v.strip().lower() for _, v in pairs] == expected:
+                return []
     # 診斷：有同長向量時指出第一個不符位置，否則列出找到的長度。
     for vec in vectors:
         if len(vec) == len(expected):
@@ -241,20 +256,31 @@ def _effective_shape(feat) -> list:
     ultralytics NMS pipeline 匯出把 coordinates/confidence 的
     shape 清空、改寫 shapeRange（實測 [(0,-1),(4,4)] /
     [(0,-1),(80,80)]）；Swift 端 multiArrayConstraint.shape
-    讀到的就是 [-1,4]/[-1,80]。此處等效換算：lower==upper
+    可能讀到 [-1,4]、[0,4]（range 下界）或空，Detector
+    三者皆視為彈性。此處等效換算：lower==upper
     為固定維，否則彈性維 -1；range 不合法（lower<0、upper
-    既非 -1 又 <lower）回傳含 0 的形狀讓 _shape_errors
-    fail-closed，不猜。
+    既非 -1 又 <lower）回傳含 -2 哨兵的形狀讓
+    _shape_errors fail-closed（0 已是合法彈性呈現，
+    不可再當錯誤哨兵），不猜。shape 含 0 時亦以
+    shapeRange 證明：該維 range 上界須 >0，固定 0
+    維回傳 -2。
     """
     ma = feat.type.multiArrayType
     shape = list(ma.shape)
+    ranges = [(r.lowerBound, r.upperBound)
+              for r in ma.shapeRange.sizeRanges]
     if shape:
+        if 0 in shape:
+            if len(ranges) != len(shape):
+                return [-2] * len(shape)
+            for dim, (lo, hi) in zip(shape, ranges):
+                if dim == 0 and not (hi == -1 or hi > 0):
+                    return [-2] * len(shape)
         return shape
     out = []
-    for r in ma.shapeRange.sizeRanges:
-        lo, hi = r.lowerBound, r.upperBound
+    for lo, hi in ranges:
         if lo < 0 or (hi != -1 and hi < lo):
-            out.append(0)
+            out.append(-2)
         elif lo == hi:
             out.append(lo)
         else:

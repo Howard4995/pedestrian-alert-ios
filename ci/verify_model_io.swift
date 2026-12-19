@@ -77,12 +77,57 @@ func fail(_ message: String) {
     failures += 1
 }
 
-func checkShape(base: String, name: String, shape: [Int], expect: Expect) {
+func checkShape(base: String, name: String, shape: [Int],
+                expect: Expect, declared: Bool = true,
+                constraint: MLMultiArrayConstraint? = nil) {
+    // 宣告形狀含 0/空時鏡像 Detector 的 shapeRange 證明：
+    // 列數 range 上界 >0、末維 range 涵蓋 4/80，固定
+    // 0 列壞模型 CI 先擋，不等真機拒載。
+    if declared, !expect.isDepth,
+       shape.isEmpty || shape.contains(0) {
+        let lastDim = name == "coordinates" ? 4 : 80
+        func rangeUpper(_ r: NSRange) -> Int? {
+            if r.length == Int.max { return Int.max }
+            let (sum, overflow) = r.location
+                .addingReportingOverflow(r.length)
+            return overflow ? nil : sum
+        }
+        guard let constraint,
+              constraint.shapeConstraint.type == .range else {
+            fail("\(base): output '\(name)' shape \(shape) "
+                + "without range constraint")
+            return
+        }
+        let ranges = constraint.shapeConstraint
+            .sizeRangeForDimension.map { $0.rangeValue }
+        guard ranges.count == 2,
+              let rowUpper = rangeUpper(ranges[0]),
+              rowUpper > 0, ranges[0].location <= 4096,
+              let lastUpper = rangeUpper(ranges[1]),
+              ranges[1].location <= lastDim,
+              lastUpper >= lastDim else {
+            fail("\(base): output '\(name)' shapeRange "
+                + "\(ranges) cannot produce [N,\(lastDim)]")
+            return
+        }
+    }
     if shape.isEmpty {
-        fail("\(base): output '\(name)' has empty shape")
+        // 宣告 shape 空 = 只由 shapeRange 描述（Detector
+        // 以 range 證明彈性後接受）；實際推論 shape 空
+        // 是壞輸出，必須 fail。
+        if !declared || expect.isDepth {
+            fail("\(base): output '\(name)' has empty shape")
+        }
         return
     }
-    if shape.contains(where: { $0 == 0 || $0 < -1 }) {
+    // 彈性維度在 constraint.shape 可能呈現 -1 或 0
+    // （shapeRange 下界，如 NMS 列數 (0,-1)）；與
+    // Detector.validateInterface 同規則，實際形狀在
+    // syntheticInference 再驗。深度固定形狀不接受 0。
+    let zeroFlexible = !expect.isDepth
+    if shape.contains(where: {
+        $0 < -1 || ($0 == 0 && !zeroFlexible)
+    }) {
         fail("\(base): output '\(name)' has invalid shape \(shape)")
         return
     }
@@ -101,11 +146,15 @@ func checkShape(base: String, name: String, shape: [Int], expect: Expect) {
                 + "640, shape \(shape) (wrong imgsz?)")
         }
     } else if name == "coordinates" {
-        if shape.count != 2 || (shape.last != 4 && shape.last != -1) {
+        if shape.count != 2
+            || (shape.last != 4 && shape.last != -1
+                && shape.last != 0) {
             fail("\(base): 'coordinates' shape \(shape), expected [N,4]")
         }
     } else if name == "confidence" {
-        if shape.count != 2 || (shape.last != 80 && shape.last != -1) {
+        if shape.count != 2
+            || (shape.last != 80 && shape.last != -1
+                && shape.last != 0) {
             fail("\(base): 'confidence' shape \(shape), "
                 + "expected [N,80] (COCO 80 classes)")
         }
@@ -171,13 +220,23 @@ func syntheticInference(base: String, model: MLModel, expect: Expect) {
             continue
         }
         let shape = array.shape.map { $0.intValue }
-        checkShape(base: base, name: name, shape: shape, expect: expect)
+        checkShape(base: base, name: name, shape: shape,
+                   expect: expect, declared: false)
+        // 實際末維須恰為契約值（宣告彈性 0/-1 不算數）。
+        if !expect.isDepth, shape.count == 2 {
+            let want = name == "coordinates" ? 4 : 80
+            if shape[1] != want {
+                fail("\(base): output '\(name)' actual last dim "
+                    + "\(shape[1]), expected \(want)")
+            }
+        }
         // 實際形狀須與宣告相符（宣告 -1 的彈性維度以實際正值驗）。
         if let constraint = declared[name]?.multiArrayConstraint {
             let declaredShape = constraint.shape.map { $0.intValue }
-            if declaredShape.count != shape.count
-                || zip(declaredShape, shape).contains(where: {
-                    $0 != -1 && $0 != $1
+            if (!declaredShape.isEmpty
+                    && declaredShape.count != shape.count)
+                || zip(declaredShape, shape).contains(where: { pair in
+                    pair.0 != -1 && pair.0 != 0 && pair.0 != pair.1
                 }) {
                 fail("\(base): output '\(name)' actual shape \(shape) "
                     + "!= declared \(declaredShape)")
@@ -321,7 +380,7 @@ for path in paths {
         }
         let rowCounts = Set(check.compactMap {
             $0.1.multiArrayConstraint?.shape.first?.intValue
-        }.filter { $0 != -1 })
+        }.filter { $0 > 0 })
         if rowCounts.count > 1 {
             fail("\(base): coordinates/confidence row counts differ "
                 + "\(rowCounts.sorted()) (nms output contract broken)")
@@ -331,7 +390,39 @@ for path in paths {
         // classLabels 恰為 COCO 80 順序（Detector 載入契約）：
         // 缺失/非字串/數量或順序不符都在 archive 前擋下，
         // 不等真機拒載失明。深度模型不驗標籤（無此契約）。
-        let labels = desc.classLabels?.compactMap { $0 as? String }
+        // 與 Detector 同讀法：整體 cast，非字串元素即不符
+        // （compactMap 丟棄非字串會讓 CI 過、真機拒）。
+        var labels = desc.classLabels as? [String]
+        if labels == nil || labels?.isEmpty == true {
+            // mlProgram 模型 classLabels 可能為 nil，改驗
+            // creator metadata names（與 Detector 同規則）。
+            if let creator = desc.metadata[.creatorDefinedKey]
+                    as? [String: String],
+               let names = creator["names"] {
+                var parsed: [String] = []
+                var rest = Substring(names)
+                var ok = true
+                while let colon = rest.firstIndex(of: ":") {
+                    let keyText = rest[..<colon]
+                        .filter { $0.isNumber }
+                    guard let key = Int(keyText),
+                          key == parsed.count
+                    else { ok = false; break }
+                    let afterColon =
+                        rest[rest.index(after: colon)...]
+                    guard let open = afterColon
+                            .firstIndex(of: "'")
+                    else { ok = false; break }
+                    let after = afterColon[
+                        afterColon.index(after: open)...]
+                    guard let close = after.firstIndex(of: "'")
+                    else { ok = false; break }
+                    parsed.append(String(after[..<close]))
+                    rest = after[after.index(after: close)...]
+                }
+                if ok { labels = parsed }
+            }
+        }
         if let labels, labels.count == expectedClassLabels.count {
             let normalized = labels.map {
                 $0.lowercased()
@@ -370,7 +461,7 @@ for path in paths {
         }
         checkShape(base: base, name: name,
                    shape: constraint.shape.map { $0.intValue },
-                   expect: expect)
+                   expect: expect, constraint: constraint)
     }
     // 介面全過才推論（介面已錯時推論結果無判讀意義，且可能因
     // 輸入形狀不符丟例外掩蓋真正的介面錯誤）。

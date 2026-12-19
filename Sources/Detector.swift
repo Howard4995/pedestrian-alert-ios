@@ -128,6 +128,19 @@ final class Detector {
     private let stateLock = NSLock()
     private let loadLock = NSLock()
     private var model: VNCoreMLModel?
+    /// 直接 CoreML 模型（Vision 路徑不可用時的備援解碼路徑，
+    /// 見 load/smokeVision；Vision 可用時亦保留供備援）。
+    private var mlModelStorage: MLModel?
+    /// true = Vision smoke 失敗、改走直接 prediction 解碼
+    /// coordinates/confidence（標籤以 expectedClassLabels
+    /// 索引 confidence 欄位）。mlProgram NMS 模型在部分
+    /// iOS 版本 Vision 可能拒載/回空標籤，直接路徑不依賴
+    /// Vision 的標籤管線，不可因 Vision 不相容就整顆失明。
+    private var useDirectStorage = false
+    /// 最近一次載入失敗原因（短字串，供 UI 明示診斷；
+    /// 成功載入後清除）。真機「模型未載入」不可只有結論
+    /// 沒有原因，否則無法分辨契約拒載與檔案缺失。
+    private var lastLoadFailureStorage: String?
     private var versionStorage: String = "none"
     private var pixelFormatStorage: OSType = kCVPixelFormatType_32BGRA
     /// compileModel 產生的暫存 .mlmodelc（目前模型在用者）；
@@ -148,7 +161,19 @@ final class Detector {
 
     var isReady: Bool {
         stateLock.lock(); defer { stateLock.unlock() }
-        return model != nil
+        return model != nil || mlModelStorage != nil
+    }
+
+    var lastLoadFailureReason: String? {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return lastLoadFailureStorage
+    }
+
+    private func recordLoadFailure(_ reason: String) {
+        stateLock.lock()
+        lastLoadFailureStorage = String(reason.prefix(120))
+        stateLock.unlock()
+        Self.log.error("detector load failure: \(reason, privacy: .public)")
     }
 
     /// 載入模型。完整介面驗證（名稱/形狀/型別/類別數與順序）
@@ -170,14 +195,14 @@ final class Detector {
         loadLock.lock()
         defer { loadLock.unlock() }
         guard !version.isEmpty, version != "none" else {
-            Self.log.error("detector model load rejected: empty/reserved version")
+            recordLoadFailure("empty/reserved version")
             return false
         }
         // 副檔名大小寫不敏感（熱更新包可能 .MLPACKAGE）；
         // 未知副檔名直接拒，不猜格式硬載。
         let ext = modelURL.pathExtension.lowercased()
         guard ["mlpackage", "mlmodel", "mlmodelc"].contains(ext) else {
-            Self.log.error("detector model load rejected (\(version, privacy: .public)): unsupported extension .\(ext, privacy: .public); keeping previous model \(self.modelVersion, privacy: .public)")
+            recordLoadFailure("unsupported extension .\(ext)")
             return false
         }
         var compiledTemp: URL?
@@ -190,7 +215,7 @@ final class Detector {
                 compiledTemp = compiledURL
             }
             stateLock.lock()
-            let hasPrevious = model != nil
+            let hasPrevious = model != nil || mlModelStorage != nil
             stateLock.unlock()
             let unitAttempts: [MLComputeUnits] = hasPrevious
                 ? [.cpuAndNeuralEngine]
@@ -201,22 +226,44 @@ final class Detector {
                 do {
                     let mlModel = try MLModel(contentsOf: compiledURL,
                                               configuration: config)
-                    guard let pixelFormat = Self.validateInterface(mlModel)
-                    else {
+                    let (pixelFormatOpt, interfaceReason,
+                         forceDirect) =
+                        Self.validateInterface(mlModel)
+                    guard let pixelFormat = pixelFormatOpt else {
                         // 介面不符與 computeUnits 無關，不再試 CPU 版。
-                        Self.log.error("detector model interface invalid (\(version, privacy: .public)), keeping previous model \(self.modelVersion, privacy: .public)")
+                        recordLoadFailure(
+                            "interface: \(interfaceReason ?? "invalid")")
                         Self.removeCompiledTemp(compiledTemp)
                         return false
                     }
-                    guard Self.smokeTest(mlModel, pixelFormat: pixelFormat)
-                    else {
-                        Self.log.error("detector model smoke test failed (\(version, privacy: .public), units \(String(describing: units), privacy: .public)), keeping previous model \(self.modelVersion, privacy: .public)")
+                    if let smokeReason = Self.smokeDirect(
+                        mlModel, pixelFormat: pixelFormat) {
+                        recordLoadFailure(
+                            "smoke: \(smokeReason) (\(units))")
                         continue
                     }
-                    let vnModel = try VNCoreMLModel(for: mlModel)
+                    // Vision 路徑：可用就用；不可用（mlProgram
+                    // NMS 相容性/標籤管線）改直接解碼，不因
+                    // Vision 拒載就整顆失明。直接 smoke 已驗
+                    // coordinates/confidence 實際形狀與數值。
+                    var vnModel: VNCoreMLModel?
+                    var useDirect = forceDirect
+                    if forceDirect {
+                        Self.log.error("detector classLabels absent, metadata names verified; using direct CoreML decode")
+                    } else if let visionReason = Self.smokeVision(
+                        mlModel, pixelFormat: pixelFormat) {
+                        useDirect = true
+                        Self.log.error("detector Vision path unavailable (\(visionReason, privacy: .public)); using direct CoreML decode")
+                    } else {
+                        vnModel = try? VNCoreMLModel(for: mlModel)
+                        if vnModel == nil { useDirect = true }
+                    }
                     stateLock.lock()
                     let oldTemp = compiledTempStorage
                     model = vnModel
+                    mlModelStorage = mlModel
+                    useDirectStorage = useDirect
+                    lastLoadFailureStorage = nil
                     versionStorage = version
                     pixelFormatStorage = pixelFormat
                     compiledTempStorage = compiledTemp
@@ -233,14 +280,16 @@ final class Detector {
                     }
                     return true
                 } catch {
-                    Self.log.error("detector model load attempt failed (\(version, privacy: .public), units \(String(describing: units), privacy: .public)): \(error.localizedDescription, privacy: .public); keeping previous model \(self.modelVersion, privacy: .public)")
+                    recordLoadFailure(
+                        "load (\(units)): \(error.localizedDescription)")
                     continue
                 }
             }
             Self.removeCompiledTemp(compiledTemp)
             return false
         } catch {
-            Self.log.error("detector model compile failed (\(version, privacy: .public)): \(error.localizedDescription, privacy: .public); keeping previous model \(self.modelVersion, privacy: .public)")
+            recordLoadFailure(
+                "compile: \(error.localizedDescription)")
             Self.removeCompiledTemp(compiledTemp)
             return false
         }
@@ -263,21 +312,30 @@ final class Detector {
     ///   iouThreshold/confidenceThreshold 額外輸入（Vision
     ///   不代填必填輸入，必填非 image 或未知輸入一律拒）。
     /// - 輸出：恰 coordinates＋confidence 兩路 multiArray，
-    ///   浮點型別，形狀 [N,4]/[N,80]（N 可 -1 彈性，smoke
-    ///   再驗實際值；末維可 -1 但 smoke 須實測 4/80），
-    ///   兩路固定 N 時須相等。
-    /// - 類別：classLabels 須恰為 COCO 80 類且順序相符
-    ///   （類別數由 confidence 末維＋標籤表雙重把關）。
+    ///   浮點型別，形狀 [N,4]/[N,80]。NMS 彈性列數在 spec
+    ///   是 shapeRange (0,-1)；constraint.shape 在不同
+    ///   OS/編譯路徑可能呈現 -1、0（range 下界）或空陣列，
+    ///   三者皆視為彈性、由 smoke 實際形狀把關——舊版只
+    ///   接受 -1，真機 bundled 模型因此被拒載失明。末維
+    ///   同理可為 0/-1 彈性，smoke 須實測恰 4/80。
+    /// - 類別：classLabels 恰為 COCO 80 順序；mlProgram
+    ///   模型 classLabels 可能為 nil，此時改驗 creator
+    ///   metadata 的 names 表（ultralytics 匯出），兩者
+    ///   皆缺/不符才拒。
     /// 深度/分類模型誤載、imgsz 轉錯、nms 未烘入、標籤錯位
     /// 都在此擋下且不換掉舊模型。未來 ROD 模型若類別表
     /// 不同，須連同此契約與 ci/verify_model_io.swift 一起改，
     /// 不可放寬為「有標籤就好」。
-    /// 回傳驗證通過的輸入像素格式；nil = 不合格（已 log 原因）。
-    private static func validateInterface(_ mlModel: MLModel) -> OSType? {
+    /// 回傳 (像素格式, nil, 是否強制直接解碼) 或
+    /// (nil, 拒載原因供 UI 明示, false)。classLabels 缺失
+    /// 靠 metadata names 放行時強制直接解碼：Vision 標籤
+    /// 管線未被證明，合成圖零框 smoke 也驗不到。
+    private static func validateInterface(_ mlModel: MLModel)
+        -> (OSType?, String?, Bool) {
         let desc = mlModel.modelDescription
-        func reject(_ reason: String) -> OSType? {
+        func reject(_ reason: String) -> (OSType?, String?, Bool) {
             log.error("detector interface rejected: \(reason, privacy: .public)")
-            return nil
+            return (nil, reason, false)
         }
         let inputs = desc.inputDescriptionsByName
         let allowedInputs: Set<String> = ["image", "iouThreshold",
@@ -301,7 +359,11 @@ final class Detector {
               constraint.pixelsHigh == inputSide else {
             return reject("image input \(constraint.pixelsWide)x\(constraint.pixelsHigh), expected \(inputSide)x\(inputSide)")
         }
-        guard supportedPixelFormats.contains(constraint.pixelFormatType)
+        // pixelFormatType 0 = 未指定（與 DepthEstimator 同
+        // 規則，沿用 BGRA）；其餘須為可通道重排的四通道。
+        guard constraint.pixelFormatType == 0
+                || supportedPixelFormats.contains(
+                    constraint.pixelFormatType)
         else {
             return reject("unsupported image pixel format \(constraint.pixelFormatType)")
         }
@@ -320,29 +382,123 @@ final class Detector {
                 return reject("output '\(name)' dataType is not float")
             }
             let shape = array.shape.map { $0.intValue }
-            guard shape.count == 2 else {
+            // shape 空陣列 = 形狀只由 shapeRange 描述，smoke
+            // 實際形狀把關；非空須恰 rank 2。
+            guard shape.isEmpty || shape.count == 2 else {
                 return reject("output '\(name)' rank \(shape.count), expected 2")
             }
-            guard shape[0] == -1 || (1...4096).contains(shape[0]) else {
-                return reject("output '\(name)' rows \(shape[0]) out of range")
+            if shape.count == 2 {
+                // 0/-1 = 彈性列數（shapeRange 下界/未定），
+                // 固定列數須在合理範圍；實際列數 smoke 再驗。
+                guard shape[0] == -1 || shape[0] == 0
+                        || (1...4096).contains(shape[0]) else {
+                    return reject("output '\(name)' rows \(shape[0]) out of range")
+                }
+                guard shape[1] == -1 || shape[1] == 0
+                        || shape[1] == lastDim else {
+                    return reject("output '\(name)' last dim \(shape[1]), expected \(lastDim)")
+                }
+                if shape[0] > 0 { fixedRows.append(shape[0]) }
             }
-            guard shape[1] == -1 || shape[1] == lastDim else {
-                return reject("output '\(name)' last dim \(shape[1]), expected \(lastDim)")
+            // 0 維/空 shape 須以 shapeRange 證明彈性：
+            // NSRange location=下界、length=上界-下界
+            // （無界 length=NSUIntegerMax）。列數 range
+            // 上界須 >0（能產出列，固定 0 列壞模型拒載）；
+            // 末維 range 須涵蓋 lastDim。shape 明示 -1
+            // 彈性者不需 range 證明（smoke 實際形狀把關）。
+            let needsRangeProof = shape.isEmpty
+                || shape.contains(0)
+            if needsRangeProof {
+                guard array.shapeConstraint.type == .range else {
+                    return reject("output '\(name)' shape \(shape) without range constraint")
+                }
+                let ranges = array.shapeConstraint
+                    .sizeRangeForDimension.map { $0.rangeValue }
+                guard ranges.count == 2 else {
+                    return reject("output '\(name)' range count \(ranges.count)")
+                }
+                func rangeUpper(_ r: NSRange) -> Int? {
+                    if r.length == Int.max { return Int.max }
+                    let (sum, overflow) = r.location
+                        .addingReportingOverflow(r.length)
+                    return overflow ? nil : sum
+                }
+                let rowRange = ranges[0]
+                guard let rowUpper = rangeUpper(rowRange),
+                      rowUpper > 0, rowRange.location <= 4096
+                else {
+                    return reject("output '\(name)' row range \(rowRange) cannot produce rows")
+                }
+                let lastRange = ranges[1]
+                guard let lastUpper = rangeUpper(lastRange),
+                      lastRange.location <= lastDim,
+                      lastUpper >= lastDim else {
+                    return reject("output '\(name)' last range \(lastRange) excludes \(lastDim)")
+                }
             }
-            if shape[0] != -1 { fixedRows.append(shape[0]) }
         }
         guard Set(fixedRows).count <= 1 else {
             return reject("coordinates/confidence row counts differ \(fixedRows)")
         }
-        guard let labels = desc.classLabels?.compactMap({ $0 as? String }),
-              labels.count == expectedClassLabels.count,
-              zip(labels, expectedClassLabels).allSatisfy({ pair in
-                  pair.0.lowercased()
-                      .trimmingCharacters(in: .whitespaces) == pair.1
-              }) else {
-            return reject("classLabels missing or not COCO-80 in order (count \(desc.classLabels?.count ?? -1))")
+        let (labelsOK, forceDirect) = Self.classLabelsMatch(desc)
+        guard labelsOK else {
+            return reject("classLabels/names not COCO-80 in order (count \(desc.classLabels?.count ?? -1))")
         }
-        return constraint.pixelFormatType
+        return (constraint.pixelFormatType == 0
+                ? kCVPixelFormatType_32BGRA
+                : constraint.pixelFormatType, nil, forceDirect)
+    }
+
+    /// 類別表驗證：優先 desc.classLabels；為 nil/空時
+    /// （mlProgram NMS 模型常見）改驗 creator metadata
+    /// names 表 "{0: 'person', 1: 'bicycle', ...}" 的
+    /// 順序。兩者有一恰為 COCO-80 順序才通過；classLabels
+    /// 存在但不符時不退 metadata（矛盾即拒，防標籤錯位）。
+    /// 回傳 (是否相符, 是否強制直接解碼)。
+    private static func classLabelsMatch(
+        _ desc: MLModelDescription) -> (Bool, Bool) {
+        func matches(_ labels: [String]) -> Bool {
+            labels.count == expectedClassLabels.count
+                && zip(labels, expectedClassLabels)
+                    .allSatisfy { pair in
+                        pair.0.lowercased()
+                            .trimmingCharacters(
+                                in: .whitespaces) == pair.1
+                    }
+        }
+        if let raw = desc.classLabels, !raw.isEmpty {
+            guard let labels = raw as? [String] else {
+                return (false, false)
+            }
+            return (matches(labels), false)
+        }
+        guard let creator = desc.metadata[.creatorDefinedKey]
+                as? [String: String],
+              let names = creator["names"] else {
+            return (false, false)
+        }
+        // 解析 "{0: 'person', 1: 'bicycle', ...}"：索引
+        // 須恰 0...79 依序，字串順序恰 COCO-80，欄位
+        // 對應關係才成立。靠此放行者強制直接解碼。
+        var labels: [String] = []
+        var rest = Substring(names)
+        while let colon = rest.firstIndex(of: ":") {
+            let keyText = rest[..<colon]
+                .filter { $0.isNumber }
+            guard let key = Int(keyText), key == labels.count
+            else { return (false, false) }
+            let afterColon = rest[rest.index(after: colon)...]
+            guard let open = afterColon.firstIndex(of: "'")
+            else { return (false, false) }
+            let after = afterColon[
+                afterColon.index(after: open)...]
+            guard let close = after.firstIndex(of: "'") else {
+                return (false, false)
+            }
+            labels.append(String(after[..<close]))
+            rest = after[after.index(after: close)...]
+        }
+        return (matches(labels), true)
     }
 
     /// 合成輸入 smoke 推論（第5輪 P1-1）：介面形狀對不代表
@@ -357,13 +513,13 @@ final class Detector {
     ///    須為 [VNRecognizedObjectObservation]，標籤信心
     ///    ∈ [0,1] 有限、bbox 有限（合成圖可零偵測，不要求
     ///    有框——要求有框會把正常模型誤殺）。
-    /// 任一失敗回 false，呼叫端保留舊模型。
-    private static func smokeTest(_ mlModel: MLModel,
-                                  pixelFormat: OSType) -> Bool {
+    /// 直接路徑失敗回原因字串（nil = 通過），呼叫端保留
+    /// 舊模型；Vision 路徑失敗只改走直接解碼（smokeVision）。
+    private static func smokeDirect(_ mlModel: MLModel,
+                                    pixelFormat: OSType) -> String? {
         guard let buffer = syntheticBuffer(pixelFormat: pixelFormat)
         else {
-            log.error("detector smoke: cannot create synthetic buffer")
-            return false
+            return "cannot create synthetic buffer"
         }
         do {
             let provider = try MLDictionaryFeatureProvider(dictionary: [
@@ -374,8 +530,7 @@ final class Detector {
                     .multiArrayValue,
                   let conf = result.featureValue(for: "confidence")?
                     .multiArrayValue else {
-                log.error("detector smoke: outputs missing/not multiArray")
-                return false
+                return "outputs missing/not multiArray"
             }
             let cShape = coords.shape.map { $0.intValue }
             let fShape = conf.shape.map { $0.intValue }
@@ -385,8 +540,7 @@ final class Detector {
                   (0...4096).contains(cShape[0]),
                   coords.count == cShape[0] * 4,
                   conf.count == fShape[0] * 80 else {
-                log.error("detector smoke: actual shapes coordinates \(String(describing: cShape), privacy: .public) confidence \(String(describing: fShape), privacy: .public)")
-                return false
+                return "actual shapes coordinates \(cShape) confidence \(fShape)"
             }
             for row in 0..<cShape[0] {
                 for col in 0..<4 {
@@ -394,45 +548,64 @@ final class Detector {
                                     NSNumber(value: col)]].doubleValue
                     guard v.isFinite, (-1...2).contains(v),
                           col < 2 || v >= -0.01 else {
-                        log.error("detector smoke: coordinates[\(row),\(col)]=\(v) insane")
-                        return false
+                        return "coordinates[\(row),\(col)]=\(v) insane"
                     }
                 }
                 for col in 0..<80 {
                     let v = conf[[NSNumber(value: row),
                                   NSNumber(value: col)]].doubleValue
                     guard v.isFinite, (-0.01...1.01).contains(v) else {
-                        log.error("detector smoke: confidence[\(row),\(col)]=\(v) insane")
-                        return false
+                        return "confidence[\(row),\(col)]=\(v) insane"
                     }
                 }
             }
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    /// Vision 路徑 smoke：失敗回原因（呼叫端改走直接
+    /// 解碼，不拒載）。零偵測時 results 可能為 nil，
+    /// 視為空陣列通過（直接路徑已驗輸出健全性）。
+    /// 有框但標籤全空 = Vision 標籤管線不通（mlProgram
+    /// classLabels 缺失時），亦改直接解碼以欄位索引標籤。
+    private static func smokeVision(_ mlModel: MLModel,
+                                    pixelFormat: OSType) -> String? {
+        guard let buffer = syntheticBuffer(pixelFormat: pixelFormat)
+        else { return "cannot create synthetic buffer" }
+        do {
             let vnModel = try VNCoreMLModel(for: mlModel)
             let request = VNCoreMLRequest(model: vnModel)
             request.imageCropAndScaleOption = .scaleFill
             try VNImageRequestHandler(cvPixelBuffer: buffer,
                                       options: [:]).perform([request])
-            guard let observations = request.results
+            // results nil = request 失敗（零偵測是空陣列），
+            // 不可當零偵測通過，否則 Vision 壞掉反而被選用。
+            guard let rawResults = request.results else {
+                return "Vision results nil (request failed)"
+            }
+            guard let observations = rawResults
                     as? [VNRecognizedObjectObservation] else {
-                log.error("detector smoke: Vision results wrong type")
-                return false
+                return "Vision results wrong type"
             }
             for obs in observations {
                 let b = obs.boundingBox
                 guard b.minX.isFinite, b.minY.isFinite,
                       b.width.isFinite, b.height.isFinite,
+                      obs.confidence.isFinite,
+                      (0...1.01).contains(obs.confidence),
+                      !obs.labels.isEmpty,
                       obs.labels.allSatisfy({
                           $0.confidence.isFinite
                               && (0...1).contains($0.confidence)
                       }) else {
-                    log.error("detector smoke: Vision observation insane")
-                    return false
+                    return "Vision observation insane/empty labels"
                 }
             }
-            return true
+            return nil
         } catch {
-            log.error("detector smoke failed: \(error.localizedDescription, privacy: .public)")
-            return false
+            return error.localizedDescription
         }
     }
 
@@ -475,7 +648,7 @@ final class Detector {
         guard let url = Bundle.main.url(forResource: "YOLO26n", withExtension: "mlmodelc")
                 ?? Bundle.main.url(forResource: "YOLO26n", withExtension: "mlpackage")
         else {
-            Self.log.error("bundled detector model not found in bundle; keeping previous model \(self.modelVersion, privacy: .public)")
+            recordLoadFailure("bundled YOLO26n.mlmodelc not in bundle")
             return false
         }
         return load(modelURL: url, version: "bundled-yolo26n")
@@ -538,29 +711,135 @@ final class Detector {
         }
         stateLock.lock()
         let model = self.model
+        let mlModel = mlModelStorage
+        let useDirect = useDirectStorage
         let pixelFormat = pixelFormatStorage
         stateLock.unlock()
-        guard let model else { return nil }
+        guard model != nil || mlModel != nil else { return nil }
         guard let prepared = letterbox(pixelBuffer,
                                        destFormat: pixelFormat) else {
             Self.log.error("detector letterbox failed; fail-closed")
             return nil
         }
-        let request = VNCoreMLRequest(model: model)
-        // 輸入已是 640×640 letterbox 成品，scaleFill 直通，
-        // 不讓 Vision 再裁切/縮放/pad（前處理契約見類別註解）。
-        request.imageCropAndScaleOption = .scaleFill
-        let handler = VNImageRequestHandler(cvPixelBuffer: prepared.buffer,
-                                            options: [:])
-        do {
-            try handler.perform([request])
-        } catch {
-            Self.log.error("detector perform failed: \(error.localizedDescription, privacy: .public)")
-            return nil
+        // 原始觀測統一形狀（Vision 框原點左下＋標籤清單）；
+        // 直接解碼路徑把 coordinates 的 xywh（中心、正規化、
+        // 左上原點）換成同一形狀，後處理共用一份。
+        struct RawObservation {
+            var box: CGRect
+            var labels: [(identifier: String, confidence: Float)]
         }
-        guard let results = request.results as? [VNRecognizedObjectObservation] else {
-            Self.log.error("detector results are not recognized-object observations")
-            return nil
+        let results: [RawObservation]
+        if useDirect || model == nil {
+            guard let mlModel else { return nil }
+            do {
+                let provider = try MLDictionaryFeatureProvider(
+                    dictionary: [
+                        "image": MLFeatureValue(
+                            pixelBuffer: prepared.buffer),
+                    ])
+                let result = try mlModel.prediction(from: provider)
+                guard let coords = result.featureValue(
+                        for: "coordinates")?.multiArrayValue,
+                      let conf = result.featureValue(
+                        for: "confidence")?.multiArrayValue,
+                      coords.shape.count == 2,
+                      conf.shape.count == 2,
+                      coords.shape[1].intValue == 4,
+                      conf.shape[1].intValue == 80,
+                      coords.shape[0].intValue
+                        == conf.shape[0].intValue else {
+                    Self.log.error("detector direct decode: bad output shapes")
+                    return nil
+                }
+                let rows = coords.shape[0].intValue
+                guard (0...4096).contains(rows) else {
+                    Self.log.error("detector direct decode: rows \(rows) out of range")
+                    return nil
+                }
+                var decoded: [RawObservation] = []
+                decoded.reserveCapacity(rows)
+                for row in 0..<rows {
+                    let cx = coords[[NSNumber(value: row), NSNumber(value: 0)]]
+                        .doubleValue
+                    let cy = coords[[NSNumber(value: row), NSNumber(value: 1)]]
+                        .doubleValue
+                    let w = coords[[NSNumber(value: row), NSNumber(value: 2)]]
+                        .doubleValue
+                    let h = coords[[NSNumber(value: row), NSNumber(value: 3)]]
+                        .doubleValue
+                    var labels: [(identifier: String,
+                                  confidence: Float)] = []
+                    for col in 0..<80 {
+                        let v = conf[[NSNumber(value: row),
+                                      NSNumber(value: col)]]
+                            .floatValue
+                        guard v.isFinite else {
+                            Self.log.error("detector direct decode: non-finite confidence")
+                            return nil
+                        }
+                        if v >= 0.15 {
+                            labels.append((
+                                Self.expectedClassLabels[col], v))
+                        }
+                    }
+                    // 全信心 <0.15 的 padding 列在解碼層跳過，
+                    // 不進下游被靜默丟棄（空標籤框在下游視為
+                    // 損壞標籤標 saturated，兩者須區分）。
+                    if labels.isEmpty { continue }
+                    guard cx.isFinite, cy.isFinite,
+                          w.isFinite, h.isFinite else {
+                        Self.log.error("detector direct decode: non-finite coordinates")
+                        return nil
+                    }
+                    // xywh 中心（左上原點）→ Vision 框
+                    // （左下原點 minX/minY）。
+                    decoded.append(RawObservation(
+                        box: CGRect(x: cx - w / 2,
+                                     y: 1 - (cy + h / 2),
+                                     width: w, height: h),
+                        labels: labels))
+                }
+                results = decoded
+            } catch {
+                Self.log.error("detector direct prediction failed: \(error.localizedDescription, privacy: .public)")
+                return nil
+            }
+        } else {
+            guard let model else { return nil }
+            let request = VNCoreMLRequest(model: model)
+            // 輸入已是 640×640 letterbox 成品，scaleFill 直通，
+            // 不讓 Vision 再裁切/縮放/pad（前處理契約見類別註解）。
+            request.imageCropAndScaleOption = .scaleFill
+            let handler = VNImageRequestHandler(
+                cvPixelBuffer: prepared.buffer, options: [:])
+            do {
+                try handler.perform([request])
+            } catch {
+                Self.log.error("detector perform failed: \(error.localizedDescription, privacy: .public)")
+                return nil
+            }
+            // results nil = request 失敗，fail-closed 回 nil；
+            // 零偵測是空陣列，才代表真無障礙。型別不符亦 nil。
+            guard let rawResults = request.results,
+                  let observations = rawResults
+                    as? [VNRecognizedObjectObservation] else {
+                Self.log.error("detector Vision results nil/wrong type; fail-closed")
+                return nil
+            }
+            results = observations.map { obs in
+                RawObservation(
+                    box: obs.boundingBox,
+                    // NMS pipeline 的 label confidence 是相對
+                    // 正規化值（首位約 1.0），絕對分數在
+                    // observation confidence；相乘還原絕對
+                    // 信心，進場門檻才有意義。直接解碼路徑
+                    // confidence 欄位本身即絕對值，不乘。
+                    labels: obs.labels.map {
+                        (identifier: $0.identifier,
+                         confidence: $0.confidence
+                             * obs.confidence)
+                    })
+            }
         }
         let valid = prepared.validRect
         // 丟棄飽和旗標（P0）：低信心（0.15–0.25）/非白名單
@@ -607,11 +886,10 @@ final class Detector {
                 // 低信心近距候選丟棄須回報飽和（見上）；
                 // 標籤全損壞（有標籤但無一有效）亦同。
                 noteDroppedNear(
-                    box: obs.boundingBox,
+                    box: obs.box,
                     confidence: whitelist.first?.confidence,
                     corruptedLabels: whitelist.isEmpty
-                        && bestByLabel.isEmpty
-                        && !obs.labels.isEmpty)
+                        && bestByLabel.isEmpty)
                 return nil
             }
             // 白名單標籤選擇：最高信心者若未過其進場門檻、而
@@ -659,7 +937,7 @@ final class Detector {
                     && top.map { wornCarried.contains(
                         $0.identifier.lowercased()) } == true)
             guard accepted else {
-                noteDroppedNear(box: obs.boundingBox,
+                noteDroppedNear(box: obs.box,
                                 confidence: label.confidence)
                 return nil
             }
@@ -671,7 +949,7 @@ final class Detector {
             // 空，直接丟棄。非有限/退化/離譜出界（任一邊
             // 超出 [-0.25, 1.25]）丟棄：單框異常不拖垮整幀，
             // 但也不讓 NaN/假飽和框進追蹤層。
-            let b = obs.boundingBox
+            let b = obs.box
             guard b.minX.isFinite, b.minY.isFinite,
                   b.width.isFinite, b.height.isFinite,
                   b.width > 0, b.height > 0 else {

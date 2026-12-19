@@ -310,6 +310,10 @@ final class WarningEngine: ObservableObject {
     @Published private(set) var motionReady = false
     @Published private(set) var blindZoneM: Double = 0
     @Published private(set) var detectorReady = false
+    /// 辨識模型載入失敗原因（Detector 明示，UI 降級理由
+    /// 併入；成功載入後 nil）。真機診斷用，不可只有
+    /// 「未載入」結論。
+    @Published private(set) var detectorLoadFailure: String?
     @Published private(set) var depthReady = false
     @Published private(set) var muted = false
     @Published private(set) var muteRemaining = 0
@@ -1535,6 +1539,8 @@ final class WarningEngine: ObservableObject {
         // 反映「有可用模型」，不可因重載失敗把能用的偵測/深度
         // 宣稱未載入（start 誤報、watchdog 每 10 秒重載）。
         detectorReady = detector.loadBundled() || detector.isReady
+        detectorLoadFailure = detectorReady
+            ? nil : detector.lastLoadFailureReason
         depthReady = depth.loadBundled() || depth.isReady
         // P0 #10：震動運行中失效（被系統停掉/播放失敗）立即回報降級，
         // 不等下一幀 publish 才撤綠；每幀 degraded 清單另持續呈現。
@@ -1590,7 +1596,9 @@ final class WarningEngine: ObservableObject {
         }
         if !detectorReady {
             state.bannerText = "⚠ 辨識模型未載入，無法確認前方是否安全"
-            state.nearestSub = "模型載入失敗，不會假裝能偵測"
+            state.nearestSub = "模型載入失敗"
+                + (detectorLoadFailure.map { "（\($0)）" } ?? "")
+                + "，不會假裝能偵測"
         }
     }
 
@@ -1821,7 +1829,13 @@ final class WarningEngine: ObservableObject {
                                 : nil
                             Task { @MainActor in
                                 self.modelRetryInFlight = false
-                                if let detOK { self.detectorReady = detOK }
+                                if let detOK {
+                                    self.detectorReady = detOK
+                                    self.detectorLoadFailure = detOK
+                                        ? nil
+                                        : self.detector
+                                            .lastLoadFailureReason
+                                }
                                 if let depOK { self.depthReady = depOK }
                             }
                         }
@@ -1837,7 +1851,8 @@ final class WarningEngine: ObservableObject {
             }
         }
         if !detectorReady {
-            applyNotReady("辨識模型未載入")
+            applyNotReady("辨識模型未載入"
+                + (detectorLoadFailure.map { "：\($0)" } ?? ""))
         } else {
             state = WarningState(level: .degraded,
                                  bannerText: "⚠ 偵測啟動中，等待第一幀結果",
@@ -2733,6 +2748,8 @@ final class WarningEngine: ObservableObject {
                 Task { @MainActor in
                     self.modelRetryInFlight = false
                     self.detectorReady = ok
+                    self.detectorLoadFailure = ok
+                        ? nil : self.detector.lastLoadFailureReason
                 }
             }
         }
