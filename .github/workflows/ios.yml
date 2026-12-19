@@ -1,0 +1,38 @@
+name: iOS Unsigned IPA
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  unsigned-ipa:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Xcode version
+        run: xcodebuild -version
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Convert models to CoreML
+        run: |
+          python3 -m pip install --quiet --break-system-packages ultralytics coremltools || python3 -m pip install --quiet ultralytics coremltools
+          python3 ci/convert_models.py --out Models
+          ls -lh Models
+      - name: Generate project
+        run: xcodegen generate
+      - name: Archive unsigned
+        run: |
+          xcodebuild archive -project Pedestrian.xcodeproj -scheme Pedestrian -configuration Release -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/Pedestrian.xcarchive" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+      - name: Package unsigned IPA
+        run: |
+          APP=$(find "$RUNNER_TEMP/Pedestrian.xcarchive/Products/Applications" -maxdepth 1 -name '*.app' | head -1)
+          echo "APP=$APP"; ls -lh "$APP"
+          mkdir -p "$RUNNER_TEMP/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/Payload/"
+          cd "$RUNNER_TEMP" && zip -qry pedestrian-alert-unsigned.ipa Payload
+          ls -lh pedestrian-alert-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pedestrian-alert-unsigned-ipa
+          path: ${{ runner.temp }}/pedestrian-alert-unsigned.ipa
