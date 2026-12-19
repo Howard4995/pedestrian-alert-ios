@@ -6,12 +6,19 @@ import UIKit
 
 /// 相機管線：後鏡頭 → AVCaptureVideoDataOutput → 偵測器。
 ///
-/// PiP 暫停提示浮窗（運行時開關預設關，見 PiPController.swift）：
-/// 切出 App 偵測照樣暫停並誠實降級，PiP 窗只顯示「偵測已暫停」
-/// 卡片，不放相機畫面。Info.plist 含 `voip` 背景模式只為讓
-/// 視訊通話型 PiP 浮窗在背景存活；多工相機刻意不啟用——
-/// launch 前明示 `isMultitaskingCameraAccessEnabled = false`，
-/// 背景不開相機（下方背景 launch 閘門不因 PiP 放寬）。
+/// 視訊通話型 PiP 背景相機（見 PiPController.swift）：上層以
+/// setMultitaskingCameraAccess(enabled:) 明示啟用多工相機後，
+/// 切出 App 串流可在 PiP 下續跑、偵測照常，背景通知不停止
+/// 串流、不撤銷 ready；主預覽與 PiP 預覽可同時掛載同一
+/// session（attachPreviewLayer registry）。未啟用（預設）或
+/// 裝置不支援時維持前景專用 fail-closed：背景不開相機、系統
+/// 中斷誠實降級，launch/prepare/watchdog 閘門不因 PiP 浮窗
+/// 本身放寬——放行條件只有「多工意圖已啟用且裝置支援」，
+/// 實際旗標在 startRunning 前套用並讀回，背景閘門同時查
+/// 意圖與旗標實際值，任一不符即 fail-closed。即使已啟用，系統
+/// 若仍中斷（來電/其他 App 占用/PiP 未實際保住相機）一律
+/// 誠實回報 interrupted，恢復 launch 後重套全部預覽
+/// connection 並等合格首幀才 ready，不假裝續跑。
 ///
 /// 狀態機（P0 #8 恢復路徑）：idle → awaitingAuthorization → starting → running，
 /// 運行中可進 interrupted（等 InterruptionEnded 或手動重啟）/ failed（等手動
@@ -53,6 +60,19 @@ final class CameraSession: NSObject {
     enum FieldOfViewStatus: Equatable {
         case verified(Double)
         case unknown(String)
+    }
+
+    /// 預覽 connection 驗證聚合狀態（主執行緒回呼/公開查詢）：
+    /// allVerified 只在至少一層已登錄且逐層旋轉/防手震/鏡像/
+    /// scale 全部讀回通過時為 true；無登錄層或任一層失敗皆
+    /// false 並附 reason，上層必須維持該預覽遮罩，不得把
+    /// 未驗證幾何冒充即時畫面。逐層結果另以
+    /// isPreviewConfigurationVerified(for:) 查詢。
+    struct PreviewConfigurationStatus {
+        let allVerified: Bool
+        let verifiedCount: Int
+        let totalCount: Int
+        let reason: String?
     }
 
     /// 每幀時間戳資訊（第5輪 P0/P1）：gyro 同步與圖齡必須以幀
@@ -111,6 +131,21 @@ final class CameraSession: NSObject {
     /// cameraReady/gateReady 應併入此狀態，不只看 onInterruption
     /// （正常啟動期間 onInterruption 為 false 但尚未 ready）。
     var onReadinessChanged: ((Bool, String?, Int, Int) -> Void)?
+    /// 預覽驗證狀態回呼（主執行緒）：configureAll/attach/
+    /// detach/teardown 後逐層驗證聚合結果，失敗附 reason；
+    /// 失敗時同時以 onPreviewInterrupted(true) 要求遮罩，
+    /// 全部通過且已有合格幀才解除遮罩。設定回呼後可經
+    /// replayState() 補收目前狀態。
+    var onPreviewConfigurationChanged:
+        ((PreviewConfigurationStatus) -> Void)?
+    /// 多工相機狀態回呼（主執行緒）：setMultitaskingCameraAccess
+    /// 執行完成、launch 旗標不一致、stop 清除意圖後旗標仍
+    /// 未關閉等矛盾發生時通知；欄位語意見
+    /// MultitaskingCameraAccessStatus，enabled 為讀回真值，
+    /// recoveryPending/flagMismatch 明示未恢復/不一致，
+    /// 不以意圖冒充實際生效。
+    var onMultitaskingCameraAccessChanged:
+        ((MultitaskingCameraAccessStatus) -> Void)?
 
     /// 首幀驗證狀態（queue 存取）：launch 後無合格幀視為卡死，
     /// 逾時先延長等待（慢裝置），再有預算地重啟（見
@@ -193,11 +228,49 @@ final class CameraSession: NSObject {
     /// 重複 emit(true) 去重，避免上層反覆 bump generation、
     /// 清軌跡洗版；狀態或原因一變就照常發。
     private var lastEmittedInterruptionKey: String?
-    /// 經 attachPreviewLayer 掛載的預覽層（queue，weak）：
-    /// launch/組裝後在 queue 上重套旋轉/防手震/鏡像/scale，
-    /// 不與主執行緒 updateUIView 競態改 connection。
-    private weak var previewLayer: AVCaptureVideoPreviewLayer?
-    private var previewConfigurationVerified = false
+    /// 弱引用預覽層登錄項（queue）：主預覽與 PiP 預覽可同時
+    /// 掛同一 session，各自持有 connection 與驗證結果；
+    /// layer 被上層釋放後登錄項失效，下次操作時清除。
+    private final class WeakPreviewLayer {
+        weak var layer: AVCaptureVideoPreviewLayer?
+        var configurationVerified = false
+        init(_ layer: AVCaptureVideoPreviewLayer) { self.layer = layer }
+    }
+    /// 經 attachPreviewLayer 掛載的預覽層 registry（queue，
+    /// weak）：launch/組裝/中斷恢復/前景背景轉場後在 queue 上
+    /// 逐層重套旋轉/防手震/鏡像/scale，不與主執行緒
+    /// updateUIView 競態改 connection。detach 只移除該層。
+    private var previewLayers: [ObjectIdentifier: WeakPreviewLayer] = [:]
+    /// 全部已登錄預覽層皆驗證通過才 true（queue；無登錄層
+    /// 為 false，與舊單層語意一致）。任一層未驗證即 false，
+    /// 上層不得把該層畫面冒充即時預覽。
+    private var previewConfigurationVerifiedLocked: Bool {
+        let live = previewLayers.values.filter { $0.layer != nil }
+        return !live.isEmpty && live.allSatisfy { $0.configurationVerified }
+    }
+    /// 多工相機存取意圖（queue）：setMultitaskingCameraAccess
+    /// 設定，預設 false 維持前景專用 fail-closed。背景閘門以
+    /// 「意圖已啟用且裝置支援」放行，實際旗標由 launchLocked
+    /// 在 startRunning 前套用並讀回；意圖不因 stop() 清除
+    /// （PiP 開關由上層管理，關 PiP 時應呼叫 set(false)）。
+    private var multitaskingCameraAccessDesired = false
+    /// 多工切換節流/合併（queue）：物理切換（停串流/旗標
+    /// 實際改變）後 0.35 秒內的後續請求合併為最新意圖，
+    /// 只執行一次 stop->set->relaunch，全部 completion 以
+    /// 最終真值回報（coalesced 明示）；同值冪等請求不節流。
+    /// stop() 遞增 requestEpoch 並取消待執行合併請求，
+    /// 免停止後遲到啟用復活背景意圖。
+    private var lastMultitaskingSwitchUptime: TimeInterval = -.infinity
+    private var pendingMultitaskingEnabled: Bool?
+    private var pendingMultitaskingCompletions:
+        [((MultitaskingCameraAccessStatus) -> Void)?] = []
+    private var pendingMultitaskingSupersededCount = 0
+    private var multitaskingFlushScheduled = false
+    private var multitaskingRequestEpoch = 0
+    /// 預覽驗證回報去重鍵（queue）：世代/epoch/聚合結果/
+    /// reason 任一改變才重報，configureAll 反覆呼叫不洗版；
+    /// 回呼未設定時不記鍵，replayState 可補收。
+    private var lastEmittedPreviewKey: String?
 
     /// 明確狀態機；只在 queue 上存取。
     private enum State {
@@ -237,11 +310,28 @@ final class CameraSession: NSObject {
     /// 目前 FOV 驗證狀態（intentLock 鏡像，公開屬性讀取）。
     private var fieldOfViewStatusMirror: FieldOfViewStatus =
         .unknown("相機尚未組裝")
-    /// App 狀態鏡像（intentLock，通知更新）：前景偵測、PiP
-    /// 只顯示暫停卡片。background 與 inactive 皆不可
-    /// launch，唯一例外是授權未決定期間的 inactive
-    /// （授權對話框本身造成，見 launchLocked 閘門）。
+    /// App 狀態鏡像（intentLock，通知更新）：background 與
+    /// inactive 原則上不可 launch，例外有二——授權未決定期間
+    /// 的 inactive（授權對話框本身造成），以及多工相機已
+    /// 啟用且裝置支援時的 PiP 背景維持/恢復（見 launchLocked
+    /// 閘門）。未啟用多工時背景維持 fail-closed。
     private var appStateMirror: UIApplication.State = .active
+    /// 多工相機支援/實際啟用鏡像（intentLock，queue/init
+    /// 更新）：公開屬性讀鏡像，不直接碰 session 免跨 queue
+    /// 競態；enabled 為最近一次 queue 讀回的真值，非意圖。
+    private var multitaskingSupportedMirror = false
+    private var multitaskingEnabledMirror = false
+    /// 多工意圖鏡像（intentLock）：stop() 同步清除，公開
+    /// 查詢不等待 queue；queue 本體由
+    /// setMultitaskingDesiredLocked 同步更新兩者。
+    private var multitaskingDesiredMirror = false
+    /// 預覽逐層/聚合驗證鏡像（intentLock，queue 更新）：
+    /// 公開同步查詢讀鏡像（最近一次驗證真值），權威逐層
+    /// 查詢另有 queue 版 previewConfigurationVerified(for:)。
+    private var previewVerifiedMirror: [ObjectIdentifier: Bool] = [:]
+    private var previewStatusMirror = PreviewConfigurationStatus(
+        allVerified: false, verifiedCount: 0, totalCount: 0,
+        reason: "尚未掛載預覽層")
     /// idle timer 持有狀態（intentLock 保護，實際設定在主執行緒）：
     /// 偵測期間停用自動鎖屏，停止時還原進場前的值，不覆蓋其他功能。
     private var idleTimerHeld = false
@@ -283,6 +373,78 @@ final class CameraSession: NSObject {
     /// 意圖冒充開啟。
     var isSessionRunning: Bool {
         session.isRunning && isReady
+    }
+
+    /// 裝置是否支援多工相機存取（鏡像，init/queue 更新）。
+    /// false 時 setMultitaskingCameraAccess(true) 不會設定
+    /// 旗標、背景維持 fail-closed，PiP 只能顯示暫停卡片。
+    var isMultitaskingCameraAccessSupported: Bool {
+        intentLock.lock()
+        defer { intentLock.unlock() }
+        return multitaskingSupportedMirror
+    }
+
+    /// 多工相機旗標實際生效值（鏡像，最近一次 queue 讀回
+    /// session.isMultitaskingCameraAccessEnabled）。與意圖
+    /// 不符時以此為準；背景串流是否真的續跑仍以 isReady/
+    /// onInterruption 為準，本值不構成 ready 保證。
+    var isMultitaskingCameraAccessEnabled: Bool {
+        intentLock.lock()
+        defer { intentLock.unlock() }
+        return multitaskingEnabledMirror
+    }
+
+    /// 多工相機意圖（鏡像）：與 isMultitaskingCameraAccessEnabled
+    /// （實際旗標）分開查詢，兩者不一致即 flagMismatch 矛盾，
+    /// 背景閘門 fail-closed。stop() 清除意圖並嘗試關閉實際
+    /// 旗標；停止後要再啟用須重新呼叫
+    /// setMultitaskingCameraAccess(enabled: true)（可在
+    /// start() 前呼叫），不沿用上一輪意圖。
+    var isMultitaskingCameraAccessDesired: Bool {
+        intentLock.lock()
+        defer { intentLock.unlock() }
+        return multitaskingDesiredMirror
+    }
+
+    /// 預覽驗證聚合狀態（鏡像，最近一次逐層驗證真值）。
+    var previewConfigurationStatus: PreviewConfigurationStatus {
+        intentLock.lock()
+        defer { intentLock.unlock() }
+        return previewStatusMirror
+    }
+
+    /// 全部已登錄預覽層是否驗證通過（鏡像）；false（含無
+    /// 登錄層）時上層必須維持預覽遮罩。
+    var isPreviewConfigurationVerified: Bool {
+        previewConfigurationStatus.allVerified
+    }
+
+    /// 單一預覽層是否驗證通過（鏡像，最近一次驗證真值）；
+    /// 未登錄/已卸載/驗證失敗皆 false。
+    func isPreviewConfigurationVerified(
+        for layer: AVCaptureVideoPreviewLayer) -> Bool {
+        intentLock.lock()
+        defer { intentLock.unlock() }
+        return previewVerifiedMirror[ObjectIdentifier(layer)] ?? false
+    }
+
+    /// 單一預覽層驗證查詢（queue 權威版，completion 回主
+    /// 執行緒）：在 camera queue 上確認該層仍登錄且最近
+    /// 一次 connection 驗證通過；不重新設定 connection。
+    func previewConfigurationVerified(
+        for layer: AVCaptureVideoPreviewLayer,
+        completion: @escaping (Bool) -> Void) {
+        queue.async { [weak self] in
+            guard let self else {
+                DispatchQueue.main.async { completion(false) }
+                return
+            }
+            self.prunePreviewLayersLocked()
+            let box = self.previewLayers[ObjectIdentifier(layer)]
+            let verified = box?.layer === layer
+                && (box?.configurationVerified ?? false)
+            DispatchQueue.main.async { completion(verified) }
+        }
     }
 
     // MARK: - 單調時鐘
@@ -360,11 +522,16 @@ final class CameraSession: NSObject {
         NotificationCenter.default.addObserver(
             self, selector: #selector(sessionDidStopRunning(_:)),
             name: .AVCaptureSessionDidStopRunning, object: session)
-        // 前景狀態（前景偵測、PiP 只顯示暫停卡片）：背景不可 launch。
+        // 前景狀態：背景原則不可 launch，多工相機已啟用且
+        // 支援時 PiP 背景可維持/恢復（launchLocked 閘門）。
         // 以通知維護 lock 鏡像，queue 上不直接讀 UIKit 狀態。
         // init 為 @MainActor（編譯器強制，見上），初始值在此
         // 同步讀一次（背景建立也不誤判前景），之後靠通知更新。
         appStateMirror = UIApplication.shared.applicationState
+        // 多工支援/啟用鏡像初始值：session 尚未運行，在此
+        // 同步讀一次供公開屬性與上層 PiP 開關判斷，之後由
+        // queue 上的設定/launch 路徑更新。
+        refreshMultitaskingMirrorLocked()
         NotificationCenter.default.addObserver(
             self, selector: #selector(appDidEnterBackground),
             name: UIApplication.didEnterBackgroundNotification, object: nil)
@@ -381,6 +548,23 @@ final class CameraSession: NSObject {
 
     @objc private func appDidEnterBackground() {
         setAppStateMirror(.background)
+        // 視訊通話型 PiP：多工相機已啟用、旗標實際生效且
+        // 串流運行中時，背景通知不停止串流、不撤銷 ready、
+        // 不 emit 中斷，偵測在 PiP 下照常；在此重套全部預覽
+        // connection，確保 PiP 層轉場後旋轉/鏡像仍正確。
+        // 系統若仍中斷（PiP 未實際保住相機/被占用），由
+        // sessionInterrupted 誠實回報，不在此假裝續跑。
+        // 未啟用多工時維持現行 fail-closed：不在此主動
+        // stopRunning（免吞掉系統 InterruptionEnded 恢復
+        // 路徑），由系統中斷通知撤銷 ready，launch/prepare/
+        // watchdog 閘門擋下背景重啟。
+        queue.async { [weak self] in
+            guard let self,
+                  self.multitaskingCameraAccessPermittedLocked(),
+                  self.session.isMultitaskingCameraAccessEnabled,
+                  self.session.isRunning else { return }
+            self.configureAllPreviewConnectionsLocked()
+        }
     }
 
     @objc private func appWillEnterForeground() {
@@ -395,6 +579,12 @@ final class CameraSession: NSObject {
 
     @objc private func appDidBecomeActive() {
         setAppStateMirror(.active)
+        // 回前景（含 PiP 收回主預覽）：串流若在 PiP 下未中斷
+        // 不會重 launch，在此重套全部預覽 connection，防轉場
+        // 期間系統重置旋轉/鏡像後主預覽幾何悄悄漂移。
+        queue.async { [weak self] in
+            self?.configureAllPreviewConnectionsLocked()
+        }
     }
 
     private func setAppStateMirror(_ state: UIApplication.State) {
@@ -411,6 +601,61 @@ final class CameraSession: NSObject {
 
     private func isAppInBackground() -> Bool {
         appStateSnapshot() == .background
+    }
+
+    /// 讀回 session 多工相機真值並更新鏡像（queue 上呼叫；
+    /// init 在主執行緒、session 未運行時亦可）。回報與閘門
+    /// 一律以此讀回為準，不以意圖冒充實際生效。
+    @discardableResult
+    private func refreshMultitaskingMirrorLocked()
+        -> (supported: Bool, enabled: Bool) {
+        let supported = session.isMultitaskingCameraAccessSupported
+        let enabled = session.isMultitaskingCameraAccessEnabled
+        intentLock.lock()
+        multitaskingSupportedMirror = supported
+        multitaskingEnabledMirror = enabled
+        intentLock.unlock()
+        return (supported, enabled)
+    }
+
+    /// 背景/inactive 是否可維持/恢復串流（queue）：多工意圖
+    /// 已啟用、裝置支援、且旗標實際值讀回為 true 三者皆備
+    /// 才放行。意圖 true 但實際旗標 false（設定未生效/被
+    /// 系統或外部重置/stop 已清除）一律 fail-closed，不以
+    /// 意圖冒充生效；恢復須重新 setMultitaskingCameraAccess
+    /// (true) 套用旗標並觸發 relaunch，或回前景啟動。
+    /// 外部直接改 session 旗標但意圖未啟用同樣不放行。
+    private func multitaskingCameraAccessPermittedLocked() -> Bool {
+        let actual = refreshMultitaskingMirrorLocked()
+        return multitaskingCameraAccessDesired
+            && actual.supported && actual.enabled
+    }
+
+    /// 同步更新多工意圖本體與鏡像（queue 呼叫）。
+    private func setMultitaskingDesiredLocked(_ desired: Bool) {
+        multitaskingCameraAccessDesired = desired
+        intentLock.lock()
+        multitaskingDesiredMirror = desired
+        intentLock.unlock()
+    }
+
+    /// 套用多工旗標並讀回真值（queue，session 未運行時
+    /// 呼叫）：讀回與要求不符時再套用一次（停用時實際旗標
+    /// 仍 true 的矛盾在此嘗試關閉），仍不符回傳實際值由
+    /// 呼叫端以 flagMismatch 誠實回報/中斷降級，不假裝成功。
+    @discardableResult
+    private func applyMultitaskingFlagLocked(_ enabled: Bool)
+        -> (supported: Bool, enabled: Bool) {
+        if enabled, !session.isMultitaskingCameraAccessSupported {
+            return refreshMultitaskingMirrorLocked()
+        }
+        session.isMultitaskingCameraAccessEnabled = enabled
+        var actual = refreshMultitaskingMirrorLocked()
+        if actual.enabled != enabled {
+            session.isMultitaskingCameraAccessEnabled = enabled
+            actual = refreshMultitaskingMirrorLocked()
+        }
+        return actual
     }
 
     deinit {
@@ -527,9 +772,13 @@ final class CameraSession: NSObject {
             let ready = self.isReady
             let epoch = self.launchEpoch
             let fovStatus = self.fieldOfViewStatus
+            let previewStatus = self.previewConfigurationStatus
+            let multitaskingStatus =
+                self.makeMultitaskingStatusLocked(requested: nil)
             // 補收後清去重鍵，後續同狀態 emit 仍可送達新回呼。
             self.lastEmittedInterruptionKey = nil
             self.lastEmittedFovKey = nil
+            self.lastEmittedPreviewKey = nil
             DispatchQueue.main.async { [weak self] in
                 guard let self,
                       self.currentIntent().generation == gen else { return }
@@ -541,6 +790,9 @@ final class CameraSession: NSObject {
                 case .verified(let fov): self.onFieldOfView?(fov)
                 case .unknown: self.onFieldOfView?(nil)
                 }
+                self.onPreviewConfigurationChanged?(previewStatus)
+                self.onMultitaskingCameraAccessChanged?(
+                    multitaskingStatus)
             }
         }
     }
@@ -588,6 +840,384 @@ final class CameraSession: NSObject {
 
     // MARK: - 公開 API
 
+    /// setMultitaskingCameraAccess 回報真值（主執行緒
+    /// completion / onMultitaskingCameraAccessChanged）：
+    /// supported = 裝置是否支援；enabled = 讀回的 session
+    /// 實際旗標（非意圖）；restarted = 本次是否真的停串流
+    /// 並 relaunch 進入 starting/running（只停未恢復為
+    /// false，不冒充重啟成功）；relaunched = 是否已嘗試
+    /// 恢復 launch 且串流已進入啟動/運行（首幀驗證前
+    /// recoveryPending 仍為 true）；stoppedStream = 本次
+    /// 是否停掉原本運行中的串流；recoveryPending = 意圖
+    /// 運行但尚未取得合格幀（未 relaunch/launch 被閘門擋/
+    /// 等首幀/等授權/等系統釋放），enabled=true 不等於
+    /// 已恢復；flagMismatch = 要求/意圖與實際旗標不一致
+    /// （例：停用後實際仍 true、啟用未生效），背景閘門
+    /// fail-closed；coalesced = 本次請求經快速切換合併，
+    /// 回報的是最終執行意圖的真值；reason = 未恢復/矛盾
+    /// 的誠實說明，全部相符且已恢復（或未要求運行）為 nil。
+    struct MultitaskingCameraAccessStatus {
+        let supported: Bool
+        let enabled: Bool
+        let restarted: Bool
+        let relaunched: Bool
+        let stoppedStream: Bool
+        let recoveryPending: Bool
+        let flagMismatch: Bool
+        let coalesced: Bool
+        let reason: String?
+
+        init(supported: Bool, enabled: Bool, restarted: Bool,
+             relaunched: Bool = false, stoppedStream: Bool = false,
+             recoveryPending: Bool = false,
+             flagMismatch: Bool = false, coalesced: Bool = false,
+             reason: String? = nil) {
+            self.supported = supported
+            self.enabled = enabled
+            self.restarted = restarted
+            self.relaunched = relaunched
+            self.stoppedStream = stoppedStream
+            self.recoveryPending = recoveryPending
+            self.flagMismatch = flagMismatch
+            self.coalesced = coalesced
+            self.reason = reason
+        }
+    }
+
+    /// 目前狀態的誠實說明（queue），供未恢復回報。
+    private func stateReasonLocked() -> String? {
+        switch state {
+        case .idle: return "相機尚未啟動"
+        case .awaitingAuthorization: return "等待相機授權"
+        case .starting: return "相機啟動中，等待合格首幀"
+        case .running:
+            return isReady ? nil : "相機運行中，等待合格畫面"
+        case .interrupted(let reason), .failed(let reason):
+            return reason
+        }
+    }
+
+    /// 組裝多工狀態真值（queue）：一律讀回實際旗標，
+    /// recoveryPending/flagMismatch/reason 由當下意圖、狀態
+    /// 與讀回值推導，不以要求冒充結果。
+    private func makeMultitaskingStatusLocked(
+        requested: Bool?, restarted: Bool = false,
+        relaunched: Bool = false, stoppedStream: Bool = false,
+        coalesced: Bool = false,
+        reasonOverride: String? = nil)
+        -> MultitaskingCameraAccessStatus {
+        let actual = refreshMultitaskingMirrorLocked()
+        let intent = currentIntent()
+        let mismatch = (requested.map { $0 != actual.enabled }
+            ?? false)
+            || multitaskingCameraAccessDesired != actual.enabled
+        let pending = intent.desired && !isReady
+        let reason: String?
+        if let reasonOverride {
+            reason = reasonOverride
+        } else if mismatch {
+            let wanted = requested ?? multitaskingCameraAccessDesired
+            reason = "多工相機旗標不一致（要求\(wanted ? "啟用" : "停用")，"
+                + "實際\(actual.enabled ? "啟用" : "停用")），"
+                + "背景續跑不可用"
+        } else if pending {
+            let base = stateReasonLocked() ?? "串流尚未恢復"
+            reason = actual.enabled
+                ? "多工相機已啟用但串流尚未恢復：\(base)"
+                : "串流尚未恢復：\(base)"
+        } else {
+            reason = nil
+        }
+        return MultitaskingCameraAccessStatus(
+            supported: actual.supported, enabled: actual.enabled,
+            restarted: restarted, relaunched: relaunched,
+            stoppedStream: stoppedStream, recoveryPending: pending,
+            flagMismatch: mismatch, coalesced: coalesced,
+            reason: reason)
+    }
+
+    /// 多工狀態通知（queue 呼叫，主執行緒回呼）：供未直接
+    /// 呼叫 set 的上層觀察矛盾/未恢復，不只靠 completion。
+    private func notifyMultitaskingStatusLocked(
+        _ status: MultitaskingCameraAccessStatus) {
+        DispatchQueue.main.async { [weak self] in
+            self?.onMultitaskingCameraAccessChanged?(status)
+        }
+    }
+
+    /// 啟用後串流處於 interrupted/failed/idle 且意圖運行時
+    /// 的恢復嘗試（queue）：經 attemptRestartLocked 的預算/
+    /// 節流/系統中斷 latch 把關，不繞閘門硬闖；回傳是否已
+    /// 進入 starting/running。latch 未逾期/預算耗盡/授權
+    /// 未決時不 launch，呼叫端以 recoveryPending+reason
+    /// 誠實回報「enabled 但未恢復」。running/starting 已在
+    /// 恢復路上、awaitingAuthorization 交授權回呼，皆不
+    /// 重複 launch。
+    private func attemptRecoveryAfterMultitaskingLocked() -> Bool {
+        let intent = currentIntent()
+        guard intent.desired else { return false }
+        switch state {
+        case .running, .starting, .awaitingAuthorization:
+            return false
+        case .idle, .interrupted, .failed:
+            break
+        }
+        attemptRestartLocked(generation: intent.generation)
+        switch state {
+        case .starting, .running:
+            return session.isRunning
+        case .idle, .awaitingAuthorization, .interrupted, .failed:
+            return false
+        }
+    }
+
+    /// 啟用/停用視訊通話型 PiP 多工相機存取（camera queue
+    /// 上執行，completion 回主執行緒）。建議在 start() 前
+    /// 設定（例：PiP willStart 時）：未運行時直接在
+    /// startRunning 前套用旗標，無串流空窗；運行中切換依
+    /// Apple 要求 stop -> set -> relaunch，期間 emit
+    /// interrupted 並撤銷 ready，等合格首幀才恢復，不假裝
+    /// 無縫。啟用後若串流處於 interrupted/failed/idle 且
+    /// 意圖運行，主動經有預算路徑 relaunch；無法恢復時
+    /// status.recoveryPending=true 並附 reason，不只回報
+    /// enabled。停用後實際旗標仍 true 時重試關閉，仍失敗
+    /// 以 flagMismatch 回報矛盾且背景閘門 fail-closed。
+    /// 快速切換（物理切換後 0.35 秒內）合併為最新意圖只
+    /// 執行一次，全部 completion 以最終真值回報；同值
+    /// 冪等請求立即回報不節流。裝置不支援時不設定旗標、
+    /// 意圖強制關閉，背景維持 fail-closed。stop() 清除
+    /// 意圖並取消待執行合併請求，停止後須重新啟用。
+    func setMultitaskingCameraAccess(
+        enabled: Bool,
+        completion: ((MultitaskingCameraAccessStatus) -> Void)? = nil
+    ) {
+        queue.async { [weak self] in
+            guard let self else {
+                DispatchQueue.main.async {
+                    completion?(MultitaskingCameraAccessStatus(
+                        supported: false, enabled: false,
+                        restarted: false, recoveryPending: false,
+                        flagMismatch: enabled,
+                        reason: "相機工作階段已釋放"))
+                }
+                return
+            }
+            self.registerMultitaskingRequestLocked(
+                enabled: enabled, completion: completion)
+        }
+    }
+
+    /// 多工請求登錄/合併節流（queue）：同值冪等（意圖與
+    /// 實際旗標皆已相符、且無待恢復串流）立即執行回報；
+    /// 距上次物理切換不足 0.35 秒的請求合併為最新意圖，
+    /// 到期只執行一次；其餘立即執行。
+    private func registerMultitaskingRequestLocked(
+        enabled: Bool,
+        completion: ((MultitaskingCameraAccessStatus) -> Void)?) {
+        let actual = refreshMultitaskingMirrorLocked()
+        let needsRecovery = enabled && currentIntent().desired
+            && !isReady
+            && { () -> Bool in
+                switch state {
+                case .idle, .interrupted, .failed: return true
+                case .running, .starting, .awaitingAuthorization:
+                    return false
+                }
+            }()
+        let idempotent = actual.enabled == enabled
+            && multitaskingCameraAccessDesired == enabled
+            && !needsRecovery
+        if pendingMultitaskingEnabled == nil,
+           idempotent || uptimeNow() - lastMultitaskingSwitchUptime
+               >= 0.35 {
+            executeMultitaskingRequestLocked(
+                enabled: enabled, coalesced: false,
+                completions: [completion])
+            return
+        }
+        if pendingMultitaskingEnabled != nil {
+            pendingMultitaskingSupersededCount += 1
+        }
+        pendingMultitaskingEnabled = enabled
+        pendingMultitaskingCompletions.append(completion)
+        scheduleMultitaskingFlushLocked()
+    }
+
+    private func scheduleMultitaskingFlushLocked() {
+        guard !multitaskingFlushScheduled else { return }
+        multitaskingFlushScheduled = true
+        let delay = max(0.05, 0.35
+            - (uptimeNow() - lastMultitaskingSwitchUptime))
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self else { return }
+            self.multitaskingFlushScheduled = false
+            guard let enabled = self.pendingMultitaskingEnabled
+            else { return }
+            // 節流窗未滿（stop 後新請求借用舊排程等）：再排。
+            if self.uptimeNow() - self.lastMultitaskingSwitchUptime
+                < 0.35 {
+                self.scheduleMultitaskingFlushLocked()
+                return
+            }
+            let completions = self.pendingMultitaskingCompletions
+            let coalesced = completions.count > 1
+                || self.pendingMultitaskingSupersededCount > 0
+            self.pendingMultitaskingEnabled = nil
+            self.pendingMultitaskingCompletions = []
+            self.pendingMultitaskingSupersededCount = 0
+            self.executeMultitaskingRequestLocked(
+                enabled: enabled, coalesced: coalesced,
+                completions: completions)
+        }
+    }
+
+    /// 執行多工請求並回報全部 completion（queue）：物理
+    /// 切換（停串流或旗標實際改變）才更新節流時鐘。
+    private func executeMultitaskingRequestLocked(
+        enabled: Bool, coalesced: Bool,
+        completions: [((MultitaskingCameraAccessStatus) -> Void)?]) {
+        let flagBefore = session.isMultitaskingCameraAccessEnabled
+        let status = setMultitaskingCameraAccessLocked(
+            enabled: enabled, coalesced: coalesced)
+        if status.stoppedStream || status.enabled != flagBefore {
+            lastMultitaskingSwitchUptime = uptimeNow()
+        }
+        notifyMultitaskingStatusLocked(status)
+        for completion in completions {
+            DispatchQueue.main.async { completion?(status) }
+        }
+    }
+
+    /// 多工旗標設定本體（queue）：支援才設定，設定後一律
+    /// 讀回真值回報；意圖只在「要求啟用且讀回確實啟用」時
+    /// 為 true。任何靜默停串流路徑都撤銷 ready 並回報
+    /// interrupted/readiness false，不留假 ready。
+    private func setMultitaskingCameraAccessLocked(
+        enabled: Bool, coalesced: Bool)
+        -> MultitaskingCameraAccessStatus {
+        guard session.isMultitaskingCameraAccessSupported else {
+            setMultitaskingDesiredLocked(false)
+            let stopped = false
+            if session.isMultitaskingCameraAccessEnabled {
+                // 不支援卻實際啟用：矛盾，嘗試關閉；運行中
+                // 須先停串流，意圖運行時誠實中斷並恢復。
+                if session.isRunning {
+                    let intent = currentIntent()
+                    if intent.desired {
+                        let reason = "多工相機旗標矛盾，重新啟動相機中"
+                        state = .interrupted(reason)
+                        emit(interrupted: true, reason: reason,
+                             generation: intent.generation)
+                    }
+                    awaitingFirstFrameGeneration = nil
+                    firstFrameDeadlineUptime = -.infinity
+                    runningSinceUptime = nil
+                    stopRunningExpectedLocked()
+                    applyMultitaskingFlagLocked(false)
+                    let relaunched = intent.desired
+                        ? attemptRecoveryAfterMultitaskingLocked()
+                        : false
+                    return makeMultitaskingStatusLocked(
+                        requested: enabled, restarted: relaunched,
+                        relaunched: relaunched, stoppedStream: true,
+                        coalesced: coalesced)
+                }
+                applyMultitaskingFlagLocked(false)
+            }
+            return makeMultitaskingStatusLocked(
+                requested: enabled, stoppedStream: stopped,
+                coalesced: coalesced)
+        }
+        if session.isMultitaskingCameraAccessEnabled == enabled {
+            setMultitaskingDesiredLocked(enabled)
+            // 旗標已相符但串流未恢復（interrupted/failed/
+            // idle 且意圖運行）：啟用時主動 relaunch，不只
+            // 回報 enabled 假裝已恢復。
+            let relaunched = enabled
+                ? attemptRecoveryAfterMultitaskingLocked() : false
+            return makeMultitaskingStatusLocked(
+                requested: enabled, relaunched: relaunched,
+                coalesced: coalesced)
+        }
+        guard session.isRunning else {
+            // 未運行：startRunning 前設定，符合 Apple 要求。
+            // 停用後實際仍 true 時 apply 內重試關閉，仍失敗
+            // 由 status.flagMismatch 回報矛盾。
+            let actual = applyMultitaskingFlagLocked(enabled)
+            setMultitaskingDesiredLocked(enabled && actual.enabled)
+            var relaunched = false
+            if enabled, actual.enabled {
+                relaunched = attemptRecoveryAfterMultitaskingLocked()
+            } else if enabled, !actual.enabled,
+                      appStateSnapshot() == .active {
+                // 啟用未生效但前景串流可恢復：意圖已修正為
+                // false，經有預算路徑恢復前景串流，多工矛盾
+                // 仍由 flagMismatch/reason 明示。
+                relaunched = attemptRecoveryAfterMultitaskingLocked()
+            }
+            return makeMultitaskingStatusLocked(
+                requested: enabled, relaunched: relaunched,
+                coalesced: coalesced)
+        }
+        // 運行中切換：旗標須在 startRunning 前設定，故先停
+        // 串流、設定、再依意圖 relaunch。只要意圖運行且非
+        // 等待授權，無論原狀態 running/starting/interrupted/
+        // failed/idle 都必須 relaunch——串流是我們停的，
+        // 不可靜默停掉後只回報 restarted。等待授權交授權
+        // 回呼 launch；意圖未運行則停後維持 idle。
+        let intent = currentIntent()
+        let awaitingAuthorization: Bool
+        if case .awaitingAuthorization = state {
+            awaitingAuthorization = true
+        } else {
+            awaitingAuthorization = false
+        }
+        let shouldRelaunch = intent.desired && !awaitingAuthorization
+        if intent.desired {
+            let reason = "切換多工相機存取，重新啟動相機中"
+            state = awaitingAuthorization
+                ? .awaitingAuthorization : .interrupted(reason)
+            emit(interrupted: true,
+                 reason: awaitingAuthorization
+                    ? "等待相機授權" : reason,
+                 generation: intent.generation)
+        } else {
+            invalidateFrameVerification()
+            emitReadinessLocked(ready: false, reason: nil,
+                                generation: intent.generation)
+            emitPreviewFrozen(true, reason: nil,
+                              generation: intent.generation)
+        }
+        // 作廢首幀等待，免舊逾時閉包誤殺 relaunch，也免
+        // launchLocked 的 starting 去重擋下本次重啟。
+        awaitingFirstFrameGeneration = nil
+        firstFrameDeadlineUptime = -.infinity
+        runningSinceUptime = nil
+        stopRunningExpectedLocked()
+        let actual = applyMultitaskingFlagLocked(enabled)
+        setMultitaskingDesiredLocked(enabled && actual.enabled)
+        var relaunched = false
+        if shouldRelaunch {
+            // 旗標不一致（啟用未生效/停用仍 true）由
+            // launchLocked 統一中斷降級/排程恢復；背景停用
+            // 後 relaunch 被背景閘門擋下誠實中斷。
+            launchLocked(generation: intent.generation)
+            switch state {
+            case .starting, .running:
+                relaunched = session.isRunning
+            case .idle, .awaitingAuthorization, .interrupted,
+                 .failed:
+                relaunched = false
+            }
+        } else if !intent.desired {
+            state = .idle
+        }
+        return makeMultitaskingStatusLocked(
+            requested: enabled, restarted: relaunched,
+            relaunched: relaunched, stoppedStream: true,
+            coalesced: coalesced)
+    }
+
     /// 預組裝（啟動前暖機）。失敗只記錄狀態、不 latch configured，
     /// 授權後/裝置恢復時下次 prepare 或 start 的 launch 會重試。
     /// 若使用者意圖仍是運行、且先前處於 failed（例：去設定開啟授權後
@@ -595,6 +1225,8 @@ final class CameraSession: NSObject {
     /// （第5輪 P1：prepare 直達 launchLocked 繞過重啟預算/節流）。
     /// 系統中斷 latch 未逾期時不拆組/重組與系統對撞；逾期且仍想
     /// 運行時經 attemptRestartLocked 探測一次（latch 永不清防護）。
+    /// 背景/inactive 僅在多工相機已啟用且支援時可經 prepare
+    /// 維持/恢復（PiP），未啟用維持 fail-closed 不探測。
     func prepare() {
         // 呼叫當下捕捉世代：prepare 排隊期間若已 start() 換世代，
         // launch 交給 startLocked，不可在此先 launch 一次造成
@@ -604,11 +1236,14 @@ final class CameraSession: NSObject {
             guard let self else { return }
             let intent = self.currentIntent()
             // 非前景且想運行：不探測/不 relaunch/不經 prepare
-            // 恢復（inactive 空窗含授權已決後）；授權未決定
-            // 期間的 inactive 例外，交授權回呼 launch 閘門。
-            // 未想運行時的暖機組裝不 startRunning，照常。
+            // 恢復（inactive 空窗含授權已決後）；例外有二——
+            // 授權未決定期間的 inactive（交授權回呼 launch
+            // 閘門），以及多工相機已啟用且支援時的 PiP 背景
+            // 維持/恢復。未想運行時的暖機組裝不
+            // startRunning，照常。
             if intent.desired,
                self.appStateSnapshot() != .active,
+               !self.multitaskingCameraAccessPermittedLocked(),
                !(self.appStateSnapshot() == .inactive
                  && AVCaptureDevice.authorizationStatus(for: .video)
                     == .notDetermined) {
@@ -667,21 +1302,29 @@ final class CameraSession: NSObject {
     /// attemptRestartLocked 的預算/節流/冷卻恢復，不先停串流
     /// 或重複 emit 洗版；系統中斷 latch 未逾期不硬闖，逾期
     /// 才有預算探測一次。合格幀仍新鮮（卡的是下游推論）不重啟。
+    /// 背景/inactive 僅多工相機已啟用且支援時可重啟（PiP
+    /// 維持/恢復），未啟用維持 fail-closed。
     func restartIfStalled() {
         let intent = currentIntent()
         guard intent.desired else { return }
         queue.async { [weak self] in
             guard let self, self.isCurrent(intent.generation) else { return }
-            // watchdog 不在 inactive/background 重啟相機
-            // （含授權對話框期間：等使用者決定，不疊請求）。
-            guard self.appStateSnapshot() == .active else { return }
+            // watchdog 不在 inactive/background 重啟相機，
+            // 唯一例外是多工相機已啟用且支援時的 PiP 背景
+            // 維持/恢復（仍經 launchLocked 統一閘門）。
+            guard self.appStateSnapshot() == .active
+                    || self.multitaskingCameraAccessPermittedLocked()
+            else { return }
             let gen = intent.generation
             switch AVCaptureDevice.authorizationStatus(for: .video) {
             case .authorized:
                 break
             case .notDetermined:
                 // 對話框還開著：等使用者決定，不啟動、不重複請求。
+                // 背景/inactive 不請求授權（對話框無法呈現）；
+                // PiP 背景恢復以已授權為前提，未授權等回前景。
                 if case .awaitingAuthorization = self.state { return }
+                guard self.appStateSnapshot() == .active else { return }
                 self.requestAuthorizationLocked(generation: gen)
                 return
             default:
@@ -741,20 +1384,44 @@ final class CameraSession: NSObject {
     /// 自家 stopRunning：先記 pending 預期停止，DidStopRunning
     /// 通知據此消耗辨識，不誤報非預期停止（queue 上呼叫）。
     /// 只在真的有在跑時記 pending，避免無通知可消耗的殘留
-    /// pending 之後掩蓋真停止。
+    /// pending 之後掩蓋真停止。真的停串流當下立即撤銷
+    /// ready 驗證：靜默停止（set 切換/teardown/watchdog 等）
+    /// 不可留 isReady=true 的假安全空窗；恢復一律經新
+    /// launch epoch 等合格首幀重新驗證。
     private func stopRunningExpectedLocked() {
         guard session.isRunning else { return }
+        invalidateFrameVerification()
         expectedStopPendingCount += 1
         expectedStopDeadlineUptime = uptimeNow() + 1.5
         session.stopRunning()
     }
 
+    /// 停止偵測並清除多工相機意圖（明示語意）：stop 後
+    /// isMultitaskingCameraAccessDesired 同步為 false，
+    /// queue 上取消待執行合併切換、停串流後嘗試關閉實際
+    /// 旗標；實際旗標仍 true 時以
+    /// onMultitaskingCameraAccessChanged 回報 flagMismatch
+    /// 矛盾，背景閘門因意圖已清 fail-closed，下次 launch
+    /// 旗標不一致亦中斷降級。停止後要再背景續跑，須重新
+    /// setMultitaskingCameraAccess(enabled: true)（可在
+    /// start() 前呼叫），不沿用上一輪意圖。
     func stop() {
         let gen = setIntent(desired: false)
         invalidateFrameVerification()
+        intentLock.lock()
+        multitaskingDesiredMirror = false
+        intentLock.unlock()
         restoreIdleTimer(generation: gen)
         queue.async { [weak self] in
             guard let self else { return }
+            self.multitaskingRequestEpoch += 1
+            let cancelledCompletions =
+                self.pendingMultitaskingCompletions
+            let hadPending = self.pendingMultitaskingEnabled != nil
+            self.pendingMultitaskingEnabled = nil
+            self.pendingMultitaskingCompletions = []
+            self.pendingMultitaskingSupersededCount = 0
+            self.setMultitaskingDesiredLocked(false)
             self.state = .idle
             self.clearSystemInterruptedLocked(resetBackoff: true)
             self.lastFramePtsSeconds = nil
@@ -767,7 +1434,26 @@ final class CameraSession: NSObject {
             self.formatEpisode += 1   // 作廢排程中的格式恢復
             self.restartScheduledGeneration = nil
             self.consecutiveFirstFrameTimeouts = 0
+            let stoppedStreamOnStop = self.session.isRunning
             self.stopRunningExpectedLocked()
+            // 意圖已清，實際旗標一併關閉（重試一次）；仍
+            // true 為矛盾，通知上層且不假裝已停用。
+            let actualAfterStop =
+                self.applyMultitaskingFlagLocked(false)
+            if hadPending || actualAfterStop.enabled {
+                let status = self.makeMultitaskingStatusLocked(
+                    requested: false,
+                    stoppedStream: stoppedStreamOnStop,
+                    coalesced: cancelledCompletions.count > 1,
+                    reasonOverride: actualAfterStop.enabled
+                        ? "已停止且多工意圖已清除，但實際旗標仍啟用，"
+                            + "背景閘門已 fail-closed"
+                        : "已停止，多工相機意圖已清除，待執行切換已取消")
+                self.notifyMultitaskingStatusLocked(status)
+                for completion in cancelledCompletions {
+                    DispatchQueue.main.async { completion?(status) }
+                }
+            }
             self.emitReadinessLocked(ready: false, reason: nil,
                                      generation: gen)
             // 重置中斷旗標：切背景/手動停止後旗標不得殘留到下次啟動。
@@ -783,11 +1469,15 @@ final class CameraSession: NSObject {
     // MARK: - 預覽掛載（queue 上設定 connection，避免競態）
 
     /// 掛載預覽層（整合點，取代外部直接設 session/connection）：
-    /// 在 camera queue 上 assign session 並設定/驗證 preview
-    /// connection 的旋轉 90°、防手震關閉、未鏡像、scale/crop
-    /// 1.0；completion 回報驗證結果，false 時上層必須維持
-    /// 預覽遮罩（預覽幾何與偵測不一致不可冒充即時畫面）。
-    /// launch/組裝後會自動重套設定（系統可能重置 connection）。
+    /// 主預覽與 PiP 預覽可同時掛載同一 session（registry
+    /// 集合，weak 持有），在 camera queue 上 assign session
+    /// 並逐層設定/驗證 preview connection 的旋轉 90°、
+    /// 防手震關閉、未鏡像、scale/crop 1.0；completion 回報
+    /// 該層驗證結果，false 時上層必須維持該層預覽遮罩
+    /// （預覽幾何與偵測不一致不可冒充即時畫面）。重複
+    /// attach 同一層只更新該層設定，不重複登錄、也不影響
+    /// 其他層。launch/組裝/中斷恢復/前景背景轉場後會自動
+    /// 逐層重套設定（系統可能重置 connection）。
     func attachPreviewLayer(_ layer: AVCaptureVideoPreviewLayer,
                             completion: ((Bool) -> Void)? = nil) {
         queue.async { [weak self] in
@@ -795,37 +1485,135 @@ final class CameraSession: NSObject {
                 DispatchQueue.main.async { completion?(false) }
                 return
             }
-            self.previewLayer = layer
+            self.prunePreviewLayersLocked()
+            let key = ObjectIdentifier(layer)
+            if self.previewLayers[key]?.layer !== layer {
+                self.previewLayers[key] = WeakPreviewLayer(layer)
+            }
             if layer.session !== self.session {
                 layer.session = self.session
             }
-            let verified = self.configurePreviewConnectionLocked()
+            let verified = self.configurePreviewConnectionLocked(layer)
+            self.publishPreviewConfigurationLocked()
             DispatchQueue.main.async { completion?(verified) }
         }
     }
 
-    /// 卸載預覽層：只放開 preview connection，不停 session 本身
-    /// （關閉小窗不停偵測）。
+    /// 卸載預覽層：只移除該層登錄並放開其 preview
+    /// connection，其他層（主預覽/PiP）與 session 本身
+    /// 不受影響（關閉 PiP 小窗不停偵測、不動主預覽）。
     func detachPreviewLayer(_ layer: AVCaptureVideoPreviewLayer) {
         queue.async { [weak self] in
             guard let self else { return }
-            if self.previewLayer === layer {
-                self.previewLayer = nil
-                self.previewConfigurationVerified = false
-            }
+            self.previewLayers.removeValue(
+                forKey: ObjectIdentifier(layer))
+            self.prunePreviewLayersLocked()
             if layer.session === self.session {
                 layer.session = nil
             }
+            self.publishPreviewConfigurationLocked()
         }
     }
 
-    /// 設定並讀回驗證 preview connection（queue）。connection
-    /// 尚不存在（session 未組裝）回 false，launch 後會重套。
+    /// 清除已被上層釋放的登錄項（queue）：weak layer 為 nil
+    /// 者移除，免 ObjectIdentifier 重用時誤認新層、也免
+    /// 驗證聚合被死層拖住。
+    private func prunePreviewLayersLocked() {
+        previewLayers = previewLayers.filter { $0.value.layer != nil }
+        intentLock.lock()
+        previewVerifiedMirror = previewVerifiedMirror.filter {
+            previewLayers[$0.key] != nil
+        }
+        intentLock.unlock()
+    }
+
+    /// 發布預覽驗證聚合狀態（queue）：更新逐層/聚合鏡像，
+    /// 經 onPreviewConfigurationChanged 通知上層；任一層
+    /// 失敗同時要求預覽遮罩（onPreviewInterrupted true），
+    /// 全部通過且已有合格幀才解除遮罩。去重鍵含世代/
+    /// epoch/聚合/reason，同狀態反覆 configureAll 不洗版，
+    /// 換世代/epoch 或結果改變必重報；回呼未設定時不記鍵。
     @discardableResult
-    private func configurePreviewConnectionLocked() -> Bool {
-        guard let layer = previewLayer,
-              let connection = layer.connection else {
-            previewConfigurationVerified = false
+    private func publishPreviewConfigurationLocked()
+        -> PreviewConfigurationStatus {
+        prunePreviewLayersLocked()
+        let live = Array(previewLayers.values)
+        let verifiedCount = live.filter {
+            $0.configurationVerified
+        }.count
+        let totalCount = live.count
+        let allVerified = totalCount > 0
+            && verifiedCount == totalCount
+        let reason: String?
+        if totalCount == 0 {
+            reason = "尚未掛載預覽層"
+        } else if allVerified {
+            reason = nil
+        } else {
+            reason = "預覽幾何驗證失敗（\(verifiedCount)/\(totalCount) "
+                + "層通過），預覽畫面已遮罩"
+        }
+        let status = PreviewConfigurationStatus(
+            allVerified: allVerified, verifiedCount: verifiedCount,
+            totalCount: totalCount, reason: reason)
+        intentLock.lock()
+        previewStatusMirror = status
+        for box in live {
+            if let layer = box.layer {
+                previewVerifiedMirror[ObjectIdentifier(layer)] =
+                    box.configurationVerified
+            }
+        }
+        intentLock.unlock()
+        let gen = currentIntent().generation
+        let key = "\(gen)|\(launchEpoch)|\(allVerified)|"
+            + "\(verifiedCount)|\(totalCount)|\(reason ?? "")"
+        guard lastEmittedPreviewKey != key else { return status }
+        if totalCount > 0, !allVerified {
+            emitPreviewFrozen(true, reason: reason, generation: gen)
+        } else if allVerified, isReady {
+            emitPreviewFrozen(false, reason: nil, generation: gen)
+        }
+        // 鍵一律記錄（含遮罩副作用去重）；回呼後設定者經
+        // replayState 補收（該處清鍵並直接回報現況）。
+        lastEmittedPreviewKey = key
+        guard onPreviewConfigurationChanged != nil else {
+            return status
+        }
+        DispatchQueue.main.async { [weak self] in
+            self?.onPreviewConfigurationChanged?(status)
+        }
+        return status
+    }
+
+    /// 逐層重套全部已登錄預覽 connection（queue）：launch/
+    /// 中斷恢復/前景背景轉場後呼叫。結果一律經
+    /// publishPreviewConfigurationLocked 回報上層（回呼+
+    /// 公開狀態+逐層查詢），失敗同時遮罩預覽；回傳全部
+    /// 驗證通過與否（無登錄層為 false）。
+    @discardableResult
+    private func configureAllPreviewConnectionsLocked() -> Bool {
+        prunePreviewLayersLocked()
+        for box in previewLayers.values {
+            guard let layer = box.layer else { continue }
+            configurePreviewConnectionLocked(layer)
+        }
+        return publishPreviewConfigurationLocked().allVerified
+    }
+
+    /// 設定並讀回驗證單一預覽層的 connection（queue），
+    /// 結果記回該層登錄項。connection 尚不存在（session
+    /// 未組裝）回 false，launch 後會重套；驗證語意與舊
+    /// 單層版相同（旋轉 90°/防手震關/未鏡像/scale 1.0）。
+    @discardableResult
+    private func configurePreviewConnectionLocked(
+        _ layer: AVCaptureVideoPreviewLayer) -> Bool {
+        let box = previewLayers[ObjectIdentifier(layer)]
+        guard let connection = layer.connection else {
+            box?.configurationVerified = false
+            intentLock.lock()
+            previewVerifiedMirror[ObjectIdentifier(layer)] = false
+            intentLock.unlock()
             return false
         }
         if connection.isVideoRotationAngleSupported(90) {
@@ -844,7 +1632,10 @@ final class CameraSession: NSObject {
                 || connection.preferredVideoStabilizationMode == .off)
             && !connection.isVideoMirrored
             && abs(connection.videoScaleAndCropFactor - 1.0) < 0.001
-        previewConfigurationVerified = verified
+        box?.configurationVerified = verified
+        intentLock.lock()
+        previewVerifiedMirror[ObjectIdentifier(layer)] = verified
+        intentLock.unlock()
         return verified
     }
 
@@ -938,9 +1729,11 @@ final class CameraSession: NSObject {
     /// error 重啟、prepare 重試、watchdog）共用這一個出口，旗標清除
     /// 不再依賴某一種通知是否補發。
     /// 統一閘門（第5輪 P1 launch gate 一致化）：授權、系統中斷
-    /// latch（未逾期不硬闖、逾期探測）、背景（前景專用）在此
-    /// 一處把關，任何路徑都不可繞過。手動 start/Ended 在呼叫
-    /// 前已清除 latch，屬明確恢復意圖。
+    /// latch（未逾期不硬闖、逾期探測）、背景/inactive（僅多工
+    /// 相機已啟用且支援時放行 PiP 維持/恢復，未啟用 fail-closed
+    /// 拒絕）在此一處把關，任何路徑都不可繞過。手動 start/Ended
+    /// 在呼叫前已清除 latch，屬明確恢復意圖。放行不保證系統
+    /// 接受（PiP 未實際保住相機時仍會中斷），中斷誠實回報。
     /// 首幀前不假 ready：進 .starting、readiness 先 false、
     /// 預覽遮罩、idle timer 持有（防啟動中鎖屏殺串流）；
     /// emit(false)/解除遮罩/isReady 都等 captureOutput 收到
@@ -959,17 +1752,31 @@ final class CameraSession: NSObject {
             emit(interrupted: true, reason: reason, generation: gen)
             return
         }
-        if isAppInBackground() {
-            // 前景偵測、PiP 不保相機：背景不開相機，誠實降級；
-            // 回前景手動重新啟動（引擎 suspend 已 stop 時
-            // desired=false，根本走不到這裡）。
+        // 背景/inactive 閘門：意圖已啟用、裝置支援、且旗標
+        // 實際值讀回 true 三者皆備才放行 PiP 維持/恢復；
+        // 意圖 true 但實際旗標 false（未生效/被重置/stop
+        // 已清除）同樣 fail-closed 並明示矛盾，恢復須重新
+        // setMultitaskingCameraAccess(true) 套用旗標觸發
+        // relaunch，或回前景啟動，不以意圖冒充生效。
+        let multitaskingPermitted =
+            multitaskingCameraAccessPermittedLocked()
+        let flagMismatchReason: String? =
+            multitaskingCameraAccessDesired
+                && !session.isMultitaskingCameraAccessEnabled
+            ? "多工相機旗標未實際啟用，背景相機暫停，請重新啟用多工相機"
+            : nil
+        if isAppInBackground(), !multitaskingPermitted {
             latchSystemInterruptedLocked()
-            let reason = "App 在背景，相機暫停"
+            let reason = flagMismatchReason ?? "App 在背景，相機暫停"
             state = .interrupted(reason)
             emit(interrupted: true, reason: reason, generation: gen)
+            if flagMismatchReason != nil {
+                notifyMultitaskingStatusLocked(
+                    makeMultitaskingStatusLocked(requested: true))
+            }
             return
         }
-        if appStateSnapshot() == .inactive {
+        if appStateSnapshot() == .inactive, !multitaskingPermitted {
             // inactive 空窗不 launch（鎖屏/來電/控制中心/
             // 回前景途中）；唯一例外是授權對話框剛決定的
             // awaitingAuthorization 狀態（對話框造成的
@@ -977,13 +1784,20 @@ final class CameraSession: NSObject {
             // 此處——上方授權閘門已擋 notDetermined/拒絕）。
             // 例外不放行 background（上方已擋），且引擎
             // suspendForInactive 在授權已決後會立即暫停。
+            // 多工已啟用時 inactive 轉場（PiP 進出）放行，
+            // 系統若因來電/占用中斷，誠實回報 interrupted。
             if case .awaitingAuthorization = state {
                 // 放行本次 launch，續行下方流程。
             } else {
                 latchSystemInterruptedLocked()
-                let reason = "App 不在前景，相機暫停"
+                let reason = flagMismatchReason
+                    ?? "App 不在前景，相機暫停"
                 state = .interrupted(reason)
                 emit(interrupted: true, reason: reason, generation: gen)
+                if flagMismatchReason != nil {
+                    notifyMultitaskingStatusLocked(
+                        makeMultitaskingStatusLocked(requested: true))
+                }
                 return
             }
         }
@@ -1043,12 +1857,52 @@ final class CameraSession: NSObject {
         // 期間舊串流擷取的幀（PTS ≤ floor）之後送達也一律丟棄，
         // 只有 launch 後新擷取的幀可當首幀（第5輪 P0）。
         launchFloorPtsSeconds = hostNowSeconds()
-        // 多工相機刻意不啟用（fail-closed 明示）：voip 背景模式
-        // 只供 PiP 暫停卡片浮窗存活，不保相機；切背景 session
-        // 照停、偵測照暫停。須在 startRunning 前設定，運行中
-        // re-launch 不動此值（預設即 false，前次 launch 已明示）。
+        // 多工相機旗標在 startRunning 前套用意圖並讀回
+        // （Apple 要求），已在運行中的 re-launch 亦然：實際
+        // 旗標與意圖相符才可沿用運行中串流；不符時先停
+        // 串流（撤銷 ready）再套用/讀回，不在運行中直接改
+        // 旗標、也不沿用矛盾旗標續跑。套用後仍不符（啟用
+        // 未生效/停用後實際仍 true）一律中斷降級並通知
+        // flagMismatch，不 startRunning 硬闖；前景排程有
+        // 預算恢復（意圖已修正/重試關閉），背景 latch 等
+        // 回前景或重新啟用。
+        let wantedMultitasking = multitaskingCameraAccessDesired
+        let stoppedForFlagMismatch = session.isRunning
+            && session.isMultitaskingCameraAccessEnabled
+                != wantedMultitasking
+        if session.isRunning,
+           session.isMultitaskingCameraAccessEnabled
+               != wantedMultitasking {
+            stopRunningExpectedLocked()
+        }
         if !session.isRunning {
-            session.isMultitaskingCameraAccessEnabled = false
+            let actual = applyMultitaskingFlagLocked(
+                wantedMultitasking)
+            if actual.enabled != wantedMultitasking {
+                if wantedMultitasking {
+                    setMultitaskingDesiredLocked(false)
+                }
+                let reason = wantedMultitasking
+                    ? "多工相機無法啟用（實際旗標未生效），相機暫停"
+                    : "多工相機無法停用（實際旗標仍啟用），相機暫停"
+                state = .interrupted(reason)
+                awaitingFirstFrameGeneration = nil
+                emit(interrupted: true, reason: reason,
+                     generation: gen)
+                notifyMultitaskingStatusLocked(
+                    makeMultitaskingStatusLocked(
+                        requested: wantedMultitasking,
+                        stoppedStream: stoppedForFlagMismatch))
+                if appStateSnapshot() == .active {
+                    scheduleRestartLocked(generation: gen,
+                                          after: 1.0)
+                } else {
+                    latchSystemInterruptedLocked()
+                }
+                return
+            }
+        } else {
+            refreshMultitaskingMirrorLocked()
         }
         if !session.isRunning { session.startRunning() }
         guard session.isRunning else {
@@ -1058,9 +1912,10 @@ final class CameraSession: NSObject {
             emit(interrupted: true, reason: reason, generation: gen)
             return
         }
-        // startRunning 後 format/connection 才定版：重套 preview
-        // 設定、重讀並回報 FOV 驗證狀態（組裝前讀值時機錯誤）。
-        configurePreviewConnectionLocked()
+        // startRunning 後 format/connection 才定版：逐層重套
+        // 全部 preview 設定（主預覽+PiP，中斷恢復亦經此路）、
+        // 重讀並回報 FOV 驗證狀態（組裝前讀值時機錯誤）。
+        configureAllPreviewConnectionsLocked()
         emitFieldOfViewStatusLocked(evaluateFieldOfViewLocked(),
                                     generation: gen)
         // 維持 .starting 等首幀；旗標/遮罩/readiness 由首幀清除。
@@ -1488,6 +2343,15 @@ final class CameraSession: NSObject {
         session.inputs.forEach { session.removeInput($0) }
         session.outputs.forEach { session.removeOutput($0) }
         session.commitConfiguration()
+        // 拆組後全部預覽 connection 失效：驗證旗標一併清掉，
+        // 重組 launch 後逐層重套才恢復，不沿用舊驗證假裝
+        // 主預覽/PiP 幾何仍正確。登錄本身保留（層仍掛著
+        // session，重組後 connection 自動重建）。
+        prunePreviewLayersLocked()
+        previewLayers.values.forEach {
+            $0.configurationVerified = false
+        }
+        publishPreviewConfigurationLocked()
         configured = false
         configuredDeviceUniqueID = nil
         emitFieldOfViewInvalidatedLocked(reason: "相機重新組裝中，視野角未知")
@@ -1522,6 +2386,11 @@ final class CameraSession: NSObject {
                self.lastQualifiedFramePts() > postedHostSeconds {
                 return
             }
+            // 多工相機已啟用仍收到中斷（來電/其他 App 占用/
+            // PiP 未實際保住相機/系統壓力）：誠實回報
+            // interrupted 並撤銷 ready，不因 PiP 意圖假裝
+            // 續跑；恢復走 InterruptionEnded launch（背景
+            // 經多工閘門放行）並重套全部 preview connection。
             let text: String
             switch reason {
             case .videoDeviceInUseByAnotherClient:
@@ -1593,7 +2462,16 @@ final class CameraSession: NSObject {
                 wasInterrupted = false
             }
             self.clearSystemInterruptedLocked(resetBackoff: true)
-            guard wasInterrupted else { return }
+            guard wasInterrupted else {
+                // 非 interrupted 狀態（failed/授權等）不 launch，
+                // 但中斷期間系統可能已重置 preview connection，
+                // 恢復時逐層重套（主預覽+PiP），不沿用漂移幾何。
+                self.configureAllPreviewConnectionsLocked()
+                return
+            }
+            // 恢復 launch 在 startRunning 後逐層重套全部
+            // preview connection 並等合格首幀才清中斷旗標；
+            // 背景 PiP 恢復同經 launchLocked 多工閘門。
             // 中斷快速 flap 時不緊迴圈 launch：距上次 launch
             // 不足 1 秒交有預算/節流的 attemptRestart。
             if self.uptimeNow() - self.lastLaunchUptime < 1.0 {
@@ -1627,6 +2505,15 @@ final class CameraSession: NSObject {
                 }
                 return
             }
+            // 串流確實已停（靜默停止）：不論預期與否立即撤銷
+            // ready 並遮罩預覽，複查/重啟完成前不留假 ready。
+            self.invalidateFrameVerification()
+            self.emitReadinessLocked(
+                ready: false, reason: "相機串流已停止",
+                generation: intent.generation)
+            self.emitPreviewFrozen(
+                true, reason: "相機串流已停止",
+                generation: intent.generation)
             let now = self.uptimeNow()
             if self.expectedStopPendingCount > 0,
                now <= self.expectedStopDeadlineUptime {
@@ -1640,8 +2527,14 @@ final class CameraSession: NSObject {
                     self.queue.asyncAfter(deadline: .now() + 0.6) {
                         [weak self] in
                         guard let self, self.isCurrent(gen),
-                              self.launchEpoch == epoch,
-                              !self.session.isRunning else { return }
+                              self.launchEpoch == epoch else { return }
+                        // 已以合格幀重新驗證（starting 首幀）才放行；
+                        // running 但驗證已被靜默停止撤銷、或仍未跑，
+                        // 都須中斷並經新 epoch 重啟重新驗證，不沿用
+                        // 無驗證的 running 假狀態。
+                        if self.isReady { return }
+                        if case .starting = self.state,
+                           self.session.isRunning { return }
                         switch self.state {
                         case .running, .starting:
                             let reason = "相機串流已停止，預覽畫面凍結，嘗試重啟中"
@@ -1650,6 +2543,7 @@ final class CameraSession: NSObject {
                             self.state = .interrupted(reason)
                             self.emit(interrupted: true, reason: reason,
                                       generation: gen)
+                            self.stopRunningExpectedLocked()
                             self.attemptRestartLocked(generation: gen)
                         case .idle, .awaitingAuthorization,
                              .interrupted, .failed:
@@ -1715,8 +2609,10 @@ final class CameraSession: NSObject {
                 self.state = .failed(reason)
                 self.emit(interrupted: true, reason: reason, generation: gen)
             case .deviceIsNotAvailableInBackground:
-                // 背景不可開相機：latch 等回前景手動重新啟動；
-                // latch 逾期探測也會被 launch 背景閘門擋下重 latch。
+                // 背景相機被系統拒絕（未啟用多工，或已啟用但
+                // PiP 未實際保住相機）：誠實 latch 中斷。未啟用
+                // 時逾期探測被 launch 背景閘門擋下重 latch；
+                // 已啟用時逾期探測/Ended 可經多工閘門恢復。
                 let reason = "App 在背景，相機暫停"
                 self.latchSystemInterruptedLocked()
                 self.state = .interrupted(reason)

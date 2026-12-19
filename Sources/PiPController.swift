@@ -1,64 +1,78 @@
 import AVFoundation
 import AVKit
-import CoreMedia
-import CoreVideo
 import UIKit
 
 /// PiP 事件（主執行緒回呼，見 PiPController.onEvent）。
 ///
 /// 每個事件帶武裝 generation（每次成功 arm 遞增）：delegate
 /// 回呼非同步轉送，舊 controller 的事件可能在新一輪 arm 之後
-/// 才送達，引擎應丟棄 generation 小於目前已知 generation 的
-/// 事件。型別定義在檔案層級（非 @MainActor 類別巢狀），
-/// nonisolated delegate 可直接建構、無隔離警告；
+/// 才送達。本類別在送達前先過濾舊 generation（見 notify）；
+/// 引擎仍應丟棄 generation 小於目前已知 generation 的事件
+/// 作為第二道防線。型別定義在檔案層級（非 @MainActor 類別
+/// 巢狀），nonisolated delegate 可直接建構、無隔離警告；
 /// PiPController.Event 為其 typealias。
 struct PiPControllerEvent: Sendable {
     let generation: Int
     let kind: Kind
 
     enum Kind: Sendable {
-        /// 系統即將浮起浮窗——最早的暫停訊號，引擎應在此
-        /// 立即停偵測（不等 started、不等切背景通知）。
+        /// 系統即將浮起浮窗——最早的浮起訊號。偵測是否在
+        /// 背景繼續由 WarningEngine/CameraSession 決定，
+        /// 本類別只回報，不停也不保偵測。收起進行中
+        /// （stopping）遲到的 willStart 不送達、不覆寫狀態。
         case willStart
         /// 浮窗已浮起。
         case started
         /// 浮窗已收起（使用者收起、系統停止，或 disarm 的
         /// 非同步 stop 完成）。未曾浮起的 disarm 不會有此
-        /// 事件，只會有 disarmed。
+        /// 事件，只會有 disarmed。stopped 之後必接同
+        /// generation 的 disarmed（釋放完成）。
         case stopped
-        /// 浮起失敗，附系統錯誤說明；偵測暫停語意不變。
+        /// 浮起失敗，附系統錯誤說明。failed 之後必接同
+        /// generation 的 disarmed（釋放完成）。
         case failed(String)
         /// isPictureInPicturePossible 變化（arm 後以 KVO
-        /// 觀察，含 arm 當下初值）。false = 目前系統判定
-        /// 不能浮起，引擎應誠實標待驗證/失敗，不可宣稱
-        /// 切背景必浮起；true 也不保證自動浮起成功，
-        /// 仍以 willStart/started 為準。
+        /// 觀察，含 arm 當下初值同步登記、非同步送達）。
+        /// false = 目前系統判定不能浮起，或 anchor 已消失/
+        /// 不可見（本類別監看 anchor，消失即以 false 回報
+        /// 並標記 isAnchorReady=false）；引擎應誠實標待
+        /// 驗證/失敗，不可宣稱切背景必浮起。true 也不保證
+        /// 自動浮起成功，仍以 willStart/started 為準。
         case possibleChanged(Bool)
         /// 本地 disarm 已完成釋放 controller（未浮起立即
-        /// 釋放，或浮起中 stop 完成/逾時強制釋放）。
-        /// 引擎收到後才可安全重新 arm；逾時強制釋放時
-        /// 窗的實際狀態未知，只發此事件、不假發 stopped。
+        /// 釋放，或浮起中 stop 完成後釋放）。stopped/failed
+        /// 後一律接著送達此事件（恰一次），引擎收到後才可
+        /// 安全重新 arm。retiring 逾時未收到 didStop 時不
+        /// 假發此事件：slot 保留至 didStop，arm 誠實回
+        /// alreadyActive，窗的實際狀態未知、不宣稱已收起。
         case disarmed
     }
 }
 
 /// arm() / anchorHosted() 結果。armed 只代表 controller
-/// 已建立且 anchor 在 window 內，不代表系統必能自動浮起
-/// （見 possibleChanged 與檔頭誠實邊界）。
+/// 已建立且 anchor 在 window 內且整條祖先鏈可見，不代表
+/// 系統必能自動浮起（見 possibleChanged 與檔頭誠實邊界）。
 enum PiPControllerArmResult: Sendable, Equatable {
     /// 新武裝完成，附本輪 generation。
     case armed(generation: Int)
     /// 已武裝未浮起（不重建、不覆蓋現況）。
     case alreadyArmed(generation: Int)
-    /// 浮窗浮起中/浮起或收起進行中——呼叫端不可把
-    /// active 狀態覆蓋成 armed。
+    /// 浮窗浮起中/浮起或收起進行中，或上一輪 retiring
+    /// 逾時仍未收到 didStop（舊窗可能還在，不偷共用
+    /// previewLayer 重武裝）——呼叫端不可把 active 狀態
+    /// 覆蓋成 armed。
     case alreadyActive(generation: Int)
-    /// anchor 尚未掛上 window（或不可見/尺寸為零）：
-    /// 未建立 controller、未假裝 armed；anchor 掛上後
-    /// 呼叫 anchorHosted() 補武裝。
+    /// anchor 尚未掛上 window（或 anchor/祖先不可見、
+    /// 尺寸為零、落在 window 外）：未建立 controller、
+    /// 未假裝 armed；anchor 掛上後呼叫 anchorHosted()
+    /// 補武裝。另：stopped/failed 後的自動重武裝抑制期
+    /// （見 isAutoRearmSuppressed）anchorHosted() 亦回
+    /// 此值——代表「自動補武裝未就緒」，須引擎明確
+    /// arm() 才解除抑制，不違背使用者收起/失敗降級。
     case anchorNotReady
-    /// 上一輪 disarm 的非同步 stop 尚未完成，暫不可
-    /// 重新武裝；收到 disarmed 事件後再試。
+    /// 上一輪 disarm 的非同步 stop 尚未完成（未逾時），
+    /// 暫不可重新武裝；收到 disarmed 事件後再試。逾時
+    /// 後改回 alreadyActive（舊窗狀態未知，見上）。
     case disarming(generation: Int)
     /// 裝置不支援 PiP。
     case unsupported
@@ -69,89 +83,168 @@ enum PiPControllerDisarmResult: Sendable, Equatable {
     /// 未浮起，已立即釋放（disarmed 事件非同步送達）。
     case released
     /// 浮起中，已要求 stop，controller 延遲釋放到
-    /// didStop 或逾時（期間 arm 回 .disarming）。
+    /// didStop（逾時亦保留 slot 不強制釋放、不偷
+    /// previewLayer；期間 arm 回 disarming，逾時後
+    /// 回 alreadyActive，收到 disarmed 後才可重武裝）。
     case stopping(generation: Int)
     /// 本來就未武裝。
     case notArmed
 }
 
-/// PiP 暫停提示浮窗（運行時開關、預設關，見 WarningEngine.pipEnabled）。
+/// PiP 警告橫幅等級（自有型別，不依賴 WarningEngine 型別，
+/// 避免循環相依；引擎把自己的等級映射到這裡）。
+enum PiPWarningLevel: Sendable, Equatable {
+    /// 危險（紅底白字）。
+    case danger
+    /// 注意（黃底黑字）。
+    case caution
+    /// 安全/無障礙（綠底白字）——只在偵測確實運行且
+    /// 判定安全時由呼叫端送出，本類別永不自行假綠；
+    /// 空字串的 clear 一律拒絕並改送 degraded 過期文案。
+    case clear
+    /// 降級/未知/暫停（灰底白字），含預設「等待偵測」
+    /// 與過期自降級「結果已過期」。
+    case degraded
+}
+
+/// PiP 視訊通話型浮窗（運行時開關、預設關，見
+/// WarningEngine.pipEnabled）：窗內全屏相機預覽
+/// （AVCaptureVideoPreviewLayer）＋頂部警告狀態橫幅，
+/// 切背景自動浮起（canStartPictureInPictureAutomatically
+/// FromInline），讓使用者在其他 App 仍看得到即時畫面與
+/// 警告等級。
 ///
 /// 誠實邊界（不可弱化）：
-/// - PiP 窗內**只有**一張靜態「偵測已暫停」卡片，永遠不放相機預覽/
-///   偵測畫面。相機幀從不進 PiP 窗，因此切背景相機停掉後不可能
-///   留下凍結幀冒充即時畫面；卡片本身就是暫停宣告。
-/// - PiP 不延續偵測：切背景仍由 WarningEngine.suspendForBackground
-///   發暫停訊號、停相機/推論/聲震、清殘留等級，回前景不自動恢復。
-///   本類別不碰偵測狀態、不開多工相機（CameraSession 明示
-///   isMultitaskingCameraAccessEnabled = false）。willStart 事件
-///   是額外的最早暫停訊號，不取代 suspend 路徑。
-/// - 背景存活靠 Info.plist 的 voip + audio 背景模式（視訊通話型
-///   PiP 路徑）；voip 在此只讓暫停卡片浮窗在背景存活，不是通話、
-///   不保相機。非通話 App 宣告 voip 上架審核高風險
-///   （Guideline 2.5.4），前提是自用側載（p12/Ad Hoc/TestFlight
-///   內部）；上架版須移除 voip 並停用本浮窗。
-/// - 武裝成功 ≠ 能浮起：isPictureInPictureSupported 只查裝置
-///   支援。本類別 arm 後 KVO 觀察 isPictureInPicturePossible
-///   並以 possibleChanged 回報（含初值），但不保證自動浮起：
-///   本類別**不配置 AVAudioSession**——警告音 WarningSound 使用
-///   .playback session 繞過靜音開關，為 PiP 改成通話型
-///   （playAndRecord/voiceChat）會改變警告音路由/音量/中斷
-///   行為、弱化警告，不可為浮窗犧牲警告通道。因此視訊通話型
-///   PiP 的自動浮起在此 session 配置下**未驗證**，可能
-///   silent no-start（無 willStart/failed）；引擎須以
-///   possibleChanged + 切背景後逾時無 willStart 的 watchdog
-///   誠實降級為 failed/待驗證，不可宣稱已保護或必浮起。
+/// - 背景存活靠 Info.plist 的 voip + audio 背景模式
+///   （視訊通話型 PiP 路徑）。本 App 不是通話 App，
+///   宣告 voip 上架審核高風險（Guideline 2.5.4）；
+///   前提是自用側載（p12/Ad Hoc/TestFlight 內部），
+///   上架版須移除 voip 並停用本浮窗。
+/// - 偵測在背景繼續的前提不在本類別：須 CameraSession
+///   啟用多工相機（isMultitaskingCameraAccessEnabled，
+///   需對應 entitlement）且 session/推論在背景續跑，
+///   引擎不因切背景 suspend。本類別只提供預覽層與
+///   橫幅，不開相機、不跑推論、不配置 AVAudioSession
+///   （警告音 WarningSound 的 .playback session 不為
+///   浮窗改成通話型，以免弱化警告通道）。
+/// - 預覽即時性取決於上述前提：相機停掉時 preview
+///   layer 可能停在最後一幀冒充即時畫面。橫幅過期由
+///   本類別自降級兜底：updateWarning 帶 timestamp，
+///   內部計時器監看，超過 1.2 秒未更新即強制 degraded
+///   「結果已過期」，不讓橫幅停在舊的 clear 假綠；每次
+///   arm 重置計時與「等待偵測」灰底，arm 後 1.2 秒內
+///   引擎未送當下狀態同樣過期降級。呼叫端在偵測停止/
+///   降級時仍應主動 updateWarning 送對應文案（過期
+///   文案只是兜底，不取代誠實的暫停/降級宣告）。
+/// - 武裝成功 ≠ 能浮起：isPictureInPictureSupported
+///   只查裝置支援。本類別 arm 當下即查
+///   isPictureInPicturePossible 初值並以 possibleChanged
+///   回報，之後 KVO 觀察變化；但自動浮起在此 audio
+///   session 配置下未驗證，可能 silent no-start（無
+///   willStart/failed）；引擎須以 possibleChanged +
+///   切背景後逾時無 willStart 的 watchdog 誠實降級
+///   為 failed/待驗證，不可宣稱必浮起。
 ///
 /// 施工要點：
-/// - controller 必須強引用存 property；local 變數出 scope 直接停。
-/// - anchor 不在 window 內時 arm 回 .anchorNotReady，不先建
-///   controller 假 armed；anchorHosted() 在 anchor 掛上後
-///   重驗，anchor 換 window 時重建 controller。
-/// - disarm 浮起中不立即釋放：延遲到 didStop 或逾時，
-///   restore 期間不釋放目標 view/controller（逾時對
-///   restore 有限次展延，見 retiringTimedOut）。
-/// - 預設關零成本：暫停卡片與 anchor chip 皆 lazy，首次
-///   arm/取用才建；開關關閉時不繪卡、不建 controller。
-/// - 內容雙保險：AVSampleBufferDisplayLayer 入列一幀繪好的暫停
-///   卡片（滿足視訊通話 PiP 對 source 內容的要求），其上再疊同圖
-///   UIImageView 不透明覆蓋——任一條渲染路徑顯示的都是暫停卡片，
-///   不存在凍結幀路徑。入列失敗有標記（lastCardEnqueueFailed）
-///   並靠 UIImageView，不退化成黑窗/舊幀。
-/// - 使用者收起 PiP 窗 / 啟動失敗 → 本類別自動拆除武裝
-///   （防下次切背景自動重浮）並回報事件，WarningEngine 誠實
-///   降級文案，不假裝偵測中、不自動重浮。
-/// @MainActor：AVKit/UIKit 物件皆主執行緒隔離；delegate 協定本身
-/// nonisolated，方法標 nonisolated 滿足協定，內部經 serial queue
-/// 轉送主執行緒觸發回呼（保序），不 assumeIsolated（delegate
-/// 回呼執行緒不保證）。跨執行緒共享狀態（generation 登記、
-/// phase、restore、anchor 在 window）走 NSLock 保護的
-/// PiPControllerSharedState，delegate 當下同步更新，
-/// disarm 決策不依賴非同步主執行緒任務是否已跑。
-/// 唯一建立點 WarningEngine（@MainActor）屬性初始化，相容。
+/// - controller 必須強引用存 property；local 變數出
+///   scope 直接停。
+/// - anchor 不在 window 內、或 anchor/任一祖先不可見
+///   （hidden/alpha 累乘過低/尺寸為零/落在 window 外）
+///   時 arm 回 .anchorNotReady，不先建 controller 假
+///   armed；anchorHosted() 在 anchor 掛上後重驗，anchor
+///   換 window 時重建 controller。anchor 為監看子類別
+///   （didMoveToWindow/Superview、hidden/alpha/bounds/
+///   frame）＋祖先 KVO：消失/不可見即標記並發
+///   possibleChanged(false)，未浮起者寬限 0.3 秒仍未
+///   回復即拆除武裝並發 disarmed（不假 armed）；浮起
+///   中不殺窗，只標記，restore 以即時 window＋可見性
+///   回 completion，不用過期快照假裝還原成功。
+/// - previewLayer 由本類別持有、跨 arm/disarm 重用，
+///   CameraSession attach 一次即可（session 連結不因
+///   收窗解除）；呼叫端關閉 PiP 功能時應自行
+///   detachPreviewLayer。注意 CameraSession 只記一個
+///   預覽層，attach 本層會取代主畫面預覽層的登記，
+///   整合端須協調兩者的 attach/detach 時機。舊窗未
+///   確認收起（retiring 未 didStop，含逾時）前絕不
+///   建立新 controller 把共用 previewLayer 從舊窗
+///   偷走：arm 回 disarming/alreadyActive，slot 保留
+///   至 didStop/failed 才釋放。
+/// - disarm 浮起中不立即釋放：延遲到 didStop；逾時
+///   只標記 isRetiringTimedOut 並保留 slot（restore
+///   期間同樣不釋放還原目標），不強制釋放、不假發
+///   stopped/disarmed。代價：didStop 永不到達時 PiP
+///   停在 alreadyActive 無法重武裝——誠實停滯優於
+///   與舊窗重疊偷 layer 假裝新窗。
+/// - 使用者收起 PiP 窗 / 啟動失敗 → 本類別自動拆除
+///   武裝並回報 stopped/failed 後接 disarmed（恰一次），
+///   且設自動重武裝抑制 latch：anchorHosted() 不再
+///   自動補武裝（回 anchorNotReady），直到引擎明確
+///   arm() 才解除，防下次切背景自動重浮違背使用者。
+/// - 事件送達前過濾舊 generation；phase 轉移有守衛，
+///   stopping 後遲到的 willStart/started 不覆寫狀態
+///   也不送達；restore 登記與 anchor 可見性讀取在
+///   同一鎖內原子完成。
+/// - updateWarning 節流：同文案同等級只刷新 timestamp
+///   不重套 UI；等級變化立即套用；同等級文案變化
+///   100ms 內合併、尾緣套用最新值。空字串（trim 後）
+///   一律拒絕，改送 degraded 過期文案且不刷新
+///   timestamp（空 clear 不得假綠、不得續命舊狀態）。
+/// - 預設關零成本：anchor chip 與 previewLayer 皆
+///   lazy，首次取用/arm 才建；開關關閉時不建
+///   controller。
+/// @MainActor：AVKit/UIKit 物件皆主執行緒隔離；
+/// delegate 協定本身 nonisolated，方法標 nonisolated
+/// 滿足協定，內部經 serial queue 轉送主執行緒觸發
+/// 回呼（保序），不 assumeIsolated（delegate 回呼
+/// 執行緒不保證；restore 僅在已確認主執行緒時
+/// assumeIsolated 讀 anchor 即時狀態）。跨執行緒共享
+/// 狀態（generation 登記、phase、restore、anchor
+/// 可見性）走 NSLock 保護的 PiPControllerSharedState，
+/// delegate 當下同步更新，disarm 決策不依賴非同步
+/// 主執行緒任務是否已跑。唯一建立點 WarningEngine
+/// （@MainActor）屬性初始化，相容。
 @MainActor
 final class PiPController: NSObject {
     typealias Event = PiPControllerEvent
     typealias ArmResult = PiPControllerArmResult
     typealias DisarmResult = PiPControllerDisarmResult
+    typealias WarningLevel = PiPWarningLevel
+
+    /// 橫幅過期門檻：updateWarning 超過此秒數未更新，
+    /// 強制 degraded「結果已過期」。
+    private static let warningExpiryInterval: TimeInterval = 1.2
+    /// 同等級文案變化的 UI 套用最小間隔（節流合併窗）。
+    private static let warningThrottleInterval: TimeInterval = 0.1
+    /// anchor 消失後拆除未浮起武裝的寬限（容忍 SwiftUI
+    /// 短暫 reparent 的 didMoveToWindow(nil) 抖動）。
+    private static let anchorLossGraceInterval: TimeInterval = 0.3
+    private static let expiredWarningText =
+        "⚠ 結果已過期，無法確認前方是否安全"
 
     /// 一輪武裝的 controller 組（current 或 retiring）。
     private final class Slot {
         let generation: Int
         let pip: AVPictureInPictureController
-        let callVC: AVPictureInPictureVideoCallViewController
-        /// 武裝當下 anchor 所在 window（弱引用）；anchorHosted
-        /// 重驗時 window 換了代表 source view 已換宿主，
-        /// 舊 controller 的浮起動畫/還原目標失效，須重建。
+        let callVC: PiPVideoCallViewController
+        /// 武裝當下 anchor 所在 window（弱引用）；
+        /// anchorHosted 重驗時 window 換了代表 source
+        /// view 已換宿主，舊 controller 的浮起動畫/還原
+        /// 目標失效，須重建。
         weak var anchorWindow: UIWindow?
         var possibleObservation: NSKeyValueObservation?
         var stopRequested = false
+        /// retiring 逾時未 didStop：slot 保留、不釋放、
+        /// 不偷 previewLayer，arm 回 alreadyActive。
+        var retiringTimedOut = false
+        /// disarmed 事件恰一次守衛（stopped/failed/disarm
+        /// 多路徑匯入同一釋放點時不重發）。
+        var disarmedNotified = false
         var restoreTimeoutExtensions = 0
         var timeoutTask: Task<Void, Never>?
 
         init(generation: Int,
              pip: AVPictureInPictureController,
-             callVC: AVPictureInPictureVideoCallViewController,
+             callVC: PiPVideoCallViewController,
              anchorWindow: UIWindow?) {
             self.generation = generation
             self.pip = pip
@@ -164,10 +257,21 @@ final class PiPController: NSObject {
 
     private var current: Slot?
     /// disarm 後非同步 stop 進行中的舊組：釋放前不接受
-    /// 新 arm（同 anchor/content 雙 controller 會競態）。
+    /// 新 arm（同 anchor/content 雙 controller 會競態，
+    /// 且新窗會把共用 previewLayer 從舊窗偷走）。逾時
+    /// 亦保留至 didStop/failed，不強制釋放。
     private var retiring: Slot?
     /// 目前（或最近一輪）武裝 generation；0 = 從未武裝。
     private(set) var currentGeneration = 0
+    /// stopped/failed 後的自動重武裝抑制 latch：true 時
+    /// anchorHosted() 不自動補武裝，引擎明確 arm() 才
+    /// 解除。anchor 消失拆除不設此 latch（回宿主可補）。
+    private(set) var isAutoRearmSuppressed = false
+    /// 最近一輪已釋放、其 stopped/failed/disarmed 事件
+    /// 仍可送達的 generation（送達過濾用）：slot 已釋
+    /// 放後事件靠此登記放行；新一輪 arm 建立即清除，
+    /// 舊事件送達前被過濾。
+    private var terminalDeliveryGeneration: Int?
 
     private nonisolated let shared = PiPControllerSharedState()
     /// 事件轉送 serial queue：delegate/KVO 回呼在此依序
@@ -178,36 +282,79 @@ final class PiPController: NSObject {
     /// PiP 事件回呼（型別編碼 @MainActor 隔離）。
     var onEvent: (@MainActor (Event) -> Void)?
 
-    /// 暫停卡片內容，首次 arm 才建（預設關不繪卡）。
-    private lazy var contentView = PausedCardView()
-    private var contentViewCreated = false
+    /// PiP 窗全屏相機預覽層（公開唯讀）：供
+    /// CameraSession.attachPreviewLayer(_:) 掛 session。
+    /// 本類別持有並跨 arm/disarm 重用，收窗不解除
+    /// session 連結；videoGravity 已設 resizeAspectFill。
+    /// lazy：首次取用/arm 才建，開關關閉零成本。舊窗
+    /// 未確認收起前不建立新 controller 偷此 layer。
+    private(set) lazy var previewLayer:
+        AVCaptureVideoPreviewLayer = {
+        let layer = AVCaptureVideoPreviewLayer()
+        layer.videoGravity = .resizeAspectFill
+        layer.backgroundColor = UIColor.black.cgColor
+        layer.isOpaque = true
+        return layer
+    }()
+    private var previewLayerCreated = false
 
-    /// PiP source view（activeVideoCallSourceView）：前景偵測中由
-    /// ContentView 掛在畫面左上方的可見 chip，文案即誠實提示
-    /// 「切背景偵測暫停」；系統以此 view 的 frame 做浮起動畫與
-    /// 回 App 的還原目標。不攔截觸控。lazy：引擎取用
-    /// （開關開啟顯示 chip）才建。
+    /// 目前橫幅狀態（未武裝時 updateWarning 先存這裡，
+    /// arm 後套用到新窗）。預設等待偵測、灰底不假綠；
+    /// 每次 arm 重置回預設並重置過期計時，呼叫端 arm
+    /// 後應立即 updateWarning 送當下狀態，1.2 秒未送
+    /// 即過期自降級。
+    private var warningText = "等待偵測"
+    private var warningLevel: WarningLevel = .degraded
+    /// 最近一次有效 updateWarning（或 arm 重置）的時刻；
+    /// 過期計時器以此判定。空字串拒絕不刷新此值。
+    private var lastWarningAt: Date?
+    /// 橫幅已過期自降級（下一次有效 updateWarning 清除）。
+    private(set) var warningIsExpired = false
+    private var warningExpiryTask: Task<Void, Never>?
+    /// 節流狀態：上次實際套用 UI 的時刻/等級，與合併中
+    /// 待尾緣套用的最新文案。
+    private var lastAppliedWarningAt = Date.distantPast
+    private var lastAppliedWarningLevel: WarningLevel = .degraded
+    private var pendingWarning: (text: String, level: WarningLevel)?
+    private var warningThrottleTask: Task<Void, Never>?
+
+    /// PiP source view（activeVideoCallSourceView）：
+    /// 前景偵測中由 ContentView 掛在畫面上的可見 chip，
+    /// 系統以此 view 的 frame 做浮起動畫與回 App 的
+    /// 還原目標。不攔截觸控。lazy：引擎取用（開關開啟
+    /// 顯示 chip）才建。實際型別為監看子類別
+    /// PiPAnchorLabel（didMoveToWindow/Superview、
+    /// hidden/alpha/bounds/frame 變化回報本類別），
+    /// 對外型別維持 UILabel。
     lazy var anchorView: UILabel = {
-        let label = UILabel()
-        label.text = "PiP 暫停提示已開啟\n切背景偵測暫停"
+        let label = PiPAnchorLabel()
+        label.text = "PiP 浮窗已開啟\n切背景繼續偵測"
         label.numberOfLines = 2
         label.textAlignment = .center
         label.font = .systemFont(ofSize: 12, weight: .bold)
         label.adjustsFontSizeToFitWidth = true
         label.minimumScaleFactor = 0.8
-        label.textColor = UIColor(red: 1, green: 0.9, blue: 0.7, alpha: 1)
-        label.backgroundColor = UIColor(red: 0.10, green: 0.07,
-                                        blue: 0.02, alpha: 0.96)
+        label.textColor = UIColor(red: 0.85, green: 1,
+                                  blue: 0.88, alpha: 1)
+        label.backgroundColor = UIColor(red: 0.02, green: 0.10,
+                                        blue: 0.05, alpha: 0.96)
         label.layer.cornerRadius = 12
         label.layer.borderWidth = 1
-        label.layer.borderColor = UIColor(red: 1, green: 0.77,
-                                          blue: 0.19, alpha: 0.7).cgColor
+        label.layer.borderColor = UIColor(red: 0.30, green: 0.85,
+                                          blue: 0.45, alpha: 0.7).cgColor
         label.layer.masksToBounds = true
         label.isUserInteractionEnabled = false
         label.accessibilityLabel =
-            "PiP 暫停提示浮窗已開啟，切到背景時偵測會暫停，浮窗只顯示暫停卡片"
+            "PiP 浮窗已開啟，切到背景時浮窗顯示相機畫面與警告狀態"
         return label
     }()
+    private var anchorMonitorInstalled = false
+    /// anchor 祖先鏈 hidden/alpha 的 KVO（階層變化時重建）。
+    private var anchorAncestorObservations: [NSKeyValueObservation] = []
+    /// 最近一次判定的 anchor 就緒狀態（轉移偵測用，避免
+    /// layout 頻繁回呼重複發事件）；nil = 尚未判定。
+    private var lastAnchorReady: Bool?
+    private var anchorLossTask: Task<Void, Never>?
 
     var isArmed: Bool { current != nil }
     var isActive: Bool { current?.pip.isPictureInPictureActive ?? false }
@@ -217,57 +364,149 @@ final class PiPController: NSObject {
         current?.pip.isPictureInPicturePossible ?? false
     }
     var isDisarming: Bool { retiring != nil }
-    /// 最近一次暫停卡片幀入列是否失敗（失敗時窗內容靠
-    /// 上層 UIImageView 同圖覆蓋，仍是暫停卡片）。
-    var lastCardEnqueueFailed: Bool {
-        contentViewCreated && contentView.lastEnqueueFailed
+    /// retiring 逾時仍未 didStop（舊窗可能還在，arm 回
+    /// alreadyActive，slot 與 previewLayer 保留不偷）。
+    var isRetiringTimedOut: Bool { retiring?.retiringTimedOut ?? false }
+    /// anchor 即時就緒（在 window 內且祖先鏈可見、落在
+    /// window 內）。監看回呼即時更新標記，查詢時再以
+    /// 現況重算，不回過期快照。
+    var isAnchorReady: Bool { readyAnchorWindow() != nil }
+    /// 相容保留（舊靜態卡片入列失敗標記）：卡片入列已
+    /// 移除，恆為 false；新程式勿再依賴。
+    var lastCardEnqueueFailed: Bool { false }
+
+    /// 更新 PiP 窗警告橫幅（文字＋等級顏色：danger 紅、
+    /// caution 黃、clear 綠、degraded 灰）。未武裝時只
+    /// 存狀態，arm 後套用；浮起中即時反映。每次有效
+    /// 更新刷新 timestamp：超過 1.2 秒未更新，內部計
+    /// 時器強制 degraded「結果已過期」不假綠（偵測停止
+    /// 時呼叫端仍應主動送 degraded 對應文案）。節流：
+    /// 同文案同等級只續命不重套 UI；等級變化立即套用；
+    /// 同等級文案變化 100ms 內合併尾緣套用最新值。
+    /// 空字串（trim 後）一律拒絕：改送 degraded 過期
+    /// 文案且不刷新 timestamp，空 clear 不得假綠。
+    /// 文字宜短（大字顯示，過長自動縮小至多兩行）。
+    func updateWarning(text: String, level: WarningLevel) {
+        let trimmed = text.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            // 空字串拒 clear（及其他等級）：立即降級過期
+            // 文案，不刷新 timestamp、不續命舊狀態。
+            pendingWarning = nil
+            warningThrottleTask?.cancel()
+            warningThrottleTask = nil
+            warningText = Self.expiredWarningText
+            warningLevel = .degraded
+            warningIsExpired = true
+            lastAppliedWarningAt = Date()
+            lastAppliedWarningLevel = .degraded
+            applyWarningToSlots(text: warningText, level: .degraded)
+            scheduleWarningExpiryIfNeeded()
+            return
+        }
+
+        lastWarningAt = Date()
+        warningIsExpired = false
+        scheduleWarningExpiryIfNeeded()
+
+        // 同文案同等級且無合併待套用：UI 已顯示此狀態，
+        // 只刷新 timestamp 續命，不重套。
+        if text == warningText, level == warningLevel,
+           pendingWarning == nil {
+            return
+        }
+        warningText = text
+        warningLevel = level
+
+        let now = Date()
+        let levelChanged = level != lastAppliedWarningLevel
+        let elapsed = now.timeIntervalSince(lastAppliedWarningAt)
+        if levelChanged || elapsed >= Self.warningThrottleInterval {
+            pendingWarning = nil
+            warningThrottleTask?.cancel()
+            warningThrottleTask = nil
+            applyWarningToSlots(text: text, level: level)
+            lastAppliedWarningAt = now
+            lastAppliedWarningLevel = level
+        } else {
+            // 同等級文案高頻變化：合併，尾緣套用最新值。
+            pendingWarning = (text: text, level: level)
+            scheduleWarningThrottleFlush(
+                after: Self.warningThrottleInterval - elapsed)
+        }
     }
 
-    /// 武裝自動浮起：建立 controller 並開
-    /// canStartPictureInPictureAutomaticallyFromInline，之後使用者
-    /// 切到背景時由系統浮起暫停卡片。只在前景偵測中呼叫
-    /// （WarningEngine 把關）。anchor 不在 window 內回
-    /// .anchorNotReady 不假 armed，anchor 掛上後由
-    /// anchorHosted() 補武裝。armed 不保證能浮起：
-    /// possibleChanged 事件與引擎 watchdog 負責誠實降級。
+    /// 武裝自動浮起：建立視訊通話型 controller 並開
+    /// canStartPictureInPictureAutomaticallyFromInline，
+    /// 之後使用者切到背景時由系統浮起預覽＋橫幅窗。
+    /// 只在前景偵測中呼叫（WarningEngine 把關）。此為
+    /// 引擎明確 arm：解除 stopped/failed 後的自動重
+    /// 武裝抑制 latch。anchor 不在 window 內或祖先不
+    /// 可見回 .anchorNotReady 不假 armed，anchor 掛上
+    /// 後由 anchorHosted() 補武裝。armed 不保證能浮
+    /// 起：arm 當下 possible 初值與後續 possibleChanged
+    /// 事件、引擎 watchdog 負責誠實降級。arm 後橫幅
+    /// 重置為「等待偵測」並重置過期計時，呼叫端應立即
+    /// updateWarning，1.2 秒未送即過期自降級。
     func arm() -> ArmResult {
+        armInternal(explicit: true)
+    }
+
+    private func armInternal(explicit: Bool) -> ArmResult {
+        if explicit { isAutoRearmSuppressed = false }
+        installAnchorMonitor()
         if let current {
             return isBusy(current)
                 ? .alreadyActive(generation: current.generation)
                 : .alreadyArmed(generation: current.generation)
         }
         if let retiring {
-            return .disarming(generation: retiring.generation)
+            // 舊窗未確認收起前不重武裝、不偷共用
+            // previewLayer：未逾時回 disarming 等
+            // disarmed；逾時回 alreadyActive 誠實表明
+            // 舊窗可能還在。
+            return retiring.retiringTimedOut
+                ? .alreadyActive(generation: retiring.generation)
+                : .disarming(generation: retiring.generation)
         }
         guard AVPictureInPictureController
             .isPictureInPictureSupported() else {
             return .unsupported
         }
         guard let window = readyAnchorWindow() else {
-            shared.setAnchorInWindow(false)
+            shared.setAnchorVisible(false)
+            lastAnchorReady = false
             return .anchorNotReady
         }
+        shared.setAnchorVisible(true)
+        lastAnchorReady = true
+        rebuildAnchorAncestorObservations()
 
         currentGeneration += 1
         let generation = currentGeneration
+        // 新一輪建立：上一輪終局事件（stopped/failed/
+        // disarmed）若尚未送達即屬舊 generation，送達
+        // 前過濾，不污染新一輪。
+        terminalDeliveryGeneration = nil
 
-        let callVC = AVPictureInPictureVideoCallViewController()
-        callVC.preferredContentSize = PausedCardView.cardSize
-        contentView.removeFromSuperview()
-        contentView.translatesAutoresizingMaskIntoConstraints = false
-        callVC.view.addSubview(contentView)
-        // Auto Layout 貼齊 callVC.view，不靠建立當下 bounds
-        // （可能為零）+ autoresizingMask 猜尺寸。
-        NSLayoutConstraint.activate([
-            contentView.leadingAnchor
-                .constraint(equalTo: callVC.view.leadingAnchor),
-            contentView.trailingAnchor
-                .constraint(equalTo: callVC.view.trailingAnchor),
-            contentView.topAnchor
-                .constraint(equalTo: callVC.view.topAnchor),
-            contentView.bottomAnchor
-                .constraint(equalTo: callVC.view.bottomAnchor),
-        ])
+        // 新一輪武裝不沿用上一輪警告狀態（可能已過期）：
+        // 先回等待偵測灰底並重置過期計時，引擎 arm 後
+        // 立即 updateWarning 送當下狀態，不假綠也不假紅；
+        // 1.2 秒未送由計時器過期自降級。
+        warningText = "等待偵測"
+        warningLevel = .degraded
+        warningIsExpired = false
+        lastWarningAt = Date()
+        pendingWarning = nil
+        warningThrottleTask?.cancel()
+        warningThrottleTask = nil
+        lastAppliedWarningAt = Date()
+        lastAppliedWarningLevel = .degraded
+
+        previewLayerCreated = true
+        let callVC = PiPVideoCallViewController(
+            previewLayer: previewLayer)
+        callVC.applyWarning(text: warningText, level: warningLevel)
 
         let source = AVPictureInPictureController.ContentSource(
             activeVideoCallSourceView: anchorView,
@@ -280,55 +519,87 @@ final class PiPController: NSObject {
                         callVC: callVC, anchorWindow: window)
         current = slot   // 強引用，不可只存 local
         shared.register(id: slot.id, generation: generation)
-        shared.setAnchorInWindow(true)
+        scheduleWarningExpiryIfNeeded()
 
-        // KVO 觀察 possible（含初值）：arm 後系統判定變化
-        // 都回報引擎。回呼執行緒不保證，notify 經 serial
-        // queue 轉主執行緒；generation 以值捕捉，舊輪事件
-        // 帶舊號送出由引擎丟棄。
+        // KVO 觀察 possible 變化：回呼執行緒不保證，
+        // notify 經 serial queue 轉主執行緒並在送達前
+        // 過濾舊 generation。初值不靠 KVO .initial
+        // （時機/送達不保證），arm 當下同步查現值並
+        // 明確回報，引擎據此誠實標待驗證/失敗。
         slot.possibleObservation = pip.observe(
-            \.isPictureInPicturePossible, options: [.initial, .new]
+            \.isPictureInPicturePossible, options: [.new]
         ) { [weak self] _, change in
             guard let self, let isPossible = change.newValue
             else { return }
             self.notify(Event(generation: generation,
                               kind: .possibleChanged(isPossible)))
         }
+        notify(Event(generation: generation,
+                     kind: .possibleChanged(
+                        pip.isPictureInPicturePossible)))
 
-        // 浮起前先入列暫停卡片幀：窗一出現就是暫停宣告，
-        // 不先閃黑/舊內容再換卡片。入列被丟棄/失敗時
-        // PausedCardView 內部待 ready 補入列，另有
-        // anchorHosted/willStart/refresh 補入列時機。
-        _ = enqueueCard()
         return .armed(generation: generation)
     }
 
     /// anchor chip 已掛上畫面（ContentView onAppear）後呼叫：
-    /// - 未武裝：補武裝（等同 arm，含 anchor 就緒檢查）。
-    /// - 已武裝未浮起：重驗 anchor——被移除則拆除舊組回
-    ///   .anchorNotReady（不假 armed）；換了 window 則
-    ///   重建 controller（新 generation）；正常則補入列
-    ///   卡片幀並重發 possibleChanged 現值供引擎同步。
+    /// - 未武裝：補武裝（等同 arm，含 anchor 就緒檢查），
+    ///   但 stopped/failed 後抑制 latch 期間不自動重武裝，
+    ///   回 .anchorNotReady，須引擎明確 arm() 解除。
+    /// - retiring 中：回 disarming（逾時 alreadyActive），
+    ///   不偷舊窗 previewLayer。
+    /// - 已武裝未浮起：重驗 anchor——被移除/不可見則拆除
+    ///   舊組回 .anchorNotReady（不假 armed）；換了 window
+    ///   則重建 controller（新 generation）；正常則重套
+    ///   橫幅狀態（已過期者套過期降級，不回放舊 clear）
+    ///   並重發 possibleChanged 現值供引擎同步。
     /// - 浮起/收起進行中：不重建（會殺窗），回 .alreadyActive。
     /// 呼叫端須先把關意圖（開關開、偵測中、非 failed/
-    /// dismissed 降級保留期），本函式不判斷該不該武裝。
+    /// dismissed 降級保留期），本函式不判斷該不該武裝；
+    /// 抑制 latch 為第二道防線。
     func anchorHosted() -> ArmResult {
-        guard let slot = current else { return arm() }
+        installAnchorMonitor()
+        guard let slot = current else {
+            if retiring != nil {
+                return armInternal(explicit: false)
+            }
+            if isAutoRearmSuppressed {
+                // 收窗/失敗後不自動重武裝：只更新 anchor
+                // 標記供 restore/查詢，不建立 controller。
+                let ready = readyAnchorWindow() != nil
+                shared.setAnchorVisible(ready)
+                lastAnchorReady = ready
+                return .anchorNotReady
+            }
+            return armInternal(explicit: false)
+        }
         if isBusy(slot) {
-            shared.setAnchorInWindow(anchorView.window != nil)
+            let ready = readyAnchorWindow() != nil
+            shared.setAnchorVisible(ready)
+            lastAnchorReady = ready
             return .alreadyActive(generation: slot.generation)
         }
         guard let window = readyAnchorWindow() else {
             teardownArmedSlot(slot)
-            shared.setAnchorInWindow(false)
+            shared.setAnchorVisible(false)
+            lastAnchorReady = false
             return .anchorNotReady
         }
         if slot.anchorWindow !== window {
             teardownArmedSlot(slot)
-            return arm()
+            return armInternal(explicit: false)
         }
-        shared.setAnchorInWindow(true)
-        _ = enqueueCard()
+        shared.setAnchorVisible(true)
+        lastAnchorReady = true
+        rebuildAnchorAncestorObservations()
+        if isWarningStale() {
+            expireWarning()
+        } else {
+            slot.callVC.applyWarning(text: warningText,
+                                     level: warningLevel)
+            lastAppliedWarningAt = Date()
+            lastAppliedWarningLevel = warningLevel
+            scheduleWarningExpiryIfNeeded()
+        }
         notify(Event(generation: slot.generation,
                      kind: .possibleChanged(
                         slot.pip.isPictureInPicturePossible)))
@@ -339,12 +610,22 @@ final class PiPController: NSObject {
     /// 未浮起：立即釋放，不會有 didStop，合成 disarmed
     /// 事件（非同步送達）。浮起/浮起中/收起中/restore 中：
     /// 先關自動浮起、要求 stop，controller 與 callVC 延遲
-    /// 釋放到 didStop 或逾時（restore 期間展延），期間
-    /// arm 回 .disarming、收到 disarmed 後才可重武裝。
+    /// 釋放到 didStop（逾時保留 slot 不強制釋放、不偷
+    /// previewLayer），期間 arm 回 .disarming（逾時
+    /// .alreadyActive）、收到 disarmed 後才可重武裝。
+    /// retiring 逾時後再呼叫 disarm 會重送 stop 要求。
+    /// 不解除 previewLayer 的 session 連結（跨輪重用）；
+    /// 關閉 PiP 功能時呼叫端自行 detachPreviewLayer。
     @discardableResult
     func disarm() -> DisarmResult {
         guard let slot = current else {
             if let retiring {
+                if retiring.retiringTimedOut {
+                    // 舊窗逾時未收：重送 stop，不釋放、
+                    // 不偷 layer，等 didStop 結算。
+                    retiring.pip.stopPictureInPicture()
+                    scheduleRetiringTimeout(retiring)
+                }
                 return .stopping(generation: retiring.generation)
             }
             return .notArmed
@@ -357,29 +638,223 @@ final class PiPController: NSObject {
         if isBusy(slot) || shared.isRestoring(slot.id) {
             current = nil
             retiring = slot
-            shared.setPhase(.stopping, for: slot.id)
+            shared.transitionPhase(for: slot.id, to: .stopping)
             slot.pip.stopPictureInPicture()
             scheduleRetiringTimeout(slot)
             return .stopping(generation: slot.generation)
         }
 
-        current = nil
-        shared.unregister(id: slot.id)
-        shared.setAnchorInWindow(false)
-        removeContentView(from: slot)
-        notify(Event(generation: slot.generation, kind: .disarmed))
+        releaseSlot(slot, notifyDisarmed: true)
         return .released
     }
 
-    /// 切背景暫停當下重入列暫停卡片幀（新時間戳、
-    /// DisplayImmediately）：確保浮窗內容是當下的暫停宣告，
-    /// 不是武裝時入列後被系統 flush 掉的舊幀狀態。
-    /// 未武裝回 false；入列失敗回 false 並標記
-    /// lastCardEnqueueFailed（UIImageView 覆蓋仍在）。
+    /// 相容保留（舊「切背景重入列暫停卡片」入口）：
+    /// 卡片已移除，改為把橫幅誠實降為「偵測已暫停」
+    /// 灰底（舊呼叫點語意即偵測停止）。新程式應直接
+    /// updateWarning(text:level:) 送當下狀態。注意此
+    /// 宣告同受過期計時約束：1.2 秒無後續更新，橫幅
+    /// 轉為「結果已過期」灰底（同為 degraded，不假綠）。
+    /// 未武裝回 false；已武裝/收起中套用後回 true。
     @discardableResult
     func refreshPausedCard() -> Bool {
         guard current != nil || retiring != nil else { return false }
-        return enqueueCard()
+        updateWarning(text: "偵測已暫停", level: .degraded)
+        return true
+    }
+
+    // MARK: - 橫幅過期/節流
+
+    private func applyWarningToSlots(text: String,
+                                     level: WarningLevel) {
+        current?.callVC.applyWarning(text: text, level: level)
+        retiring?.callVC.applyWarning(text: text, level: level)
+    }
+
+    private func isWarningStale() -> Bool {
+        guard let lastWarningAt else { return true }
+        return Date().timeIntervalSince(lastWarningAt)
+            > Self.warningExpiryInterval
+    }
+
+    /// 過期計時器（單一常駐檢查任務）：睡到期限醒來
+    /// 重算年齡，未過期（期間有更新續命）再睡剩餘，
+    /// 過期即自降級。updateWarning 不反覆建/取消任務。
+    /// 無 slot（無窗可顯示）不啟動；arm/更新時補啟動。
+    /// App 被 suspend 時計時一併凍結，回復後醒來結算；
+    /// suspend 期間橫幅本就無法更新，屬誠實殘留。
+    private func scheduleWarningExpiryIfNeeded() {
+        guard warningExpiryTask == nil,
+              current != nil || retiring != nil else { return }
+        warningExpiryTask = Task { @MainActor [weak self] in
+            // 每輪弱引用重算，不強持有 controller 睡眠
+            // （更新持續續命時任務常駐，不得阻止釋放）。
+            while !Task.isCancelled {
+                let remaining: TimeInterval? = {
+                    guard let self else { return nil }
+                    guard let last = self.lastWarningAt else { return 0 }
+                    return Self.warningExpiryInterval
+                        - Date().timeIntervalSince(last)
+                }()
+                guard let remaining else { return }
+                if remaining <= 0 {
+                    guard let self else { return }
+                    self.warningExpiryTask = nil
+                    if self.current != nil || self.retiring != nil {
+                        self.expireWarning()
+                    }
+                    return
+                }
+                try? await Task.sleep(
+                    nanoseconds: UInt64(remaining * 1_000_000_000))
+            }
+        }
+    }
+
+    /// 強制過期自降級：灰底「結果已過期」，取消合併中
+    /// 的舊文案套用，不刷新 timestamp（下一次有效
+    /// updateWarning 才解除過期狀態）。
+    private func expireWarning() {
+        pendingWarning = nil
+        warningThrottleTask?.cancel()
+        warningThrottleTask = nil
+        warningText = Self.expiredWarningText
+        warningLevel = .degraded
+        warningIsExpired = true
+        lastAppliedWarningAt = Date()
+        lastAppliedWarningLevel = .degraded
+        applyWarningToSlots(text: warningText, level: .degraded)
+    }
+
+    private func scheduleWarningThrottleFlush(after delay: TimeInterval) {
+        guard warningThrottleTask == nil else { return }
+        warningThrottleTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(
+                nanoseconds: UInt64(max(delay, 0) * 1_000_000_000))
+            guard let self, !Task.isCancelled else { return }
+            self.warningThrottleTask = nil
+            guard let pending = self.pendingWarning,
+                  !self.warningIsExpired,
+                  pending.text == self.warningText,
+                  pending.level == self.warningLevel else { return }
+            self.pendingWarning = nil
+            self.applyWarningToSlots(text: pending.text,
+                                     level: pending.level)
+            self.lastAppliedWarningAt = Date()
+            self.lastAppliedWarningLevel = pending.level
+        }
+    }
+
+    // MARK: - anchor 監看
+
+    /// 安裝 anchor 監看回呼（冪等）：子類別回報自身
+    /// window/superview/hidden/alpha/bounds/frame 變化，
+    /// 祖先鏈 hidden/alpha 由 KVO 補齊（階層變化重建）。
+    private func installAnchorMonitor() {
+        guard !anchorMonitorInstalled,
+              let anchor = anchorView as? PiPAnchorLabel else { return }
+        anchorMonitorInstalled = true
+        anchor.onAnchorChanged = { [weak self] hierarchyChanged in
+            self?.dispatchAnchorVisibilityChanged(
+                hierarchyChanged: hierarchyChanged)
+        }
+        rebuildAnchorAncestorObservations()
+        let ready = readyAnchorWindow() != nil
+        shared.setAnchorVisible(ready)
+        lastAnchorReady = ready
+    }
+
+    private nonisolated func dispatchAnchorVisibilityChanged(
+        hierarchyChanged: Bool) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                self.anchorVisibilityChanged(
+                    hierarchyChanged: hierarchyChanged)
+            }
+        } else {
+            Task { @MainActor [weak self] in
+                self?.anchorVisibilityChanged(
+                    hierarchyChanged: hierarchyChanged)
+            }
+        }
+    }
+
+    private func rebuildAnchorAncestorObservations() {
+        anchorAncestorObservations.forEach { $0.invalidate() }
+        anchorAncestorObservations.removeAll()
+        var view = anchorView.superview
+        while let ancestor = view {
+            anchorAncestorObservations.append(
+                ancestor.observe(\.isHidden, options: [.new]) {
+                    [weak self] _, _ in
+                    self?.dispatchAnchorVisibilityChanged(
+                        hierarchyChanged: false)
+                })
+            anchorAncestorObservations.append(
+                ancestor.observe(\.alpha, options: [.new]) {
+                    [weak self] _, _ in
+                    self?.dispatchAnchorVisibilityChanged(
+                        hierarchyChanged: false)
+                })
+            view = ancestor.superview
+        }
+    }
+
+    /// anchor 可見性轉移處理：即時重算就緒狀態並更新
+    /// shared 標記（restore 讀此標記或主執行緒即時值）。
+    /// 消失/不可見：發 possibleChanged(false) 標記；
+    /// 已武裝未浮起者寬限 0.3 秒仍未回復即拆除並發
+    /// disarmed（不假 armed、不設抑制 latch，回宿主後
+    /// anchorHosted 可補武裝）；浮起/收起中不殺窗。
+    /// 回復：取消拆除排程，同 window 者重發 possible
+    /// 現值同步引擎；換 window 者發 false 等 anchorHosted
+    /// 重建，不自動重武裝繞過引擎意圖把關。
+    private func anchorVisibilityChanged(hierarchyChanged: Bool) {
+        if hierarchyChanged {
+            rebuildAnchorAncestorObservations()
+        }
+        let readyWindow = readyAnchorWindow()
+        let ready = readyWindow != nil
+        shared.setAnchorVisible(ready)
+        let wasReady = lastAnchorReady
+        lastAnchorReady = ready
+
+        if ready {
+            anchorLossTask?.cancel()
+            anchorLossTask = nil
+            guard wasReady == false, let slot = current else { return }
+            if slot.anchorWindow === readyWindow {
+                notify(Event(generation: slot.generation,
+                             kind: .possibleChanged(
+                                slot.pip.isPictureInPicturePossible)))
+            } else {
+                notify(Event(generation: slot.generation,
+                             kind: .possibleChanged(false)))
+            }
+            return
+        }
+
+        // 已知消失狀態的重複回呼不重發事件。
+        guard wasReady != false else { return }
+        if let slot = current ?? retiring {
+            notify(Event(generation: slot.generation,
+                         kind: .possibleChanged(false)))
+        }
+        guard let slot = current, !isBusy(slot) else { return }
+        let generation = slot.generation
+        anchorLossTask?.cancel()
+        anchorLossTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(
+                Self.anchorLossGraceInterval * 1_000_000_000))
+            guard let self, !Task.isCancelled else { return }
+            self.anchorLossTask = nil
+            guard let slot = self.current,
+                  slot.generation == generation,
+                  !self.isBusy(slot),
+                  self.readyAnchorWindow() == nil else { return }
+            self.releaseSlot(slot, notifyDisarmed: true)
+            self.shared.setAnchorVisible(false)
+            self.lastAnchorReady = false
+        }
     }
 
     // MARK: - 內部狀態
@@ -395,43 +870,82 @@ final class PiPController: NSObject {
         }
     }
 
-    /// anchor 就緒判定：在 window 內、可見、尺寸非零。
+    /// anchor 就緒判定：在 window 內、anchor 與整條祖先
+    /// 鏈（含 window）皆未 hidden、alpha 累乘 > 0.01、
+    /// 尺寸非零，且 anchor 在 window 座標的矩形與
+    /// window bounds 有交集（未被移出畫面）。
     private func readyAnchorWindow() -> UIWindow? {
         guard let window = anchorView.window,
-              !anchorView.bounds.isEmpty,
-              !anchorView.isHidden,
-              anchorView.alpha > 0.01 else { return nil }
+              !anchorView.bounds.isEmpty else { return nil }
+        var effectiveAlpha: CGFloat = 1
+        var view: UIView? = anchorView
+        while let current = view {
+            if current.isHidden || current.bounds.isEmpty {
+                return nil
+            }
+            effectiveAlpha *= current.alpha
+            if effectiveAlpha <= 0.01 { return nil }
+            view = current.superview
+        }
+        let rectInWindow = anchorView.convert(anchorView.bounds,
+                                              to: window)
+        let visibleRect = rectInWindow.intersection(window.bounds)
+        guard !visibleRect.isNull,
+              visibleRect.width > 0,
+              visibleRect.height > 0 else { return nil }
         return window
     }
 
     /// 拆除已武裝未浮起的舊組（anchor 失效/換宿主重建前）。
-    /// 未浮起無非同步 stop/restore，可立即釋放；不發事件，
-    /// 後續 arm/anchorNotReady 結果即引擎同步依據。
+    /// 未浮起無非同步 stop/restore，可立即釋放；disarmed
+    /// 照發（恰一次），後續立即 arm 新 generation 時舊
+    /// disarmed 會在送達前被過濾，不污染新一輪。
     private func teardownArmedSlot(_ slot: Slot) {
+        releaseSlot(slot, notifyDisarmed: true)
+    }
+
+    /// 統一釋放點：關自動浮起、停 KVO/計時、移出
+    /// current/retiring、解除登記、卸 previewLayer、
+    /// 登記終局事件可送達 generation，並依參數發
+    /// disarmed（slot 守衛保證恰一次）。stopped/failed/
+    /// disarm/anchor 拆除皆匯入此處，disarmed 送達
+    /// 一致。只在窗確認收起/未浮起時呼叫，retiring
+    /// 逾時不走此路（保留 slot 不偷 layer）。
+    private func releaseSlot(_ slot: Slot, notifyDisarmed: Bool) {
         slot.pip.canStartPictureInPictureAutomaticallyFromInline = false
         slot.possibleObservation?.invalidate()
         slot.possibleObservation = nil
+        slot.timeoutTask?.cancel()
+        slot.timeoutTask = nil
+        anchorLossTask?.cancel()
+        anchorLossTask = nil
         if current === slot { current = nil }
+        if retiring === slot { retiring = nil }
         shared.unregister(id: slot.id)
-        removeContentView(from: slot)
+        shared.setAnchorVisible(readyAnchorWindow() != nil)
+        removePreviewLayer(from: slot)
+        terminalDeliveryGeneration = slot.generation
+        if current == nil, retiring == nil {
+            warningExpiryTask?.cancel()
+            warningExpiryTask = nil
+            warningThrottleTask?.cancel()
+            warningThrottleTask = nil
+            pendingWarning = nil
+        }
+        if notifyDisarmed, !slot.disarmedNotified {
+            slot.disarmedNotified = true
+            notify(Event(generation: slot.generation, kind: .disarmed))
+        }
     }
 
-    private func removeContentView(from slot: Slot) {
-        guard contentViewCreated,
-              contentView.superview === slot.callVC.view else { return }
-        contentView.removeFromSuperview()
-    }
-
-    private func enqueueCard() -> Bool {
-        contentViewCreated = true
-        return contentView.enqueuePausedCard()
-    }
-
-    /// 入列曾失敗時補入列（didStart/possible 轉 true 等時機）。
-    private func retryCardEnqueueIfNeeded() {
-        guard contentViewCreated, contentView.lastEnqueueFailed,
-              current != nil || retiring != nil else { return }
-        _ = enqueueCard()
+    /// 把共用 previewLayer 從該組 callVC 卸下（layer 本身
+    /// 由本類別持有、session 連結保留，下一輪 arm 重掛）。
+    /// 只在釋放點呼叫；舊窗未收起前不卸、不偷。
+    private func removePreviewLayer(from slot: Slot) {
+        guard previewLayerCreated,
+              previewLayer.superlayer === slot.callVC.view.layer
+        else { return }
+        previewLayer.removeFromSuperlayer()
     }
 
     private func scheduleRetiringTimeout(_ slot: Slot) {
@@ -444,11 +958,15 @@ final class PiPController: NSObject {
         }
     }
 
-    /// didStop 逾時未到（silent stop）：強制釋放避免永久
-    /// 卡在 disarming。restore 進行中先展延（最多 2 次，
-    /// 共約 9 秒），不釋放還原目標；展延耗盡仍強制釋放
-    /// ——窗/還原實際狀態未知，誠實只發 disarmed，
-    /// 不假發 stopped，引擎文案不可宣稱窗已收起。
+    /// didStop 逾時未到（silent stop）：不強制釋放。
+    /// restore 進行中先展延（最多 2 次，共約 9 秒）；
+    /// 展延耗盡/無 restore 亦只標記 retiringTimedOut
+    /// 並保留 slot、登記與 previewLayer——舊窗可能還
+    /// 在顯示，釋放後重 arm 會與舊窗重疊並偷走共用
+    /// previewLayer。arm 誠實回 alreadyActive，不假發
+    /// stopped/disarmed；didStop/failed 到達才釋放並
+    /// 補發 disarmed。橫幅過期計時照常運作，舊窗不
+    /// 停在假綠。
     private func retiringTimedOut(generation: Int) {
         guard let slot = retiring, slot.generation == generation
         else { return }
@@ -458,85 +976,79 @@ final class PiPController: NSObject {
             scheduleRetiringTimeout(slot)
             return
         }
-        retiring = nil
         slot.timeoutTask = nil
-        slot.possibleObservation?.invalidate()
-        slot.possibleObservation = nil
-        shared.unregister(id: slot.id)
-        shared.setAnchorInWindow(false)
-        removeContentView(from: slot)
-        notify(Event(generation: generation, kind: .disarmed))
+        slot.retiringTimedOut = true
+        if isWarningStale() { expireWarning() }
     }
 
     /// didStop 後釋放（stopped 事件已先送達引擎，引擎在
     /// 事件處理中呼叫 disarm 會先把 current 移入 retiring，
-    /// 此處接手完成釋放並補發 disarmed）。使用者收起而
-    /// 引擎未 disarm 時自動拆除，防下次切背景自動重浮。
+    /// 此處接手完成釋放）。無論引擎是否 disarm、slot 在
+    /// current 或 retiring，皆釋放並補發 disarmed（恰
+    /// 一次）；設自動重武裝抑制 latch，anchorHosted 不
+    /// 自動重浮，須引擎明確 arm。已逾時保留的 slot 亦
+    /// 在此結算。
     private func handleDidStop(id: ObjectIdentifier, generation: Int) {
         shared.endRestore(id)
+        if generation == currentGeneration {
+            isAutoRearmSuppressed = true
+        }
         if let slot = retiring, slot.id == id {
-            retiring = nil
-            slot.timeoutTask?.cancel()
-            slot.timeoutTask = nil
-            slot.possibleObservation?.invalidate()
-            slot.possibleObservation = nil
-            shared.unregister(id: id)
-            shared.setAnchorInWindow(false)
-            removeContentView(from: slot)
-            if slot.stopRequested {
-                notify(Event(generation: generation, kind: .disarmed))
-            }
+            releaseSlot(slot, notifyDisarmed: true)
             return
         }
         if let slot = current, slot.id == id {
-            current = nil
-            slot.pip.canStartPictureInPictureAutomaticallyFromInline
-                = false
-            slot.possibleObservation?.invalidate()
-            slot.possibleObservation = nil
-            shared.unregister(id: id)
-            shared.setAnchorInWindow(false)
-            removeContentView(from: slot)
+            releaseSlot(slot, notifyDisarmed: true)
         }
-        // 已逾時強制釋放的舊組：delegate 已依登記過濾，
-        // 走到此處代表無事可做。
+        // slot 已由引擎在 stopped 處理中立即釋放者，
+        // disarmed 已由該路徑發出，此處無事可做。
     }
 
     /// 浮起失敗後釋放（failed 事件已先送達）：controller
-    /// 未浮起，可立即釋放，引擎之後可重新 arm 重試。
+    /// 未浮起，可立即釋放並補發 disarmed（恰一次）；
+    /// 設抑制 latch，anchorHosted 不自動重試，須引擎
+    /// 明確 arm。引擎在 failed 處理中已 disarm 釋放者，
+    /// 此處只補 latch、不重發 disarmed。
     private func handleFailed(id: ObjectIdentifier, generation: Int) {
         shared.endRestore(id)
+        if generation == currentGeneration {
+            isAutoRearmSuppressed = true
+        }
         if let slot = retiring, slot.id == id {
-            retiring = nil
-            slot.timeoutTask?.cancel()
-            slot.timeoutTask = nil
-            slot.possibleObservation?.invalidate()
-            slot.possibleObservation = nil
-            shared.unregister(id: id)
-            shared.setAnchorInWindow(false)
-            removeContentView(from: slot)
-            if slot.stopRequested {
-                notify(Event(generation: generation, kind: .disarmed))
-            }
+            releaseSlot(slot, notifyDisarmed: true)
             return
         }
         if let slot = current, slot.id == id {
-            current = nil
-            slot.pip.canStartPictureInPictureAutomaticallyFromInline
-                = false
-            slot.possibleObservation?.invalidate()
-            slot.possibleObservation = nil
-            shared.unregister(id: id)
-            shared.setAnchorInWindow(false)
-            removeContentView(from: slot)
+            releaseSlot(slot, notifyDisarmed: true)
+        }
+    }
+
+    /// 事件送達前過濾舊 generation：現行 current/retiring
+    /// 的事件放行；slot 已釋放者只放行最近一輪終局事件
+    /// （stopped/failed/disarmed，且 generation 仍為最
+    /// 新一輪）；其餘（舊輪 willStart/started/
+    /// possibleChanged、新輪已建立後的舊終局事件）丟棄。
+    private func shouldDeliver(_ event: Event) -> Bool {
+        if current?.generation == event.generation
+            || retiring?.generation == event.generation {
+            return true
+        }
+        guard event.generation == currentGeneration,
+              event.generation == terminalDeliveryGeneration
+        else { return false }
+        switch event.kind {
+        case .stopped, .failed, .disarmed:
+            return true
+        case .willStart, .started, .possibleChanged:
+            return false
         }
     }
 }
 
 /// 跨執行緒共享狀態（delegate/KVO 回呼執行緒不保證）：
 /// controller 身分 → generation 登記、phase、restore 進行中、
-/// anchor 是否在 window。全部 NSLock 保護，delegate 當下
-/// 同步讀寫，disarm/restore 決策不依賴非同步任務排程。
+/// anchor 可見性。全部 NSLock 保護，delegate 當下同步
+/// 讀寫，disarm/restore 決策不依賴非同步任務排程。
 private enum PiPControllerPhase: Sendable {
     case armed, starting, active, stopping
 }
@@ -546,7 +1058,7 @@ private final class PiPControllerSharedState: @unchecked Sendable {
     private var generations: [ObjectIdentifier: Int] = [:]
     private var phases: [ObjectIdentifier: PiPControllerPhase] = [:]
     private var restoring: Set<ObjectIdentifier> = []
-    private var anchorInWindow = false
+    private var anchorVisible = false
 
     func register(id: ObjectIdentifier, generation: Int) {
         lock.lock(); defer { lock.unlock() }
@@ -568,9 +1080,31 @@ private final class PiPControllerSharedState: @unchecked Sendable {
         return generations[id]
     }
 
-    func setPhase(_ phase: PiPControllerPhase, for id: ObjectIdentifier) {
+    /// phase 轉移守衛（原子檢查＋寫入）：只允許
+    /// armed→starting/active/stopping、
+    /// starting→active/stopping、active→stopping、
+    /// stopping→stopping。stopping 後遲到的 willStart/
+    /// started 轉移失敗，呼叫端丟棄事件、不覆寫狀態。
+    /// 未登記者回 false。
+    @discardableResult
+    func transitionPhase(for id: ObjectIdentifier,
+                         to newPhase: PiPControllerPhase) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        if generations[id] != nil { phases[id] = phase }
+        guard generations[id] != nil else { return false }
+        let oldPhase = phases[id] ?? .armed
+        let allowed: Bool
+        switch (oldPhase, newPhase) {
+        case (.armed, .starting), (.armed, .active),
+             (.armed, .stopping),
+             (.starting, .active), (.starting, .stopping),
+             (.active, .stopping),
+             (.stopping, .stopping):
+            allowed = true
+        default:
+            allowed = false
+        }
+        if allowed { phases[id] = newPhase }
+        return allowed
     }
 
     func phase(for id: ObjectIdentifier) -> PiPControllerPhase? {
@@ -578,9 +1112,16 @@ private final class PiPControllerSharedState: @unchecked Sendable {
         return phases[id]
     }
 
-    func beginRestore(_ id: ObjectIdentifier) {
+    /// restore 原子登記：同一鎖內驗證 controller 仍登記
+    /// 中、登記 restoring、讀 anchor 可見性快照。未登記
+    /// （已釋放的舊 controller）回 nil，呼叫端回
+    /// completion(false)；已登記者回可見性，呼叫端以此
+    /// 回 completion，不假裝還原成功。
+    func beginRestore(_ id: ObjectIdentifier) -> Bool? {
         lock.lock(); defer { lock.unlock() }
+        guard generations[id] != nil else { return nil }
         restoring.insert(id)
+        return anchorVisible
     }
 
     func endRestore(_ id: ObjectIdentifier) {
@@ -593,27 +1134,32 @@ private final class PiPControllerSharedState: @unchecked Sendable {
         return restoring.contains(id)
     }
 
-    func setAnchorInWindow(_ value: Bool) {
+    func setAnchorVisible(_ value: Bool) {
         lock.lock(); defer { lock.unlock() }
-        anchorInWindow = value
-    }
-
-    func isAnchorInWindow() -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        return anchorInWindow
+        anchorVisible = value
     }
 }
 
 extension PiPController: AVPictureInPictureControllerDelegate {
     /// 事件轉送：serial queue 依序建立主執行緒任務保序；
-    /// followUp 在事件送達引擎之後同任務執行（釋放/補入列
-    /// 不搶在事件之前）。強捕捉僅至執行完畢，不形成循環。
+    /// 送達前過濾舊 generation（shouldDeliver），被過濾
+    /// 者不送達引擎，但 followUp 照常執行（釋放不因
+    /// 事件被丟棄而卡住）。followUp 在事件送達引擎之後
+    /// 同任務執行（釋放不搶在事件之前）。強捕捉僅至
+    /// 執行完畢，不形成循環。
     nonisolated private func notify(
         _ event: Event,
         then followUp: (@MainActor () -> Void)? = nil) {
         eventQueue.async {
             Task { @MainActor in
-                self.onEvent?(event)
+                if self.shouldDeliver(event) {
+                    self.onEvent?(event)
+                    if case .disarmed = event.kind,
+                       self.terminalDeliveryGeneration
+                           == event.generation {
+                        self.terminalDeliveryGeneration = nil
+                    }
+                }
                 followUp?()
             }
         }
@@ -623,44 +1169,38 @@ extension PiPController: AVPictureInPictureControllerDelegate {
         _ controller: AVPictureInPictureController) {
         let id = ObjectIdentifier(controller)
         guard let generation = shared.generation(for: id) else { return }
-        shared.setPhase(.starting, for: id)
-        // 最早暫停訊號先送引擎停偵測，再補入列定版卡片；
-        // 本類別不直接碰偵測狀態。
-        notify(Event(generation: generation, kind: .willStart)) {
-            [weak self] in
-            guard let self,
-                  self.current?.id == id || self.retiring?.id == id
-            else { return }
-            _ = self.enqueueCard()
-        }
+        // stopping 後遲到的 willStart：轉移守衛擋下，
+        // 不覆寫 stopping、不送達事件。
+        guard shared.transitionPhase(for: id, to: .starting)
+        else { return }
+        notify(Event(generation: generation, kind: .willStart))
     }
 
     nonisolated func pictureInPictureControllerDidStartPictureInPicture(
         _ controller: AVPictureInPictureController) {
         let id = ObjectIdentifier(controller)
         guard let generation = shared.generation(for: id) else { return }
-        shared.setPhase(.active, for: id)
-        notify(Event(generation: generation, kind: .started)) {
-            [weak self] in
-            self?.retryCardEnqueueIfNeeded()
-        }
+        guard shared.transitionPhase(for: id, to: .active)
+        else { return }
+        notify(Event(generation: generation, kind: .started))
     }
 
     nonisolated func pictureInPictureControllerWillStopPictureInPicture(
         _ controller: AVPictureInPictureController) {
         // 只同步 phase 供 disarm 決策；對外事件以 didStop
         // 的 stopped 為準，不另發 willStop 免引擎雙重降級。
-        shared.setPhase(.stopping, for: ObjectIdentifier(controller))
+        shared.transitionPhase(
+            for: ObjectIdentifier(controller), to: .stopping)
     }
 
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(
         _ controller: AVPictureInPictureController) {
         let id = ObjectIdentifier(controller)
         guard let generation = shared.generation(for: id) else { return }
-        shared.setPhase(.stopping, for: id)
-        // 窗被收起：偵測本來就已暫停，誠實降級文案由
-        // WarningEngine 處理，不可繼續宣稱保護中。
-        // stopped 先送達，釋放/補發 disarmed 在其後。
+        shared.transitionPhase(for: id, to: .stopping)
+        // 窗被收起：誠實降級文案由 WarningEngine 處理，
+        // 不可繼續宣稱保護中。stopped 先送達，釋放/補發
+        // disarmed 在其後（恰一次，見 handleDidStop）。
         notify(Event(generation: generation, kind: .stopped)) {
             [weak self] in
             self?.handleDidStop(id: id, generation: generation)
@@ -672,6 +1212,8 @@ extension PiPController: AVPictureInPictureControllerDelegate {
         failedToStartPictureInPictureWithError error: Error) {
         let id = ObjectIdentifier(controller)
         guard let generation = shared.generation(for: id) else { return }
+        shared.transitionPhase(for: id, to: .stopping)
+        // failed 先送達，釋放/補發 disarmed 在其後。
         notify(Event(generation: generation,
                      kind: .failed(error.localizedDescription))) {
             [weak self] in
@@ -687,289 +1229,197 @@ extension PiPController: AVPictureInPictureControllerDelegate {
         _ controller: AVPictureInPictureController,
         restoreUserInterfaceForPictureInPictureStopWithCompletionHandler
         completionHandler: @escaping @Sendable (Bool) -> Void) {
-        // 使用者點 PiP 窗回 App：anchor 仍在 window 才誠實
-        // 回 true（介面在、遮罩呈現暫停，偵測不自動恢復，
-        // 由使用者手動重新啟動）；anchor 已不在 window 回
-        // false，不假裝還原成功。restore 期間登記
-        // restoring，disarm/逾時不釋放還原目標，
+        // 使用者點 PiP 窗回 App：anchor 即時在 window 內
+        // 且祖先鏈可見才誠實回 true（介面在，偵測狀態由
+        // 引擎決定）；anchor 已消失/不可見回 false，不
+        // 假裝還原成功。主執行緒回呼時先以即時現況刷新
+        // 可見性標記，再由 beginRestore 在同一鎖內原子
+        // 驗證登記＋登記 restoring＋讀可見性；非主執行緒
+        // 用監看回呼維護的標記（消失即更新，非過期快照）。
+        // restore 期間 disarm/逾時不釋放還原目標，
         // didStop 時解除。
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                shared.setAnchorVisible(readyAnchorWindow() != nil)
+            }
+        }
         let id = ObjectIdentifier(controller)
-        guard shared.generation(for: id) != nil else {
+        guard let anchorVisible = shared.beginRestore(id) else {
             completionHandler(false)
             return
         }
-        shared.beginRestore(id)
-        completionHandler(shared.isAnchorInWindow())
+        completionHandler(anchorVisible)
     }
 }
 
-/// PiP 窗內容：靜態「偵測已暫停」卡片。
-/// 底層 AVSampleBufferDisplayLayer 入列繪好的卡片幀，上層同圖
-/// UIImageView 不透明覆蓋；兩條路徑內容一致，皆非相機畫面。
-/// 只在主執行緒建立/使用（PiPController 為 @MainActor，
-/// requestMediaDataWhenReady 回呼指定 main queue），
-/// 本類別不標隔離，避免 UIView override 的隔離推論問題。
-private final class PausedCardView: UIView {
-    static let cardSize = CGSize(width: 540, height: 720)
+/// anchor 監看子類別：自身 window/superview 階層與
+/// hidden/alpha/bounds/frame 變化即回報 PiPController
+/// （祖先鏈變化由 controller 的 KVO 補齊）。回呼在
+/// UIKit 變更當下同步觸發（主執行緒），controller 以
+/// 轉移偵測去重，layout 頻繁回呼不重複發事件。
+private final class PiPAnchorLabel: UILabel {
+    /// 參數 hierarchyChanged：window/superview 變化為
+    /// true（controller 需重建祖先 KVO），其餘為 false。
+    var onAnchorChanged: ((Bool) -> Void)?
 
-    override class var layerClass: AnyClass {
-        AVSampleBufferDisplayLayer.self
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        onAnchorChanged?(true)
     }
 
-    private var displayLayer: AVSampleBufferDisplayLayer {
-        layer as! AVSampleBufferDisplayLayer
+    override func didMoveToSuperview() {
+        super.didMoveToSuperview()
+        onAnchorChanged?(true)
     }
 
-    private let cardImage: UIImage
-    private let imageView: UIImageView
-    /// 卡片 pixel buffer 快取：每次入列只換新時間戳包裝，
-    /// 不重繪 540×720。
-    private var cachedPixelBuffer: CVPixelBuffer?
-    /// 最近一次入列失敗標記（PiPController 讀取回報）；
-    /// 失敗期間窗內容靠 UIImageView 覆蓋，仍是暫停卡片。
-    private(set) var lastEnqueueFailed = false
-    private var pendingEnqueue = false
-    private var mediaDataRequestActive = false
-    private var mediaDataRetryCount = 0
+    override var isHidden: Bool {
+        didSet {
+            if isHidden != oldValue { onAnchorChanged?(false) }
+        }
+    }
 
-    override init(frame: CGRect) {
-        cardImage = Self.makeCardImage()
-        imageView = UIImageView(image: cardImage)
-        super.init(frame: frame)
-        backgroundColor = UIColor(red: 0.08, green: 0.11,
-                                  blue: 0.16, alpha: 1)
-        isOpaque = true
-        displayLayer.videoGravity = .resizeAspectFill
-        displayLayer.backgroundColor = backgroundColor?.cgColor
-        displayLayer.isOpaque = true
-        imageView.contentMode = .scaleAspectFill
-        imageView.clipsToBounds = true
-        imageView.isOpaque = true
-        imageView.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(imageView)
-        NSLayoutConstraint.activate([
-            imageView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            imageView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            imageView.topAnchor.constraint(equalTo: topAnchor),
-            imageView.bottomAnchor.constraint(equalTo: bottomAnchor),
-        ])
+    override var alpha: CGFloat {
+        didSet {
+            if alpha != oldValue { onAnchorChanged?(false) }
+        }
+    }
+
+    override var bounds: CGRect {
+        didSet {
+            if bounds != oldValue { onAnchorChanged?(false) }
+        }
+    }
+
+    override var frame: CGRect {
+        didSet {
+            if frame != oldValue { onAnchorChanged?(false) }
+        }
+    }
+}
+
+/// PiP 窗內容 VC：視訊通話型（AVPictureInPictureVideoCall
+/// ViewController 子類），直式 9:16（720×1280 比例，
+/// preferredContentSize 以 360×640pt 表達同一比例）。
+/// view 內全屏 AVCaptureVideoPreviewLayer（由
+/// PiPController 持有、傳入共用，resizeAspectFill），
+/// 其上疊頂部警告橫幅（大字、等級顏色）。只在主執行緒
+/// 建立/使用（PiPController 為 @MainActor，UIKit 類別
+/// 本身主執行緒隔離），不另標隔離避免 override 推論問題。
+private final class PiPVideoCallViewController:
+    AVPictureInPictureVideoCallViewController {
+
+    private let previewLayer: AVCaptureVideoPreviewLayer
+    private let bannerView = UIView()
+    private let bannerLabel = UILabel()
+    /// view 尚未載入時 applyWarning 先存狀態，viewDidLoad
+    /// 後套用（arm 當下即呼叫 applyWarning，view 可能
+    /// 還沒被系統載入）。
+    private var pendingText = "等待偵測"
+    private var pendingLevel: PiPWarningLevel = .degraded
+
+    init(previewLayer: AVCaptureVideoPreviewLayer) {
+        self.previewLayer = previewLayer
+        super.init(nibName: nil, bundle: nil)
+        preferredContentSize = CGSize(width: 360, height: 640)
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) {
-        fatalError("PausedCardView 不支援 storyboard 初始化")
+        fatalError("PiPVideoCallViewController 不支援 storyboard 初始化")
     }
 
-    /// 把暫停卡片幀入列 display layer（DisplayImmediately，
-    /// 不設 controlTimebase）。入列前查 status/error/
-    /// requiresFlushToResumeDecoding，失敗先 flush；
-    /// layer 未 ready 時登記 pending，ready 回呼補入列
-    /// （武裝當下入列被丟棄不再無人補）；入列後再查
-    /// status/error，失敗 flush 後以新時間戳重試一次。
-    /// 仍失敗標記 lastEnqueueFailed 並回 false，上層
-    /// UIImageView 仍是不透明暫停卡片，不退化成黑窗/舊幀。
-    @discardableResult
-    func enqueuePausedCard() -> Bool {
-        enqueuePausedCard(fromMediaDataCallback: false)
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+        view.isOpaque = true
+
+        // 預覽層全屏墊底（frame 在 viewDidLayoutSubviews
+        // 跟隨 bounds）；addSublayer 會自動從舊宿主卸下。
+        // 跨輪重用同一 layer 的前提是舊窗已確認收起：
+        // PiPController 在 retiring 未 didStop（含逾時）
+        // 前不建立新 VC/controller，故此處不會把 layer
+        // 從仍顯示的舊窗偷走。
+        previewLayer.videoGravity = .resizeAspectFill
+        previewLayer.removeFromSuperlayer()
+        view.layer.addSublayer(previewLayer)
+
+        bannerView.translatesAutoresizingMaskIntoConstraints = false
+        bannerView.isUserInteractionEnabled = false
+        view.addSubview(bannerView)
+
+        bannerLabel.numberOfLines = 2
+        bannerLabel.textAlignment = .center
+        bannerLabel.font = .systemFont(ofSize: 36, weight: .heavy)
+        bannerLabel.adjustsFontSizeToFitWidth = true
+        bannerLabel.minimumScaleFactor = 0.45
+        bannerLabel.translatesAutoresizingMaskIntoConstraints = false
+        bannerView.addSubview(bannerLabel)
+
+        // 橫幅貼頂全寬（PiP 窗無 safe area 顧慮，貼
+        // view 頂緣）；高度由文字撐開、至少 64pt，
+        // 縮到 PiP 窗尺寸仍可讀。
+        NSLayoutConstraint.activate([
+            bannerView.leadingAnchor
+                .constraint(equalTo: view.leadingAnchor),
+            bannerView.trailingAnchor
+                .constraint(equalTo: view.trailingAnchor),
+            bannerView.topAnchor.constraint(equalTo: view.topAnchor),
+            bannerView.heightAnchor
+                .constraint(greaterThanOrEqualToConstant: 64),
+            bannerLabel.leadingAnchor
+                .constraint(equalTo: bannerView.leadingAnchor,
+                            constant: 12),
+            bannerLabel.trailingAnchor
+                .constraint(equalTo: bannerView.trailingAnchor,
+                            constant: -12),
+            bannerLabel.topAnchor
+                .constraint(equalTo: bannerView.topAnchor,
+                            constant: 8),
+            bannerLabel.bottomAnchor
+                .constraint(equalTo: bannerView.bottomAnchor,
+                            constant: -8),
+        ])
+
+        applyWarning(text: pendingText, level: pendingLevel)
     }
 
-    private func enqueuePausedCard(fromMediaDataCallback: Bool) -> Bool {
-        if !fromMediaDataCallback { mediaDataRetryCount = 0 }
-        if displayLayer.status == .failed
-            || displayLayer.error != nil
-            || displayLayer.requiresFlushToResumeDecoding {
-            displayLayer.flush()
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        // 預覽層全屏跟隨 bounds（PiP 窗縮放/比例變化時
+        // 同步）；只在仍掛在本 view 時調整，避免動到
+        // 已被下一輪 VC 接走的共用 layer。
+        if previewLayer.superlayer === view.layer {
+            previewLayer.frame = view.bounds
         }
-        guard displayLayer.isReadyForMoreMediaData else {
-            pendingEnqueue = true
-            lastEnqueueFailed = true
-            requestMediaDataIfNeeded()
-            return false
-        }
-        if enqueueOnce() {
-            pendingEnqueue = false
-            lastEnqueueFailed = false
-            stopRequestingMediaDataIfNeeded()
-            return true
-        }
-        displayLayer.flush()
-        if displayLayer.isReadyForMoreMediaData, enqueueOnce() {
-            pendingEnqueue = false
-            lastEnqueueFailed = false
-            stopRequestingMediaDataIfNeeded()
-            return true
-        }
-        pendingEnqueue = true
-        lastEnqueueFailed = true
-        requestMediaDataIfNeeded()
-        return false
+        // 橫幅永遠在預覽之上。
+        view.bringSubviewToFront(bannerView)
     }
 
-    private func enqueueOnce() -> Bool {
-        guard let sampleBuffer = makeSampleBuffer() else { return false }
-        displayLayer.enqueue(sampleBuffer)
-        return displayLayer.status != .failed
-            && displayLayer.error == nil
-            && !displayLayer.requiresFlushToResumeDecoding
-    }
-
-    /// layer 未 ready/入列失敗時登記 ready 回呼補入列；
-    /// 回呼在 main queue。補入列重試上限 3 次，耗盡停登記
-    /// （lastEnqueueFailed 保留，靠 UIImageView；下次外部
-    /// refresh/willStart 重置計數再試），不無限 flush 迴圈。
-    private func requestMediaDataIfNeeded() {
-        guard !mediaDataRequestActive else { return }
-        mediaDataRequestActive = true
-        displayLayer.requestMediaDataWhenReady(on: .main) { [weak self] in
-            guard let self else { return }
-            // 已無 pending（外部入列已成功）：停登記，
-            // 不讓 ready 回呼空轉。
-            guard self.pendingEnqueue else {
-                self.stopRequestingMediaDataIfNeeded()
-                return
-            }
-            guard self.displayLayer.isReadyForMoreMediaData else { return }
-            self.mediaDataRetryCount += 1
-            _ = self.enqueuePausedCard(fromMediaDataCallback: true)
-            if !self.pendingEnqueue || self.mediaDataRetryCount >= 3 {
-                self.stopRequestingMediaDataIfNeeded()
-            }
+    /// 套用警告橫幅狀態（主執行緒，PiPController 呼叫）。
+    /// view 未載入時只存 pending，viewDidLoad 後套用。
+    func applyWarning(text: String, level: PiPWarningLevel) {
+        pendingText = text
+        pendingLevel = level
+        guard isViewLoaded else { return }
+        bannerLabel.text = text
+        bannerLabel.accessibilityLabel = text
+        switch level {
+        case .danger:
+            bannerView.backgroundColor = UIColor(
+                red: 0.85, green: 0.10, blue: 0.10, alpha: 0.95)
+            bannerLabel.textColor = .white
+        case .caution:
+            bannerView.backgroundColor = UIColor(
+                red: 1.0, green: 0.80, blue: 0.10, alpha: 0.95)
+            bannerLabel.textColor = .black
+        case .clear:
+            bannerView.backgroundColor = UIColor(
+                red: 0.10, green: 0.65, blue: 0.25, alpha: 0.95)
+            bannerLabel.textColor = .white
+        case .degraded:
+            bannerView.backgroundColor = UIColor(
+                red: 0.35, green: 0.35, blue: 0.38, alpha: 0.95)
+            bannerLabel.textColor = .white
         }
-    }
-
-    private func stopRequestingMediaDataIfNeeded() {
-        guard mediaDataRequestActive else { return }
-        mediaDataRequestActive = false
-        displayLayer.stopRequestingMediaData()
-    }
-
-    /// 繪製暫停卡片（540×720、scale 1）：深底、琥珀框、
-    /// 大字「偵測已暫停」與誠實說明，縮到 PiP 窗尺寸仍可讀。
-    private static func makeCardImage() -> UIImage {
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        format.opaque = true
-        let renderer = UIGraphicsImageRenderer(size: cardSize,
-                                               format: format)
-        return renderer.image { context in
-            let rect = CGRect(origin: .zero, size: cardSize)
-            UIColor(red: 0.08, green: 0.11, blue: 0.16, alpha: 1)
-                .setFill()
-            context.fill(rect)
-            let border = rect.insetBy(dx: 14, dy: 14)
-            let path = UIBezierPath(roundedRect: border, cornerRadius: 36)
-            path.lineWidth = 8
-            UIColor(red: 1, green: 0.77, blue: 0.19, alpha: 1).setStroke()
-            path.stroke()
-
-            func draw(_ text: String, y: CGFloat, height: CGFloat,
-                      size: CGFloat, weight: UIFont.Weight,
-                      color: UIColor) {
-                let paragraph = NSMutableParagraphStyle()
-                paragraph.alignment = .center
-                paragraph.lineBreakMode = .byWordWrapping
-                let attributes: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.systemFont(ofSize: size, weight: weight),
-                    .foregroundColor: color,
-                    .paragraphStyle: paragraph,
-                ]
-                (text as NSString).draw(
-                    in: CGRect(x: 40, y: y,
-                               width: cardSize.width - 80,
-                               height: height),
-                    withAttributes: attributes)
-            }
-
-            let amber = UIColor(red: 1, green: 0.77, blue: 0.19, alpha: 1)
-            let white = UIColor.white
-            let dim = UIColor(red: 0.82, green: 0.88, blue: 0.93, alpha: 1)
-            draw("⚠", y: 84, height: 110, size: 96,
-                 weight: .heavy, color: amber)
-            draw("偵測已暫停", y: 212, height: 100, size: 76,
-                 weight: .heavy, color: white)
-            draw("PiP 只是暫停提示", y: 340, height: 56, size: 40,
-                 weight: .bold, color: amber)
-            draw("相機與警告已停止\n沒有在保護你", y: 420, height: 110,
-                 size: 38, weight: .bold, color: dim)
-            draw("回 App 手動\n重新啟動鏡頭", y: 562, height: 110,
-                 size: 38, weight: .bold, color: white)
-        }
-    }
-
-    /// 卡片幀 CMSampleBuffer（32BGRA、DisplayImmediately）。
-    /// 時間戳每次入列取 host clock 現值：無 controlTimebase
-    /// 時 PTS 不參與排程（DisplayImmediately 立即顯示），
-    /// 新時間戳只為避免同 PTS 幀被 layer 當重複/flush 後
-    /// 狀態混淆，不宣稱播放時序。
-    private func makeSampleBuffer() -> CMSampleBuffer? {
-        if cachedPixelBuffer == nil {
-            cachedPixelBuffer = Self.makePixelBuffer(from: cardImage)
-        }
-        guard let pixelBuffer = cachedPixelBuffer else { return nil }
-
-        var formatDescription: CMVideoFormatDescription?
-        guard CMVideoFormatDescriptionCreateForImageBuffer(
-            allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer,
-            formatDescriptionOut: &formatDescription) == noErr,
-            let formatDescription else { return nil }
-
-        var timing = CMSampleTimingInfo(
-            duration: .indefinite,
-            presentationTimeStamp: CMClockGetTime(
-                CMClockGetHostTimeClock()),
-            decodeTimeStamp: .invalid)
-        var sampleBuffer: CMSampleBuffer?
-        guard CMSampleBufferCreateReadyWithImageBuffer(
-            allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer,
-            formatDescription: formatDescription,
-            sampleTiming: &timing,
-            sampleBufferOut: &sampleBuffer) == noErr,
-            let sampleBuffer else { return nil }
-
-        if let attachments = CMSampleBufferGetSampleAttachmentsArray(
-                sampleBuffer, createIfNecessary: true)
-                as? NSMutableArray,
-           let first = attachments.firstObject as? NSMutableDictionary {
-            first.setObject(
-                NSNumber(value: true),
-                forKey: kCMSampleAttachmentKey_DisplayImmediately
-                    as NSString)
-        }
-        return sampleBuffer
-    }
-
-    private static func makePixelBuffer(from image: UIImage)
-        -> CVPixelBuffer? {
-        guard let cgImage = image.cgImage else { return nil }
-        let width = Int(cardSize.width)
-        let height = Int(cardSize.height)
-        var pixelBuffer: CVPixelBuffer?
-        let attributes: NSDictionary = [
-            kCVPixelBufferCGImageCompatibilityKey: true,
-            kCVPixelBufferCGBitmapContextCompatibilityKey: true,
-        ]
-        guard CVPixelBufferCreate(
-            kCFAllocatorDefault, width, height,
-            kCVPixelFormatType_32BGRA,
-            attributes as CFDictionary, &pixelBuffer) == kCVReturnSuccess,
-            let pixelBuffer else { return nil }
-
-        CVPixelBufferLockBaseAddress(pixelBuffer, [])
-        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
-        guard let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer),
-              let context = CGContext(
-                data: baseAddress, width: width, height: height,
-                bitsPerComponent: 8,
-                bytesPerRow: CVPixelBufferGetBytesPerRow(pixelBuffer),
-                space: CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
-                    | CGBitmapInfo.byteOrder32Little.rawValue)
-        else { return nil }
-        // CGContext 原點在左下，翻轉後與 UIImage 方向一致。
-        context.translateBy(x: 0, y: CGFloat(height))
-        context.scaleBy(x: 1, y: -1)
-        context.draw(cgImage, in: CGRect(x: 0, y: 0,
-                                         width: width, height: height))
-        return pixelBuffer
     }
 }

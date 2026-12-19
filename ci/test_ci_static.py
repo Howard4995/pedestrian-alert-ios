@@ -59,8 +59,8 @@ def good_plist(**overrides):
         "CFBundleShortVersionString": "0.1.0",
         "MinimumOSVersion": "18.0",
         "NSCameraUsageDescription": "camera",
-        # audio 警告音 + voip 只供 PiP 暫停卡片浮窗存活
-        # （運行時開關預設關、偵測切背景暫停、非通話不保相機）
+        # audio 警告音 + voip 供視訊通話型 PiP 浮窗存活
+        # （開關預設關、僅使用者開 PiP 且支援才啟用多工相機）
         "UIBackgroundModes": ["audio", "voip"],
         "UISupportedInterfaceOrientations":
             ["UIInterfaceOrientationPortrait"],
@@ -169,7 +169,7 @@ class VerifyIpaTests(unittest.TestCase):
         self.assertEqual(code, 1, out)
 
     def test_missing_voip_background_mode_fails(self):
-        # 少了 voip = PiP 暫停卡片浮窗宣告漂移，同樣必須擋
+        # 少了 voip = 視訊型 PiP 浮窗宣告漂移，同樣必須擋
         code, out = self.run_verify(
             plist=good_plist(UIBackgroundModes=["audio"]))
         self.assertEqual(code, 1, out)
@@ -332,11 +332,14 @@ def _load_ed25519():
 
 class PipContractTests(unittest.TestCase):
     """PiP 契約 mutation：背景模式漂移、FEATURE_PIP 閘門
-    回歸、pipEnabled 預設翻開、多工相機開啟、AVKit 移出
-    critical 連結清單都必須紅。現行契約：PiP 編入正式
-    build、運行時開關預設關、窗只有「偵測已暫停」卡片、
-    偵測切背景暫停、UIBackgroundModes 恰 [audio, voip]
-    （voip 非通話不保相機，上架須移除）。"""
+    回歸、pipEnabled/desired 預設翻開、多工相機字面
+    =true（含跨行）、entitlement 缺口、AVKit 移出
+    critical 連結清單都必須紅/警告。現行契約：視訊通話
+    型 PiP 編入正式 build、運行時開關預設關，僅使用者
+    開 PiP 且裝置支援才以變數賦值啟用多工相機背景續拍，
+    UIBackgroundModes 恰 [audio, voip]（非通話宣告 voip
+    上架須移除；repo 無 entitlements 時警告自簽 profile
+    須含 multitasking-camera-access，不假綠）。"""
 
     PROJECT = (
         "        UIBackgroundModes:\n"
@@ -366,6 +369,22 @@ class PipContractTests(unittest.TestCase):
             [])
         self.assertEqual(
             static_checks.pip_default_errors(texts), [])
+        # entitlement 缺口：真實 repo 無 .entitlements 時
+        # 必須警告（自簽 profile 須含 multitasking-camera-
+        # access、CI 未驗證），有檔時不得有 error
+        ent_texts = {
+            str(p.relative_to(ROOT)): p.read_text(
+                encoding="utf-8", errors="replace")
+            for p in sorted(ROOT.rglob("*.entitlements"))
+            if ".git" not in p.parts}
+        ent_errs, ent_warns = (
+            static_checks.multitasking_entitlement_findings(
+                ent_texts, project))
+        self.assertEqual(ent_errs, [])
+        if not ent_texts:
+            self.assertTrue(ent_warns)
+            self.assertIn(
+                "multitasking-camera-access", ent_warns[0])
 
     def test_background_mode_drift_fails(self):
         good = ["audio", "voip"]
@@ -413,7 +432,8 @@ class PipContractTests(unittest.TestCase):
                 'SWIFT_ACTIVE_COMPILATION_CONDITIONS: '
                 '"$(inherited)"\n'), [])
 
-    # 現行契約的最小合成程式碼（宣告/載入/多工相機各一處）
+    # 現行契約的最小合成程式碼（pipEnabled 宣告/載入、
+    # desired 預設 false、變數賦值含跨行各一處）
     GOOD_CODE = {
         "Sources/WarningEngine.swift": (
             "@Published var pipEnabled: Bool = false {\n"
@@ -422,8 +442,24 @@ class PipContractTests(unittest.TestCase):
             "pipEnabled = d.object(forKey: \"pipEnabled\") "
             "as? Bool ?? false\n"),
         "Sources/CameraSession.swift": (
-            "session.isMultitaskingCameraAccessEnabled"
-            " = false\n"),
+            "private var multitaskingCameraAccessDesired"
+            " = false\n"
+            "func setMultitaskingCameraAccess("
+            "enabled: Bool) {\n"
+            "    guard session."
+            "isMultitaskingCameraAccessSupported else {\n"
+            "        multitaskingCameraAccessDesired"
+            " = false\n"
+            "        return\n"
+            "    }\n"
+            "    session.isMultitaskingCameraAccessEnabled"
+            " = enabled\n"
+            "    multitaskingCameraAccessDesired = enabled\n"
+            "}\n"
+            "let wantedMultitasking ="
+            " multitaskingCameraAccessDesired\n"
+            "session.isMultitaskingCameraAccessEnabled =\n"
+            "    wantedMultitasking\n"),
     }
 
     def test_pip_default_off_contract(self):
@@ -431,44 +467,161 @@ class PipContractTests(unittest.TestCase):
             static_checks.pip_default_errors(self.GOOD_CODE), [])
         we = "Sources/WarningEngine.swift"
         cs = "Sources/CameraSession.swift"
+        good_cs = self.GOOD_CODE[cs]
         mutations = [
             # 預設值翻開 / 型別拿掉 / 宣告缺席 / 宣告重複
             {we: self.GOOD_CODE[we].replace(
                 "Bool = false", "Bool = true"),
-             cs: self.GOOD_CODE[cs]},
+             cs: good_cs},
             {we: self.GOOD_CODE[we].replace(
                 "var pipEnabled: Bool = false",
                 "var pipEnabled = false"),
-             cs: self.GOOD_CODE[cs]},
-            {cs: self.GOOD_CODE[cs]},
+             cs: good_cs},
+            {cs: good_cs},
             {we: self.GOOD_CODE[we]
              + "var pipEnabled: Bool = false\n",
-             cs: self.GOOD_CODE[cs]},
+             cs: good_cs},
             # 載入預設翻開 / 載入缺席
             {we: self.GOOD_CODE[we].replace(
                 "?? false", "?? true"),
-             cs: self.GOOD_CODE[cs]},
+             cs: good_cs},
             {we: self.GOOD_CODE[we].replace(
                 'pipEnabled = d.object(forKey: "pipEnabled") '
                 "as? Bool ?? false\n", ""),
-             cs: self.GOOD_CODE[cs]},
-            # 程式碼直接把開關打開
+             cs: good_cs},
+            # 程式碼直接把開關打開（含跨行字面 true）
             {we: self.GOOD_CODE[we] + "pipEnabled = true\n",
-             cs: self.GOOD_CODE[cs]},
+             cs: good_cs},
+            {we: self.GOOD_CODE[we] + "pipEnabled =\n"
+             "    true\n",
+             cs: good_cs},
             {we: self.GOOD_CODE[we] + "pipEnabled.toggle()\n",
-             cs: self.GOOD_CODE[cs]},
-            # 多工相機開啟 / 明示 false 被拿掉（只剩註解不算）
+             cs: good_cs},
+            # desired 預設翻開 / 缺席 / 重複 / 字面賦值 true
+            # （含跨行）
             {we: self.GOOD_CODE[we],
-             cs: "session.isMultitaskingCameraAccessEnabled"
-                 " = true\n"},
+             cs: good_cs.replace(
+                 "multitaskingCameraAccessDesired = false\n",
+                 "multitaskingCameraAccessDesired = true\n",
+                 1)},
             {we: self.GOOD_CODE[we],
-             cs: "// isMultitaskingCameraAccessEnabled"
+             cs: good_cs.replace(
+                 "private var "
+                 "multitaskingCameraAccessDesired = false\n",
+                 "")},
+            {we: self.GOOD_CODE[we],
+             cs: good_cs
+             + "private var multitaskingCameraAccessDesired"
+               " = false\n"},
+            {we: self.GOOD_CODE[we],
+             cs: good_cs
+             + "multitaskingCameraAccessDesired = true\n"},
+            {we: self.GOOD_CODE[we],
+             cs: good_cs
+             + "multitaskingCameraAccessDesired =\n"
+               "    true\n"},
+            # 多工相機字面 =true：同行/跨行/括號/!false/
+            # !變數反轉，全部必須紅
+            {we: self.GOOD_CODE[we],
+             cs: good_cs.replace("= enabled\n", "= true\n", 1)},
+            {we: self.GOOD_CODE[we],
+             cs: good_cs.replace(
+                 "session.isMultitaskingCameraAccessEnabled"
+                 " =\n    wantedMultitasking\n",
+                 "session.isMultitaskingCameraAccessEnabled"
+                 " =\n    true\n")},
+            {we: self.GOOD_CODE[we],
+             cs: good_cs + "session."
+             "isMultitaskingCameraAccessEnabled = (true)\n"},
+            {we: self.GOOD_CODE[we],
+             cs: good_cs + "session."
+             "isMultitaskingCameraAccessEnabled = !false\n"},
+            {we: self.GOOD_CODE[we],
+             cs: good_cs + "session."
+             "isMultitaskingCameraAccessEnabled = !enabled\n"},
+            # 變數賦值全拿掉（只剩字面 false/註解/空檔）：
+            # 視訊型 PiP 背景續拍靜默死亡，不假綠
+            {we: self.GOOD_CODE[we],
+             cs: "private var "
+                 "multitaskingCameraAccessDesired = false\n"
+                 "session.isMultitaskingCameraAccessEnabled"
                  " = false\n"},
+            {we: self.GOOD_CODE[we],
+             cs: "private var "
+                 "multitaskingCameraAccessDesired = false\n"
+                 "// session."
+                 "isMultitaskingCameraAccessEnabled"
+                 " = enabled\n"},
             {we: self.GOOD_CODE[we], cs: ""},
         ]
         for texts in mutations:
             self.assertTrue(
                 static_checks.pip_default_errors(texts), texts)
+        # 合法寫法不得誤紅：== 比較、字面 =false 並存、
+        # desired 帶型別宣告、pipEnabled 宣告跨行
+        ok_variants = [
+            {we: self.GOOD_CODE[we],
+             cs: good_cs
+             + "if session.isMultitaskingCameraAccessEnabled"
+               " == true {}\n"
+             + "session.isMultitaskingCameraAccessEnabled"
+               " = false\n"},
+            {we: self.GOOD_CODE[we],
+             cs: good_cs.replace(
+                 "private var multitaskingCameraAccessDesired"
+                 " = false",
+                 "private var multitaskingCameraAccessDesired"
+                 ": Bool = false")},
+            {we: self.GOOD_CODE[we].replace(
+                "@Published var pipEnabled: Bool = false {",
+                "@Published var pipEnabled: Bool =\n"
+                "    false {"),
+             cs: good_cs},
+        ]
+        for texts in ok_variants:
+            self.assertEqual(
+                static_checks.pip_default_errors(texts), [],
+                texts)
+
+    def test_multitasking_entitlement_gap(self):
+        key = static_checks.MULTITASKING_CAMERA_ENTITLEMENT
+        self.assertIn("multitasking-camera-access", key)
+        # repo 無 entitlements：無 error，但必須警告自簽
+        # profile 須含該 entitlement、CI 未驗證不假綠
+        errs, warns = (
+            static_checks.multitasking_entitlement_findings(
+                {}, "settings: {}\n"))
+        self.assertEqual(errs, [])
+        self.assertEqual(len(warns), 1)
+        self.assertIn(key, warns[0])
+        self.assertIn("profile", warns[0])
+        self.assertIn("NOT verified", warns[0])
+        # 有 entitlements 且 key=true：乾淨
+        good = ("<plist><dict><key>" + key + "</key>"
+                "<true/></dict></plist>\n")
+        self.assertEqual(
+            static_checks.multitasking_entitlement_findings(
+                {"App/Pedestrian.entitlements": good},
+                'CODE_SIGN_ENTITLEMENTS: '
+                '"App/Pedestrian.entitlements"\n'),
+            ([], []))
+        # 有檔缺 key / key=false：紅
+        for bad in ("<plist><dict></dict></plist>\n",
+                    "<plist><dict><key>" + key + "</key>"
+                    "<false/></dict></plist>\n"):
+            errs, _ = (
+                static_checks
+                .multitasking_entitlement_findings(
+                    {"App/Pedestrian.entitlements": bad}, ""))
+            self.assertTrue(errs, bad)
+        # project.yml 引用不存在的 entitlements：紅（且
+        # 無檔警告照樣在）
+        errs, warns = (
+            static_checks.multitasking_entitlement_findings(
+                {}, 'CODE_SIGN_ENTITLEMENTS: '
+                    '"App/Missing.entitlements"\n'))
+        self.assertTrue(errs)
+        self.assertTrue(warns)
 
     def test_avkit_critical_framework_contract(self):
         yml = (ROOT / ".github/workflows/ios.yml").read_text()

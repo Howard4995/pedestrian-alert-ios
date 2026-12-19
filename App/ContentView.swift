@@ -1217,7 +1217,7 @@ final class HotUpdateSession: ObservableObject {
             pendingDiscard = (version, reason, kind)
             statusText = "\(reason)；偵測中或背景不退回"
                 + "（介面與參數維持\(effectiveText)一對），"
-                + "目前靠原生備援與聲震警告，請先停下，"
+                + "目前靠原生備援警告（聲震依通道開關、靜音與可用性），請先停下，"
                 + "停止且回前景後退回內建版"
             return
         }
@@ -1715,7 +1715,8 @@ final class HotUpdateSession: ObservableObject {
 /// 狀態真相只有 WarningEngine：相機/CoreML/陀螺儀/警告決策/聲音/震動全在
 /// 原生，WebUI 只畫快照、回傳按鈕與設定事件。
 /// WebUI 載入失敗時顯示原生備援（狀態文案 + 啟動/停止），不假裝介面正常；
-/// 即使顯示層掛掉，原生聲音/震動警告仍照常運作。
+/// 即使顯示層掛掉，原生警告仍運作；聲音/震動依通道開關、
+/// 靜音與通道可用性，不保證兩通道皆有警告。
 ///
 /// 第5輪（fail-closed 補強，本檔範圍）：
 /// - 切 inactive/background 當下先蓋不透明原生遮罩、再請 engine 發暫停
@@ -1769,6 +1770,17 @@ struct ContentView: View {
     /// dismissed），PedestrianApp 可能先於本檔收窗把 phase
     /// 洗回 idle，宣讀仍能講浮窗結果。
     @State private var lastNonIdlePiPPhase: WarningEngine.PiPPhase?
+    /// 關閉 PiP 開關後 anchor 保留：disarm 為非同步收尾
+    /// （didStop/逾時，引擎未公開 disarming 旗標），關開關
+    /// 當下 phase 已回 idle 無法判完成，故保留真 anchor
+    /// （關閉後 engine.pipAnchorView 回 placeholder，須用
+    /// 開啟期間擷取的本體）在階層至保守上限（controller
+    /// 逾時約 3 秒、restore 展延至約 9 秒，取 10 秒）後
+    /// 才移除；期間壓制顯示/VO，不假稱浮窗仍可用。
+    /// 重新開啟即取消保留、改走正常武裝路徑。
+    @State private var retainedPiPAnchorView: UIView?
+    @State private var pipAnchorRetainedAfterDisable = false
+    @State private var pipAnchorRetainToken = 0
     /// chip 尺寸跟隨動態字體（上限見 pipAnchorChip，窄寬
     /// 不與右上預覽重疊）。
     @ScaledMetric(relativeTo: .caption) private var pipChipHeight: CGFloat = 44
@@ -1896,12 +1908,30 @@ struct ContentView: View {
                                phase: scenePhase)
         }
         .onChange(of: engine.pipEnabled) { _, enabled in
+            // 關閉後 anchor 保留至 disarm 非同步收尾完成
+            // （保守上限見 retainedPiPAnchorView 註解）；
+            // 重新開啟取消保留。背景中亦須保留，故在宣讀
+            // 的前景把關之前處理。
+            pipAnchorRetainToken += 1
+            if enabled {
+                pipAnchorRetainedAfterDisable = false
+            } else if retainedPiPAnchorView != nil {
+                pipAnchorRetainedAfterDisable = true
+                let token = pipAnchorRetainToken
+                Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(10))
+                    guard token == pipAnchorRetainToken,
+                          !engine.pipEnabled else { return }
+                    pipAnchorRetainedAfterDisable = false
+                }
+            }
             // Toggle 本身已宣讀開/關值，此處只補後果不重複
-            // 狀態：PiP 不是背景偵測。背景中不宣讀。
+            // 狀態：PiP 視訊預覽型（背景相機/偵測續跑）。
+            // 背景中不宣讀。
             guard scenePhase == .active else { return }
             announce(enabled
-                ? "裝置支援時偵測中切背景會嘗試浮起暫停卡片，不保證浮起；偵測仍會暫停，不會在背景保護你，回 App 須手動重新啟動鏡頭。浮窗靠 voip 背景保活維持，長時間浮窗可能增加耗電與發熱，尚未真機量測"
-                : "切到背景時偵測暫停且無浮窗")
+                ? "開啟後偵測中切背景會嘗試浮起視訊預覽窗，不保證浮起；浮起且多工相機啟用成功時相機與偵測繼續、浮窗顯示警告橫幅，聲震依通道開關、靜音與可用性。收起浮窗即暫停偵測；裝置不支援多工相機、或自簽 profile 未含 multitasking-camera-access entitlement 時降級暫停。資格齊備時鎖屏也可能繼續相機與偵測。切背景前請先關閉設定或 PiP 面板，面板開啟時浮窗可能無法浮起。開關會保存，下次開啟 App 仍保持開啟。背景續跑靠 voip 背景模式保活，長時間可能增加耗電與發熱，尚未真機量測"
+                : "已關閉並保存，浮窗收起中；之後切到背景或鎖屏時偵測暫停且無浮窗")
         }
         .onChange(of: engine.pipPhase) { _, phase in
             if phase != .idle { lastNonIdlePiPPhase = phase }
@@ -1912,13 +1942,19 @@ struct ContentView: View {
             case .failed:
                 let reason = engine.pipFailureReason
                     .map { "（\($0)）" } ?? ""
-                announce("PiP 浮窗未能浮起\(reason)，切背景偵測仍會暫停，沒有浮窗提示")
+                // 依 isRunning 分流：前景偵測仍在跑時不可
+                // 誤報已暫停；未偵測才講降級暫停。
+                announce(engine.isRunning
+                    ? "PiP 視訊預覽窗未能浮起\(reason)，偵測進行中；切到背景或鎖屏將暫停且無浮窗提示"
+                    : "PiP 視訊預覽窗未能浮起\(reason)，已降級暫停偵測，沒有在背景保護你")
             case .dismissed:
-                announce("PiP 浮窗已收起，偵測仍暫停，沒有在保護你")
+                announce(engine.isRunning
+                    ? "PiP 視訊預覽窗已收起，偵測進行中；切到背景或鎖屏將暫停且無浮窗提示"
+                    : "PiP 視訊預覽窗已收起，偵測已暫停，沒有在保護你")
             case .active:
                 announce(engine.isRunning
-                    ? "PiP 浮窗顯示中，偵測進行中；切背景偵測將暫停"
-                    : "PiP 浮窗顯示中，偵測已暫停，沒有在保護你")
+                    ? "PiP 視訊預覽窗顯示中，相機與偵測進行中，警告橫幅會顯示在浮窗"
+                    : "PiP 視訊預覽窗顯示中，但偵測已暫停，沒有在保護你")
             case .idle:
                 // anchorNotReady/disarming 後 phase 回 idle：
                 // chip 已掛上時 onAppear 不會重發，在此補一次
@@ -1969,12 +2005,18 @@ struct ContentView: View {
 
     // MARK: - Scene phase / idle timer
 
-    /// 前景偵測、PiP 只顯示暫停卡片：inactive（鎖屏/來電/控制
-    /// 中心）與 background 都先蓋遮罩再停，PiP 開關開啟不改變
-    /// 此順序與暫停語意。順序不可反：先停後蓋的空窗會露出殘留
-    /// 綠色；暫停訊號由 engine.suspendFor* 在 stop 前發出（逐
-    /// 通道送達、未送達 latch 重試在 WarningEngine 內，本檔不
-    /// 重複實作）。回前景收起 PiP 浮窗、不自動恢復偵測。
+    /// PiP 視訊預覽型：inactive（鎖屏/來電/控制中心）與
+    /// background 都先蓋遮罩再交 engine.suspendFor* 判定——
+    /// PiP 開啟且裝置支援多工相機時背景相機/偵測續跑、浮窗
+    /// 顯示視訊預覽與警告橫幅；資格齊備時鎖屏亦可能續跑
+    /// （相機/偵測/浮窗繼續，耗電較高）。PiP 關閉/不支援
+    /// 多工相機（含自簽 profile 未含
+    /// multitasking-camera-access entitlement）/浮窗收起
+    /// 或浮起失敗即降級暫停（判定在 WarningEngine 內，
+    /// 本檔不重複實作）。遮罩順序不可反：先停後蓋的空窗會
+    /// 露出殘留綠色；暫停訊號由 engine 在 stop 前發出（逐
+    /// 通道送達、未送達 latch 重試同在引擎內）。回前景收起
+    /// PiP 浮窗；背景已暫停者不自動恢復，須手動重新啟動。
     private func handleScenePhase(_ phase: ScenePhase) {
         switch phase {
         case .inactive:
@@ -2006,20 +2048,42 @@ struct ContentView: View {
             // idle，故以 lastNonIdlePiPPhase 為準補結果。
             let pipPhaseBefore = engine.pipPhase != .idle
                 ? engine.pipPhase : lastNonIdlePiPPhase
+            let wasBackgroundContinuing =
+                engine.pipBackgroundContinuationActive
             // 回前景收起 PiP 浮窗/解除武裝（偵測仍在跑的短暫
-            // inactive 例外，engine 內把關）；不自動恢復偵測。
+            // inactive 例外，engine 內把關）；背景已暫停者
+            // 不自動恢復偵測，須手動重新啟動鏡頭。
             // PedestrianApp 亦呼叫（不依賴本檔掛載），重複安全。
             engine.handleReturnToForeground()
-            if sceneCoverVisible, !engine.isRunning {
+            if sceneCoverVisible, engine.isRunning,
+               (wasBackgroundContinuing
+                   || pipPhaseBefore == .active
+                   || pipPhaseBefore == .failed
+                   || pipPhaseBefore == .dismissed) {
+                // 回前景續跑宣讀：背景/鎖屏續跑回來偵測仍
+                // 在跑，須明講（浮窗收起/解除武裝、聲震依
+                // 通道設定），不可只在已暫停時宣讀讓使用者
+                // 誤以為偵測已停或仍在背景保護。
+                // failed/dismissed 但偵測仍跑者亦分流明講
+                // 下次切背景將暫停。
+                switch pipPhaseBefore {
+                case .failed:
+                    announce("已回前景，PiP 視訊預覽窗未能浮起，偵測進行中；切到背景或鎖屏將暫停且無浮窗提示")
+                case .dismissed:
+                    announce("已回前景，PiP 視訊預覽窗已收起，偵測進行中；切到背景或鎖屏將暫停且無浮窗提示")
+                default:
+                    announce("已回前景，PiP 視訊預覽窗已收起，背景續跑結束，偵測進行中；警告聲震依通道開關、靜音與可用性")
+                }
+            } else if sceneCoverVisible, !engine.isRunning {
                 var message = "偵測已暫停，無法確認前方是否安全，請重新啟動鏡頭"
                 if engine.pipEnabled {
                     switch pipPhaseBefore {
                     case .active:
-                        message += "。PiP 浮窗已收起"
+                        message += "。PiP 視訊預覽窗已收起，偵測已暫停"
                     case .failed:
-                        message += "。PiP 浮窗未能浮起，沒有浮窗提示"
+                        message += "。PiP 視訊預覽窗未能浮起，已降級暫停偵測，沒有在背景保護你"
                     case .dismissed:
-                        message += "。PiP 浮窗已在背景被收起"
+                        message += "。PiP 視訊預覽窗已在背景或鎖屏期間被收起，收起即暫停偵測，沒有在保護你"
                     case .armed, .idle, nil:
                         break
                     }
@@ -2342,7 +2406,7 @@ struct ContentView: View {
                     lineWidth: 1))
     }
 
-    // MARK: - PiP 暫停提示開關（原生層，不進 WebUI/熱更新包）
+    // MARK: - PiP 視訊預覽開關（原生層，不進 WebUI/熱更新包）
 
     /// PiP 開關綁定走引擎 setPiPEnabled 方法（不直接綁
     /// $engine.pipEnabled，避免 @MainActor 隔離警告；引擎
@@ -2353,22 +2417,29 @@ struct ContentView: View {
     }
 
     /// PiP 開關列：未偵測狀態條、偵測中 pill 面板、備援/
-    /// 遮罩明細共用同一綁定（engine 單一真相）。文案誠實：
-    /// 裝置支援時嘗試浮起、不保證；切背景偵測暫停、浮窗
-    /// 只是暫停卡片、回前景手動恢復。字體跟隨動態字體，
+    /// 遮罩明細共用同一綁定（engine 單一真相，預設關）。
+    /// 文案誠實：開啟後切背景嘗試浮起視訊預覽窗（不保證）、
+    /// 浮起且多工相機啟用成功時相機與偵測繼續、警告橫幅
+    /// 顯示於浮窗，聲震依通道開關/靜音/可用性；收起浮窗
+    /// 即暫停偵測；不支援多工相機（含自簽 profile 未含
+    /// multitasking-camera-access entitlement，本專案不附
+    /// entitlements 檔）時降級暫停；開關持久化保存、鎖屏
+    /// 可能續跑、sheet 開啟切背景先關面板、audio/voip
+    /// 背景模式用途、耗電/發熱與 voip 自用側載審核風險
+    /// 一併揭露。字體跟隨動態字體，
     /// Toggle 觸控目標 >=44pt。
     private var pipToggleRow: some View {
         VStack(alignment: .leading, spacing: 6) {
             Toggle(isOn: pipEnabledBinding) {
-                Text("PiP 暫停提示浮窗")
+                Text("PiP 視訊預覽浮窗（背景偵測）")
                     .font(.headline)
                     .foregroundStyle(.white)
             }
             .tint(Color(red: 1, green: 0.77, blue: 0.19))
             .frame(minHeight: 44)
             .accessibilityHint(engine.pipEnabled
-                ? "關閉後立即解除浮窗，切背景偵測暫停且無浮窗"
-                : "開啟後裝置支援時偵測中切背景會嘗試浮起暫停卡片，不保證浮起；偵測仍會暫停，不會在背景保護你。浮窗靠 voip 背景保活維持，長時間可能增加耗電與發熱，未真機量測")
+                ? "關閉後解除武裝並收起浮窗（收起完成前 anchor 暫留畫面）；背景或鎖屏續跑中關閉即暫停偵測，之後切背景或鎖屏偵測暫停且無浮窗。關閉狀態會保存"
+                : "開啟後偵測中切背景會嘗試浮起視訊預覽窗，不保證浮起；浮起且多工相機啟用成功時相機與偵測繼續、浮窗顯示警告橫幅，聲震依通道開關、靜音與可用性。收起浮窗即暫停偵測；裝置不支援多工相機、或自簽 profile 未含 multitasking-camera-access entitlement 時降級暫停。資格齊備時鎖屏也可能繼續相機與偵測。切背景前先關閉設定或 PiP 面板。開關會保存，下次開啟 App 仍保持開啟。背景續跑靠 voip 背景模式保活，警告音靠 audio 背景模式，長時間可能增加耗電與發熱，未真機量測")
             // 狀態文案單一真相 = engine.pipStatusText，
             // UI 不另造（phase 變化即時反映，failed 明示
             // 未能浮起、armed 只稱嘗試浮起）。
@@ -2379,7 +2450,7 @@ struct ContentView: View {
                     ? Color(red: 1, green: 0.55, blue: 0.45)
                     : Color(red: 1, green: 0.9, blue: 0.7))
                 .fixedSize(horizontal: false, vertical: true)
-            Text("開啟後：偵測中切到背景，偵測與相機仍會暫停、不會在背景繼續保護你；裝置支援時 PiP 嘗試浮起「偵測已暫停」卡片提醒你，不保證浮起。回 App 不會自動恢復偵測，須手動重新啟動鏡頭。偵測中可點左上 PiP 按鈕切換，立即生效於下次切背景，關閉會立即解除並收起浮窗。耗電揭露：開啟 PiP 後 voip 背景模式使程序在背景保活以維持浮窗（非通話、不保相機），長時間浮窗可能增加耗電/發熱，尚未真機量測；不需要浮窗時請關閉。")
+            Text("開啟後：偵測中切到背景，PiP 嘗試浮起視訊預覽窗（不保證浮起）；浮起且多工相機啟用成功時相機與偵測才繼續在背景運行，浮窗內顯示相機預覽與警告橫幅，警告聲震依聲音/震動開關、靜音與通道可用性（關閉或不可用的通道不會有警告）。資格齊備時鎖屏也可能繼續相機、偵測與浮窗（耗電較高）；不需要時請停止偵測或關閉本開關。收起浮窗（滑掉/關閉）即暫停偵測、不再保護你；裝置不支援多工相機、浮窗未能浮起或被系統收起時，降級暫停偵測並誠實提示，回 App 須手動重新啟動鏡頭。簽名條件：本專案不附 entitlements 檔，自簽用的 provisioning profile 須含 multitasking-camera-access entitlement，否則多工相機啟用失敗、切背景或鎖屏降級暫停（浮窗至多顯示暫停卡片）。切背景或鎖屏前請先關閉設定 sheet 與本 PiP 面板：面板開啟時浮窗可能無法浮起，偵測可能降級暫停且無浮窗提示。持久化：本開關會保存（首次預設關），下次開啟 App 仍保持你上次的開/關，開啟狀態下啟動偵測即嘗試武裝。偵測中可點左上 PiP 按鈕切換，立即生效於下次切背景，關閉會解除武裝並收起浮窗（收起完成前 anchor 暫留畫面；背景或鎖屏續跑中關閉即暫停偵測）。背景模式用途：audio 供背景/浮窗期間警告音與暫停提示音播放（非錄音、非音樂播放，即使 PiP 關閉仍宣告）；voip 供浮窗與背景續跑保活（非通話）。耗電揭露：背景相機+推論續跑靠 voip 背景模式保活，長時間浮窗明顯增加耗電/發熱，尚未真機量測；不需要時請關閉。審核風險：非通話 App 宣告 voip 上架審核高風險（Guideline 2.5.4），本功能前提是自用側載，上架版須移除 voip 並停用浮窗。")
                 .font(.footnote)
                 .foregroundStyle(Color(red: 0.82, green: 0.88,
                                        blue: 0.93))
@@ -2407,7 +2478,13 @@ struct ContentView: View {
         guard engine.pipEnabled else { return "PiP 關" }
         switch engine.pipPhase {
         case .idle: return "PiP 未武裝"
-        case .armed: return "PiP 嘗試浮起"
+        case .armed:
+            if engine.pipPossible == false { return "PiP 可能不浮起" }
+            if pipMultitaskingUnsupported { return "PiP 切背景將暫停" }
+            if engine.pipMultitaskingCameraSupported == nil {
+                return "PiP 多工相機確認中"
+            }
+            return "PiP 嘗試浮起"
         case .active: return "PiP 顯示中"
         case .failed: return "PiP 未能浮起"
         case .dismissed: return "PiP 已收起"
@@ -2437,9 +2514,9 @@ struct ContentView: View {
                 .overlay(Capsule().strokeBorder(
                     Color.white.opacity(0.35), lineWidth: 1))
                 .accessibilityLabel(
-                    "PiP 暫停提示設定，\(engine.pipStatusText)")
+                    "PiP 視訊預覽設定，\(engine.pipStatusText)")
                 .accessibilityHint(
-                    "開啟 PiP 開關面板；偵測中切換立即生效於下次切背景，關閉立即收窗")
+                    "開啟 PiP 開關面板；偵測中切換立即生效於下次切背景，關閉解除武裝並收窗，背景或鎖屏續跑中關閉即暫停偵測。切背景前請先關閉面板，面板開啟時浮窗可能無法浮起")
                 Spacer()
             }
             Spacer()
@@ -2452,13 +2529,15 @@ struct ContentView: View {
 
     /// 偵測中 PiP 面板（原生 sheet，VO 模態由系統處理，
     /// chip 已 VO 隱藏不洩漏）：開關列 + 緊急停止 + 關閉。
-    /// 面板開啟期間 BEV 被遮，明示先停下；聲震警告不受
-    /// 面板影響（偵測續跑），停止永遠可達。
+    /// 面板開啟期間 BEV 被遮，明示先停下；面板不改變聲震
+    /// 設定（仍依通道開關/靜音/可用性，偵測續跑），停止
+    /// 永遠可達。切背景/鎖屏前警告先關面板：面板開啟時
+    /// 浮窗可能無法浮起、偵測可能降級暫停且無浮窗提示。
     private var pipControlSheet: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    Text("此面板開啟期間畫面被遮，請先停下再操作；警告聲音與震動不受影響。")
+                    Text("此面板開啟期間畫面被遮，請先停下再操作；警告聲震依聲音/震動開關、靜音與通道可用性。切到背景或鎖屏前請先關閉此面板：面板開啟時浮窗可能無法浮起，偵測可能降級暫停且無浮窗提示。")
                         .font(.footnote)
                         .foregroundStyle(Color(red: 0.82, green: 0.88,
                                                blue: 0.93))
@@ -2485,7 +2564,7 @@ struct ContentView: View {
                 .padding(20)
             }
             .background(Color(red: 0.04, green: 0.07, blue: 0.10))
-            .navigationTitle("PiP 暫停提示")
+            .navigationTitle("PiP 視訊預覽")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -2498,12 +2577,28 @@ struct ContentView: View {
         .preferredColorScheme(.dark)
     }
 
-    /// anchor chip 顯示條件：開關開且偵測中，或已武裝/浮起中
-    /// （切背景 suspend 後 isRunning=false，source view 仍須
-    /// 留在階層供系統浮起/還原）。關閉開關即消失。
+    /// 多工相機不支援/啟用失敗（引擎公開狀態；啟用中
+    /// pending 與本輪 active 未公開，chip 以
+    /// pipMultitaskingCameraSupported==nil 與保守文案
+    /// 表達確認中/續跑待確認，不假保證續跑，完整狀態
+    /// 以 pipStatusText 為 VO 單一真相）。
+    private var pipMultitaskingUnsupported: Bool {
+        engine.pipMultitaskingCameraSupported == false
+            || engine.pipMultitaskingEnableFailed
+    }
+
+    /// anchor chip 顯示條件：開關開且偵測中、已武裝/浮起中
+    /// （source view 仍須留在階層供系統浮起視訊預覽窗/還原；
+    /// 背景續跑或降級暫停皆然），或關閉開關後 disarm
+    /// 非同步收尾保留期（pipAnchorRetainedAfterDisable，
+    /// 至收起完成/保守上限才移除，見該旗標註解）。掛載
+    /// API 維持 engine.pipAnchorView（關閉後回 placeholder，
+    /// 保留期改掛擷取的真 anchor 本體）。
     private var showPiPAnchor: Bool {
-        engine.pipEnabled
-            && (engine.isRunning || engine.pipArmedOrActive)
+        (engine.pipEnabled
+            && (engine.isRunning || engine.pipArmedOrActive))
+            || engine.pipArmedOrActive
+            || pipAnchorRetainedAfterDisable
     }
 
     /// sheet/遮罩/備援開啟時 chip 視覺壓制（降 alpha 保留
@@ -2511,40 +2606,98 @@ struct ContentView: View {
     private var pipChipSuppressed: Bool {
         engine.webSettingsOpen || sceneCoverVisible
             || webUILoadFailed || pipSheetOpen
+            || pipAnchorRetainedAfterDisable
     }
 
-    /// chip 短文案依 phase（與 pipStatusText 同向不矛盾：
-    /// armed 只稱嘗試浮起、failed 明示未能浮起）。
+    /// chip 短文案依 phase + 多工支援/確認中/不浮起分流
+    /// （與 pipStatusText 同向不矛盾）：armed 不假保證
+    /// 預覽/偵測繼續——不支援只稱暫停卡片、支援未確認
+    /// 稱確認中、possible=false 稱可能不浮起、支援已確認
+    /// 但本輪啟用狀態未公開只稱續跑待確認；failed/
+    /// dismissed 依 isRunning 分流，不誤報已暫停。
     private var pipChipText: String {
+        if pipAnchorRetainedAfterDisable, !engine.pipEnabled {
+            return "PiP 收起中\n解除武裝完成後移除"
+        }
         switch engine.pipPhase {
         case .idle:
+            if pipMultitaskingUnsupported {
+                return "PiP 尚未武裝\n多工相機不支援·切背景暫停"
+            }
+            if engine.pipMultitaskingCameraSupported == nil {
+                return "PiP 尚未武裝\n多工相機確認中·可能暫停"
+            }
             return "PiP 尚未武裝\n切背景可能無浮窗"
         case .armed:
-            return "PiP 嘗試浮起\n切背景偵測暫停"
-        case .active:
+            if engine.pipPossible == false {
+                return "PiP 可能不浮起\n未浮起將暫停偵測"
+            }
+            if pipMultitaskingUnsupported {
+                return engine.isRunning
+                    ? "PiP 嘗試浮起\n僅暫停卡片·偵測將暫停"
+                    : "PiP 嘗試浮起\n偵測已暫停·僅暫停卡片"
+            }
+            if engine.pipMultitaskingCameraSupported == nil {
+                return "PiP 嘗試浮起\n多工相機確認中·未確認將暫停"
+            }
             return engine.isRunning
-                ? "PiP 浮窗顯示中\n偵測進行中"
-                : "PiP 浮窗顯示中\n偵測已暫停"
+                ? "PiP 嘗試浮起\n續跑待確認·不保證浮起"
+                : "PiP 嘗試浮起\n偵測已暫停"
+        case .active:
+            if !engine.isRunning {
+                return "PiP 預覽顯示中\n偵測已暫停"
+            }
+            if engine.pipBackgroundContinuationActive {
+                return "PiP 預覽顯示中\n背景偵測繼續中"
+            }
+            if pipMultitaskingUnsupported {
+                return "PiP 預覽顯示中\n切背景將暫停"
+            }
+            if engine.pipMultitaskingCameraSupported == nil {
+                return "PiP 預覽顯示中\n多工相機確認中"
+            }
+            return "PiP 預覽顯示中\n偵測進行中·續跑待確認"
         case .failed:
-            return "PiP 未能浮起\n切背景偵測暫停·無浮窗"
+            return engine.isRunning
+                ? "PiP 未能浮起\n偵測進行中·切背景暫停"
+                : "PiP 未能浮起\n降級暫停·無浮窗"
         case .dismissed:
-            return "PiP 已收起\n偵測仍暫停"
+            return engine.isRunning
+                ? "PiP 已收起\n偵測進行中·切背景暫停"
+                : "PiP 已收起\n偵測仍暫停"
         }
     }
 
     private var pipAnchorChip: some View {
         VStack {
             HStack {
-                PiPAnchorHost(anchorView: engine.pipAnchorView,
-                              chipText: pipChipText,
-                              accessibilityText: engine.pipStatusText)
+                PiPAnchorHost(
+                    anchorView: engine.pipEnabled
+                        ? engine.pipAnchorView
+                        : (retainedPiPAnchorView
+                           ?? engine.pipAnchorView),
+                    chipText: pipChipText,
+                    accessibilityText:
+                        pipAnchorRetainedAfterDisable
+                            && !engine.pipEnabled
+                        ? "PiP 浮窗收起中，解除武裝完成後移除；之後切背景或鎖屏偵測暫停且無浮窗"
+                        : engine.pipStatusText)
                     // 寬上限 160 收斂左上遮擋：窄寬 320 下
                     // 10+160+預覽124+20=314 不重疊；高跟隨
                     // 動態字體。壓制時整體降 alpha（見
                     // pipChipSuppressed），保留階層供武裝。
                     .frame(width: min(pipChipWidth, 160),
                            height: pipChipHeight)
-                    .onAppear { engine.pipAnchorHosted() }
+                    .onAppear {
+                        // 擷取真 anchor 本體供關開關後保留期
+                        // 使用（關閉後 engine 回 placeholder）；
+                        // 保留期不重武裝。
+                        if engine.pipEnabled {
+                            retainedPiPAnchorView =
+                                engine.pipAnchorView
+                            engine.pipAnchorHosted()
+                        }
+                    }
                 Spacer()
             }
             Spacer()
@@ -2608,7 +2761,8 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 6) {
             // PiP 開關上移明細頂部可發現（同一綁定）：遮罩中
             // 開啟於下次啟動偵測武裝，偵測中（備援）開啟立即
-            // 武裝、裝置支援時下次切背景嘗試浮起，關閉立即收窗。
+            // 武裝、下次切背景嘗試浮起視訊預覽窗（不保證），
+            // 關閉解除武裝收窗（背景/鎖屏續跑中關閉即暫停）。
             pipToggleRow
             Divider()
                 .background(Color.white.opacity(0.2))
@@ -2859,7 +3013,7 @@ struct ContentView: View {
                         }
                         .accessibilityElement(children: .combine)
                     }
-                    Text("顯示層（WebUI）未能載入或已凍結，無法靠畫面確認前方是否安全。原生警告聲音與震動不受影響；請先停下，再重新載入介面或重新開啟 App。")
+                    Text("顯示層（WebUI）未能載入或已凍結，無法靠畫面確認前方是否安全。原生偵測不靠顯示層，警告聲震依聲音/震動開關、靜音與通道可用性；請先停下，再重新載入介面或重新開啟 App。")
                         .font(.system(size: 15))
                         .foregroundStyle(Color(red: 0.65, green: 0.72, blue: 0.78))
                         .multilineTextAlignment(.center)
@@ -2947,8 +3101,9 @@ struct ContentView: View {
 /// PiP source view 的 SwiftUI 掛載：anchor view 本體由
 /// PiPController 持有（強引用），本包裝只把它放進畫面階層；
 /// 移除時 SwiftUI 將其移出階層，controller 仍持有，下次
-/// 武裝/顯示再掛回。dismantle 不解除武裝——切背景 suspend
-/// 期間 chip 依 pipArmedOrActive 留在階層，解除武裝只由
+/// 武裝/顯示再掛回。dismantle 不解除武裝——切背景（續跑
+/// 或降級暫停）期間 chip 依 pipArmedOrActive 留在階層，
+/// 解除武裝只由
 /// engine 的停止/關開關/回前景路徑決定。
 /// chip 文案/VO label 由呼叫端依 phase 傳入（VO 用
 /// pipStatusText 單一真相），updateUIView 同步到 label

@@ -16,9 +16,11 @@ push main / 手動觸發（PR 只檢查、不 upload artifact）
   │    殼內公鑰驗簽 + 版號關係、同步常數交叉比對、seed 形狀內容
   │    掃描、UIBackgroundModes 恰 [audio, voip]、Sources/App
   │    無 PiP 條件編譯閘門殘留、pipEnabled 預設/載入恰 false、
-  │    多工相機明示 false 無 =true、AVKit 列入 critical 必連結
-  │    清單斷言 + 驗證器單元測試（含背景模式漂移/閘門回歸/
-  │    預設翻開/多工相機開啟/AVKit 移除 mutation）+ hotupdate
+  │    多工相機僅 PiP 開啟且裝置支援時啟用（舊「明示 false
+  │    無 =true」斷言須同步改契約，未同步前 gate 會紅）、
+  │    AVKit 列入 critical 必連結清單斷言 + 驗證器單元測試
+  │    （含背景模式漂移/閘門回歸/預設翻開/多工相機無條件
+  │    開啟/AVKit 移除 mutation）+ hotupdate
   │    測試/python canonical
   │    向量 + WebUI/version.json 標記斷言）
   └─ unsigned-ipa（macos-15，needs static-checks；dist-only 變更
@@ -94,27 +96,33 @@ push main / 手動觸發（PR 只檢查、不 upload artifact）
   MinimumOSVersion）、iPhone only、Swift 5.0 語言模式、
   Xcode 16.4、XcodeGen 2.49.1（固定 zip + SHA-256）、macos-15 runner、
   actions 釘 commit SHA、artifact 保留 30 天（PR 不 upload）。
-- PiP：暫停提示浮窗已編入正式 build、運行時開關預設關（使用者
-  可開，開啟時誠實提示偵測切背景暫停）；窗只有「偵測已暫停」
-  靜態卡片、無相機畫面、不延續偵測，切背景偵測照樣暫停、
-  回前景不自動恢復。`UIBackgroundModes=[audio, voip]`，voip
-  只供暫停卡片浮窗在背景存活、非通話不保相機；非通話宣告
-  voip 上架審核高風險（Guideline 2.5.4），自用側載前提，
-  上架版須移除 voip 並停用浮窗；**目前無 build-flag 切分，
-  產不出無 voip 的上架版（殘留）**，CI 斷言的是自用側載版
-  契約。開啟 PiP 後 voip 使程序在背景保活維持浮窗，長時間
-  浮窗可能增加耗電/發熱，未真機量測，開關文案須揭露此代價。
+- PiP：視訊預覽浮窗（視訊通話型）已編入正式 build、運行時
+  開關預設關（使用者可開，開啟時誠實提示背景續跑代價）；
+  開啟後偵測中切背景嘗試浮起視訊預覽窗，浮起時相機與偵測
+  在背景繼續、浮窗顯示警告橫幅；收起浮窗即暫停偵測，裝置
+  不支援多工相機存取/浮起失敗即降級暫停，背景已暫停者回
+  前景不自動恢復。`UIBackgroundModes=[audio, voip]`，voip
+  供視訊預覽浮窗與背景相機/偵測續跑保活、非通話；非通話
+  宣告 voip 上架審核高風險（Guideline 2.5.4），自用側載
+  前提，上架版須移除 voip 並停用浮窗；**目前無 build-flag
+  切分，產不出無 voip 的上架版（殘留）**，CI 斷言的是自用
+  側載版契約。背景相機+推論續跑長時間浮窗明顯增加耗電/
+  發熱，未真機量測，開關文案須揭露此代價。
   CI 在 static gate、macOS Preflight、產物/IPA 斷言三層把關
-  背景模式恰 [audio, voip]，static gate 另斷言 Sources/App
-  無 PiP 條件編譯閘門殘留（閘門已移除，PiP 由上方 archive
-  一併編譯，不再另跑閘門開啟的 type-check）、pipEnabled
-  型別/預設值/載入預設恰 false（翻預設即紅）、
-  isMultitaskingCameraAccessEnabled 明示 false 且無 =true
-  （開多工相機即紅），產物斷言 critical framework 必連結
+  背景模式恰 [audio, voip]（App/Info.plist 與 project.yml
+  逐值一致），static gate 另斷言 Sources/App 無 PiP 條件
+  編譯閘門殘留（閘門已移除，PiP 由上方 archive 一併編譯，
+  不再另跑閘門開啟的 type-check）、pipEnabled 型別/預設值/
+  載入預設恰 false（翻預設即紅）；多工相機契約已改為僅
+  PiP 開啟且裝置支援（isMultitaskingCameraAccessSupported）
+  時啟用續跑、否則降級暫停，CI 舊「isMultitaskingCamera
+  AccessEnabled 明示 false 且無 =true」斷言須同步改契約
+  （未同步前 static gate 會紅，屬整合待辦，不可為了過 gate
+  把行為改回不續跑），產物斷言 critical framework 必連結
   清單含 AVKit（只在 allowlist 允許不算，static gate 同步
-  把關清單本身）。PiP 浮起三情境/卡片呈現/還原/收起/鎖屏/
-  耗電保活尚未真機驗證（清單見 README），不可宣稱背景偵測
-  持續。
+  把關清單本身）。PiP 浮起三情境/預覽與警告橫幅呈現/還原/
+  收起即暫停/鎖屏/耗電保活尚未真機驗證（清單見 README），
+  驗證前不可宣稱背景偵測可靠持續。
 - 模型：YOLO26n（imgsz 640、nms 烘入）+ YOLO26n-depth（imgsz 640）
   （定案 640/640，舊 416 模型 CI/Swift 契約 fail-closed 拒載）
   轉 CoreML，**非 OpenCore**。bundled 模型隨 repo 提交、CI 逐檔驗
@@ -131,7 +139,7 @@ push main / 手動觸發（PR 只檢查、不 upload artifact）
   須人工確認無此警告）、MainActor isolation 無警告/錯誤。
   真機待驗證清單（fps、柱子綠→黃→紅時機、暫停/恢復訊號可分辨、
   roll 符號、Vision letterbox 框底映射、depth z 定義、硬體
-  FOV/stabilization、背景 haptics 完成、PiP 暫停卡片浮窗等）見
+  FOV/stabilization、背景 haptics 完成、PiP 視訊預覽背景續跑等）見
   README，該清單全數
   未驗證；未捲尺校準前 App 永不給綠，CI 綠燈不代表可給綠。
 - `ci/ExportOptions-adhoc.plist` / `ExportOptions-testflight.plist` 是未被
@@ -189,9 +197,10 @@ push / 手動觸發
 建議：**先 Ad Hoc 跑通**（資產最少、不用 ASC record），殼穩定後再加 TestFlight 通道；
 兩通道共用同一個 archive job，只差 export 與上傳步驟。注意現行版
 已宣告 `UIBackgroundModes=[audio, voip]`：PiP 編入正式 build、
-運行時開關預設關，窗只有「偵測已暫停」靜態卡片、無相機畫面，
-偵測切背景照樣暫停；voip 只供暫停卡片浮窗在背景存活、非通話
-不保相機。自用 Ad Hoc/TestFlight 內部無審核問題，但**外部測試
+運行時開關預設關，開啟切背景浮起視訊預覽窗、相機與偵測繼續、
+浮窗顯示警告橫幅，收起浮窗即暫停偵測、不支援多工相機降級
+暫停；voip 供浮窗與背景續跑保活、非通話。自用 Ad Hoc/
+TestFlight 內部無審核問題，但**外部測試
 與上架高風險**（Guideline 2.5.4），上架版須移除 voip 宣告並
 停用浮窗（殼切分/改版），不可宣稱現行版可直接上架；目前無
 build-flag 切分，產不出無 voip 的上架版（殘留）。開啟 PiP 後
@@ -466,16 +475,17 @@ CI 對熱更新只做把關（見現況段）。完整流程、金鑰保管與�
 4. **macOS runner 成本與版本漂移**：private repo macOS 分鐘數貴；runner 映像更新
    可能移除舊 Xcode。固定 Xcode 版本、build 失敗先看 runner 變更公告。
 5. **voip 審核風險（現行已宣告、自用側載前提）**：現行版
-   `UIBackgroundModes=[audio, voip]`，voip 只供 PiP「偵測已暫停」
-   卡片浮窗存活（開關預設關、無相機畫面、偵測切背景暫停、
-   非通話不保相機）。自用 Ad Hoc/TestFlight 內部無審核；外部
+   `UIBackgroundModes=[audio, voip]`，voip 供 PiP 視訊預覽
+   浮窗與背景相機/偵測續跑保活（開關預設關、開啟切背景浮起
+   預覽窗續跑、收起即暫停、不支援多工相機降級暫停、非通話）。
+   自用 Ad Hoc/TestFlight 內部無審核；外部
    測試/上架高機率被 Guideline 2.5.4 拒。**目前無 build-flag
    切分，產不出無 voip 的上架版（殘留）**：上架前須先做殼切分
    （自用版含 voip、上架版移除 voip 並停用浮窗），不要等送審
    被拒才改架構；CI 現行斷言恰 [audio, voip] 防宣告漂移，
    上架切分時須同步改 CI 契約（背景模式、pipEnabled 預設、
-   多工相機、AVKit critical 清單）。開啟 PiP 後 voip 使程序
-   在背景保活，長時間浮窗耗電/發熱未真機量測，須在開關文案
+   多工相機契約、AVKit critical 清單）。開啟 PiP 後背景相機+
+   推論續跑，長時間浮窗耗電/發熱未真機量測，須在開關文案
    揭露並列入真機驗證。
 6. **熱更新 seed 外洩 = 可推送假介面/參數**：seed 只在 repo 外本機
    保管、不進 GitHub/CI，CI gate 掃 repo 與 `hotupdate-dist/` 的
@@ -509,10 +519,11 @@ CI 對熱更新只做把關（見現況段）。完整流程、金鑰保管與�
 4. 先跑 **unsigned build**（`CODE_SIGNING_ALLOWED=NO`）驗證專案能在 CI 編譯，
    再開簽名 job——把「編不過」與「簽不過」分開除錯。（已完成：即現行路徑）
 5. Ad Hoc 首發：CI 簽出 IPA → Howard 安裝 → 真機驗震動/相機/熱更新/
-   PiP 暫停卡片（預設關不浮窗；開啟後浮起三情境——回主畫面/
-   切其他 App/鎖屏解鎖——只浮暫停卡片、無相機畫面、偵測確實
-   暫停；卡片呈現、點窗還原不自動恢復、收起/關開關立即收窗、
-   鎖屏行為、長時間浮窗耗電保活對照；完整清單見 README）
+   PiP 視訊預覽（預設關不浮窗且切背景暫停；開啟後浮起三
+   情境——回主畫面/切其他 App/鎖屏解鎖——浮起預覽窗、相機
+   與偵測續跑、警告橫幅顯示；預覽呈現、點窗還原、收起浮窗
+   即暫停/關開關立即收窗、不支援多工相機降級暫停、鎖屏
+   行為、長時間背景續跑耗電保活對照；完整清單見 README）
    （模擬器驗不了）。
 6. 熱更新已接通本機（canonical 雙端 CI 驗證、UI 三檔白名單、安裝/
    消費端、試啟動/discard 分級/rollback LKG、verify-dist、CI dist

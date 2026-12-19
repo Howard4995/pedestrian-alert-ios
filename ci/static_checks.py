@@ -13,11 +13,14 @@
 - project.yml / App/Info.plist：SWIFT_VERSION 恰一處 "5.0"
   （load-bearing，見檔內註解）、Bundle ID、minOS 18.0、
   AppIcon/PrivacyInfo 引用、UIBackgroundModes 兩處恰
-  [audio, voip]（audio 警告音；voip 只供 PiP「偵測已暫停」
-  靜態卡片浮窗在背景存活、無相機畫面、非通話不保相機，
-  偵測切背景照樣暫停；PiP 編入正式 build、運行時開關
-  預設關。非通話宣告 voip 上架審核高風險，自用側載
-  前提，上架版須移除 voip 並停用浮窗）、
+  [audio, voip]（audio 警告音；voip 供視訊通話型 PiP
+  浮窗（相機預覽＋警告橫幅）在背景存活；PiP 編入正式
+  build、運行時開關預設關，僅使用者開啟 PiP 且裝置支援
+  多工相機時才啟用背景續拍/偵測，未開/不支援切背景照樣
+  暫停並誠實降級。非通話宣告 voip 上架審核高風險，自用
+  側載前提，上架版須移除 voip 並停用浮窗；repo 無
+  entitlements 時警告自簽 profile 須含 multitasking-
+  camera-access entitlement，未驗證不假綠）、
   SWIFT_ACTIVE_COMPILATION_CONDITIONS 不得含 FEATURE_PIP
   （閘門已移除，不得回歸）
 - ci/weights.lock.json：恰兩條、https github URL、sha256/size 合法
@@ -29,8 +32,12 @@
 - Sources/App 唯讀檢查（不改 Sources/App）：無
   #if/#elseif FEATURE_PIP 閘門殘留（PiP 由運行時開關控制）、
   pipEnabled 型別/預設值/載入預設恰 false（翻預設即紅）、
-  isMultitaskingCameraAccessEnabled 明示 false 且無 =true
-  （開多工相機即紅）、workflow 產物斷言 critical framework
+  multitaskingCameraAccessDesired 預設恰 false、
+  isMultitaskingCameraAccessEnabled 禁字面 =true（含跨行/
+  括號/!false），僅允許 setMultitaskingCameraAccess 路徑
+  的變數賦值（= enabled / 跨行 = wantedMultitasking），
+  且至少一處變數賦值（功能被拿掉不假綠）、workflow 產物
+  斷言 critical framework
   必連結清單含 AVKit（只在 allowlist 允許不算，PiP 靠它）、
   URLSession delegate
   completionHandler 須帶 @Sendable（iOS 18 SDK 簽名；缺了會變
@@ -628,10 +635,18 @@ def check_workflow():
             "source paths would be invisible to the gate")
 
 
-# PiP 契約（運行時開關預設關、暫停卡片、偵測切背景暫停）：
+# PiP 契約（視訊通話型浮窗、運行時開關預設關、僅使用者
+# 開 PiP 且裝置支援才啟用多工相機背景續拍/偵測）：
 # 背景模式恰 [audio, voip]，順序亦算數（equals 不用 contains，
 # 多一個 location、少了 voip、或順序漂移都紅）。
 EXPECTED_BACKGROUND_MODES = ["audio", "voip"]
+# 多工相機 entitlement（Apple 需核准的受限 entitlement）：
+# repo 無 entitlements 檔時 CI 無法驗證自簽 profile，只能
+# 明示警告，不得假裝已驗證（見 multitasking_entitlement_
+# findings）。
+MULTITASKING_CAMERA_ENTITLEMENT = (
+    "com.apple.developer.avfoundation."
+    "multitasking-camera-access")
 
 
 def _project_background_modes(project_text: str):
@@ -653,22 +668,26 @@ def _project_background_modes(project_text: str):
 
 def background_mode_errors(project_text: str, plist_modes) -> list:
     """Info.plist 與 project.yml 背景模式漂移檢查（mutation
-    可測）。voip 只供 PiP 暫停卡片浮窗存活、非通話不保相機；
-    漂移代表宣告與誠實文案/審核前提脫節，必須紅。"""
+    可測）。voip 供視訊通話型 PiP 浮窗背景存活；多工相機
+    僅使用者開 PiP（預設關）且裝置支援時啟用。漂移代表
+    宣告與誠實文案/審核前提脫節，必須紅。"""
     errs = []
     if plist_modes != EXPECTED_BACKGROUND_MODES:
         errs.append(
             f"App/Info.plist UIBackgroundModes={plist_modes!r}, "
             f"expected {EXPECTED_BACKGROUND_MODES!r} exactly "
-            "(audio=warning sound, voip=PiP paused-card only; "
-            "detection still pauses in background)")
+            "(audio=warning sound, voip=video-call-style PiP; "
+            "multitasking camera only when the user enables "
+            "PiP, default off, and the device supports it)")
     project_modes = _project_background_modes(project_text)
     if project_modes != EXPECTED_BACKGROUND_MODES:
         errs.append(
             f"project.yml UIBackgroundModes={project_modes!r}, "
             f"expected {EXPECTED_BACKGROUND_MODES!r} exactly "
-            "once (audio=warning sound, voip=PiP paused-card "
-            "only; detection still pauses in background)")
+            "once (audio=warning sound, voip=video-call-style "
+            "PiP; multitasking camera only when the user "
+            "enables PiP, default off, and the device "
+            "supports it)")
     return errs
 
 
@@ -715,68 +734,192 @@ def _swift_code_lines(text: str):
 
 
 def pip_default_errors(file_texts: dict) -> list:
-    """PiP 預設關 + 多工相機關閉檢查（mutation 可測）。
+    """PiP 預設關 + 多工相機僅使用者開啟才啟用檢查
+    （mutation 可測）。
 
-    背景模式/FEATURE_PIP 把關擋不住「把開關預設翻成開」或
-    「開啟多工相機讓背景繼續拍」——兩者都會讓 CI 全綠卻
-    破壞誠實邊界（預設不浮窗、切背景偵測/相機照停）。故：
+    新契約（視訊通話型 PiP）：背景模式/FEATURE_PIP 把關
+    擋不住「把開關預設翻成開」或「無條件開啟多工相機讓
+    背景繼續拍」——兩者都會讓 CI 全綠卻破壞誠實邊界
+    （預設不浮窗、未開 PiP 切背景偵測/相機照停）。故：
     - pipEnabled 宣告恰一處且型別 Bool、預設值 false；
     - UserDefaults 載入恰一處 `as? Bool ?? false`
       （無紀錄/損壞值一律關），不得 ?? true；
-    - 不得有 pipEnabled = true 的程式碼賦值；
-    - isMultitaskingCameraAccessEnabled 至少一處明示
-      = false，且所有賦值都必須是 false（無 =true）。"""
+    - 不得有 pipEnabled 字面 = true 賦值（含跨行）或
+      .toggle() 程式碼開啟；
+    - multitaskingCameraAccessDesired 宣告恰一處且預設
+      false（多工相機意圖預設關），不得字面 = true；
+    - isMultitaskingCameraAccessEnabled 禁字面 = true
+      （含跨行賦值、括號 (true)、!false 偽裝）；允許
+      setMultitaskingCameraAccess 路徑的變數賦值
+      （= enabled、跨行 = wantedMultitasking）與字面
+      = false（fail-closed），且至少一處變數賦值——
+      全拿掉代表視訊型 PiP 背景續拍被靜默移除，不假綠；
+      == 比較不算賦值，!變數 反轉賦值不允許（意圖須
+      正向傳遞，免反轉後預設變成開）。"""
     errs = []
-    decls, loads, multitasking = [], [], []
+    decls, loads = [], []
+    desired_decls = []
+    variable_assignments = 0
     for rel, text in sorted(file_texts.items()):
-        for line in _swift_code_lines(text):
-            if re.search(r"\bvar\s+pipEnabled\b", line):
-                decls.append((rel, line.strip()))
-            if re.search(r"\bpipEnabled\s*=.*\?\?", line):
-                loads.append((rel, line.strip()))
-            elif re.search(r"\bpipEnabled\s*(?:=\s*(?:true\b|!)"
-                           r"|\.toggle\s*\()", line):
-                errs.append(
-                    f"{rel} assigns pipEnabled = true in code: "
-                    f"{line.strip()!r} (PiP toggle must default "
-                    "off and only turn on by user action)")
+        # 全行註解剔除後整檔比對，跨行賦值（= 換行 true /
+        # = 換行 wantedMultitasking）一併涵蓋。
+        code = "\n".join(_swift_code_lines(text))
+        decls += [(rel, m.group(0)) for m in re.finditer(
+            r"\bvar\s+pipEnabled\b[^\n{]*", code)]
+        loads += [(rel, m.group(0)) for m in re.finditer(
+            r"\bpipEnabled\s*=[^\n;]*(?:\n[^\n;=]*)?"
+            r"\?\?\s*(?:true|false)\b", code)]
+        desired_decls += [(rel, m.group(0)) for m in
+                          re.finditer(
+                              r"\bvar\s+"
+                              r"multitaskingCameraAccessDesired\b"
+                              r"[^\n{]*", code)]
+        for name in ("pipEnabled",
+                     "multitaskingCameraAccessDesired"):
             for m in re.finditer(
-                    r"isMultitaskingCameraAccessEnabled\s*=\s*"
-                    r"([A-Za-z_][A-Za-z0-9_]*)", line):
-                multitasking.append((rel, m.group(1),
-                                     line.strip()))
+                    r"\b" + name + r"\s*=(?!=)\s*\(?\s*"
+                    r"(!\s*false|true)\b", code):
+                errs.append(
+                    f"{rel} assigns {name} = {m.group(1)} "
+                    "in code (PiP/multitasking camera must "
+                    "default off and only turn on by user "
+                    "action)")
+        if re.search(r"\bpipEnabled\s*\.\s*toggle\s*\(",
+                     code):
+            errs.append(
+                f"{rel} toggles pipEnabled in code (PiP "
+                "toggle must default off and only turn on "
+                "by user action)")
+        # 多工相機旗標賦值：先數全部賦值出現次數，再逐一
+        # 分類 RHS；無法辨識的 RHS 形狀 fail-closed 報錯，
+        # 不讓新寫法繞過字面 true 檢查。
+        assignments = list(re.finditer(
+            r"\bisMultitaskingCameraAccessEnabled\s*=(?!=)",
+            code))
+        classified = list(re.finditer(
+            r"\bisMultitaskingCameraAccessEnabled\s*=(?!=)"
+            r"\s*\(?\s*(!)?\s*"
+            r"([A-Za-z_][A-Za-z0-9_]*)", code))
+        if len(classified) != len(assignments):
+            errs.append(
+                f"{rel} assigns "
+                "isMultitaskingCameraAccessEnabled with an "
+                "unrecognized right-hand side (only a "
+                "variable or literal false is allowed; "
+                "literal true is banned)")
+        for m in classified:
+            negated, value = m.group(1), m.group(2)
+            if value == "true" or (negated
+                                   and value == "false"):
+                errs.append(
+                    f"{rel} sets "
+                    "isMultitaskingCameraAccessEnabled = "
+                    f"{'!' if negated else ''}{value} "
+                    "(literal true is banned; multitasking "
+                    "camera may only follow the user's PiP "
+                    "toggle via a variable assignment)")
+            elif negated:
+                errs.append(
+                    f"{rel} sets "
+                    "isMultitaskingCameraAccessEnabled = "
+                    f"!{value} (negated assignment banned; "
+                    "pass the desired state positively)")
+            elif value != "false":
+                variable_assignments += 1
     good_decl = [d for d in decls if re.search(
         r"\bvar\s+pipEnabled\s*:\s*Bool\s*=\s*false\b",
-        d[1])]
-    if len(decls) != 1 or len(good_decl) != 1:
+        "\n".join(_swift_code_lines(
+            file_texts[d[0]])))]
+    # 上面 good_decl 以整檔比對（宣告可跨行）；宣告筆數
+    # 仍須恰一處，兩者分開斷言。
+    if len(decls) != 1 or not good_decl:
         errs.append(
             f"pipEnabled declaration must be exactly one "
-            f"'var pipEnabled: Bool = false', found {decls!r} "
-            "(flipping the default on must fail CI)")
+            f"'var pipEnabled: Bool = false', found "
+            f"{decls!r} (flipping the default on must "
+            "fail CI)")
     good_load = [ld for ld in loads if re.search(
         r'\bpipEnabled\s*=.*object\(forKey:\s*"pipEnabled"\)'
-        r"\s*as\?\s*Bool\s*\?\?\s*false\b", ld[1])]
+        r"\s*as\?\s*Bool\s*\?\?\s*false\b", ld[1], re.S)]
     if len(loads) != 1 or len(good_load) != 1:
         errs.append(
             f"pipEnabled load must be exactly one "
             f"'pipEnabled = ...object(forKey: \"pipEnabled\") "
             f"as? Bool ?? false', found {loads!r} (missing/"
             "corrupt record must default off, never ?? true)")
-    if not multitasking:
+    good_desired = [
+        d for d in desired_decls if re.search(
+            r"\bvar\s+multitaskingCameraAccessDesired\s*"
+            r"(?::\s*Bool\s*)?=\s*false\b",
+            "\n".join(_swift_code_lines(file_texts[d[0]])))]
+    if len(desired_decls) != 1 or not good_desired:
+        errs.append(
+            "multitaskingCameraAccessDesired declaration "
+            "must be exactly one "
+            "'var multitaskingCameraAccessDesired = false', "
+            f"found {desired_decls!r} (multitasking camera "
+            "intent must default off; only the user's PiP "
+            "toggle may turn it on)")
+    if variable_assignments == 0:
         errs.append(
             "isMultitaskingCameraAccessEnabled is never "
-            "explicitly set to false in code (voip is for the "
-            "PiP paused card only; camera must stop in "
-            "background)")
-    for rel, value, line in multitasking:
-        if value != "false":
-            errs.append(
-                f"{rel} sets isMultitaskingCameraAccessEnabled"
-                f" = {value}: {line!r} (multitasking camera "
-                "must stay disabled; detection pauses in "
-                "background)")
+            "assigned from a variable in code (video-call-"
+            "style PiP background continuation would be "
+            "silently dead; literal false/comment only "
+            "does not count)")
     return errs
 
+
+def multitasking_entitlement_findings(entitlement_texts: dict,
+                                      project_text: str):
+    """多工相機 entitlement 缺口檢查（mutation 可測）。
+
+    回 (errors, warnings)。視訊型 PiP 背景續拍需要受限
+    entitlement com.apple.developer.avfoundation.
+    multitasking-camera-access；repo 目前無 .entitlements
+    檔、unsigned IPA 也不含 profile，CI 無法驗證自簽
+    profile 是否含此 entitlement——此時必須明示警告
+    （自簽 profile/entitlements 須含該 key=true，否則
+    多工相機啟用不了、背景續拍不成立），不得假綠宣稱
+    已驗證。repo 之後若加入 entitlements 檔卻缺 key 或
+    非 true，或 project.yml 引用了不存在的 entitlements
+    檔，直接紅。"""
+    errs, warns = [], []
+    refs = re.findall(
+        r"CODE_SIGN_ENTITLEMENTS:\s*\"?([^\s\"#]+)",
+        "\n".join(line for line in project_text.splitlines()
+                  if not line.strip().startswith("#")))
+    basenames = {Path(rel).name for rel in entitlement_texts}
+    for ref in refs:
+        if Path(ref).name not in basenames:
+            errs.append(
+                f"project.yml CODE_SIGN_ENTITLEMENTS={ref!r} "
+                "but no such .entitlements file in repo "
+                "(signing would fail or silently drop the "
+                "multitasking-camera-access entitlement)")
+    if entitlement_texts:
+        for rel, text in sorted(entitlement_texts.items()):
+            if not re.search(
+                    re.escape(MULTITASKING_CAMERA_ENTITLEMENT)
+                    + r"\s*</key>\s*<true\s*/>", text):
+                errs.append(
+                    f"{rel} does not set "
+                    f"{MULTITASKING_CAMERA_ENTITLEMENT}=true "
+                    "(multitasking camera cannot enable "
+                    "without it; video PiP background "
+                    "continuation would silently fail)")
+    else:
+        warns.append(
+            "no .entitlements file in repo; CI cannot "
+            "verify the multitasking camera entitlement. "
+            "The self-signing provisioning profile / "
+            "entitlements MUST contain "
+            f"{MULTITASKING_CAMERA_ENTITLEMENT}=true, "
+            "otherwise isMultitaskingCameraAccessEnabled "
+            "cannot take effect and video-call-style PiP "
+            "background continuation will not work. This "
+            "is NOT verified by CI (not a pass).")
+    return errs, warns
 
 
 def check_pip_contract():
@@ -805,6 +948,19 @@ def check_pip_contract():
         err(e)
     for e in pip_default_errors(file_texts):
         err(e)
+    # entitlement 缺口：repo 無 .entitlements 時警告自簽
+    # profile 須含 multitasking-camera-access（CI 未驗證、
+    # 不假綠）；有檔缺 key/引用不存在的檔則紅。
+    entitlement_texts = {
+        str(path.relative_to(ROOT)): path.read_text(
+            encoding="utf-8", errors="replace")
+        for path in sorted(ROOT.rglob("*.entitlements"))
+        if ".git" not in path.parts}
+    ent_errs, ent_warns = multitasking_entitlement_findings(
+        entitlement_texts, project_text)
+    for e in ent_errs:
+        err(e)
+    warnings.extend(ent_warns)
 
 
 def project_suppression_errors(project_text: str) -> list:
@@ -2244,8 +2400,10 @@ def main() -> int:
         print(f"Static checks FAILED ({len(errors)} problem(s))")
         return 1
     print("Static checks OK (workflow run lines/project/"
-          "PiP background modes + no FEATURE_PIP gate + "
-          "pipEnabled default off + multitasking camera off "
+          "video PiP background modes + no FEATURE_PIP gate + "
+          "pipEnabled/desired default off + no literal "
+          "multitasking=true (variable assignment only) + "
+          "entitlement gap warned if unverifiable "
           "+ AVKit critical-linked/weights/"
           "privacy/icon/delegate signatures/model-verify script/"
           "hotupdate sync constants/seed shape/dist root layout/"

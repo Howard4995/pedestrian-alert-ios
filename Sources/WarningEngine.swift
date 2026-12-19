@@ -511,12 +511,17 @@ final class WarningEngine: ObservableObject {
         }
     }
     @Published var depthOn: Bool = true { didSet { saveSettings() } }
-    /// PiP 暫停提示浮窗開關（預設關、UserDefaults 持久化）。
-    /// 誠實邊界：開啟只代表偵測中切背景時浮起「偵測已暫停」
-    /// 卡片提醒，偵測/相機/警告照樣暫停、回前景不自動恢復，
-    /// 不是背景偵測。切換立即生效：偵測中開啟立即武裝（下次
-    /// 切背景浮起）、關閉立即解除武裝並收起浮窗；未偵測時
-    /// 開啟於下次啟動偵測時武裝。didSet 不走 saveSettings 的
+    /// PiP 視訊預覽＋背景偵測開關（預設關、UserDefaults 持久化）。
+    /// 誠實邊界：開啟且偵測中時啟用多工相機、attach PiP
+    /// preview layer 並武裝浮窗；切背景時浮窗已武裝/顯示且
+    /// 多工相機啟用成功，偵測才在背景繼續（耗電較高），
+    /// 任一條件不成立（不支援多工相機/未武裝/浮窗被收起或
+    /// 失敗）一律照舊暫停並誠實標示，不假裝背景保護。
+    /// 背景不可新啟動偵測，只能延續前景已啟動且 PiP 武裝者
+    /// （start 前景閘保留）。切換立即生效：偵測中開啟立即
+    /// 武裝、關閉立即解除武裝並收起浮窗（背景續跑中關閉
+    /// 同步停偵測）；未偵測時開啟於下次啟動偵測時武裝。
+    /// didSet 不走 saveSettings 的
     /// invalidatePublishedState——PiP 開關不影響偵測判定，
     /// 不可因切換浮窗把已發布 clear 打成降級/觸發暫停訊號；
     /// 亦不 bump generation、不觸發熱更新 UI/參數切換。
@@ -536,7 +541,10 @@ final class WarningEngine: ObservableObject {
     func setPiPEnabled(_ enabled: Bool) {
         if enabled == pipEnabled {
             if enabled {
-                if isRunning, pipPhase == .idle { armPiPIfEnabled() }
+                // 同值開啟亦補齊多工相機/preview attach 與武裝
+                // （anchor 晚掛/回前景收窗後待重武裝）；failed/
+                // dismissed 降級保留期由 armPiPIfEnabled 把關。
+                if isRunning { armPiPIfEnabled() }
             } else if pipPhase != .idle || pipFailureReason != nil {
                 forceClearPiPState()
             }
@@ -546,7 +554,8 @@ final class WarningEngine: ObservableObject {
     }
     /// PiP 浮窗階段（UI 狀態文案與 anchor chip 顯示的單一真相）：
     /// idle 未武裝、armed 已武裝待切背景、active 浮窗顯示中
-    /// （偵測已暫停）、failed 浮起失敗、dismissed 使用者收起。
+    /// （背景續跑或暫停卡片，依 pipBackgroundContinuationActive
+    /// 與 isRunning 區分）、failed 浮起失敗、dismissed 使用者收起。
     /// failed/dismissed 保留到下次啟動/切換開關，讓使用者回
     /// 前景看得到降級結果，不被回前景自動洗成正常。
     enum PiPPhase: Equatable {
@@ -576,6 +585,81 @@ final class WarningEngine: ObservableObject {
     /// 浮起）；false 的 armed＋未偵測＝洩漏，切背景前清理，
     /// 未偵測不浮窗。
     private var pipArmedForBackgroundSuspend = false
+    /// 多工相機支援/啟用結果（setMultitaskingCameraAccess
+    /// 回報）：nil = 尚未嘗試（未武裝過），false = 此裝置/
+    /// session 不支援或啟用失敗（誠實降級：切背景暫停、
+    /// 浮窗只顯示暫停卡片），true = 已啟用成功。保留最近
+    /// 結果供 pipStatusText，未偵測時亦能明示降級。
+    @Published private(set) var pipMultitaskingCameraSupported: Bool?
+    /// 本輪偵測是否已啟用多工相機（prepare 成功才 true，
+    /// stop/關開關 teardown 清除）；與 supported 分開，
+    /// 停止後 supported 保留、active 必須為 false。
+    private var pipMultitaskingCameraActive = false
+    /// 多工相機啟用確認中（setMultitaskingCameraAccess
+    /// 非同步 completion 未回）：確認前資格不成立，切背景
+    /// 照舊 suspend，文案明示確認中不假承諾續跑。
+    private var pipMultitaskingEnablePending = false
+    /// 多工相機支援但啟用未生效（讀回 enabled=false）：
+    /// 與不支援同為誠實降級（切背景暫停），文案合併揭露。
+    @Published private(set) var pipMultitaskingEnableFailed = false
+    /// prepare/teardown 世代：非同步 completion 只認最新
+    /// 請求，stop/關開關後的遲到回報不復活 active/attach。
+    private var pipMultitaskingRequestID = 0
+    /// alreadyActive 未經 started 確認的 generation：浮起/
+    /// 收起進行中皆回 alreadyActive，不可直接標 active
+    /// 取得背景續跑資格；started（或 willStart）確認前
+    /// 資格不成立，並排 no-start watchdog 期限後判 failed。
+    private var pipUnconfirmedActiveGeneration: Int?
+    /// PiP preview attach 驗證結果（attachPreviewLayer
+    /// completion 讀回 connection 幾何）：未驗證/驗證失敗
+    /// 不給背景續跑資格，prepare/teardown/failed/
+    /// dismissed 一律先清，成功 completion 才設 true。
+    private var pipPreviewAttachVerified = false
+    /// attach 驗證失敗有限重驗（session 未組裝/授權未決
+    /// 時 connection 尚不存在）：0.5 秒間隔重跑 prepare，
+    /// 上限後維持無資格誠實降級，不無限重試。
+    private var pipAttachRetryWork: DispatchWorkItem?
+    private var pipAttachRetryAttempts = 0
+    /// anchorNotReady 有限重試（anchor 晚掛/版面未定）：
+    /// 不只等 pipAnchorHosted 事件；上限後停在 idle 誠實
+    /// 降級，手動 arm/anchorHosted/開關切換重置次數。
+    private var pipAnchorRetryWork: DispatchWorkItem?
+    private var pipAnchorRetryAttempts = 0
+    /// 背景續跑進行中（前景已啟動偵測、切背景時 PiP 已
+    /// 武裝/顯示且多工相機啟用成功，偵測未 suspend）。
+    /// 回前景/收窗/失敗/suspend/stop 清除；文案與回前景
+    /// 收窗不重啟偵測的判定依據。
+    @Published private(set) var pipBackgroundContinuationActive = false
+    /// 背景續跑資格（單一真相）：開關開＋偵測中（只能由
+    /// 前景 start 進入，背景不可新啟動）＋多工相機本輪
+    /// 啟用成功＋PiP 已武裝/顯示。資格每次即時查真值，
+    /// 不只信快取旗標：generation 須與 controller 現行號
+    /// 一致、alreadyActive 未經 started 確認不算、armed
+    /// 須 possible==true（false/nil 撤 armed 資格；active
+    /// 已浮起不因 possible 變化撤）、preview attach 須
+    /// 驗證通過、多工相機支援/啟用與相機 ready/未中斷/
+    /// 預覽未凍結皆查 CameraSession 當下真值。任一不
+    /// 成立切背景照舊 suspend，不無浮窗背景續跑。
+    private var pipBackgroundContinuationEligible: Bool {
+        guard pipEnabled, isRunning,
+              pipMultitaskingCameraActive,
+              pipMultitaskingCameraSupported == true,
+              !pipMultitaskingEnablePending,
+              pipPreviewAttachVerified,
+              let generation = pipGeneration,
+              pip?.currentGeneration == generation,
+              pipUnconfirmedActiveGeneration != generation,
+              camera.isMultitaskingCameraAccessSupported,
+              camera.isMultitaskingCameraAccessEnabled,
+              cameraReadyState, camera.isReady,
+              !cameraInterrupted, !previewFrozen
+        else { return false }
+        switch pipPhase {
+        case .active: return true
+        case .armed: return pipPossible == true
+        case .idle, .failed, .dismissed: return false
+        }
+    }
     /// silent no-start watchdog：進背景後期限內無 started
     /// 事件標 failed（系統靜默不浮也要誠實降級）。
     private var pipNoStartWork: DispatchWorkItem?
@@ -585,42 +669,68 @@ final class WarningEngine: ObservableObject {
     var pipArmedOrActive: Bool {
         pipPhase == .armed || pipPhase == .active
     }
-    /// PiP 狀態誠實文案（開關 UI 與狀態區共用，永遠明示
-    /// 切背景偵測暫停，不宣稱背景保護）。
+    /// PiP 狀態誠實文案（開關 UI 與狀態區共用）：背景續跑
+    /// 只在資格齊備時宣稱，不支援多工相機/未武裝/失敗一律
+    /// 明示切背景暫停；續跑耗電較高全分支揭露。
     var pipStatusText: String {
         guard pipEnabled else {
-            return "PiP 暫停提示：關閉（切背景偵測暫停，無浮窗）"
+            return "PiP 背景偵測：關閉（切背景偵測暫停，無浮窗）"
         }
-        // 全分支依 isRunning/phase 誠實：偵測中不寫已暫停、
-        // armed 未浮不宣稱卡片顯示中、idle 不假承諾準備中、
-        // armed 只說嘗試浮起（系統可能不浮）。
+        let multitaskingUnsupported =
+            pipMultitaskingCameraSupported == false
+            || pipMultitaskingEnableFailed
+        // 全分支依 isRunning/phase/多工支援誠實：偵測中不寫
+        // 已暫停、armed 未浮不宣稱浮窗顯示中、idle 不假承諾
+        // 可續跑、armed 只說嘗試浮起（系統可能不浮，未浮起
+        // 即暫停，不無浮窗續跑）。
         switch pipPhase {
         case .active:
+            if pipBackgroundContinuationActive, isRunning {
+                return "PiP 視訊預覽浮窗顯示中：背景偵測繼續中（相機/推論/聲震續跑，耗電較高）；收起浮窗將立即停止偵測"
+            }
             return isRunning
-                ? "PiP 浮窗顯示中：偵測進行中；切背景偵測將暫停，浮窗只顯示暫停卡片"
+                ? (multitaskingUnsupported
+                    ? "PiP 浮窗顯示中：偵測進行中；多工相機不支援或啟用失敗，切背景偵測將暫停，浮窗只顯示暫停卡片"
+                    : pipMultitaskingCameraActive
+                    ? "PiP 視訊預覽浮窗顯示中：偵測進行中；切背景偵測將繼續（耗電較高），收起浮窗將停止偵測"
+                    : "PiP 浮窗顯示中：偵測進行中；多工相機啟用確認中，切背景若未確認將暫停偵測")
                 : "PiP 浮窗顯示中：偵測已暫停，沒有在保護你；回 App 後須手動重新啟動鏡頭"
         case .armed:
             if pipPossible == false {
                 return isRunning
-                    ? "PiP 暫停提示：已武裝，但系統目前可能不浮起浮窗（待驗證）；切背景偵測同時暫停"
-                    : "PiP 暫停提示：已武裝但浮窗尚未顯示，系統可能不浮起（待驗證）；偵測已暫停"
+                    ? "PiP 背景偵測：已武裝，但系統目前可能不浮起浮窗（待驗證）；切背景浮窗未浮起將暫停偵測"
+                    : "PiP 背景偵測：已武裝但浮窗尚未顯示，系統可能不浮起（待驗證）；偵測已暫停"
+            }
+            if isRunning, multitaskingUnsupported {
+                return "PiP 暫停提示：已武裝；多工相機不支援或啟用失敗，切背景偵測將暫停，浮窗只顯示暫停卡片"
+            }
+            if isRunning, !pipMultitaskingCameraActive {
+                return "PiP 背景偵測：已武裝，多工相機啟用確認中；切背景若未確認成功將暫停偵測（確認成功後續跑耗電較高）"
             }
             return isRunning
-                ? "PiP 暫停提示：已開啟，切背景時嘗試浮起暫停卡片（系統可能不浮），偵測同時暫停"
-                : "PiP 暫停提示：已武裝但浮窗尚未顯示，系統可能不浮起；偵測已暫停，沒有在保護你"
+                ? "PiP 背景偵測：已武裝，切背景時浮起視訊預覽浮窗並繼續偵測（系統可能不浮、未浮起將暫停；耗電較高）"
+                : "PiP 背景偵測：已武裝但浮窗尚未顯示，系統可能不浮起；偵測已暫停，沒有在保護你"
         case .failed:
             let reason = pipFailureReason.map { "（\($0)）" } ?? ""
+            if isRunning, multitaskingUnsupported {
+                return "PiP 浮窗未能浮起\(reason)：偵測進行中，多工相機不支援或啟用失敗，切背景將暫停且無浮窗提示"
+            }
             return isRunning
                 ? "PiP 浮窗未能浮起\(reason)：偵測進行中，切背景將暫停且無浮窗提示"
                 : "PiP 浮窗未能浮起\(reason)：偵測已暫停，無浮窗提示"
         case .dismissed:
             return isRunning
                 ? "PiP 浮窗已收起：偵測進行中，切背景將暫停且無浮窗提示"
-                : "PiP 浮窗已收起：偵測仍暫停，沒有在保護你"
+                : "PiP 浮窗已收起：偵測已停止，沒有在保護你；回 App 後須手動重新啟動鏡頭"
         case .idle:
-            return isRunning
-                ? "PiP 暫停提示：已開啟但浮窗尚未武裝，切背景偵測將暫停且可能無浮窗"
-                : "PiP 暫停提示：已開啟，下次啟動偵測後切背景時嘗試浮起暫停卡片（系統可能不浮）；偵測切背景仍暫停"
+            if isRunning {
+                return multitaskingUnsupported
+                    ? "PiP 背景偵測：已開啟但浮窗尚未武裝，且多工相機不支援或啟用失敗，切背景偵測將暫停且可能無浮窗"
+                    : "PiP 背景偵測：已開啟但浮窗尚未武裝，切背景偵測將暫停且可能無浮窗（武裝成功後切背景才繼續偵測，耗電較高）"
+            }
+            return multitaskingUnsupported
+                ? "PiP 暫停提示：已開啟，多工相機不支援或啟用失敗；下次啟動偵測後切背景偵測將暫停，浮窗只顯示暫停卡片"
+                : "PiP 背景偵測：已開啟，下次啟動偵測後武裝視訊預覽浮窗；支援多工相機時切背景繼續偵測（耗電較高），不支援時切背景暫停"
         }
     }
     /// PiP source view（ContentView anchor chip 掛載點）。
@@ -815,6 +925,7 @@ final class WarningEngine: ObservableObject {
             state.nearestSub = [state.nearestSub, reason]
                 .filter { !$0.isEmpty }.joined(separator: " · ")
         }
+        updatePiPWarningBanner()   // 狀態寫入同步浮窗橫幅
     }
 
     /// 舊入口保留相容：同受偵測中把關（偵測中 no-op）。
@@ -840,7 +951,7 @@ final class WarningEngine: ObservableObject {
 
 
     let camera = CameraSession()
-    /// PiP 暫停提示浮窗（程式碼編入正式 build，運行時開關
+    /// PiP 視訊預覽＋背景偵測浮窗（程式碼編入正式 build，運行時開關
     /// pipEnabled 預設關；關閉時不建 controller、不武裝、
     /// 不浮起，行為與無 PiP 時完全一致）。lazy：首次開啟/
     /// 武裝/取 anchorView 才經 pipController() 建立。
@@ -1208,6 +1319,7 @@ final class WarningEngine: ObservableObject {
             state.nearestSub = [state.nearestSub, reason]
                 .filter { !$0.isEmpty }.joined(separator: " · ")
         }
+        updatePiPWarningBanner()   // 降級即同步浮窗，不停舊 clear
     }
 
     private func saveSettings() {
@@ -1472,6 +1584,9 @@ final class WarningEngine: ObservableObject {
                     if self.isRunning {
                         self.applyNotReady(reason ?? "相機中斷")
                     }
+                    // 背景續跑中相機真值脫鉤（中斷）：資格
+                    // 即時撤銷並 suspend，不靠快取旗標續跑。
+                    self.suspendIfBackgroundContinuationTruthLost()
                 }
             }
         }
@@ -1480,7 +1595,13 @@ final class WarningEngine: ObservableObject {
         // 凍結幀不可冒充即時畫面（與 onInterruption 分開：啟動中
         // 預覽凍結但不該觸發暫停訊號）。
         camera.onPreviewInterrupted = { [weak self] frozen, _ in
-            Task { @MainActor in self?.previewFrozen = frozen }
+            Task { @MainActor in
+                guard let self else { return }
+                self.previewFrozen = frozen
+                if frozen {
+                    self.suspendIfBackgroundContinuationTruthLost()
+                }
+            }
         }
         // 接上偵測管線（第5輪整合）：帶 PTS/generation/
         // launchEpoch 的 stamped 幀 → 推論 queue（節流/丟幀
@@ -1518,12 +1639,14 @@ final class WarningEngine: ObservableObject {
                 self.cameraNotReadyReason = ready ? nil : reason
                 if ready {
                     self.previewFrozen = false
+                    self.updatePiPWarningBanner()
                 } else {
                     self.previewFrozen = true
                     if wasReady, self.isRunning {
                         self.bumpGeneration()
                         self.applyNotReady(reason ?? "相機未就緒")
                     }
+                    self.suspendIfBackgroundContinuationTruthLost()
                 }
             }
         }
@@ -1558,6 +1681,10 @@ final class WarningEngine: ObservableObject {
                         "震動不可用，請靠聲音與畫面"]
                         .filter { !$0.isEmpty }.joined(separator: " · ")
                 }
+                if !self.degradedReasons.contains("震動不可用") {
+                    self.degradedReasons.append("震動不可用")
+                }
+                self.updatePiPWarningBanner()   // 失效即同步浮窗
             }
         }
         // 送達確認失敗回報（第4輪C P0-2）：排程成功但實際
@@ -1592,6 +1719,10 @@ final class WarningEngine: ObservableObject {
                     self.state.nearestSub = [self.state.nearestSub, reason]
                         .filter { !$0.isEmpty }.joined(separator: " · ")
                 }
+                if !self.degradedReasons.contains(reason) {
+                    self.degradedReasons.append(reason)
+                }
+                self.updatePiPWarningBanner()   // 失效即同步浮窗
             }
         }
         if !detectorReady {
@@ -1599,6 +1730,7 @@ final class WarningEngine: ObservableObject {
             state.nearestSub = "模型載入失敗"
                 + (detectorLoadFailure.map { "（\($0)）" } ?? "")
                 + "，不會假裝能偵測"
+            updatePiPWarningBanner()
         }
     }
 
@@ -1632,11 +1764,17 @@ final class WarningEngine: ObservableObject {
 
     func start() {
         // 引擎層前景把關（P0-1）：applicationState 非 .active
-        // 一律拒絕啟動——suspend 後背景排隊的 JS start 在
+        // 一律拒絕新啟動——suspend 後背景排隊的 JS start 在
         // voip 保活下真送達，也不可在背景重啟相機/偵測，
-        // 回前景形同自動恢復。拒絕時誠實標未啟動、不排隊
-        // 到回前景自動執行，須使用者回前景手動重新啟動。
+        // 回前景形同自動恢復。唯一例外是延續：前景已啟動
+        // 且 PiP 武裝/顯示、多工相機啟用成功的背景續跑，
+        // start 只回 no-op 保持運行，不重啟也不 suspend。
+        // 拒絕時誠實標未啟動、不排隊到回前景自動執行，
+        // 須使用者回前景手動重新啟動。
         guard UIApplication.shared.applicationState == .active else {
+            if isRunning, pipBackgroundContinuationEligible {
+                return   // 背景續跑延續中：不重啟、不暫停
+            }
             if isRunning {
                 // 偵測竟在非前景運行（suspend 漏接）：立即
                 // suspend；授權未決定期間的 inactive 例外，
@@ -1656,6 +1794,7 @@ final class WarningEngine: ObservableObject {
                     nearestDistance: "",
                     nearestSub: "回到 App 後請手動重新啟動鏡頭",
                     gateReady: false, modeLabel: "已暫停")
+                updatePiPWarningBanner()
             }
             return
         }
@@ -1716,15 +1855,36 @@ final class WarningEngine: ObservableObject {
         degradedReasons = ["偵測啟動中，等待第一幀結果"]
         directionBlockedReasons = ["偵測啟動中"]
         warnTargetId = nil; nearestId = nil
+        // 武裝前先把 state 定版為啟動中降級：arm 後補送
+        // 橫幅讀的是當下 state，舊 session 的 clear/
+        // caution/danger（快速重啟時年齡甚至未過期）不可
+        // 被送進新浮窗冒充本輪結果。
+        state = WarningState(level: .degraded,
+                             bannerText: "⚠ 偵測啟動中，等待第一幀結果",
+                             nearestArrow: "?", nearestTitle: "無法確認前方",
+                             nearestDistance: "", nearestSub: "等待偵測結果",
+                             gateReady: false, modeLabel: "啟動中")
         startMotion()
+        // PiP 開啟時在 camera.start() 前先送多工相機啟用
+        // （camera queue 串行，旗標在 startRunning 前套用，
+        // 無運行中切換的串流重啟空窗）；completion 回報
+        // 成功後才 attach preview 並取得背景續跑資格，
+        // 武裝在 isRunning 後由 armPiPIfEnabled 完成。
+        if pipEnabled {
+            preparePiPBackgroundContinuation(allowBeforeRunning: true)
+        }
         camera.start()
         isRunning = true
         // PiP 開關開啟才武裝浮窗（關閉時完全不建 controller）；
-        // 武裝不影響偵測啟動流程，失敗只降級 PiP 文案。
-        // 上次的 failed/dismissed 在此清除重試。
+        // armPiPIfEnabled 先啟用多工相機、attach PiP preview
+        // layer 再武裝，不支援多工相機只降級文案（切背景
+        // 暫停），不影響偵測啟動流程。上次的 failed/
+        // dismissed 在此清除重試。
+        pipBackgroundContinuationActive = false
         if pipEnabled {
             pipPhase = .idle
             pipFailureReason = nil
+            pipUnconfirmedActiveGeneration = nil
             pipArmedForBackgroundSuspend = false
             cancelPiPNoStartWatchdog()
             armPiPIfEnabled()
@@ -1744,10 +1904,15 @@ final class WarningEngine: ObservableObject {
                 guard let self, self.isRunning else { return }
                 // fail-closed 週期性重查（不只 PiP 事件當下）：
                 // 非前景（inactive+background）且偵測在跑立即
-                // suspend；唯一例外是相機授權未決定期間的
+                // suspend；例外一是相機授權未決定期間的
                 // inactive（授權對話框），此時亦不做相機/
                 // 陀螺儀重啟，避免 inactive 重啟相機空窗。
-                if UIApplication.shared.applicationState != .active {
+                // 例外二是 PiP 背景續跑資格齊備（武裝/顯示＋
+                // 多工相機啟用成功）：不 suspend，落入下方
+                // 正常停擺/降級檢查，背景續跑同受 watchdog
+                // 誠實降級（無新幀 applyNotReady＋橫幅更新）。
+                if UIApplication.shared.applicationState != .active,
+                   !self.pipBackgroundContinuationEligible {
                     if UIApplication.shared.applicationState == .background
                         || AVCaptureDevice.authorizationStatus(for: .video)
                             != .notDetermined {
@@ -1756,6 +1921,13 @@ final class WarningEngine: ObservableObject {
                     return
                 }
                 let now = Date()
+                // 橫幅過期週期重送（0.25 秒 watchdog）：publish
+                // 停擺但尚未達 1.2 秒 applyNotReady 門檻時，
+                // PiP 橫幅也須在 state 年齡 >0.7 秒即降級，
+                // 不停在舊 clear/caution/danger 等級顏色。
+                if self.stateAgeMs > 700 {
+                    self.updatePiPWarningBanner()
+                }
                 // 推論卡死自癒：busy 逾時先降級再重建管線
                 // （退避/放棄上限在 healInferenceIfStalled 內），
                 // 不再只降級＋重啟相機等永久沉默。
@@ -1859,13 +2031,16 @@ final class WarningEngine: ObservableObject {
                                  nearestArrow: "?", nearestTitle: "無法確認前方",
                                  nearestDistance: "", nearestSub: "等待偵測結果",
                                  gateReady: false, modeLabel: "啟動中")
+            updatePiPWarningBanner()
         }
     }
 
     /// 停止偵測。`preservePiPForBackground` 只供切背景 suspend
-    /// 路徑：偵測/相機/聲震照停，但 PiP 武裝/浮窗保留，讓系統
-    /// 浮起暫停卡片；手動停止（預設）一律解除武裝並收窗，
-    /// 之後切背景不浮起。兩條路徑的偵測 fail-closed 語意相同，
+    /// 路徑（背景續跑資格不成立或浮窗收起/失敗時）：偵測/
+    /// 相機/聲震照停，多工相機停用、PiP preview detach
+    /// （不留凍結幀），但 PiP 武裝/浮窗保留顯示暫停卡片；
+    /// 手動停止（預設）一律解除武裝並收窗，之後切背景不
+    /// 浮起。兩條路徑的偵測 fail-closed 語意相同，停止後
     /// PiP 不延續、不恢復偵測。
     func stop(preservePiPForBackground: Bool = false) {
         // 引擎層冪等：未在跑重複 stop 不 bump generation/
@@ -1875,6 +2050,9 @@ final class WarningEngine: ObservableObject {
         guard isRunning else {
             // 未在跑重複 stop 亦清姿態：殘留樣本/tilt 不可
             // 在下次快速 start 冒充新姿態（start 另再清一次）。
+            pipBackgroundContinuationActive = false
+            cancelPiPAnchorRetry()
+            teardownPiPBackgroundContinuation()
             clearPostureForSessionChange()
             if preservePiPForBackground {
                 if pipPhase == .armed || pipPhase == .active {
@@ -1887,7 +2065,11 @@ final class WarningEngine: ObservableObject {
         }
         bumpGeneration()   // P0 #7：在途舊幀不可在 stop/restart 後發布
         abandonInferenceForSessionChange()   // 在途推論放棄換新 queue
+        pipBackgroundContinuationActive = false
         camera.stop()
+        // 偵測停止即停用多工相機並 detach PiP preview：
+        // 暫停卡片路徑不留凍結預覽幀冒充即時畫面。
+        teardownPiPBackgroundContinuation()
         if preservePiPForBackground {
             // 浮窗內容定版為當下暫停卡片（非凍結幀）；lazy
             // controller 未建立時不為 refresh 而建立。
@@ -1931,6 +2113,8 @@ final class WarningEngine: ObservableObject {
         // 之後另存 backgroundPendingSignal，不受此清影響。
         backgroundPendingSignal = nil
         state = WarningState()
+        cancelPiPAnchorRetry()
+        updatePiPWarningBanner()   // 保留浮窗時送降級，不停舊等級
         clearDirectionLock()
         clearTrackingState(resetTrackIDs: true)
     }
@@ -1973,11 +2157,14 @@ final class WarningEngine: ObservableObject {
         }
     }
 
-    /// P0：切到背景必須停偵測並清掉殘留等級，否則回前景/鎖屏前
-    /// 畫面殘留綠色 clear 是假安全。不自動恢復，回前景由使用者
-    /// 重新啟動，誠實標示。PiP 開關開啟時僅保留浮窗武裝浮起
-    /// 暫停卡片，不改變本路徑的暫停訊號/清等級/不自動恢復語意；
-    /// PiP 不開多工相機、不延續偵測。
+    /// P0：切到背景且 PiP 背景續跑資格不成立時必須停偵測
+    /// 並清掉殘留等級，否則回前景/鎖屏前畫面殘留綠色 clear
+    /// 是假安全。不自動恢復，回前景由使用者重新啟動，誠實
+    /// 標示。資格齊備（開關開＋前景已啟動偵測＋PiP 武裝/
+    /// 顯示＋多工相機啟用成功）才不 suspend，相機/推論/
+    /// 聲震在背景繼續、橫幅隨 publish 更新；浮窗收起/失敗/
+    /// 未浮起由事件與 watchdog 以 force 立即走本路徑停止，
+    /// 不無浮窗背景續跑。
     /// 切 inactive（鎖屏/來電/控制中心）：已在偵測中才暫停，
     /// 授權對話框期間的 inactive 不誤殺啟動流程（P0-10）。
     func suspendForInactive() {
@@ -1988,17 +2175,32 @@ final class WarningEngine: ObservableObject {
         guard isRunning else { return }
         guard AVCaptureDevice.authorizationStatus(for: .video)
             != .notDetermined else { return }
+        // PiP 背景續跑資格齊備：inactive 是切背景轉換窗，
+        // 不在此 suspend（suspendForBackground 內亦把關）；
+        // 若最終未進背景而回 active，handleReturnToForeground
+        // 處理浮窗狀態，偵測不中斷。
+        if pipBackgroundContinuationEligible { return }
         suspendForBackground()
     }
 
     /// 進背景（init 觀察者，不依賴 ContentView）：偵測在跑
-    /// 立即 suspend；未偵測但 armed 且非 suspend 專用武裝
-    /// ＝洩漏，清理不浮窗；suspend 專用 armed 排 no-start
-    /// watchdog，系統靜默不浮也要標 failed。
+    /// 且 PiP 背景續跑資格齊備則不 suspend（armed 者排
+    /// no-start watchdog，期限內未浮起即 failed＋force
+    /// suspend，不無浮窗續跑）；資格不成立立即 suspend
+    /// （真背景不適用授權對話框例外）。未偵測但 armed 且
+    /// 非 suspend 專用武裝＝洩漏，清理不浮窗；suspend
+    /// 專用 armed 排 no-start watchdog，系統靜默不浮也要
+    /// 標 failed。
     private func handleDidEnterBackground() {
         if isRunning {
-            // 真背景不適用授權對話框例外（對話框只造成
-            // inactive）：授權未決定也 suspend。
+            if pipBackgroundContinuationEligible {
+                pipBackgroundContinuationActive = true
+                if pipPhase == .armed {
+                    schedulePiPNoStartWatchdog()
+                }
+                updatePiPWarningBanner()
+                return
+            }
             suspendForBackground()
             return
         }
@@ -2011,8 +2213,24 @@ final class WarningEngine: ObservableObject {
         }
     }
 
-    func suspendForBackground() {
+    /// `force` 只供浮窗收起/失敗/no-start/關開關等「浮窗
+    /// 已不存在」路徑：即使資格表面仍齊備也立即停止，
+    /// 不可無浮窗背景續跑假裝。非 force 且資格齊備、
+    /// 非前景時不 suspend（背景續跑延續）。
+    func suspendForBackground(force: Bool = false) {
         guard isRunning else { return }
+        if !force, pipBackgroundContinuationEligible,
+           UIApplication.shared.applicationState != .active {
+            if UIApplication.shared.applicationState == .background {
+                pipBackgroundContinuationActive = true
+                if pipPhase == .armed {
+                    schedulePiPNoStartWatchdog()
+                }
+                updatePiPWarningBanner()
+            }
+            return
+        }
+        pipBackgroundContinuationActive = false
         // 先訊號、後 PiP 工作：暫停訊號不可被武裝/refresh
         // 擋在前面（背景轉換窗短，訊號送達優先）。
         // 切背景/鎖屏不可靜默停偵測（P0-10）：先發暫停訊號再停。
@@ -2053,9 +2271,13 @@ final class WarningEngine: ObservableObject {
         // 與 armed 洩漏區分。
         if pipEnabled, pipPhase == .idle {
             armPiPIfEnabled()
-            if pipPhase == .idle {
+            if pipPhase == .idle, !pipPendingRearm {
                 // 已進背景才 suspend、武裝來不及：誠實標失敗，
-                // 回前景看得到，不假裝浮窗有浮起。
+                // 回前景看得到，不假裝浮窗有浮起；failed 即
+                // teardown 多工/preview 並取消 anchor 重試。
+                // disarming 排隊補武裝者不誤標 failed。
+                cancelPiPAnchorRetry()
+                teardownPiPBackgroundContinuation()
                 pipPhase = .failed
                 pipFailureReason = "切背景前浮窗未武裝完成"
             }
@@ -2067,6 +2289,14 @@ final class WarningEngine: ObservableObject {
         // （stop 內 refresh 在訊號之後），關閉時 stop 內
         // 解除武裝（本來就未武裝，行為不變）。
         stop(preservePiPForBackground: pipEnabled)
+        // 橫幅定版暫停（stop 內 refreshPausedCard 之外再送
+        // 明確文案）：預覽已 detach，浮窗只剩暫停宣告，
+        // 不停在舊 clear 冒充背景保護。
+        if pipEnabled, pipPhase == .armed || pipPhase == .active {
+            pip?.updateWarning(
+                text: "⚠ 偵測已暫停，沒有在保護你",
+                level: .degraded)
+        }
         if pipPhase == .armed {
             schedulePiPNoStartWatchdog()
         }
@@ -2078,21 +2308,23 @@ final class WarningEngine: ObservableObject {
                              nearestArrow: "?", nearestTitle: "偵測已暫停",
                              nearestDistance: "", nearestSub: "回到 App 後請重新啟動鏡頭",
                              gateReady: false, modeLabel: "已暫停")
+        updatePiPWarningBanner()
     }
 
-    // MARK: - PiP 暫停提示浮窗（開關/武裝/事件）
+    // MARK: - PiP 視訊預覽＋背景偵測浮窗（開關/武裝/事件）
     //
-    // 交互不退步原則：本段不改 isRunning/等級/參數、不觸發
-    // 熱更新 UI/參數切換、不開多工相機。切背景偵測暫停、
-    // 背景遮罩、暫停訊號、熱更新偵測閘門（scenePhase 驅動）
-    // 全部維持既有路徑；PiP 浮起不代表 App 回前景，閘門
-    // 不因浮窗開啟。唯一例外是 fail-closed 補強：PiP 事件
-    // 發現偵測竟在背景運行（suspend 路徑漏接）時，立即走
-    // suspendForBackground 停偵測，絕不讓浮窗掩護背景偵測。
+    // 交互不退步原則：本段不改等級/參數、不觸發熱更新
+    // UI/參數切換；熱更新參數背景不套用等既有守衛不放寬，
+    // PiP 浮起不代表 App 回前景，閘門不因浮窗開啟。背景
+    // 續跑只延續前景已啟動且資格齊備者（開關開＋PiP 武裝/
+    // 顯示＋多工相機啟用成功）；資格不成立切背景照舊
+    // suspend＋暫停訊號，浮窗收起/失敗/no-start 立即
+    // force suspend，絕不無浮窗背景續跑假裝。
 
     /// 開關切換（didSet 呼叫，值已持久化）：開啟且偵測中
-    /// 立即武裝（下次切背景浮起，不中斷偵測）；開啟未偵測
-    /// 等下次 start 武裝；關閉立即解除武裝並收起浮窗。
+    /// 立即啟用多工相機、attach preview 並武裝（不中斷
+    /// 偵測）；開啟未偵測等下次 start 武裝；關閉立即解除
+    /// 武裝並收起浮窗，背景續跑中關閉同步停偵測。
     /// 開啟當下 anchor chip 尚未掛上時 arm 回 anchorNotReady
     /// 保持 idle，chip 掛上後 pipAnchorHosted 補武裝。
     private func handlePiPEnabledChanged() {
@@ -2102,8 +2334,12 @@ final class WarningEngine: ObservableObject {
             pipPossible = nil
             pipGeneration = nil
             pipPendingRearm = false
+            pipUnconfirmedActiveGeneration = nil
+            pipAnchorRetryAttempts = 0
             pipArmedForBackgroundSuspend = false
             cancelPiPNoStartWatchdog()
+            cancelPiPAnchorRetry()
+            pipBackgroundContinuationActive = false
             if isRunning { armPiPIfEnabled() }
         } else {
             forceClearPiPState()
@@ -2118,13 +2354,195 @@ final class WarningEngine: ObservableObject {
     /// 殘留，不重 arm——意圖已清除）。
     private func forceClearPiPState() {
         cancelPiPNoStartWatchdog()
+        cancelPiPAnchorRetry()
         requestPiPDisarm()
+        teardownPiPBackgroundContinuation()
         pipGeneration = nil
         pipPossible = nil
         pipPendingRearm = false
+        pipUnconfirmedActiveGeneration = nil
+        pipAnchorRetryAttempts = 0
         pipArmedForBackgroundSuspend = false
+        pipBackgroundContinuationActive = false
         pipPhase = .idle
         pipFailureReason = nil
+        // 背景續跑中被關閉/清理：浮窗已不存在，立即誠實
+        // 停止，不無浮窗背景續跑（前景呼叫不觸發）。
+        if isRunning,
+           UIApplication.shared.applicationState == .background {
+            suspendForBackground(force: true)
+        }
+    }
+
+    /// 背景續跑資格與相機真值脫鉤即時撤銷：真背景且偵測
+    /// 在跑、資格（即時查相機/多工/attach/possible/
+    /// generation）不成立就 force suspend，不等 watchdog
+    /// 週期檢查、不用快取旗標假裝續跑。前景不觸發（照舊
+    /// 降級＋重啟恢復），inactive 轉換窗交 watchdog 與
+    /// 授權例外把關。
+    private func suspendIfBackgroundContinuationTruthLost() {
+        guard isRunning,
+              UIApplication.shared.applicationState == .background,
+              !pipBackgroundContinuationEligible
+        else { return }
+        suspendForBackground(force: true)
+    }
+
+    /// 背景續跑前置（start 前/武裝前呼叫）：非同步啟用
+    /// 多工相機，completion（主執行緒）回報讀回真值後，
+    /// 成功才 attach PiP preview layer 並取得續跑資格；
+    /// 不支援/啟用失敗誠實記錄降級並 detach，之後仍武裝
+    /// 浮窗顯示暫停卡片、切背景照舊 suspend。確認前
+    /// active=false，資格不成立。冪等：重複武裝/
+    /// anchorHosted 重驗可重呼叫，舊 completion 以世代
+    /// 丟棄。運行中切換會重啟串流（CameraSession 誠實
+    /// 回報 interrupted），start 前呼叫可避免空窗。
+    private func preparePiPBackgroundContinuation(
+        allowBeforeRunning: Bool = false) {
+        guard pipEnabled, isRunning || allowBeforeRunning
+        else { return }
+        let controller = pipController()
+        pipMultitaskingRequestID += 1
+        let requestID = pipMultitaskingRequestID
+        pipMultitaskingEnablePending = true
+        pipMultitaskingEnableFailed = false
+        // 重新確認期間先撤 attach 驗證：舊驗證不可在新一輪
+        // 多工/attach 確認完成前繼續支撐續跑資格。
+        pipPreviewAttachVerified = false
+        camera.setMultitaskingCameraAccess(enabled: true) {
+            [weak self] status in
+            MainActor.assumeIsolated {
+                guard let self,
+                      requestID == self.pipMultitaskingRequestID
+                else { return }
+                self.pipMultitaskingEnablePending = false
+                self.pipMultitaskingCameraSupported =
+                    status.supported
+                self.pipMultitaskingCameraActive =
+                    status.enabled && self.pipEnabled
+                self.pipMultitaskingEnableFailed =
+                    status.supported && !status.enabled
+                if status.enabled, self.pipEnabled,
+                   self.isRunning {
+                    // attach 傳 completion 驗證 connection
+                    // 幾何：驗證通過才給續跑資格；失敗旗標
+                    // 維持 false（layer 留 registry 供 launch
+                    // 重套設定，下次 arm/anchorHosted 重驗），
+                    // 背景續跑中驗證失敗立即 suspend。
+                    self.camera.attachPreviewLayer(
+                        controller.previewLayer) { verified in
+                        MainActor.assumeIsolated {
+                            guard requestID
+                                    == self.pipMultitaskingRequestID
+                            else { return }
+                            self.pipPreviewAttachVerified =
+                                verified && self.pipEnabled
+                                && self.isRunning
+                                && self.camera
+                                    .isMultitaskingCameraAccessEnabled
+                            self.updatePiPWarningBanner()
+                            if self.pipPreviewAttachVerified {
+                                self.pipAttachRetryAttempts = 0
+                                self.cancelPiPAttachRetry()
+                            } else if self.isRunning,
+                               UIApplication.shared.applicationState
+                                   == .background {
+                                self.suspendForBackground(force: true)
+                            } else {
+                                self.schedulePiPAttachRetry()
+                            }
+                        }
+                    }
+                    self.updatePiPWarningBanner()
+                } else {
+                    self.pipPreviewAttachVerified = false
+                    if !status.enabled {
+                        self.camera.detachPreviewLayer(
+                            controller.previewLayer)
+                    }
+                    // 多工真值與資格脫鉤（不支援/啟用未生效/
+                    // 開關已關）且背景續跑中：立即撤銷並停，
+                    // 不等 watchdog 週期檢查。
+                    if self.isRunning,
+                       UIApplication.shared.applicationState
+                           == .background,
+                       !self.pipBackgroundContinuationEligible {
+                        self.suspendForBackground(force: true)
+                    }
+                }
+            }
+        }
+    }
+
+    /// 背景續跑收尾：停用多工相機、detach PiP preview
+    /// （不留凍結幀）；supported 保留供降級文案，active/
+    /// pending 清除並遞增世代使遲到 completion 失效，
+    /// 資格立即不成立。從未啟用/確認中皆無時不送停用
+    /// （避免無謂串流重啟）；controller 未建立時不為
+    /// detach 而建立（lazy 零成本）。
+    private func teardownPiPBackgroundContinuation() {
+        cancelPiPAttachRetry()
+        pipMultitaskingRequestID += 1
+        let shouldDisable = pipMultitaskingCameraActive
+            || pipMultitaskingEnablePending
+        pipMultitaskingCameraActive = false
+        pipMultitaskingEnablePending = false
+        pipPreviewAttachVerified = false
+        if let pip {
+            camera.detachPreviewLayer(pip.previewLayer)
+        }
+        if shouldDisable {
+            camera.setMultitaskingCameraAccess(enabled: false)
+        }
+    }
+
+    /// PiP 警告橫幅同步（publish/降級/進背景/浮起時呼叫）：
+    /// 等級映射到 PiPWarningLevel（notReady/degraded 皆灰
+    /// 底降級，不假綠），文案帶橫幅＋降級理由；結果過期
+    /// （state 年齡 >0.7 秒或 gate 未就緒）明示過期/未就緒，
+    /// 不停在舊 clear。未武裝/未顯示不送（arm 後由
+    /// applyPiPArmResult 補送當下狀態）。
+    private func updatePiPWarningBanner() {
+        guard pipEnabled, let pip,
+              pipPhase == .armed || pipPhase == .active
+        else { return }
+        let level: PiPController.WarningLevel
+        switch state.level {
+        case .danger: level = .danger
+        case .caution: level = .caution
+        case .clear: level = .clear
+        case .degraded, .notReady: level = .degraded
+        }
+        var text = state.bannerText
+        if !degradedReasons.isEmpty, state.level >= .caution {
+            // 警告橫幅本身不含降級清單，浮窗小窗須一併揭露。
+            text += "（降級：" + degradedReasons.joined(separator: "、") + "）"
+        }
+        if !isRunning {
+            // 偵測已停/暫停：舊 clear/caution/danger 一律
+            // 降級送出，不停在舊等級冒充保護中；state 本身
+            // 已是 notReady/degraded 時保留其誠實文案。
+            if state.level >= .clear {
+                text = "⚠ 偵測已暫停，沒有在保護你"
+            }
+            pip.updateWarning(text: text, level: .degraded)
+            return
+        }
+        if stateAgeMs > 700 {
+            // 過期不只換文案：等級一併降 degraded，舊
+            // clear 綠底/caution/danger 顏色不可殘留。
+            text = "⚠ 結果已過期（\(stateAgeMs / 1000) 秒前），無法確認前方是否安全"
+            pip.updateWarning(text: text, level: .degraded)
+            return
+        }
+        if !state.gateReady, state.level == .clear {
+            // gate 未就緒的 clear 不可送綠（理論上不應發生，
+            // fail-closed 改送降級文案）。
+            text = "⚠ 偵測未就緒，無法確認前方是否安全"
+            pip.updateWarning(text: text, level: .degraded)
+            return
+        }
+        pip.updateWarning(text: text, level: level)
     }
 
     /// 向 controller 解除武裝並登記 retiring generation，
@@ -2152,13 +2570,18 @@ final class WarningEngine: ObservableObject {
 
     /// 武裝浮窗（開關開 + 偵測中 + 不在背景才武裝；inactive
     /// 轉換窗允許補武裝，偵測啟動本身仍受 start 前景把關）。
-    /// failed/dismissed 降級保留期不重試（下次 start/切換
-    /// 開關才重試），不洗掉使用者該看到的降級文案。
+    /// 武裝前先啟用多工相機＋attach PiP preview（不支援
+    /// 誠實降級、仍武裝暫停卡片）。failed/dismissed 降級
+    /// 保留期不重試（下次 start/切換開關才重試），不洗掉
+    /// 使用者該看到的降級文案。
     private func armPiPIfEnabled() {
         guard pipEnabled, isRunning,
               pipPhase != .failed, pipPhase != .dismissed,
               UIApplication.shared.applicationState != .background
         else { return }
+        pipAnchorRetryAttempts = 0
+        pipAttachRetryAttempts = 0
+        preparePiPBackgroundContinuation()
         applyPiPArmResult(pipController().arm())
     }
 
@@ -2168,65 +2591,100 @@ final class WarningEngine: ObservableObject {
     ///   controller 已建立，不保證浮起，possibleChanged
     ///   與 watchdog 負責誠實降級）。新 generation 重置
     ///   possible 待 KVO 初值，不沿用上一輪判定。
-    /// - alreadyActive：浮起/收起進行中，不覆蓋 active
-    ///   phase；armed 保持 armed 等 started，idle/降級
-    ///   殘留與 controller 現況不一致時以浮窗存在為準
-    ///   標 active（stopped 事件隨後會結算）。
-    /// - anchorNotReady：anchor 未掛上，保持 idle 待
-    ///   pipAnchorHosted 補武裝，不標 failed；先前 armed
-    ///   者 controller 已拆除舊組，phase 同步回 idle。
+    /// - alreadyActive：浮起/收起進行中，不直接標 active
+    ///   取得資格——收起進行中亦回此值。已是 active（經
+    ///   started 確認）才保留；其餘標 armed＋未確認
+    ///   generation，started/willStart 確認前資格不成立，
+    ///   並排 no-start watchdog 期限後判 failed。
+    /// - anchorNotReady：anchor 未掛上，保持 idle 不標
+    ///   failed；先前 armed 者 controller 已拆除舊組，
+    ///   phase 同步回 idle。除 pipAnchorHosted 外另有限
+    ///   次自動重試（anchor 晚掛/版面未定不靠事件）。
     /// - disarming：上一輪非同步 stop 未完成，排隊補
-    ///   武裝意圖，收到 disarmed 後才重 arm；active
-    ///   phase 保留（窗收起中），其餘回 idle 不假 armed。
+    ///   武裝意圖，收到 disarmed 後才重 arm；phase 一律
+    ///   回 idle 撤銷續跑資格，收起中不假裝浮窗還在。
     /// - unsupported：誠實標 failed，不假裝已開啟可用。
     private func applyPiPArmResult(_ result: PiPController.ArmResult) {
         switch result {
         case .armed(let generation):
+            cancelPiPAnchorRetry()
+            pipAnchorRetryAttempts = 0
             pipGeneration = generation
             pipRetiringGeneration = nil
             pipPendingRearm = false
+            pipUnconfirmedActiveGeneration = nil
             pipPossible = nil
             pipPhase = .armed
             pipFailureReason = nil
             if isRunning { pipArmedForBackgroundSuspend = false }
+            updatePiPWarningBanner()   // arm 後橫幅重置，補送當下狀態
         case .alreadyArmed(let generation):
+            cancelPiPAnchorRetry()
+            pipAnchorRetryAttempts = 0
             if generation != pipGeneration { pipPossible = nil }
             pipGeneration = generation
             pipRetiringGeneration = nil
             pipPendingRearm = false
+            pipUnconfirmedActiveGeneration = nil
             pipPhase = .armed
             pipFailureReason = nil
             if isRunning { pipArmedForBackgroundSuspend = false }
+            updatePiPWarningBanner()
         case .alreadyActive(let generation):
+            cancelPiPAnchorRetry()
+            pipAnchorRetryAttempts = 0
             pipGeneration = generation
             pipRetiringGeneration = nil
             pipPendingRearm = false
-            pipFailureReason = nil
-            if pipPhase != .active, pipPhase != .armed {
-                pipPhase = .active
+            if pipPhase == .active {
+                // 已經 started 確認的 active 才保留資格；
+                // 不重排 watchdog、不洗掉確認狀態。
+                pipFailureReason = nil
+                pipUnconfirmedActiveGeneration = nil
+            } else if pipPhase == .failed
+                        || pipPhase == .dismissed {
+                // 降級保留期不被 alreadyActive 洗掉，資格
+                // 維持不成立，等 stopped/disarmed 結算。
+                pipUnconfirmedActiveGeneration = generation
+            } else {
+                // 未確認：標 armed 等 started，不標 active；
+                // 資格由未確認 generation 擋下，期限內無
+                // started 由 no-start watchdog 判 failed。
+                pipFailureReason = nil
+                pipPhase = .armed
+                pipUnconfirmedActiveGeneration = generation
+                schedulePiPNoStartWatchdog()
             }
+            updatePiPWarningBanner()
         case .anchorNotReady:
             cancelPiPNoStartWatchdog()
             pipGeneration = nil
             pipPossible = nil
             pipPendingRearm = false
+            pipUnconfirmedActiveGeneration = nil
             pipArmedForBackgroundSuspend = false
             pipPhase = .idle
             pipFailureReason = nil
+            schedulePiPAnchorRetry()
         case .disarming(let generation):
             cancelPiPNoStartWatchdog()
+            cancelPiPAnchorRetry()
             pipRetiringGeneration = generation
             pipGeneration = nil
             pipPossible = nil
             pipPendingRearm = true
+            pipUnconfirmedActiveGeneration = nil
             pipArmedForBackgroundSuspend = false
             pipFailureReason = nil
-            if pipPhase != .active { pipPhase = .idle }
+            pipPhase = .idle   // 收起中即撤資格，不保留 active
         case .unsupported:
             cancelPiPNoStartWatchdog()
+            cancelPiPAnchorRetry()
+            teardownPiPBackgroundContinuation()
             pipGeneration = nil
             pipPossible = false
             pipPendingRearm = false
+            pipUnconfirmedActiveGeneration = nil
             pipArmedForBackgroundSuspend = false
             pipPhase = .failed
             pipFailureReason = "此裝置不支援 PiP"
@@ -2240,9 +2698,11 @@ final class WarningEngine: ObservableObject {
     /// 收起完成中、排隊補武裝意圖保留等 disarmed 重 arm。
     private func disarmPiP(clearPendingRearm: Bool = true) {
         cancelPiPNoStartWatchdog()
+        cancelPiPAnchorRetry()
         requestPiPDisarm()
         pipGeneration = nil
         pipPossible = nil
+        pipUnconfirmedActiveGeneration = nil
         if clearPendingRearm { pipPendingRearm = false }
         pipArmedForBackgroundSuspend = false
         if pipPhase == .armed || pipPhase == .active {
@@ -2253,6 +2713,74 @@ final class WarningEngine: ObservableObject {
     private func cancelPiPNoStartWatchdog() {
         pipNoStartWork?.cancel()
         pipNoStartWork = nil
+    }
+
+    private func cancelPiPAnchorRetry() {
+        pipAnchorRetryWork?.cancel()
+        pipAnchorRetryWork = nil
+    }
+
+    private func cancelPiPAttachRetry() {
+        pipAttachRetryWork?.cancel()
+        pipAttachRetryWork = nil
+    }
+
+    /// attach 驗證失敗有限重驗：重跑 prepare（多工同值
+    /// 設定不重啟串流）再 attach 驗證；開關關/停偵測/
+    /// 進背景/已驗證即停，上限 12 次後維持無資格。
+    private func schedulePiPAttachRetry() {
+        cancelPiPAttachRetry()
+        guard pipEnabled, isRunning, !pipPreviewAttachVerified,
+              pipAttachRetryAttempts < 12,
+              UIApplication.shared.applicationState != .background
+        else { return }
+        pipAttachRetryAttempts += 1
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.pipEnabled, self.isRunning,
+                      !self.pipPreviewAttachVerified,
+                      UIApplication.shared.applicationState
+                          != .background
+                else { return }
+                self.pipAttachRetryWork = nil
+                self.preparePiPBackgroundContinuation()
+            }
+        }
+        pipAttachRetryWork = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 0.5, execute: work)
+    }
+
+    /// anchorNotReady 有限重試：0.5 秒間隔、最多 12 次
+    /// （約 6 秒）以 anchorHosted 重驗（未武裝等同 arm、
+    /// 已武裝重驗 anchor）；不重跑多工 prepare，避免
+    /// attach 驗證反覆撤銷。開關關/停偵測/進背景/
+    /// phase 已非 idle 即停；上限後停在 idle 誠實降級，
+    /// pipAnchorHosted/手動 arm 重置次數再試。
+    private func schedulePiPAnchorRetry() {
+        cancelPiPAnchorRetry()
+        guard pipEnabled, isRunning, pipPhase == .idle,
+              pipAnchorRetryAttempts < 12,
+              UIApplication.shared.applicationState != .background
+        else { return }
+        pipAnchorRetryAttempts += 1
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.pipEnabled, self.isRunning,
+                      self.pipPhase == .idle,
+                      self.pipPhase != .failed,
+                      self.pipPhase != .dismissed,
+                      UIApplication.shared.applicationState
+                          != .background
+                else { return }
+                self.pipAnchorRetryWork = nil
+                self.applyPiPArmResult(
+                    self.pipController().anchorHosted())
+            }
+        }
+        pipAnchorRetryWork = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 0.5, execute: work)
     }
 
     /// silent no-start watchdog：進背景/suspend 後期限內
@@ -2271,19 +2799,37 @@ final class WarningEngine: ObservableObject {
                 guard let self, self.pipEnabled,
                       self.pipPhase == .armed,
                       self.pipGeneration == generation,
-                      // 只在真背景判定 no-start：inactive
-                      // （來電/控制中心）PiP 本來就不浮，
-                      // 不可誤標 failed；進背景時會重排。
-                      UIApplication.shared.applicationState == .background
+                      // 一般 armed 只在真背景判定 no-start：
+                      // inactive（來電/控制中心）PiP 本來就
+                      // 不浮，不可誤標 failed，進背景時重排。
+                      // alreadyActive 未確認者例外：controller
+                      // 已宣稱浮起/收起進行中，期限內無
+                      // started/stopped 結算即誠實判 failed，
+                      // 不分前景背景、不無限期假 armed。
+                      UIApplication.shared.applicationState
+                          == .background
+                        || self.pipUnconfirmedActiveGeneration
+                            == generation
                 else { return }
                 self.pipPhase = .failed
                 self.pipFailureReason = "切背景後浮窗未浮起（系統未啟動 PiP）"
                 self.pipPossible = false
                 self.pipPendingRearm = false
+                self.pipUnconfirmedActiveGeneration = nil
                 self.requestPiPDisarm()
+                self.teardownPiPBackgroundContinuation()
                 self.pipGeneration = nil
                 self.pipArmedForBackgroundSuspend = false
                 self.pipNoStartWork = nil
+                // 背景續跑中浮窗未浮起＝無浮窗續跑，立即
+                // force suspend 誠實停止（暫停卡片路徑
+                // isRunning=false、前景未確認逾期皆不誤停
+                // 前景偵測）。
+                if self.isRunning,
+                   UIApplication.shared.applicationState
+                       == .background {
+                    self.suspendForBackground(force: true)
+                }
             }
         }
         pipNoStartWork = work
@@ -2308,6 +2854,9 @@ final class WarningEngine: ObservableObject {
                   self.pipPhase != .dismissed,
                   UIApplication.shared.applicationState != .background
             else { return }
+            self.pipAnchorRetryAttempts = 0
+            self.pipAttachRetryAttempts = 0
+            self.preparePiPBackgroundContinuation()
             self.applyPiPArmResult(
                 self.pipController().anchorHosted())
         }
@@ -2315,14 +2864,33 @@ final class WarningEngine: ObservableObject {
 
     /// 回前景（willEnterForeground / didBecomeActive 兩路徑，
     /// init 觀察者驅動，不依賴 ContentView 掛載；scenePhase
-    /// 重複呼叫冪等）：收起浮窗/解除武裝，偵測維持暫停
-    /// 不自動恢復。failed/dismissed 文案保留給使用者看，
-    /// 不在此洗掉；偵測仍在跑（授權對話框等短暫 inactive
-    /// 未被 suspend）時不解除武裝，phase idle 者補武裝
-    /// （disarming 時排隊，disarmed 後重 arm），下次切
-    /// 背景仍可嘗試浮起。
+    /// 重複呼叫冪等）：
+    /// - 背景續跑中回前景：收起浮窗並排隊重武裝（下次切
+    ///   背景再浮起），偵測保持運行不重啟、不清狀態。
+    /// - 偵測在跑但未續跑（授權對話框等短暫 inactive 未被
+    ///   suspend）：不解除武裝，phase idle 者補武裝。
+    /// - 未偵測：收窗/解除武裝，偵測維持暫停不自動恢復；
+    ///   failed/dismissed 文案保留給使用者看，不在此洗掉。
     func handleReturnToForeground() {
         if isRunning {
+            if pipBackgroundContinuationActive
+                || pipPhase == .active {
+                // 收窗：disarm 非同步收尾，排隊意圖保留，
+                // disarmed 或 didBecomeActive 時重武裝；
+                // 多工相機/preview 不 teardown，偵測續跑。
+                pipBackgroundContinuationActive = false
+                cancelPiPNoStartWatchdog()
+                pipArmedForBackgroundSuspend = false
+                disarmPiP(clearPendingRearm: false)
+                if pipEnabled {
+                    pipPendingRearm = true
+                    if UIApplication.shared.applicationState
+                        == .active {
+                        armPiPIfEnabled()
+                    }
+                }
+                return
+            }
             if pipEnabled, pipPhase == .idle,
                UIApplication.shared.applicationState == .active {
                 armPiPIfEnabled()
@@ -2330,6 +2898,7 @@ final class WarningEngine: ObservableObject {
             return
         }
         cancelPiPNoStartWatchdog()
+        pipBackgroundContinuationActive = false
         pipArmedForBackgroundSuspend = false
         disarmPiP()
     }
@@ -2339,25 +2908,69 @@ final class WarningEngine: ObservableObject {
     /// PiPControllerEvent）。generation 驗證：只接受現行
     /// 武裝或 retiring（disarm 收尾中）號，舊 generation
     /// 事件一律丟棄——不殺新武裝、不偽造 active/failed/
-    /// dismissed、不觸發補武裝。唯一先行的是 fail-closed：
-    /// 非前景且偵測在跑（授權未決定期間 inactive 除外）
-    /// 立即 suspend，不因事件過期放行背景偵測（suspend
-    /// 保留 PiP 武裝，不殺新武裝）。
+    /// dismissed、不觸發補武裝。先驗 generation、再做
+    /// fail-closed 判定：舊 generation 事件不觸發 suspend
+    /// 也不結算新武裝；驗證通過後各分支依當下資格判定
+    /// （possibleChanged/started 先更新確認狀態再判，
+    /// 不被事件本身要解除的未確認狀態誤殺），非前景且
+    /// 偵測在跑、資格不成立（授權未決定期間 inactive
+    /// 除外）立即 suspend，收窗/失敗/disarmed 即停，
+    /// 不無浮窗續跑。
     private func handlePiPEvent(_ event: PiPController.Event) {
-        if isRunning,
-           UIApplication.shared.applicationState != .active,
-           UIApplication.shared.applicationState == .background
-            || AVCaptureDevice.authorizationStatus(for: .video)
-                != .notDetermined {
-            suspendForBackground()
-        }
         let isCurrent = event.generation == pipGeneration
         let isRetiring = event.generation == pipRetiringGeneration
         guard isCurrent || isRetiring else { return }
+        // retiring 舊輪事件而新一輪已武裝：只清 retiring
+        // 登記（disarmed），不結算/不殺新武裝、不 teardown
+        // 新一輪多工與 preview。
+        if isRetiring, !isCurrent, pipGeneration != nil {
+            if case .disarmed = event.kind {
+                pipRetiringGeneration = nil
+            }
+            return
+        }
+        let appState = UIApplication.shared.applicationState
+        let authPendingInactive = appState == .inactive
+            && AVCaptureDevice.authorizationStatus(for: .video)
+                == .notDetermined
+        // 本事件發生時是否背景續跑中（phase 變更前快照）：
+        // 收起/失敗據此立即停偵測，不無浮窗續跑。只認續跑
+        // 旗標：回前景收窗已先清旗標並排隊重武裝，其
+        // stopped/disarmed 即使 appState 尚在轉換中也不得
+        // 誤殺保持運行的偵測。旗標於進背景/willStart/
+        // started 設定，浮窗可被收起前必已設定。
+        let wasContinuing = pipBackgroundContinuationActive
         switch event.kind {
         case .willStart:
-            // 最早暫停訊號：浮窗即將浮起、卡片宣告偵測已
-            // 暫停，偵測還在跑就立即 suspend 使宣告為真
+            if isRetiring, !isCurrent {
+                // 舊窗竟要浮起而無現行武裝：非前景偵測在跑
+                // 且資格不成立立即 suspend，不標 active。
+                if isRunning, !pipBackgroundContinuationEligible,
+                   appState != .active, !authPendingInactive {
+                    suspendForBackground()
+                }
+                return
+            }
+            // willStart 是浮起進行中的確認：解除 alreadyActive
+            // 未確認狀態、possible 視為成立，再判資格。
+            pipUnconfirmedActiveGeneration = nil
+            pipPossible = true
+            if pipBackgroundContinuationEligible {
+                // 資格齊備浮起中：不 suspend，偵測續跑；
+                // armed 者以較短期限等 started，未浮起由
+                // watchdog failed＋force suspend。
+                if UIApplication.shared.applicationState
+                    == .background {
+                    pipBackgroundContinuationActive = true
+                }
+                if pipPhase == .armed {
+                    schedulePiPNoStartWatchdog(delay: 2)
+                }
+                updatePiPWarningBanner()
+                return
+            }
+            // 資格不成立：浮窗即將浮起、暫停卡片宣告偵測
+            // 已暫停，偵測還在跑就立即 suspend 使宣告為真
             // （不等 started、不等切背景通知；suspend 保留
             // 武裝並排 watchdog，下方以較短期限重排）。
             if isRunning { suspendForBackground() }
@@ -2372,15 +2985,44 @@ final class WarningEngine: ObservableObject {
                 schedulePiPNoStartWatchdog(delay: 2)
             }
         case .started:
-            guard pipPhase == .armed || pipPhase == .active else {
-                // retiring 舊窗竟浮起而偵測在跑：卡片宣告
-                // 暫停必須為真，立即 suspend，不因 phase
-                // 已回 idle 就放行背景/浮窗下偵測。
-                if isRunning { suspendForBackground() }
+            if isRetiring, !isCurrent {
+                // 舊窗竟浮起而無現行武裝：非前景偵測在跑且
+                // 資格不成立立即 suspend，不標 active。
+                if isRunning, !pipBackgroundContinuationEligible,
+                   appState != .active, !authPendingInactive {
+                    suspendForBackground()
+                }
                 return
             }
-            // willStart 漏接而窗已浮起、偵測竟在跑：卡片
-            // 宣告暫停必須為真，立即 suspend（保留浮窗）。
+            // started 是浮起完成的確認：解除未確認狀態、
+            // possible 視為成立，再判其餘資格（attach/
+            // 多工/相機真值不成立仍 suspend 顯示暫停卡片）。
+            pipUnconfirmedActiveGeneration = nil
+            pipPossible = true
+            guard pipPhase == .armed || pipPhase == .active else {
+                if isRunning,
+                   !pipBackgroundContinuationEligible,
+                   appState != .active, !authPendingInactive {
+                    suspendForBackground()
+                }
+                return
+            }
+            if pipBackgroundContinuationEligible {
+                // 背景續跑浮起完成：偵測不中斷，橫幅同步
+                // 當下等級/文案（過期/降級由 helper 誠實）。
+                cancelPiPNoStartWatchdog()
+                pipPhase = .active
+                pipFailureReason = nil
+                pipPossible = true
+                if UIApplication.shared.applicationState
+                    != .active {
+                    pipBackgroundContinuationActive = true
+                }
+                updatePiPWarningBanner()
+                return
+            }
+            // 資格不成立而窗已浮起、偵測竟在跑：暫停卡片
+            // 宣告必須為真，立即 suspend（保留浮窗）。
             if isRunning { suspendForBackground() }
             if !isRunning, !pipArmedForBackgroundSuspend {
                 disarmPiP()
@@ -2390,31 +3032,52 @@ final class WarningEngine: ObservableObject {
             pipPhase = .active
             pipFailureReason = nil
             pipPossible = true
+            updatePiPWarningBanner()   // 暫停卡片橫幅同步
         case .stopped:
             cancelPiPNoStartWatchdog()
-            // 舊窗收起、排隊補武裝意圖仍有效：保留意圖等
-            // disarmed 才重 arm（controller 釋放前 arm 只會
-            // 回 disarming），phase 回 idle 不假裝顯示中。
-            if pipPendingRearm, pipEnabled, isRunning {
+            // 回前景收窗/舊窗收起、排隊補武裝意圖仍有效：
+            // 保留意圖等 disarmed 才重 arm（controller
+            // 釋放前 arm 只會回 disarming），phase 回 idle
+            // 不假裝顯示中；前景偵測保持運行。
+            if pipPendingRearm, pipEnabled, isRunning,
+               appState == .active {
                 requestPiPDisarm()
                 pipGeneration = nil
                 pipPossible = nil
+                pipUnconfirmedActiveGeneration = nil
                 pipArmedForBackgroundSuspend = false
                 pipPhase = .idle
                 pipFailureReason = nil
                 return
             }
             guard pipPhase == .active || pipPhase == .armed
-            else { return }
-            // 背景中被使用者收起/系統停止標 dismissed 誠實
-            // 降級，不自動重浮；前景停止（回前景/手動）回 idle。
-            if UIApplication.shared.applicationState != .active {
+            else {
+                // phase 已非武裝/顯示但非前景偵測還在跑：
+                // 窗已收起即停，不無浮窗續跑等 watchdog。
+                if isRunning, appState != .active,
+                   !authPendingInactive,
+                   !pipBackgroundContinuationEligible {
+                    suspendForBackground(force: true)
+                }
+                return
+            }
+            // 非前景被使用者收起/系統停止標 dismissed 誠實
+            // 降級，不自動重浮；teardown 多工相機與 preview
+            // attach，偵測在跑立即 force suspend（不只認
+            // 續跑旗標，旗標未及設定亦即停）。前景停止
+            // （回前景/手動）回 idle 保留多工供重武裝。
+            if appState != .active {
                 pipPendingRearm = false
                 requestPiPDisarm()
+                teardownPiPBackgroundContinuation()
                 pipGeneration = nil
                 pipPossible = nil
+                pipUnconfirmedActiveGeneration = nil
                 pipArmedForBackgroundSuspend = false
                 pipPhase = .dismissed
+                if isRunning, !authPendingInactive {
+                    suspendForBackground(force: true)
+                }
             } else {
                 disarmPiP(clearPendingRearm: false)
             }
@@ -2425,10 +3088,12 @@ final class WarningEngine: ObservableObject {
             // 由新一輪結果結算；無排隊意圖才誠實標 failed
             // 保留文案，不自動重浮。
             if isRetiring, !isCurrent,
-               pipPendingRearm, pipEnabled, isRunning {
+               pipPendingRearm, pipEnabled, isRunning,
+               appState != .background {
                 requestPiPDisarm()
                 pipGeneration = nil
                 pipPossible = nil
+                pipUnconfirmedActiveGeneration = nil
                 pipArmedForBackgroundSuspend = false
                 pipPhase = .idle
                 pipFailureReason = nil
@@ -2436,18 +3101,48 @@ final class WarningEngine: ObservableObject {
             }
             pipPendingRearm = false
             requestPiPDisarm()
+            teardownPiPBackgroundContinuation()
             pipGeneration = nil
             pipPossible = false
+            pipUnconfirmedActiveGeneration = nil
             pipArmedForBackgroundSuspend = false
             pipPhase = .failed
             pipFailureReason = reason
+            // 浮起失敗且非前景偵測在跑：立即 force suspend，
+            // 不無浮窗續跑（不只認續跑旗標；failed 文案
+            // 保留回前景看）。前景失敗只降級不誤停偵測。
+            if isRunning, appState != .active,
+               !authPendingInactive {
+                suspendForBackground(force: true)
+            }
         case .possibleChanged(let isPossible):
-            // 只認現行武裝的判定，retiring 舊輪不污染新輪。
-            // false 只標待驗證（pipStatusText armed 分支），
-            // 不立即 failed：arm 初值可能先 false 後 true，
-            // 真背景未浮起由 watchdog 期限後判 failed。
-            guard isCurrent else { return }
+            // 只認現行武裝的判定，retiring 舊輪不污染新輪
+            // （retiring＋新武裝已在上方攔截；retiring 單獨
+            // 存在且非前景無窗續跑者即停）。
+            guard isCurrent else {
+                if isRunning, appState == .background,
+                   !pipBackgroundContinuationEligible {
+                    suspendForBackground(force: true)
+                }
+                return
+            }
             pipPossible = isPossible
+            updatePiPWarningBanner()
+            // possible=false 撤 armed 資格（資格判定要求
+            // armed 須 possible==true）：前景只標待驗證，
+            // arm 初值可能先 false 後 true，不立即 failed；
+            // 真背景 armed 偵測在跑則立即 suspend 並縮短
+            // no-start 空窗至 1 秒，不無浮窗續跑等期限。
+            // active 已浮起不因 possible 變化收窗/停偵測。
+            if !isPossible, pipPhase == .armed,
+               appState == .background {
+                if isRunning {
+                    suspendForBackground(force: true)
+                }
+                if pipPhase == .armed {
+                    schedulePiPNoStartWatchdog(delay: 1)
+                }
+            }
         case .disarmed:
             // controller 已釋放，現在才可安全重新 arm。
             cancelPiPNoStartWatchdog()
@@ -2455,11 +3150,13 @@ final class WarningEngine: ObservableObject {
             if isCurrent { pipGeneration = nil }
             let shouldRearm = pipPendingRearm
             pipPendingRearm = false
+            let phaseBeforeDisarmed = pipPhase
             if shouldRearm, pipEnabled, isRunning,
-               UIApplication.shared.applicationState != .background {
+               appState != .background {
                 if pipPhase == .armed || pipPhase == .active {
                     pipPhase = .idle
                 }
+                pipUnconfirmedActiveGeneration = nil
                 pipFailureReason = nil
                 armPiPIfEnabled()
                 return
@@ -2472,7 +3169,23 @@ final class WarningEngine: ObservableObject {
             }
             if pipGeneration == nil {
                 pipPossible = nil
+                pipUnconfirmedActiveGeneration = nil
                 pipArmedForBackgroundSuspend = false
+            }
+            // 背景中 controller 被釋放（逾時強制釋放/系統
+            // 拆除）且無現行武裝、偵測還在跑：浮窗不存在
+            // 即 force suspend，不無浮窗續跑（不只認續跑
+            // 旗標；回前景收窗排隊重武裝已在上方返回）。
+            if isRunning, appState == .background,
+               pipGeneration == nil {
+                if wasContinuing
+                    || phaseBeforeDisarmed == .armed
+                    || phaseBeforeDisarmed == .active {
+                    pipPhase = .dismissed
+                    pipFailureReason = "PiP 浮窗已關閉，背景偵測已停止"
+                    teardownPiPBackgroundContinuation()
+                }
+                suspendForBackground(force: true)
             }
         }
     }
@@ -5444,6 +6157,7 @@ final class WarningEngine: ObservableObject {
             // 方向鎖空窗防護（第2輪A P1-8）：暫停/掉幀不立即
             // 清鎖，鎖保留至自然到期。
             expireDirectionLockIfStale()
+            updatePiPWarningBanner()   // 傾角降級同步浮窗橫幅
             // P0 #9：轉入暫停發一次非視覺訊號（內把關不重發）。
             signalPausedIfNeeded()
             return
@@ -5838,6 +6552,9 @@ final class WarningEngine: ObservableObject {
                              nearestArrow: arrow, nearestTitle: title,
                              nearestDistance: distance, nearestSub: sub,
                              gateReady: true, modeLabel: "偵測中")
+        // PiP 橫幅隨 publish 同步（等級＋文案＋降級理由；
+        // 背景續跑時浮窗即時反映，過期由 helper 誠實標示）。
+        updatePiPWarningBanner()
         // P0 #9：曾發暫停訊號且 gateReady 已連續穩定、且無任何
         // degraded（深度過期/盲區/fps<3/未校準等）才發恢復訊號
         // （上升雙聲+短震）；degraded 時沉默＋畫面降級，不宣稱
@@ -5854,18 +6571,31 @@ final class WarningEngine: ObservableObject {
         if let direction, level >= .caution {
             // P0 #10：warn 回 false = 確定沒響，當場標示降級，
             // 不等下一幀；失效回報 handler 亦會補上，兩處皆冪等。
+            var channelFailed = false
             if vibrationOn, !haptics.warn(level: level, direction: direction),
                !state.nearestSub.contains("震動不可用") {
                 state.nearestSub = [state.nearestSub, "震動不可用，請靠聲音與畫面"]
                     .filter { !$0.isEmpty }.joined(separator: " · ")
+                if !degradedReasons.contains("震動不可用") {
+                    degradedReasons.append("震動不可用")
+                }
+                channelFailed = true
             }
             if soundOn, Date() >= mutedUntil,
                !sound.warn(level: level, direction: direction),
                !state.nearestSub.contains("警告聲音") {
-                state.nearestSub = [state.nearestSub,
-                    sound.degradationReason ?? "警告聲音不可用，請靠震動與畫面"]
+                let reason = sound.degradationReason
+                    ?? "警告聲音不可用，請靠震動與畫面"
+                state.nearestSub = [state.nearestSub, reason]
                     .filter { !$0.isEmpty }.joined(separator: " · ")
+                if !degradedReasons.contains(reason) {
+                    degradedReasons.append(reason)
+                }
+                channelFailed = true
             }
+            // warn 失敗在 publish 橫幅同步之後才知道：補送
+            // 含通道失效降級理由的橫幅，不停在未揭露版本。
+            if channelFailed { updatePiPWarningBanner() }
         } else if sideTarget != nil, level >= .caution,
                   warnTarget == nil {
             // 走廊外 caution 不再無聲（P1）：非方向性提醒
@@ -6246,6 +6976,7 @@ final class WarningEngine: ObservableObject {
         directionBlockedReasons = [reason]
         warnTargetId = nil; nearestId = nil
         obstacles = []
+        updatePiPWarningBanner()   // 未就緒同步浮窗，不停舊 clear
         expireDirectionLockIfStale()   // P1-8：未就緒不立即清鎖
         // P0 #9：相機中斷/陀螺儀停/偵測中斷/推論失敗/模型未載入都經
         // 此處轉入未就緒，發一次低音雙聲+長鈍震；watchdog 與推論

@@ -9,7 +9,7 @@ name: Pedestrian
 options:
   bundleIdPrefix: com.howard
   deploymentTarget:
-    iOS: "18.0"          # PiP 暫停提示浮窗運行時開關預設關；前景偵測、切背景暫停
+    iOS: "18.0"          # PiP 浮窗運行時開關首次預設關、持久化；開啟切背景/鎖屏嘗試浮起續跑（不保證），關閉/不支援多工相機（含 profile 未含 multitasking-camera-access entitlement）降級暫停
   xcodeVersion: "16.4"               # 與 CI 釘版 Xcode 一致，勿單邊改
   minimumXcodeGenVersion: "2.49.1"   # 與 CI 釘版 XcodeGen 一致
   generateEmptyDirectories: true
@@ -76,7 +76,7 @@ targets:
     # （未用到的 framework 可能被 linker dead-strip，不逐一要求出現）。
     dependencies:
       - sdk: AVFoundation.framework    # 相機擷取、警告音
-      - sdk: AVKit.framework           # PiP 暫停提示浮窗（運行時開關預設關）
+      - sdk: AVKit.framework           # PiP 視訊預覽浮窗（運行時開關預設關）
       - sdk: Accelerate.framework      # 深度圖數值運算
       - sdk: Combine.framework         # WarningEngine 狀態發布
       - sdk: CoreGraphics.framework
@@ -104,15 +104,27 @@ targets:
           UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
-        # 相機授權（必填，缺了 crash）
-        NSCameraUsageDescription: 行走時用後鏡頭偵測前方障礙物並警告。影像只在本機處理，不上傳。
-        # audio 供警告音；voip 只供 PiP 暫停提示浮窗（運行時
-        # 開關、預設關）在背景存活顯示「偵測已暫停」卡片，
-        # 不是通話、不保相機（多工相機明示關閉），切背景偵測
-        # 照樣暫停、回前景不自動恢復。非通話 App 宣告 voip
-        # 上架審核高風險（Guideline 2.5.4），前提是自用側載
-        # （p12/Ad Hoc/TestFlight 內部）；上架版須移除 voip
-        # 並停用 PiP 浮窗。本段須與 App/Info.plist 片段逐值一致。
+        # 相機授權（必填，缺了 crash），涵蓋前景偵測與 PiP
+        # 開啟時背景/鎖屏浮窗預覽續跑；須與 App/Info.plist
+        # 片段逐值一致（CI 斷言）。
+        NSCameraUsageDescription: 行走時用後鏡頭偵測前方障礙物並警告；開啟 PiP 浮窗時，切到背景或鎖屏後仍可能用後鏡頭在浮窗顯示預覽並繼續偵測。影像只在本機處理，不上傳。
+        # audio 供背景/浮窗期間警告音與暫停提示音播放（非
+        # 錄音/音樂，PiP 關閉仍宣告，聲震依通道開關/靜音/
+        # 可用性）；voip 供 PiP 視訊預覽浮窗（運行時開關、
+        # 首次預設關、持久化保存）在背景存活：開啟後切背景
+        # 嘗試浮起視訊預覽窗（不保證浮起），浮起且多工相機
+        # 啟用成功時相機與偵測繼續、浮窗顯示警告橫幅，資格
+        # 齊備時鎖屏亦可能續跑；收起浮窗即暫停偵測，不支援
+        # 多工相機/浮起失敗降級暫停、回前景不自動恢復。
+        # 簽名條件：本專案不附 entitlements 檔，自簽
+        # provisioning profile 須含
+        # multitasking-camera-access entitlement，否則多工
+        # 相機啟用失敗、降級暫停。不是通話；非通話 App 宣告
+        # voip 上架審核高風險（Guideline 2.5.4），前提是自用
+        # 側載（p12/Ad Hoc/TestFlight 內部）；上架版須移除
+        # voip 並停用 PiP 浮窗。背景/鎖屏續跑耗電/發熱未真機
+        # 量測。本段須與 App/Info.plist 片段逐值一致（值恰
+        # [audio, voip]，CI 斷言）。
         UIBackgroundModes:
           - audio
           - voip
@@ -121,6 +133,10 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.howard.pedestrian   # 與 ci/ExportOptions-*.plist 一致，勿單邊改
         DEVELOPMENT_TEAM: ""                                # TODO: 簽名 job 由 workflow 注入
         CODE_SIGN_STYLE: Manual
+        # 不設 CODE_SIGN_ENTITLEMENTS、不附 entitlements 檔：
+        # multitasking-camera-access 須由自簽 profile 本身
+        # 含該 entitlement，否則多工相機啟用失敗、PiP 降級
+        # 暫停（文案已揭露，見上方 UIBackgroundModes 註解）。
         CODE_SIGNING_ALLOWED: YES                           # unsigned job 以參數覆寫 NO
         SWIFT_EMIT_LOC_STRINGS: YES
         # 產物契約明示（CI 逐項斷言）：arm64 only、min iOS 18.0、AppIcon。
@@ -132,7 +148,7 @@ targets:
         GENERATE_INFOPLIST_FILE: NO   # Info.plist 由下方 info.properties 生成，不讓 Xcode 再生成一份合併
         IPHONEOS_DEPLOYMENT_TARGET: "18.0"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        # PiP 程式碼編入正式 build、運行時開關預設關
+        # PiP 視訊預覽程式碼編入正式 build、運行時開關預設關
         # （WarningEngine.pipEnabled），不再用 build flag 閘門。
         # 不可設空字串，會吃掉 Debug 的 DEBUG。
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited)"

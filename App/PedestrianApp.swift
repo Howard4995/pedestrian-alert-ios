@@ -4,11 +4,26 @@ import UIKit
 /// 行人障礙物警告 — 原生殼入口。
 /// 自用優先（p12 / Ad Hoc / TestFlight 內部）。
 ///
-/// PiP 暫停提示浮窗（運行時開關、預設關）：開啟時偵測中切
-/// 背景，裝置支援時嘗試浮起「偵測已暫停」卡片（不保證
-/// 浮起）；偵測/相機/警告照樣暫停、回前景不自動恢復，
-/// 不是背景偵測。voip 背景模式只讓暫停卡片浮窗在背景
-/// 存活，不是通話、也不是背景保護。
+/// PiP 視訊預覽浮窗（運行時開關、首次預設關、持久化
+/// 保存，下次開啟 App 保持上次開/關）：開啟時偵測中
+/// 切背景嘗試浮起視訊預覽窗（不保證浮起）；浮起且多工
+/// 相機啟用成功時相機與偵測在背景繼續、浮窗顯示警告
+/// 橫幅，聲震依通道開關/靜音/可用性；資格齊備時鎖屏
+/// 亦可能續跑。收起浮窗即暫停偵測；裝置不支援多工
+/// 相機/浮起失敗即降級暫停，背景已暫停者回前景不自動
+/// 恢復，續跑回前景由 ContentView 以 VO 宣讀偵測仍
+/// 進行。簽名條件：本專案不附 entitlements 檔，自簽
+/// provisioning profile 須含 multitasking-camera-access
+/// entitlement，否則多工相機啟用失敗、降級暫停。
+/// sheet/面板開啟切背景前須先關面板（面板開啟時浮窗
+/// 可能無法浮起），文案在 ContentView 明示；關閉開關
+/// 後 anchor chip 保留至 disarm 非同步收尾完成
+/// （ContentView 保守上限保留）。audio 背景模式供
+/// 背景/浮窗期間警告音與暫停提示音（非錄音/音樂，
+/// PiP 關閉仍宣告）；voip 背景模式供浮窗與背景續跑
+/// 保活（非通話）；非通話宣告 voip 上架審核高風險，
+/// 前提是自用側載，上架版須移除 voip 並停用浮窗。
+/// 背景/鎖屏續跑耗電/發熱未真機量測。
 ///
 /// scenePhase 變化在此再備援一次停偵測與回前景收窗
 /// （ContentView 未掛載/已拆除時仍不可在背景假裝保護中、
@@ -60,12 +75,15 @@ struct PedestrianApp: App {
             case .inactive:
                 engine.suspendForInactive()
             case .background:
+                // PiP 開啟且多工相機啟用成功（含 profile
+                // entitlement 條件）時引擎內判定背景/鎖屏
+                // 續跑，否則降級暫停；本檔只轉交不另判。
                 engine.suspendForBackground()
             case .active:
                 // 回前景收起 PiP 浮窗/解除武裝（不依賴
                 // ContentView 是否掛載；偵測仍在跑的短暫
-                // inactive 例外由 engine 內把關）；不自動
-                // 恢復偵測，由使用者重新啟動。
+                // inactive 例外由 engine 內把關）；背景已
+                // 暫停者不自動恢復，由使用者重新啟動。
                 engine.handleReturnToForeground()
             @unknown default:
                 engine.suspendForBackground()

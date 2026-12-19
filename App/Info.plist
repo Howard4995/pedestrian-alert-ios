@@ -4,21 +4,32 @@
   合併用片段：把下列鍵值併入 Xcode 生成的 Info.plist，不要整檔覆蓋。
   實際來源是 project.yml info.properties；本片段須與它逐值一致，
   CI 預檢（ios.yml Preflight）會斷言，改一邊必須同步另一邊。
-  - NSCameraUsageDescription：相機授權說明（必填，缺了直接 crash）
+  - NSCameraUsageDescription：相機授權說明（必填，缺了直接
+    crash），涵蓋前景偵測與 PiP 開啟時背景/鎖屏浮窗預覽續跑。
   - UIBackgroundModes：
-      audio  → 警告音
-      voip   → 只供 PiP 暫停提示浮窗（運行時開關、預設關）在
-               背景存活顯示「偵測已暫停」卡片；不是通話、不保
-               相機，切背景偵測照樣暫停、回前景不自動恢復。
-               非通話 App 宣告 voip 上架審核高風險
-               （Guideline 2.5.4），前提是自用側載
-               （p12/Ad Hoc/TestFlight 內部）；上架版須移除
-               voip 並停用 PiP 浮窗。
+      audio  → 背景/浮窗期間警告音與暫停提示音播放（非錄音、
+               非音樂播放；PiP 開關關閉仍宣告，聲震實際
+               依通道開關/靜音/可用性）。
+      voip   → 供 PiP 視訊預覽浮窗（運行時開關、首次預設關、
+               持久化保存）在背景存活：開啟後切背景嘗試
+               浮起視訊預覽窗（不保證浮起），浮起且多工
+               相機啟用成功時相機與偵測繼續、浮窗顯示警告
+               橫幅，資格齊備時鎖屏亦可能續跑；收起浮窗
+               即暫停偵測，不支援多工相機/浮起失敗降級
+               暫停、回前景不自動恢復。簽名條件：本專案
+               不附 entitlements 檔，自簽 provisioning
+               profile 須含 multitasking-camera-access
+               entitlement，否則多工相機啟用失敗、降級
+               暫停。不是通話；非通話 App 宣告 voip 上架
+               審核高風險（Guideline 2.5.4），前提是自用
+               側載（p12/Ad Hoc/TestFlight 內部）；上架版
+               須移除 voip 並停用 PiP 浮窗。背景/鎖屏續跑
+               耗電/發熱未真機量測。
 -->
 <plist version="1.0">
 <dict>
 	<key>NSCameraUsageDescription</key>
-	<string>行走時用後鏡頭偵測前方障礙物並警告。影像只在本機處理，不上傳。</string>
+	<string>行走時用後鏡頭偵測前方障礙物並警告；開啟 PiP 浮窗時，切到背景或鎖屏後仍可能用後鏡頭在浮窗顯示預覽並繼續偵測。影像只在本機處理，不上傳。</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>

@@ -6,19 +6,23 @@
 > Ad Hoc / TestFlight job，那些只是 `CI.md` 裡未實作的未來設計）。殼每次更新
 > 都要重新自簽；熱更新已接通但**尚未部署**（`hotupdate-dist/` 未推送、
 > 託管前提未滿足，見下），所以部署前介面/參數變更仍要重建殼並重新自簽，
-> 不能宣稱已可免重簽更新。**PiP 暫停提示浮窗已實作、運行時開關
-> 預設關**（使用者可開，開啟時誠實提示偵測切背景暫停；程式碼編入
-> 正式 build、無 build-flag 閘門）：PiP 窗只有「偵測已暫停」靜態
-> 卡片、無相機畫面、不延續偵測，切出 App 偵測照樣暫停並誠實降級、
-> 回前景不自動恢復。`UIBackgroundModes=[audio, voip]`，`voip` 只供
-> 暫停卡片浮窗在背景存活、非通話不保相機（多工相機明示不啟用）；
+> 不能宣稱已可免重簽更新。**PiP 視訊預覽浮窗（視訊通話型）、
+> 運行時開關預設關**（使用者可開，開啟時誠實提示背景續跑代價；
+> 程式碼編入正式 build、無 build-flag 閘門）：開啟後偵測中切背景
+> 嘗試浮起視訊預覽窗（不保證浮起），浮起時相機與偵測在背景繼續、
+> 浮窗內顯示相機預覽與警告橫幅；**收起浮窗即暫停偵測**，裝置不
+> 支援多工相機存取/浮起失敗/被系統收起即降級暫停並誠實提示、
+> 回前景不自動恢復、須手動重新啟動鏡頭。PiP 關閉時切出 App
+> 偵測照樣暫停。`UIBackgroundModes=[audio, voip]`，`voip` 供
+> 視訊預覽浮窗與背景相機/偵測續跑保活（非通話，靠多工相機
+> 存取；entitlement/profile 條件未真機驗證，不支援即降級暫停）；
 > 非通話 App 宣告 `voip` 上架審核高風險（Guideline 2.5.4），前提是
 > 自用側載，上架版須移除 `voip` 並停用浮窗；**目前無 build-flag
 > 切分，產不出無 `voip` 的上架版，這是已知殘留**，上架前須先做殼
-> 切分並同步 CI 契約，不可宣稱現行版可直接上架。開啟 PiP 後 `voip`
-> 使程序在背景保活以維持浮窗，長時間浮窗可能增加耗電/發熱（未真機
-> 量測，見待驗證清單）。PiP 尚未真機驗證
-> （見待驗證清單），不可宣稱背景偵測持續。
+> 切分並同步 CI 契約，不可宣稱現行版可直接上架。背景相機+推論
+> 續跑長時間浮窗明顯增加耗電/發熱（未真機量測，見待驗證清單）。
+> PiP 背景續跑尚未真機驗證（見待驗證清單），驗證前不可宣稱
+> 背景偵測已可靠持續。
 > **未完成捲尺校準前永不給綠色 clear**（幾何與深度尺度任一未校準即恆降級；
 > 且校準宣稱入口尚無 UI/捲尺流程接線，見「已知限制」）。
 >
@@ -47,15 +51,15 @@ pedestrian-native/
 │   ├── PedestrianApp.swift    @main 入口
 │   ├── ContentView.swift      WKWebView 宿主 + 載入失敗原生備援
 │   ├── PreviewOverlay.swift   原生預覽小窗（AVCaptureVideoPreviewLayer 疊層）
-│   └── Info.plist             NSCameraUsageDescription、UIBackgroundModes([audio, voip]；voip 只供 PiP 暫停卡片)
+│   └── Info.plist             NSCameraUsageDescription、UIBackgroundModes([audio, voip]；voip 供 PiP 視訊預覽背景續跑)
 ├── WebUI/                     網頁介面層（網頁版原型 v24 顯示層原樣抽出；隨殼內建，熱更新可換三檔）
 │   ├── index.html             狀態帶 / BEV / 巨字 / 三按鈕 / 設定 sheet（CSP 鎖遠端）
 │   ├── style.css              原型 CSS 原樣
 │   ├── bridge.js              只顯示 WarningState 快照、回傳按鈕/設定事件，無警告邏輯
 │   └── version.json           bundle 版號標記 2026.12.19-1（dash 格式、seq≥1；首包 2026.12.20-1 為歷史、目前 dist 2026.12.20-3 勝出）
 └── Sources/
-    ├── CameraSession.swift    AVCaptureSession（1280×720）+ 影格輸出；多工相機明示不啟用、切背景停相機
-    ├── PiPController.swift    PiP「偵測已暫停」卡片浮窗（編入正式 build，運行時開關預設關、無相機畫面）
+    ├── CameraSession.swift    AVCaptureSession（1280×720）+ 影格輸出；PiP 開啟且支援多工相機時背景續跑，否則切背景停相機降級暫停
+    ├── PiPController.swift    PiP 視訊預覽浮窗+警告橫幅（編入正式 build，運行時開關預設關；收起即暫停偵測）
     ├── Detector.swift         YOLO26n CoreML 偵測（nms 烘入、Vision 介面）
     ├── DepthEstimator.swift   YOLO26n-depth 公尺深度 + 未知障礙層（柱子）
     ├── Geometry.swift         地面幾何距離（焦距單一來源、bias、盲區）
@@ -123,8 +127,10 @@ pedestrian-native/
    在本目錄跑 `xcodegen generate` 產生 `Pedestrian.xcodeproj`（已 gitignore）。
    Bundle ID `com.howard.pedestrian`、Deployment Target iOS 18.0 皆由
    `project.yml` 定義並由 CI 斷言；自簽 profile 須對應此 Bundle ID，
-   改 ID 等於另一個 App。（PiP 只是暫停卡片浮窗，不需多工相機
-   entitlement；多工相機明示不啟用。）
+   改 ID 等於另一個 App。（PiP 視訊預覽背景續跑靠多工相機存取
+   （`isMultitaskingCameraAccessSupported`）；entitlement/profile
+   是否需含多工相機權限未真機驗證，不支援即降級暫停偵測，
+   不可宣稱任一裝置/profile 都能背景續跑。）
 2. **原始碼**：`App/`、`Sources/`、`WebUI/`、`Models/` 已由 `project.yml`
    明列進 target，不需拖檔；`App/Info.plist` 只是與 `project.yml`
    info.properties 同步的片段（CI 預檢斷言兩者一致），實際 Info.plist
@@ -133,9 +139,10 @@ pedestrian-native/
    - Signing：選你的 p12 對應 Team / provisioning profile（profile 需含裝置 UDID）。
    - **Background Modes** 勾 **Audio**（警告音）+ **Voice over IP**
      （與 `project.yml` 的 `UIBackgroundModes=[audio, voip]` 一致；
-     voip 只供 PiP 暫停卡片浮窗在背景存活、非通話不保相機，
-     PiP 開關預設關、偵測切背景照樣暫停。非通話宣告 voip 上架
-     審核高風險，自用側載前提，上架版須移除 voip 並停用浮窗；
+     voip 供 PiP 視訊預覽浮窗與背景相機/偵測續跑保活、非通話，
+     PiP 開關預設關；開啟切背景浮起預覽窗續跑、收起浮窗即暫停
+     偵測、不支援多工相機降級暫停。非通話宣告 voip 上架審核
+     高風險，自用側載前提，上架版須移除 voip 並停用浮窗；
      不要在本機專案單邊增刪背景模式，CI 會斷言恰 [audio, voip]）。
 4. **模型檔**：`ci/convert_models.py` 把 YOLO26n（imgsz 640、nms 烘入）與
    YOLO26n-depth（imgsz 640）轉 CoreML（尺寸定案 640/640，
@@ -154,7 +161,8 @@ pedestrian-native/
    不完整/雜湊不符直接 fail（損壞事件要人看，不重轉蓋過去）。
    本機也可手動跑同一支腳本（先轉暫存、驗證通過才整批換入）。
 5. **真機跑**：相機、CoreHaptics 必須真機（模擬器無相機/震動）。
-   前景定位：切出 App 偵測暫停，橫幅誠實顯示未就緒，不假裝保護。
+   前景定位：PiP 關閉時切出 App 偵測暫停，橫幅誠實顯示未就緒；
+   PiP 開啟時切背景浮起視訊預覽窗續跑（不支援多工相機降級暫停）。
 6. **熱更新（已接通本機、待部署）**：完整發版流程 = 本機
    `hotupdate.py pack`（seed 在 repo 外 0600/目錄 0700，工具硬擋
    三檔不齊、版號 <2026.12.20-1 或 ≤2026.12.19-1、改名 seed 簽入、
@@ -198,24 +206,28 @@ pedestrian-native/
   valid 內容尺寸縮放）；程式註解估計 0.1m 柱子在 6m 約寬 9px 可過門檻，
   但這是像素估算、**未真機驗證**，細桿遠距可能漏檢（介面文案已明示）。
   不可宣稱薄柱在任何距離都可靠偵測；可靠距離須真機實測（見下清單）。
-- **偵測前景專用（PiP 只顯示暫停卡片）**：PiP 運行時開關預設關；
-  切出 App/鎖屏/來電即暫停偵測，先發暫停訊號再停、橫幅誠實顯示
-  未就緒，不假裝保護。開啟 PiP 也只是浮起「偵測已暫停」靜態卡片
-  （無相機畫面），偵測照樣暫停、回前景不自動恢復，須手動重新
-  啟動鏡頭。背景推論/震動是否被系統節流、耗電發熱均未驗證；
-  不可宣稱背景偵測持續。
+- **PiP 視訊預覽背景續跑（預設關）**：PiP 運行時開關預設關；
+  關閉時切出 App/鎖屏/來電即暫停偵測，先發暫停訊號再停、橫幅
+  誠實顯示未就緒，不假裝保護。開啟後偵測中切背景嘗試浮起視訊
+  預覽窗，浮起時相機與偵測繼續、浮窗顯示警告橫幅；收起浮窗
+  即暫停偵測，不支援多工相機/浮起失敗/被系統收起降級暫停，
+  背景已暫停者回前景不自動恢復、須手動重新啟動鏡頭。背景
+  推論/震動是否被系統節流或回收、耗電發熱均未真機驗證；
+  驗證前不可宣稱背景偵測可靠持續。
 - **PiP/voip 邊界**：PiP controller 強引用存 property、實作
   `AVPictureInPictureControllerDelegate`、編入正式 build 由運行時
-  開關控制（無 build-flag 閘門）；`UIBackgroundModes=[audio, voip]`
-  的 voip 只讓暫停卡片浮窗在背景存活，非通話、不保相機。
-  收起 PiP 窗/浮起失敗/其他 App 搶鏡頭/來電都必須誠實降級
-  （偵測仍暫停）。非通話宣告 voip 上架審核高風險
-  （Guideline 2.5.4），自用側載前提；上架版須移除 voip 並停用
-  浮窗，**但目前無 build-flag 切分，產不出無 voip 的上架版
-  （殘留）**。開啟 PiP 的代價須揭露：voip 使程序在背景保活
-  維持浮窗存活，長時間浮窗可能增加耗電/發熱（未真機量測）；
-  開關文案與本文件都應明示此代價，不可只講好處。PiP 浮起/
-  卡片呈現/還原/收起/鎖屏/耗電保活行為尚未真機驗證（見下清單）。
+  開關控制（無 build-flag 閘門、預設關）；`UIBackgroundModes=
+  [audio, voip]` 的 voip 供視訊預覽浮窗與背景相機/偵測續跑
+  保活，非通話（靠多工相機存取，entitlement/profile 條件
+  未真機驗證）。收起 PiP 窗即暫停偵測；浮起失敗/不支援多工
+  相機/其他 App 搶鏡頭/來電都必須誠實降級暫停。非通話宣告
+  voip 上架審核高風險（Guideline 2.5.4），自用側載前提；
+  上架版須移除 voip 並停用浮窗，**但目前無 build-flag 切分，
+  產不出無 voip 的上架版（殘留）**。開啟 PiP 的代價須揭露：
+  背景相機+推論續跑長時間浮窗明顯增加耗電/發熱（未真機
+  量測）；開關文案與本文件都應明示此代價，不可只講好處。
+  PiP 浮起/預覽與警告橫幅呈現/還原/收起即暫停/鎖屏/耗電
+  保活行為尚未真機驗證（見下清單）。
 
 ## 真機待驗證清單（全部未驗證，驗完才可改口）
 
@@ -246,21 +258,24 @@ pedestrian-native/
       stabilization，須真機確認實際行為）。
 - [ ] 背景 haptics 完成：切背景時暫停震動能否完整播完不被系統截斷
       （延遲 teardown 設計未真機驗證）；背景中 engine 被停後的送達判定。
-- [ ] PiP 暫停卡片浮窗（全部未驗證）：
-      預設關（全新安裝/清設定後）偵測中切背景不浮窗；開啟當下誠實
-      提示偵測切背景暫停＋程序保活耗電代價。
+- [ ] PiP 視訊預覽浮窗/背景續跑（全部未驗證）：
+      預設關（全新安裝/清設定後）偵測中切背景不浮窗、偵測暫停；
+      開啟當下誠實提示切背景浮起預覽窗續跑＋收起即暫停＋不支援
+      多工相機降級暫停＋耗電/發熱與 voip 自用側載審核風險。
       浮起三情境：(1) 偵測中上滑回主畫面、(2) 偵測中切換到其他
-      App、(3) 偵測中鎖屏後解鎖（或來電中斷）——三者都應只浮起
-      「偵測已暫停」卡片、窗內無相機畫面、偵測/相機確實暫停
-      （不延續保護，voip 只供卡片存活、背景相機確實停止）。
-      卡片呈現：文字完整可讀、不裁切、深淺背景下可辨識，不假裝
-      偵測中。還原：點窗回 App 後不自動恢復偵測、須手動重新啟動
-      鏡頭，狀態文案誠實。收起：使用者滑掉/關閉浮窗、關閉開關
-      立即收窗、浮起失敗/不支援裝置的降級文案（偵測仍暫停）。
-      鎖屏：鎖屏期間浮窗行為、解鎖後卡片/暫停狀態不誤導。
-      耗電保活：開啟 PiP 長時間浮窗（如 30–60 分鐘）的電量下降/
-      發熱、程序是否被系統回收、與關閉 PiP 的耗電對照；量測前
-      不可宣稱保活耗電可忽略。
+      App、(3) 偵測中鎖屏後解鎖（或來電中斷）——支援多工相機時
+      應浮起視訊預覽窗、窗內相機畫面即時更新且警告橫幅隨狀態
+      顯示、相機/偵測確實續跑（障礙靠近時聲震警告照常）；
+      不支援多工相機/entitlement 不符時降級暫停且文案誠實。
+      預覽呈現：畫面不凍結冒充即時、橫幅文字完整可讀不裁切、
+      深淺背景下可辨識。還原：點窗回 App 後浮窗收起、偵測狀態
+      文案誠實（背景已暫停者不自動恢復、須手動重新啟動鏡頭）。
+      收起：使用者滑掉/關閉浮窗即暫停偵測、關閉開關立即收窗
+      （背景中關閉即暫停）、浮起失敗/不支援裝置降級暫停文案。
+      鎖屏：鎖屏期間浮窗/相機行為、解鎖後預覽/暫停狀態不誤導。
+      耗電保活：開啟 PiP 背景續跑長時間浮窗（如 30–60 分鐘）的
+      電量下降/發熱/過熱降載、程序是否被系統回收、與關閉 PiP
+      的耗電對照；量測前不可宣稱續跑耗電可忽略。
 - [ ] navigation delegate 簽名 CI log：首次 CI archive log 須確認無
       `nearly matches` 警告（workflow 已把該警告致命化，但尚未跑過）、
       導航鎖 `decidePolicyFor` 兩方法真的被呼叫。
@@ -281,12 +296,15 @@ CoreHaptics、語音、熱更新器。網頁原型已驗證的規則（寬幅焦
 ## IPA / CI（實際路徑：unsigned + Howard 自簽）
 
 - `project.yml`：XcodeGen 定義（iOS 18、`UIBackgroundModes` 恰
-  `[audio, voip]`——audio 警告音、voip 只供 PiP 暫停卡片浮窗存活；
-  PiP 編入正式 build、運行時開關預設關、無 build-flag 閘門。
+  `[audio, voip]`——audio 警告音、voip 供 PiP 視訊預覽浮窗與
+  背景相機/偵測續跑保活；PiP 編入正式 build、運行時開關預設
+  關、無 build-flag 閘門。
   CI static gate 斷言 Info.plist 與 project.yml 背景模式恰
-  [audio, voip]、Sources/App 無 PiP 條件編譯閘門殘留、
-  pipEnabled 型別/預設值/載入預設恰 false、
-  isMultitaskingCameraAccessEnabled 明示 false 且無 =true；
+  [audio, voip]（兩檔逐值一致）、Sources/App 無 PiP 條件編譯
+  閘門殘留、pipEnabled 型別/預設值/載入預設恰 false；多工相機
+  契約已改為僅 PiP 開啟且裝置支援時啟用續跑、否則降級暫停，
+  CI 斷言須同步此契約（舊「明示 false 無 =true」斷言與新行為
+  衝突，未同步前 static gate 會紅，屬整合待辦）；
   workflow 產物斷言 critical framework 必連結清單含 AVKit
   （只在 allowlist 允許不算）。目前無 build-flag 切分，CI
   斷言的是自用側載版契約，產不出無 voip 的上架版（殘留）。
@@ -325,7 +343,8 @@ CoreHaptics、語音、熱更新器。網頁原型已驗證的規則（寬幅焦
   部署（`hotupdate-dist/` 未推送 + 託管三選項未拍板，見架構節），
   部署後才免重簽，且不碰警告邏輯；模型熱更新未啟用，換模型走殼更新。
   部署前另須 CI/真機驗證試啟動接線（未驗證，見架構節）。
-  PiP 已編入殼（運行時開關預設關、暫停卡片、偵測切背景暫停）；
+  PiP 已編入殼（運行時開關預設關、視訊預覽浮窗、開啟切背景
+  續跑偵測、收起即暫停、不支援多工相機降級暫停）；
   改 PiP 行為/voip 宣告、上架版移除 voip 並停用浮窗，都屬殼更新，
   熱更新不能改背景模式或原生浮窗。
   artifact 保留 30 天；PR 只跑檢查、不 upload artifact。

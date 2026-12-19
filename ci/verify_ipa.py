@@ -22,11 +22,14 @@
   unix 權限、fat binary 混入 x86_64 slice 都曾是 false-pass 路徑）、
   LC_BUILD_VERSION platform=iOS/minos=18.0、具執行位元
 - Info.plist 契約用 equals 不用 contains：背景模式恰
-  [audio, voip]（audio 警告音；voip 只供 PiP「偵測已暫停」
-  靜態卡片浮窗在背景存活、無相機畫面、非通話不保相機，
-  偵測切背景照樣暫停；PiP 運行時開關預設關。非通話宣告
-  voip 上架審核高風險，自用側載前提，上架版須移除 voip
-  並停用浮窗）、
+  [audio, voip]（audio 警告音；voip 供視訊通話型 PiP
+  浮窗（相機預覽＋警告橫幅）在背景存活；PiP 運行時開關
+  預設關，僅使用者開啟 PiP 且裝置支援多工相機時才啟用
+  背景續拍/偵測。非通話宣告 voip 上架審核高風險，自用
+  側載前提，上架版須移除 voip 並停用浮窗。unsigned IPA
+  無 profile，本驗證無法確認自簽 profile/entitlements
+  含 com.apple.developer.avfoundation.multitasking-
+  camera-access=true，結尾明示警告、不假綠）、
   方向恰 [Portrait]、裝置恰 [1]，安裝鍵（package type/platform/
   LSRequiresIPhoneOS/launch screen/scene manifest）逐項斷言
 - .app 頂層 allowlist：未列名檔案/目錄（嵌入 framework、plug-in、
@@ -323,6 +326,16 @@ def main() -> int:
         for err in errors:
             print(f"::error::IPA structure: {err}")
         return 1
+    # unsigned IPA 無 embedded profile，entitlement 無法
+    # 在此驗證：明示警告而非假綠。自簽 profile/
+    # entitlements 須含 multitasking-camera-access=true，
+    # 否則視訊型 PiP 多工相機啟用不了、背景續拍不成立。
+    print("::warning::IPA structure: multitasking camera "
+          "entitlement NOT verified (unsigned IPA has no "
+          "profile); self-signing profile/entitlements "
+          "MUST contain com.apple.developer.avfoundation."
+          "multitasking-camera-access=true or video-call-"
+          "style PiP background continuation will not work")
     print(f"IPA structure OK: {ipa.name} "
           f"({ipa.stat().st_size} bytes, {len(names)} entries, {app})")
     return 0
