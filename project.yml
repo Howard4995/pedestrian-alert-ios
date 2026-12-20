@@ -75,6 +75,7 @@ targets:
     # CI 產物斷言檢查執行檔實際連結的關鍵 framework 與無外來 dylib
     # （未用到的 framework 可能被 linker dead-strip，不逐一要求出現）。
     dependencies:
+      - sdk: ARKit.framework           # ARKit 牆面實驗模式（vertical planeDetection，無 LiDAR）
       - sdk: AVFoundation.framework    # 相機擷取、警告音
       - sdk: AVKit.framework           # PiP 視訊預覽浮窗（運行時開關預設關）
       - sdk: Accelerate.framework      # 深度圖數值運算

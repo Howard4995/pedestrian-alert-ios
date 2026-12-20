@@ -3127,6 +3127,7 @@ struct ContentView: View {
                 .pedNativeCapsule(fill: PedNativeTheme.well)
                 .accessibilityHint("開啟診斷 log，可複製或分享回報")
                 pipToggleRow
+                arWallToggleRow
             }
         }
         .padding(.horizontal, 18)
@@ -3195,6 +3196,33 @@ struct ContentView: View {
     /// 150+預覽124+邊距）。半透明小 pill 仍遮左上小塊
     /// BEV 遠區，取捨換偵測中可達性；sheet/遮罩/備援開啟
     /// 時隱藏（那些畫面已有開關列或緊急停止優先）。
+    /// ARKit 牆面實驗模式開關（原生層，預設關）：開啟後
+    /// 下次啟動偵測改 ARSession 持有鏡頭，YOLO/深度/PiP
+    /// 暫停；<1.5m 警告。未找到平面不代表無牆。
+    private var arWallToggleRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle(isOn: Binding(get: { engine.arWallEnabled },
+                                 set: { engine.arWallEnabled = $0 })) {
+                Text("ARKit 牆面偵測（實驗）")
+                    .font(.headline)
+                    .foregroundStyle(PedNativeTheme.ink)
+            }
+            .tint(PedNativeTheme.amber)
+            .frame(minHeight: 44)
+            Text(engine.arWallEnabled
+                 ? "下次啟動偵測生效：ARKit 接管鏡頭偵測前方牆面，<1.5 公尺警告；YOLO/深度/PiP 同時暫停。素面白牆/玻璃可能找不到平面，未找到不代表無牆。"
+                 : "關閉：維持 YOLO+深度偵測，不偵測牆面。")
+                .font(.footnote)
+                .foregroundStyle(PedNativeTheme.ink2)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(engine.arWallStatusText)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(PedNativeTheme.amber)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private var showPiPRunningPill: Bool {
         engine.isRunning && scenePhase == .active
             && !webUILoadFailed && !sceneCoverVisible
@@ -3547,6 +3575,7 @@ struct ContentView: View {
             // 切背景嘗試浮起視訊預覽窗（不保證），關閉
             // 解除武裝收窗（背景/鎖屏續跑中關閉即暫停）。
             pipToggleRow
+            arWallToggleRow
             Divider()
                 .background(PedNativeTheme.hairline)
             Text(modelText)
