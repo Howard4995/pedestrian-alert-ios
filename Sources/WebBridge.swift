@@ -190,6 +190,15 @@ struct WebUIPayload: Encodable {
     /// JS 獨立驗證，任一未校準（深度開啟時）永不給綠。
     var geometryCalibrated: Bool = false
     var depthScaleCalibrated: Bool = false
+    /// 主介面步速顯示：walkSpeedMps 為自動步速量測值（GPS＋
+    /// 步態融合，null = 未量測/過期/自動步速關閉，JS 顯示設定
+    /// 步速並標「設定」）；walkSpeedSource 為
+    /// gps/pedometer/stationary/setting；effectiveWalkSpeedMps
+    /// 為警告實際採用的步速（只抬升不壓低）。舊殼缺欄，JS
+    /// 退回 settings.walkSpeed 顯示。
+    var walkSpeedMps: Double? = nil
+    var walkSpeedSource: String = "setting"
+    var effectiveWalkSpeedMps: Double = 1.4
     var settings: Settings
     var bev: BEV
     var obstacles: [ObstacleDTO]
@@ -208,6 +217,7 @@ extension WebUIPayload {
         case vibrationReady, muted, muteRemaining, settingsOpen
         case warnTargetId, nearestId, depthFresh, depthAgeMs
         case wakeLockHeld, geometryCalibrated, depthScaleCalibrated
+        case walkSpeedMps, walkSpeedSource, effectiveWalkSpeedMps
         case settings, bev, obstacles, sideWalls
     }
     /// Optional 欄位輸出明確 null（合成 Encodable 會省略 key）：
@@ -253,6 +263,10 @@ extension WebUIPayload {
         try c.encode(wakeLockHeld, forKey: .wakeLockHeld)
         try c.encode(geometryCalibrated, forKey: .geometryCalibrated)
         try c.encode(depthScaleCalibrated, forKey: .depthScaleCalibrated)
+        try c.encode(walkSpeedMps, forKey: .walkSpeedMps)
+        try c.encode(walkSpeedSource, forKey: .walkSpeedSource)
+        try c.encode(effectiveWalkSpeedMps,
+                     forKey: .effectiveWalkSpeedMps)
         try c.encode(settings, forKey: .settings)
         try c.encode(bev, forKey: .bev)
         try c.encode(obstacles, forKey: .obstacles)
@@ -510,6 +524,10 @@ extension WarningEngine {
             // 深度校準送有效值（綁模型版本），非原始宣稱旗標：
             // 換模型後宣稱不成立，JS 不可據舊旗標給綠。
             depthScaleCalibrated: depthScaleCalibratedEffective,
+            walkSpeedMps: clampOpt(displayWalkSpeed.mps, 0, 6, 2),
+            walkSpeedSource: displayWalkSpeed.source,
+            effectiveWalkSpeedMps: clampFin(
+                effectiveWalkSpeed, 0.6, 2.6, 2),
             settings: .init(phoneHeightM: clampFin(phoneHeightM, 0.8, 1.4, 3),
                             longEdgeFovDeg: clampFin(longEdgeFovDeg, 40, 85, 2),
                             depthScale: clampFin(depthScale, 0.5, 2.0, 3),

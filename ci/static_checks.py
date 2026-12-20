@@ -3028,6 +3028,15 @@ def check_side_wall_ransac_contract() -> None:
          "bridge DTO 必須輸出姿態狀態標註"),
         (bridge_js, "姿態不穩", "畫面必須標姿態不穩"),
         (bridge_js, "未修正", "畫面必須標未修正"),
+        # 走路速度主介面顯示契約
+        (bridge_swift, "var walkSpeedMps: Double?",
+         "bridge DTO 必須輸出量測步速"),
+        (bridge_swift, "var walkSpeedSource: String",
+         "bridge DTO 必須輸出步速來源"),
+        (engine, "var displayWalkSpeed",
+         "engine 必須提供步速顯示新鮮度裁決"),
+        (bridge_js, "speedChip", "主介面必須顯示走路速度膠囊"),
+        (bridge_js, "量測中", "自動步速未量測必須誠實標示"),
     ]:
         if needle not in text:
             err(f"side-wall RANSAC contract: {msg}（缺 {needle!r}）")

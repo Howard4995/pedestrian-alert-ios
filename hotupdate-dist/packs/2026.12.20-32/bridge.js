@@ -82,6 +82,7 @@
   var sheetLocalChangeAt = 0;  // 本地開關 sheet 時刻（原生回送同步防打架）
   var bootAt = monoNow();
   var lastNearestHtml = "", lastListKey = "", lastBannerKey = "";
+  var lastSpeedChipHtml = "";
 
   /* ---------- BEV 鳥瞰圖（移植網頁版 drawBev，資料來自原生） ---------- */
   var BEV_RANGE = 6, CORRIDOR_HALF = 0.6;  // 預設；render 以 payload.bev 為準
@@ -1676,6 +1677,19 @@ drawObstacle2D(x, y, o, isTarget);
       return false;
     if ("depthScaleCalibrated" in p && !isBool(p.depthScaleCalibrated))
       return false;
+    /* 步速顯示欄位：舊殼缺欄放行（退回設定步速顯示）；帶了
+       須合規，量測值 null=未量測，來源只收已知集合。 */
+    if ("walkSpeedMps" in p && !(p.walkSpeedMps == null ||
+        (isNum(p.walkSpeedMps) && p.walkSpeedMps >= 0 &&
+         p.walkSpeedMps <= 6))) return false;
+    if ("walkSpeedSource" in p &&
+        ["gps", "pedometer", "stationary", "measured",
+          "setting", "waiting"]
+          .indexOf(p.walkSpeedSource) < 0) return false;
+    if ("effectiveWalkSpeedMps" in p &&
+        !(isNum(p.effectiveWalkSpeedMps) &&
+          p.effectiveWalkSpeedMps >= 0.6 &&
+          p.effectiveWalkSpeedMps <= 2.6)) return false;
     if ("warnTargetId" in p && !(p.warnTargetId == null ||
         (isStr(p.warnTargetId) && p.warnTargetId &&
          p.warnTargetId.length <= 128))) return false;
@@ -1992,6 +2006,12 @@ drawObstacle2D(x, y, o, isTarget);
       $("bevWrap").className = "bev-wrap inert-target paused";
       $("tiltOverlay").classList.remove("show");
       $("tiltOverlay").innerHTML = "";
+      var staleSpeed = $("speedChip");
+      lastSpeedChipHtml = "";
+      if (staleSpeed) {
+        staleSpeed.textContent = "步速 —";
+        staleSpeed.setAttribute("aria-label", "走路速度未知");
+      }
       $("idleMsg").classList.add("hidden");
       $("nearestCard").className = "nearest-card inert-target level-unknown";
       $("nearestPill").innerHTML =
@@ -2089,6 +2109,35 @@ drawObstacle2D(x, y, o, isTarget);
       ov.innerHTML = '<span class="tilt-num mono">' +
         (p.gyroReady ? Math.round(p.tiltDeg) + '°' : '—°') + '</span>';
     } else ov.innerHTML = "";
+
+    /* 走路速度膠囊（雷達左上，角度下方）：量測值優先並標來源
+       （GPS/步態/靜止）；無量測顯示設定步速並標「設定」，
+       自動步速量測中標「量測中」。舊殼缺欄退回設定值。 */
+    var speedChip = $("speedChip");
+    if (speedChip) {
+      var srcLabel = { gps: "GPS", pedometer: "步態",
+        stationary: "靜止", setting: "設定", waiting: "量測中" };
+      var measured = isNum(p.walkSpeedMps) ? p.walkSpeedMps : null;
+      var shownSpeed = measured != null ? measured :
+        (p.settings ? p.settings.walkSpeed : null);
+      var shownSrc = measured != null ?
+        (["gps", "pedometer", "stationary"]
+          .indexOf(p.walkSpeedSource) >= 0 ?
+          srcLabel[p.walkSpeedSource] : "量測") :
+        (p.walkSpeedSource === "waiting" ? "量測中" : "設定");
+      var speedHtml = shownSpeed != null && isFinite(shownSpeed) ?
+        "步速 " + shownSpeed.toFixed(1) +
+          ' <span class="speed-src">m/s · ' + shownSrc + "</span>" :
+        "步速 —";
+      /* 變更守衛：10Hz 快照不可無條件重寫 DOM/aria-label */
+      if (speedHtml !== lastSpeedChipHtml) {
+        lastSpeedChipHtml = speedHtml;
+        speedChip.innerHTML = speedHtml;
+        speedChip.setAttribute("aria-label", shownSpeed != null ?
+          "走路速度 " + shownSpeed.toFixed(1) + " 公尺每秒，" + shownSrc :
+          "走路速度未知");
+      }
+    }
 
     drawBev(p);
 

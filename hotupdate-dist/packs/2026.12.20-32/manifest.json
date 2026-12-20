@@ -1,0 +1,23 @@
+{
+  "version": "2026.12.20-32",
+  "minShellVersion": "0.1.1",
+  "files": [
+    {
+      "path": "bridge.js",
+      "sha256": "02fcbe0a599d5ac8d1cbc429fe0344a451d6dcbbfaaa3d6f9065a1d63a5dd534",
+      "size": 145964
+    },
+    {
+      "path": "index.html",
+      "sha256": "393121980d0b8dffbb78e8a28719c54edb4f8b4836cfe62366d003408d2f3dd8",
+      "size": 20652
+    },
+    {
+      "path": "style.css",
+      "sha256": "955d14bda7a0e8b0f560d7b56159633276a3a83d3dcdf5558659f1a96450128a",
+      "size": 48976
+    }
+  ],
+  "parameters": {},
+  "signature": "nyOA3mbtRbR/Z4FrJTXqnVt1zPXH1Ro6nfnntqk61THKGdjyPXcYS3Ws1May2DKpALf2x8P0mUVrmBy7V+ikCw=="
+}

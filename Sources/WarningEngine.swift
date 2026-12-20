@@ -585,6 +585,7 @@ final class WarningEngine: ObservableObject {
             } else {
                 speedFusion.stop()
                 measuredSpeedMps = nil
+                measuredSpeedSource = nil
                 speedWarningMps = nil
                 speedStatusText = "自動步速：關閉（使用設定步速）"
                 refreshSettingsSnapshot()
@@ -594,6 +595,7 @@ final class WarningEngine: ObservableObject {
     @Published private(set) var speedStatusText =
         "自動步速：關閉（使用設定步速）"
     @Published private(set) var measuredSpeedMps: Double?
+    @Published private(set) var measuredSpeedSource: String?
     private var speedWarningMps: Double?
     private var speedEstimateUptime: TimeInterval = -1e9
     private let speedFusion = SpeedFusionProvider()
@@ -603,6 +605,23 @@ final class WarningEngine: ObservableObject {
               ProcessInfo.processInfo.systemUptime
                 - speedEstimateUptime <= 4.0 else { return walkSpeed }
         return min(max(walkSpeed, w), 2.6)
+    }
+    /// 主介面步速顯示（WebBridge 快照）：自動步速開啟、偵測中
+    /// 且量測新鮮（≤4 秒，與 effectiveWalkSpeed 同窗）才回量測值
+    /// 與來源（gps/pedometer/stationary）；否則回 nil，JS 顯示
+    /// 設定步速並標「設定」，不把設定值冒充量測。
+    var displayWalkSpeed: (mps: Double?, source: String) {
+        guard autoSpeedEnabled, isRunning, let m = measuredSpeedMps,
+              m.isFinite,
+              ProcessInfo.processInfo.systemUptime
+                - speedEstimateUptime <= 4.0 else {
+            return (nil, autoSpeedEnabled && isRunning
+                    ? "waiting" : "setting")
+        }
+        let src = ["gps", "pedometer", "stationary"]
+            .contains(measuredSpeedSource ?? "")
+            ? measuredSpeedSource! : "measured"
+        return (min(max(m, 0), 6.0), src)
     }
     /// 深度模型選擇（並存切換、持久化）：預設 YOLO26n-depth
     /// （metric、含下載版）；DepthAnythingV2 為相對深度經
@@ -1768,6 +1787,7 @@ final class WarningEngine: ObservableObject {
         speedFusion.onEstimate = { [weak self] estimate in
             guard let self else { return }
             self.measuredSpeedMps = estimate?.speedMps
+            self.measuredSpeedSource = estimate?.source
             self.speedWarningMps = estimate?.warningSpeedMps
             self.speedEstimateUptime =
                 estimate?.updatedUptime ?? -1e9

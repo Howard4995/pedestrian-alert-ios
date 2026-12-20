@@ -322,6 +322,20 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
   letter-spacing:0; line-height:1.3;
   font-variant-numeric:tabular-nums; }
 
+/* 走路速度膠囊：雷達左上角角度數字下方，常駐顯示；
+   量測值（GPS/步態）或設定值，來源標籤分開不冒充。 */
+.speed-chip{ position:absolute; z-index:8; left:8px; top:42px;
+  width:max-content; max-width:calc(100% - 16px);
+  padding:2px 8px; border-radius:999px; white-space:nowrap;
+  background:var(--glass-opaque); border:1.5px solid var(--rim);
+  color:var(--ink); font-size:15px; font-weight:600; line-height:1.3;
+  font-variant-numeric:tabular-nums;
+  box-shadow:var(--shadow-panel); pointer-events:none;
+  backdrop-filter:blur(var(--glass-blur));
+  -webkit-backdrop-filter:blur(var(--glass-blur)); }
+.speed-chip .speed-src{ font-size:11px; font-weight:600;
+  color:var(--ink-2); }
+
 .start-status{ display:none; position:absolute; z-index:9;
   left:10px; right:10px; bottom:10px;
   border:1px solid var(--rim); background:var(--overlay-dark);
