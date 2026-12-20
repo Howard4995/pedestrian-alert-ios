@@ -3790,10 +3790,13 @@ final class WarningEngine: ObservableObject {
         // F1：首次模型載入走背景派工，不在主執行緒同步
         // loadModels（全量 hash/compile/smoke/cpuOnly
         // 重試堵首幀被 watchdog 殺/全黑閃退）。ready
-        // 誠實 false、UI 先顯示，完成回呼
-        // applyModelLoadResult 更新狀態。已載入且後端
-        // 相符（reload 先行）只同步旗標不重載；在飛不
-        // 重複派工。
+        // 先誠實清 false（不沿用任何殘留宣稱）、UI 先
+        // 顯示，完成回呼 applyModelLoadResult 才依實體
+        // isReady 更新狀態。已載入且後端相符（reload
+        // 先行）只同步旗標不重載；在飛不重複派工
+        // （dispatchModelLoad 派工當下亦清 false）。
+        detectorReady = false
+        depthReady = false
         if detector.isReady, depth.isReady,
            depth.loadedBackend == depthBackend {
             detectorReady = true

@@ -37,50 +37,125 @@ import UIKit
 /// failed/dismissed 文案保留，第二次呼叫直接 no-op。
 /// 遮罩/降級顯示由 ContentView 負責，本檔只保證停得下來、
 /// 收得掉窗。
-/// 熱更新狀態機 HotUpdateSession 由本檔以 @StateObject 持有
-/// （單一真相，ContentView 重建不遺失/不雙份），ContentView
-/// 只轉呼叫生命週期事件與顯示 statusText/reloadToken：
-/// 啟動/回前景/停偵測且未偵測時才檢查與套用，偵測中與
-/// 背景絕不切換介面或參數（已切槽 pending / 已暫存 staged
-/// 皆停止且回前景後結算）。試啟動檢查在本檔 init 儘早
-/// 呼叫（WebView resolve 前），健康確認由 session 在
-/// 介面就緒後寫入。
+/// 熱更新狀態機 HotUpdateSession 由本檔持有（單一真相，
+/// ContentView 重建不遺失/不雙份），ContentView 只轉呼叫
+/// 生命週期事件與顯示 statusText/reloadToken：啟動/回
+/// 前景/停偵測且未偵測時才檢查與套用，偵測中與背景絕不
+/// 切換介面或參數（已切槽 pending / 已暫存 staged 皆
+/// 停止且回前景後結算）。
+///
+/// Shell-gate（黑屏 P0）：init 不建 WarningEngine/
+/// HotUpdateSession——兩者建構含 UserDefaults 讀取、
+/// 觀察者註冊、熱更新試啟動檔案 IO 等主執行緒工作，
+/// 不得堵在首幀呈現之前（全黑閃退判別）。首幀先呈現
+/// 淺灰 shell「啟動中」，sleep 80ms 讓首幀真的上屏後
+/// 才 activate 建構兩者並切 ContentView。試啟動檢查
+/// 語意保留：activate 內建 session 後立即
+/// beginLaunchTrialCheckEarly，仍在 ContentView/
+/// WebView 建立與 resolve 之前，未確認次數超限在此
+/// 自動回退，壞包不進介面載入；session 內 once 把關
+/// 並保存結果文案，ContentView 備援呼叫不重計。健康
+/// 確認由 session 在介面就緒後寫入。init 唯一動作是
+/// 關閉切槽閘門（lock＋Bool，無 IO），shell 期間亦
+/// fail-closed 不切槽；init 不觸碰 CLLocationManager/
+/// CMPedometer（定位/步態皆延後，見 SharedLocation/
+/// SpeedFusion lazy 與 activateAfterFirstFrame）。
 @main
-@MainActor   // WarningEngine 為 @MainActor，@StateObject 初始化須在主執行緒隔離內
+@MainActor   // WarningEngine 為 @MainActor，activate 建構須在主執行緒隔離內
 struct PedestrianApp: App {
-    @StateObject private var engine: WarningEngine
-    @StateObject private var hotSession: HotUpdateSession
+    /// Shell-gate：activate 前皆 nil，只呈現淺灰 shell。
+    /// 以 @State 持有 optional 參考（非 @StateObject，
+    /// 因建構延後至首幀後）；ContentView 以
+    /// @EnvironmentObject 訂閱兩者 @Published，本檔
+    /// body 不讀其內部狀態、不需自身訂閱。activate
+    /// once 把關，兩者只建一次、成對賦值，不雙份。
+    @State private var engine: WarningEngine?
+    @State private var hotSession: HotUpdateSession?
+    @State private var activationStarted = false
     @Environment(\.scenePhase) private var scenePhase
 
-    /// 明確標註隔離的初始化：不依賴 @StateObject 預設值推論
-    /// MainActor，WarningEngine 建立點的隔離一目了然，避免
-    /// Swift 版本/推論變化時變成編譯風險。
     @MainActor
     init() {
-        // 試啟動檢查儘早（body/WebView 建立前）：未確認次數
-        // 超限在此自動回退，壞包不進介面載入。session 內
-        // once 把關並保存結果文案，ContentView onAppear
-        // 備援呼叫不重計。
+        // 不建 engine/session、不碰定位/步態：只關閉
+        // 熱更新切槽閘門（session init 原本亦先關閘門，
+        // shell 期間提前 fail-closed；純 lock＋Bool）。
+        HotUpdater.setDetectingActive(true)
+    }
+
+    /// 首幀 shell 呈現後啟用（once）：sleep 80ms 讓
+    /// 淺灰 shell 真的上屏，再建 session（試啟動檢查
+    /// 在 ContentView/WebView 之前，語意同舊 init 路徑）
+    /// 與 engine，成對賦值切換至 ContentView。task 被
+    /// 取消（視窗拆除）時重置 once 旗標，重掛載可重跑，
+    /// 不永久卡在 shell。
+    @MainActor
+    private func activateAfterShellPresented() async {
+        guard !activationStarted, engine == nil,
+              hotSession == nil else { return }
+        activationStarted = true
+        try? await Task.sleep(for: .milliseconds(80))
+        if Task.isCancelled {
+            activationStarted = false
+            return
+        }
         let session = HotUpdateSession()
         session.beginLaunchTrialCheckEarly()
-        _hotSession = StateObject(wrappedValue: session)
-        _engine = StateObject(wrappedValue: WarningEngine())
+        let newEngine = WarningEngine()
+        hotSession = session
+        engine = newEngine
+    }
+
+    /// 淺灰 shell（首幀）：#E8E8E6 與 ContentView
+    /// PedNativeTheme.canvas/Web --canvas 同值，冷啟動
+    /// 應見淺灰「啟動中」，全黑即首幀前閃退/未呈現。
+    private var launchShell: some View {
+        ZStack {
+            Color(red: 0.910, green: 0.910, blue: 0.902)
+                .ignoresSafeArea()
+            Text("啟動中")
+                .font(.body)
+                .foregroundColor(
+                    Color(red: 0.35, green: 0.35, blue: 0.34))
+        }
+        .accessibilityLabel("啟動中")
     }
 
     var body: some Scene {
         WindowGroup {
-            ContentView()
-                .environmentObject(engine)
-                .environmentObject(hotSession)
-                // 原生淺灰底 #E8E8E6（與 ContentView
-                // PedNativeTheme.canvas/Web --canvas
-                // 同值）：首幀非黑判別——冷啟動應見淺灰，
-                // 全黑即首幀前閃退/未呈現（v1.42）。
-                .background(Color(red: 0.910, green: 0.910,
-                                  blue: 0.902))
+            Group {
+                if let engine, let hotSession {
+                    ContentView()
+                        .environmentObject(engine)
+                        .environmentObject(hotSession)
+                } else {
+                    launchShell
+                }
+            }
+            // 原生淺灰底 #E8E8E6（與 ContentView
+            // PedNativeTheme.canvas/Web --canvas
+            // 同值）：首幀非黑判別——冷啟動應見淺灰，
+            // 全黑即首幀前閃退/未呈現（v1.42）。
+            .background(Color(red: 0.910, green: 0.910,
+                              blue: 0.902))
+            // task 綁外層 Group（跨 shell→ContentView
+            // 切換不拆除重跑）；activate 內 once 把關。
+            .task {
+                await activateAfterShellPresented()
+            }
         }
         .onChange(of: scenePhase) { _, phase in
             // 本 closure 在 @MainActor App 內，engine 存取同隔離。
+            // Shell 期間（engine 尚未建構）nil-guard：
+            // 無偵測可停/無浮窗可收，只維持切槽閘門關閉
+            // 與自動熄屏恢復，不假裝已啟用。
+            guard let engine else {
+                if phase != .active {
+                    HotUpdater.setDetectingActive(true)
+                    UIApplication.shared
+                        .isIdleTimerDisabled = false
+                }
+                return
+            }
             switch phase {
             case .inactive:
                 engine.suspendForInactive()

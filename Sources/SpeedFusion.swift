@@ -50,7 +50,12 @@ final class SpeedFusionProvider: NSObject, CLLocationManagerDelegate {
     private var locationManager: CLLocationManager?
     // 已套用到 manager 的共用降載參數（中心廣播更新）。
     private var appliedLoad: RoadAhead.LoadParams?
-    private let pedometer = CMPedometer()
+    /// CMPedometer lazy 建立（黑屏 P0）：init/註冊共用
+    /// 廣播不觸碰 CoreMotion 實例，首次 probe/啟動步態
+    /// 量測才建；App.init 與 shell-gate activate 建構
+    /// engine 皆不碰 CMPedometer/CLLocationManager
+    /// （共用中心 manager 亦 lazy，見 SharedLocation）。
+    private lazy var pedometer = CMPedometer()
     private var running = false
     private var generation = 0
     /// 設定版本：start/stop/授權/降載變化遞增，尾隨

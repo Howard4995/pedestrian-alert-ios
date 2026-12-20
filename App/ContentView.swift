@@ -2387,6 +2387,11 @@ struct ContentView: View {
     /// （v1.42 全黑判別：冷啟動首幀應為淺灰介面，
     /// 不是遮罩/黑屏）。
     @State private var hasBeenActive = false
+    /// 延後啟動工作（prepare/hot.onAppear/
+    /// activateAfterFirstFrame）once 把關：.task 重跑/
+    /// 重掛載不重複執行；sleep 期間 task 被取消（視窗
+    /// 拆除）時重置旗標，重掛載可補跑，不永久跳過。
+    @State private var deferredLaunchWorkStarted = false
     /// 回前景新鮮度檢查的 task 身分；每次 phase/遮罩變化遞增重跑。
     @State private var foregroundCheckToken = 0
     /// inactive 寬限 token：截圖/短暫系統畫面不立即蓋遮罩，
@@ -2597,26 +2602,21 @@ struct ContentView: View {
         .preferredColorScheme(.light)
         .tint(PedNativeTheme.amber)
         .onAppear {
+            // 黑屏 P0：onAppear 不做同步 prepare/
+            // hot.onAppear（相機接線/模型派工/熱更新
+            // 消費皆主執行緒工作，不得堵首幀呈現）；
+            // 移至下方 .task sleep 50ms 後執行（once
+            // 把關，見 runDeferredLaunchWorkOnce）。
+            // 此處只留輕量狀態同步。
             if scenePhase == .active {
                 hasBeenActive = true
             }
-            engine.prepare()
-            // 熱更新 once 消費/檢查在 session 內把關，
-            // 重入與背景預熱不重跑（見 HotUpdateSession）。
-            hot.onAppear(engine: engine, phase: scenePhase)
             // 冷啟動未曾 active 不蓋遮罩（raiseSceneCover
             // 內把關）；曾 active 後重掛載且不在前景才蓋。
             if scenePhase != .active {
                 raiseSceneCover(reason: "App 不在前景")
             }
             syncIdleTimer()
-            // 首幀後 async 啟用重活（診斷快照還原/
-            // CLLocationManager/RoadAhead rate-limit/
-            // 授權 guidance），不堵首幀（v1.42）。
-            Task { @MainActor in
-                await Task.yield()
-                engine.activateAfterFirstFrame()
-            }
         }
         .onDisappear {
             // 畫面離開即恢復自動熄屏，不把 idle timer 停用狀態
@@ -2765,6 +2765,37 @@ struct ContentView: View {
         .task {
             await staleWatchdog()
         }
+        .task {
+            await runDeferredLaunchWorkOnce()
+        }
+    }
+
+    /// 延後啟動工作（黑屏 P0，once）：ContentView
+    /// 首幀呈現後 sleep 50ms，才依原順序執行
+    /// engine.prepare()（模型走背景 dispatchModelLoad，
+    /// ready 誠實 false）→ hot.onAppear（熱更新 once
+    /// 消費/檢查在 session 內把關，重入與背景預熱不
+    /// 重跑，phase 以執行當下現值為準）→
+    /// activateAfterFirstFrame（診斷快照還原/
+    /// CLLocationManager/RoadAhead rate-limit/授權
+    /// guidance 首幀後啟用，v1.42；維持在 prepare/
+    /// hot 之後，原 onAppear yield 路徑同序）。
+    /// 50ms 窗內使用者啟動偵測由 engine.start() 自行
+    /// prepare（once 把關）補齊，本函式 prepare 屆時
+    /// no-op、hot.onAppear 照常補消費，不遺漏。
+    /// sleep 期間 task 被取消（視窗拆除）重置 once
+    /// 旗標，重掛載補跑，不永久跳過啟動工作。
+    private func runDeferredLaunchWorkOnce() async {
+        guard !deferredLaunchWorkStarted else { return }
+        deferredLaunchWorkStarted = true
+        try? await Task.sleep(for: .milliseconds(50))
+        if Task.isCancelled {
+            deferredLaunchWorkStarted = false
+            return
+        }
+        engine.prepare()
+        hot.onAppear(engine: engine, phase: scenePhase)
+        engine.activateAfterFirstFrame()
     }
 
     /// 前景偵測過期 watchdog：每 250ms 查 stateAgeMs
