@@ -2800,7 +2800,14 @@ struct ContentView: View {
     /// 前，年齡必然大於經過時間，不冒充新幀）。非遮罩啟動
     /// 路徑（awaiting 為 nil）只查串流與年齡。
     private var coverFreshFrameConfirmed: Bool {
-        guard engine.isRunning, engine.cameraReady,
+        // ARKit 牆面模式不啟動 AVCapture，cameraReady 永遠
+        // false：新鮮定義改 ARSession 運行＋最近 ARFrame
+        // 讀數（<1.2 秒）；tracking 受限的讀數亦算新鮮
+        // （橫幅誠實降級、永不給綠），手動顯示介面不死鎖。
+        let streamFresh = engine.arWallModeActive
+            ? engine.arWallReadingFresh
+            : engine.cameraReady
+        guard engine.isRunning, streamFresh,
               engine.stateAgeMs < 1200 else { return false }
         guard let since = coverAwaitingFreshSinceUptime
         else { return true }
@@ -2820,7 +2827,13 @@ struct ContentView: View {
     private func dismissSceneCoverWhenFresh() async {
         guard sceneCoverVisible, scenePhase == .active else { return }
         while !Task.isCancelled {
-            if coverFreshFrameConfirmed, engine.state.gateReady {
+            // ARKit 模式 gateReady 恆 false（永不給綠），自動
+            // 撤遮罩改要求 tracking normal 的新鮮讀數；tracking
+            // 受限時不自動撤，但手動按鈕已可按（見遮罩按鈕）。
+            let gateOK = engine.state.gateReady
+                || (engine.arWallModeActive
+                    && engine.arWallTrackingNormal)
+            if coverFreshFrameConfirmed, gateOK {
                 coverAwaitingFreshSinceUptime = nil
                 sceneCoverVisible = false
                 syncIdleTimer()
@@ -2900,7 +2913,13 @@ struct ContentView: View {
             reasons.append("偵測結果已超過1.2秒未更新（狀態凍結），"
                 + "畫面不可視為安全")
         }
-        if engine.isRunning, !engine.cameraReady {
+        if engine.arWallModeActive {
+            if !engine.arWallReadingFresh {
+                reasons.append("ARKit 牆面讀數尚未驗證新鮮")
+            } else if !engine.arWallTrackingNormal {
+                reasons.append("ARKit 追蹤受限，牆面可能漏檢")
+            }
+        } else if engine.isRunning, !engine.cameraReady {
             reasons.append("相機串流尚未驗證")
         }
         if engine.isRunning, !engine.gyroFresh {

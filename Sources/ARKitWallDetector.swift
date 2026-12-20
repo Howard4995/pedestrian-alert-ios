@@ -23,6 +23,9 @@ final class ARKitWallDetector: NSObject, ARSessionDelegate {
         var latM: Double = 0
         var widthM: Double = 0
         var trackingNormal: Bool = false
+        /// 是否來自 ARFrame 逐幀評估（新鮮度證據）；start() 的
+        /// 初始化佔位讀數為 false，不可冒充新鮮結果解除遮罩。
+        var isFrameReading: Bool = false
         var statusText: String = "牆面：初始化中，尚無牆面資料"
     }
 
@@ -139,7 +142,7 @@ final class ARKitWallDetector: NSObject, ARSessionDelegate {
             case .limited: reason = "追蹤受限"
             case .normal: reason = ""
             }
-            onReading?(Reading(
+            onReading?(Reading(isFrameReading: true,
                 statusText: "牆面：\(reason)，尚無可靠牆面資料"))
             return
         }
@@ -151,6 +154,7 @@ final class ARKitWallDetector: NSObject, ARSessionDelegate {
         let fLen = simd_length(f)
         guard fLen > 0.2 else {
             onReading?(Reading(trackingNormal: true,
+                isFrameReading: true,
                 statusText: "牆面：手機朝向太陡，無法判定前方"))
             return
         }
@@ -170,6 +174,7 @@ final class ARKitWallDetector: NSObject, ARSessionDelegate {
             onReading?(best)
         } else {
             onReading?(Reading(trackingNormal: true,
+                isFrameReading: true,
                 statusText: "牆面：未找到（不代表前方無牆）"))
         }
     }
@@ -248,6 +253,7 @@ final class ARKitWallDetector: NSObject, ARSessionDelegate {
             forwardM: minF, latM: lats[idx],
             widthM: (lats.max() ?? 0) - (lats.min() ?? 0),
             trackingNormal: true,
+            isFrameReading: true,
             statusText: String(
                 format: "牆面：前方疑似牆面約 %.1f 公尺", minF))
     }

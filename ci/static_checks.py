@@ -2907,6 +2907,36 @@ def check_hotupdate():
             err(e)
 
 
+def check_arkit_cover_contract():
+    """ARKit 遮罩死鎖契約：ARKit 模式不啟動 AVCapture，
+    cameraReady 永遠 false，遮罩新鮮度必須分流到 ARFrame
+    讀數；session 旗標須 start 捕捉（不可讀即時開關，
+    運行中切換會重現死鎖）；佔位讀數不可冒充新鮮。"""
+    detector = read("Sources/ARKitWallDetector.swift")
+    engine = read("Sources/WarningEngine.swift")
+    content = read("App/ContentView.swift")
+    checks = [
+        (detector, "var isFrameReading: Bool = false",
+         "ARKit Reading.isFrameReading 預設必須 false"),
+        (engine, "var arWallModeActive: Bool { isRunning && arWallSessionActive }",
+         "arWallModeActive 必須讀 session 旗標非即時開關"),
+        (engine, "guard isRunning, arWallSessionActive else { return }",
+         "handleARWallReading 必須以 session 旗標把關"),
+        (content, "? engine.arWallReadingFresh",
+         "coverFreshFrameConfirmed 必須對 ARKit 分流新鮮度"),
+        (content, "&& engine.arWallTrackingNormal",
+         "自動撤遮罩 ARKit 分支必須要求 tracking normal"),
+        (content, "ARKit 牆面讀數尚未驗證新鮮",
+         "降級理由必須有 ARKit 分流文案"),
+    ]
+    for text, needle, msg in checks:
+        if needle not in text:
+            err(f"ARKit cover contract: {msg}（缺 {needle!r}）")
+    if "if reading.isFrameReading" not in engine:
+        err("ARKit cover contract: 只有 isFrameReading 可刷新新鮮度")
+
+
+
 def main() -> int:
     check_workflow()
     check_project()
@@ -2919,6 +2949,7 @@ def main() -> int:
     check_verify_script()
     check_hotupdate_state_harness()
     check_hotupdate()
+    check_arkit_cover_contract()
     for w in warnings:
         print(f"::warning::static checks: {w}")
     for e in errors:

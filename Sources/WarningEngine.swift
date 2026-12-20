@@ -573,6 +573,28 @@ final class WarningEngine: ObservableObject {
     }
     @Published private(set) var arWallStatusText = "牆面輔助：關閉（不偵測牆面）"
     @Published private(set) var arWallDistanceM: Double?
+    /// ARKit 模式新鮮度（遮罩解除用）：最近一筆 ARFrame 讀數
+    /// 時刻（單調時鐘）與該筆 tracking 是否 normal。ARKit
+    /// 模式不啟動 AVCapture，cameraReady 永遠 false，遮罩
+    /// 不可以它為解除條件（確定性死鎖）；改以 ARSession
+    /// 運行＋最近讀數為新鮮定義。gateReady 仍恆 false，
+    /// 永不給綠語意不變。
+    @Published private(set) var arWallTrackingNormal = false
+    @Published private(set) var arWallLastReadingUptime: TimeInterval?
+    /// 本輪 session 是否由 ARKit 持有鏡頭（start 時捕捉、
+    /// stop 清除）。不可讀即時開關 arWallEnabled：運行中
+    /// 切換開關只影響下次啟動，若遮罩/讀數改查開關，
+    /// 非 ARKit 運行中開開關會等永遠不會來的 AR 讀數、
+    /// ARKit 運行中關開關會等永遠不會來的 cameraReady，
+    /// 兩者皆重現遮罩死鎖。
+    @Published private(set) var arWallSessionActive = false
+    var arWallModeActive: Bool { isRunning && arWallSessionActive }
+    var arWallReadingFresh: Bool {
+        guard arWallModeActive, arWall.isRunning,
+              let t = arWallLastReadingUptime else { return false }
+        let age = ProcessInfo.processInfo.systemUptime - t
+        return age >= 0 && age < 1.2
+    }
     private let arWall = ARKitWallDetector()
     private var arWallDangerActive = false
     func setPiPEnabled(_ enabled: Bool) {
@@ -2381,6 +2403,9 @@ final class WarningEngine: ObservableObject {
             refreshSettingsSnapshot()
             degradedReasons = ["ARKit 牆面模式：YOLO/深度/PiP 已暫停，未偵測到平面不代表無牆"]
             directionBlockedReasons = degradedReasons
+            arWallSessionActive = true
+            arWallTrackingNormal = false
+            arWallLastReadingUptime = nil
             arWall.onReading = { [weak self] reading in
                 self?.handleARWallReading(reading)
             }
@@ -2595,9 +2620,14 @@ final class WarningEngine: ObservableObject {
     /// 通道與 gate，靜音只擋聲音）；1.5–2.5m caution 顯示；
     /// 未找到/受限一律 degraded，永不給綠。
     private func handleARWallReading(_ reading: ARKitWallDetector.Reading) {
-        guard isRunning, arWallEnabled else { return }
+        guard isRunning, arWallSessionActive else { return }
         arWallStatusText = reading.statusText
         arWallDistanceM = reading.forwardM
+        arWallTrackingNormal = reading.trackingNormal
+        if reading.isFrameReading {
+            arWallLastReadingUptime =
+                ProcessInfo.processInfo.systemUptime
+        }
         if let dist = reading.forwardM {
             let danger = dist < 1.5 || (arWallDangerActive && dist < 1.8)
             arWallDangerActive = danger
@@ -2669,6 +2699,9 @@ final class WarningEngine: ObservableObject {
         arWall.stop()
         arWallDistanceM = nil
         arWallDangerActive = false
+        arWallTrackingNormal = false
+        arWallLastReadingUptime = nil
+        arWallSessionActive = false
         camera.stop()
         // 偵測停止即停用多工相機並 detach PiP preview：
         // camera.stop 已先排入 camera queue，旗標停用在
