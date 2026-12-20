@@ -104,7 +104,7 @@ final class ModelStore {
         subsystem: "pedestrian.native", category: "ModelStore")
 
     /// 預設託管：公開 dist repo 的最新 release 資產。
-    /// dist repo 尚未建立/未發 release 時抓不到 →
+    /// dist repo 已建立並發 models release（2026-12-20）；抓不到 →
     /// .downloadFailed，誠實維持下載版/bundled，不假裝。
     static let defaultManifestURLString =
         "https://github.com/Howard4995/pedestrian-alert-dist"

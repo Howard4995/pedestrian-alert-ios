@@ -2042,8 +2042,9 @@ struct ContentView: View {
     /// inactive 寬限 token：截圖/短暫系統畫面不立即蓋遮罩，
     /// 寬限逾期仍 inactive 才蓋（與 engine 寬限同步）。
     @State private var inactiveCoverToken = 0
-    /// 前景凍結 watchdog 結果：偵測中但 stateAgeMs 超過門檻
-    /// （引擎不再 publish 新狀態）即 true。凍結時沒有任何
+    /// 前景偵測過期 watchdog 結果：偵測中但 stateAgeMs
+    /// （偵測結果年齡，非預覽幀年齡）超過門檻即 true。
+    /// 停擺時沒有任何
     /// @Published 變化觸發重繪，必須靠 staleWatchdog 計時器
     /// 主動翻此旗標，狀態條/橫幅色才會降級，不殘留綠色無限。
     @State private var stateStale = false
@@ -2265,7 +2266,7 @@ struct ContentView: View {
             // 背景中不宣讀。
             guard scenePhase == .active else { return }
             announce(enabled
-                ? "開啟後偵測中切背景會嘗試浮起視訊預覽窗，不保證浮起；浮起且多工相機啟用成功時相機與偵測繼續、浮窗顯示警告橫幅，聲震依通道開關、靜音與可用性。收起浮窗即暫停偵測；裝置不支援多工相機或多工相機啟用失敗時降級暫停。iOS 18 以上 voip 路徑不需 restricted entitlement（multitasking-camera-access），不要把該 entitlement 塞入自簽 profile。多工相機啟用成功時鎖屏也可能繼續相機與偵測。切背景前請先關閉設定或 PiP 面板，面板開啟時浮窗可能無法浮起。開關會保存，下次開啟 App 仍保持開啟。背景續跑靠 voip 背景模式保活，長時間可能增加耗電與發熱，尚未真機量測"
+                ? "開啟後（偵測運行中開啟時多工相機延至下次啟動偵測前啟用、本輪切背景暫停）切背景會嘗試浮起視訊預覽窗，不保證浮起；浮起且多工相機啟用成功時相機與偵測繼續、浮窗顯示警告橫幅，聲震依通道開關、靜音與可用性。收起浮窗即暫停偵測；裝置不支援多工相機或多工相機啟用失敗時降級暫停。iOS 18 以上 voip 路徑不需 restricted entitlement（multitasking-camera-access），不要把該 entitlement 塞入自簽 profile。多工相機啟用成功時鎖屏也可能繼續相機與偵測。切背景前請先關閉設定或 PiP 面板，面板開啟時浮窗可能無法浮起。開關會保存，下次開啟 App 仍保持開啟。背景續跑靠 voip 背景模式保活，長時間可能增加耗電與發熱，尚未真機量測"
                 : wasActive
                 ? "已關閉並保存，浮窗收起中；之後切到背景或鎖屏時偵測暫停且無浮窗"
                 : "已關閉並保存，浮窗未浮起、已解除武裝；之後切到背景或鎖屏時偵測暫停且無浮窗")
@@ -2331,9 +2332,10 @@ struct ContentView: View {
         }
     }
 
-    /// 前景 stale watchdog：每 250ms 查 stateAgeMs（單調時鐘
-    /// 錨定幀擷取時刻，心跳重送不洗白）。偵測中年齡 >1.2 秒
-    /// 即判定狀態凍結，翻 stateStale 觸發重繪——原生狀態條
+    /// 前景偵測過期 watchdog：每 250ms 查 stateAgeMs
+    /// （偵測結果年齡，單調時鐘錨定幀擷取時刻）。偵測中
+    /// 年齡 >1.2 秒即判定偵測過期（非畫面凍結，預覽真幀
+    /// 年齡由 PreviewOverlay 另判），翻 stateStale 重繪——原生狀態條
     /// 強制顯示降級理由、備援/遮罩橫幅不給綠；恢復 publish
     /// 後年齡回落即自動解除。只在旗標翻轉時寫 @State，
     /// 不因計時器本身頻繁重繪 WebView。
@@ -2344,7 +2346,7 @@ struct ContentView: View {
                 stateStale = stale
                 if stale, scenePhase == .active {
                     announce("偵測結果已超過一點二秒未更新，"
-                        + "畫面狀態凍結，不可視為安全，請先停下")
+                        + "偵測過期，不可視為安全，請先停下")
                 }
             }
             try? await Task.sleep(for: .milliseconds(250))
@@ -2828,7 +2830,7 @@ struct ContentView: View {
             .frame(minHeight: 44)
             .accessibilityHint(engine.pipEnabled
                 ? "關閉後解除武裝並收起浮窗（收起完成前 anchor 暫留畫面）；背景或鎖屏續跑中關閉即暫停偵測，之後切背景或鎖屏偵測暫停且無浮窗。關閉狀態會保存"
-                : "開啟後偵測中切背景會嘗試浮起視訊預覽窗，不保證浮起；浮起且多工相機啟用成功時相機與偵測繼續、浮窗顯示警告橫幅，聲震依通道開關、靜音與可用性。收起浮窗即暫停偵測；裝置不支援多工相機或多工相機啟用失敗時降級暫停。iOS 18 以上 voip 路徑不需 restricted entitlement（multitasking-camera-access），不要把該 entitlement 塞入自簽 profile。多工相機啟用成功時鎖屏也可能繼續相機與偵測。切背景前先關閉設定或 PiP 面板。開關會保存，下次開啟 App 仍保持開啟。背景續跑靠 voip 背景模式保活，警告音靠 audio 背景模式，長時間可能增加耗電與發熱，未真機量測")
+                : "開啟後（偵測運行中開啟時多工相機延至下次啟動偵測前啟用、本輪切背景暫停）切背景會嘗試浮起視訊預覽窗，不保證浮起；浮起且多工相機啟用成功時相機與偵測繼續、浮窗顯示警告橫幅，聲震依通道開關、靜音與可用性。收起浮窗即暫停偵測；裝置不支援多工相機或多工相機啟用失敗時降級暫停。iOS 18 以上 voip 路徑不需 restricted entitlement（multitasking-camera-access），不要把該 entitlement 塞入自簽 profile。多工相機啟用成功時鎖屏也可能繼續相機與偵測。切背景前先關閉設定或 PiP 面板。開關會保存，下次開啟 App 仍保持開啟。背景續跑靠 voip 背景模式保活，警告音靠 audio 背景模式，長時間可能增加耗電與發熱，未真機量測")
             // 狀態文案單一真相 = engine.pipStatusText，
             // UI 不另造（phase 變化即時反映，failed 明示
             // 未能浮起、armed 只稱嘗試浮起）。
@@ -2839,7 +2841,7 @@ struct ContentView: View {
                     ? PedNativeTheme.danger
                     : PedNativeTheme.amber)
                 .fixedSize(horizontal: false, vertical: true)
-            Text("開啟後：偵測中切到背景，PiP 嘗試浮起視訊預覽窗（不保證浮起）；浮起且多工相機啟用成功時相機與偵測才繼續在背景運行，浮窗內顯示相機預覽與警告橫幅，警告聲震依聲音/震動開關、靜音與通道可用性（關閉或不可用的通道不會有警告）。多工相機啟用成功時鎖屏也可能繼續相機、偵測與浮窗（耗電較高）；不需要時請停止偵測或關閉本開關。收起浮窗（滑掉/關閉）即暫停偵測、不再保護你；裝置不支援多工相機、浮窗未能浮起或被系統收起時，降級暫停偵測並誠實提示，回 App 須手動重新啟動鏡頭。Entitlement 條件：iOS 18 以上本 App 的 voip 路徑不需 restricted entitlement（multitasking-camera-access），本專案不附 entitlements 檔，也不要把該 entitlement 塞入自簽 provisioning profile；裝置不支援多工相機或多工相機啟用失敗時，切背景或鎖屏降級暫停（浮窗至多顯示暫停卡片）。切背景或鎖屏前請先關閉設定 sheet 與本 PiP 面板：面板開啟時浮窗可能無法浮起，偵測可能降級暫停且無浮窗提示。持久化：本開關會保存（首次預設關），下次開啟 App 仍保持你上次的開/關，開啟狀態下啟動偵測即嘗試武裝。偵測中可點左上 PiP 按鈕切換，立即生效於下次切背景，關閉會解除武裝並收起浮窗（收起完成前 anchor 暫留畫面；背景或鎖屏續跑中關閉即暫停偵測）。背景模式用途：audio 供背景/浮窗期間警告音與暫停提示音播放（非錄音、非音樂播放，即使 PiP 關閉仍宣告）；voip 供浮窗與背景續跑保活（非通話）。耗電揭露：背景相機+推論續跑靠 voip 背景模式保活，長時間浮窗明顯增加耗電/發熱，尚未真機量測；不需要時請關閉。審核風險：非通話 App 宣告 voip 上架審核高風險（Guideline 2.5.4），本功能前提是自用側載，上架版須移除 voip 並停用浮窗。")
+            Text("開啟後：偵測中切到背景，PiP 嘗試浮起視訊預覽窗（不保證浮起）；浮起且多工相機啟用成功時相機與偵測才繼續在背景運行，浮窗內顯示相機預覽與警告橫幅，警告聲震依聲音/震動開關、靜音與通道可用性（關閉或不可用的通道不會有警告）。多工相機啟用成功時鎖屏也可能繼續相機、偵測與浮窗（耗電較高）；不需要時請停止偵測或關閉本開關。收起浮窗（滑掉/關閉）即暫停偵測、不再保護你；裝置不支援多工相機、浮窗未能浮起或被系統收起時，降級暫停偵測並誠實提示，回 App 須手動重新啟動鏡頭。Entitlement 條件：iOS 18 以上本 App 的 voip 路徑不需 restricted entitlement（multitasking-camera-access），本專案不附 entitlements 檔，也不要把該 entitlement 塞入自簽 provisioning profile；裝置不支援多工相機或多工相機啟用失敗時，切背景或鎖屏降級暫停（浮窗至多顯示暫停卡片）。切背景或鎖屏前請先關閉設定 sheet 與本 PiP 面板：面板開啟時浮窗可能無法浮起，偵測可能降級暫停且無浮窗提示。持久化：本開關會保存（首次預設關），下次開啟 App 仍保持你上次的開/關，開啟狀態下啟動偵測即嘗試武裝。偵測運行中切換不即時切換多工相機旗標（避免串流凍結）：開啟延至下次啟動偵測前啟用、本輪切背景暫停；關閉立即解除武裝收窗、旗標延至停止後停用（收起完成前 anchor 暫留畫面；背景或鎖屏續跑中關閉即暫停偵測）。背景模式用途：audio 供背景/浮窗期間警告音與暫停提示音播放（非錄音、非音樂播放，即使 PiP 關閉仍宣告）；voip 供浮窗與背景續跑保活（非通話）。耗電揭露：背景相機+推論續跑靠 voip 背景模式保活，長時間浮窗明顯增加耗電/發熱，尚未真機量測；不需要時請關閉。審核風險：非通話 App 宣告 voip 上架審核高風險（Guideline 2.5.4），本功能前提是自用側載，上架版須移除 voip 並停用浮窗。")
                 .font(.footnote)
                 .foregroundStyle(PedNativeTheme.ink2)
                 .fixedSize(horizontal: false, vertical: true)
@@ -2866,6 +2868,9 @@ struct ContentView: View {
     /// 見 pipAnchorChip 的定期補武裝）。
     private var pipPillText: String {
         guard engine.pipEnabled else { return "PiP 關" }
+        if engine.pipMultitaskingDeferredForNextStart {
+            return "PiP 下次啟動生效"
+        }
         switch engine.pipPhase {
         case .idle: return "PiP 未武裝·重試中"
         case .armed:
@@ -2903,7 +2908,7 @@ struct ContentView: View {
                 .accessibilityLabel(
                     "PiP 視訊預覽設定，\(engine.pipStatusText)")
                 .accessibilityHint(
-                    "開啟 PiP 開關面板；偵測中切換立即生效於下次切背景，關閉解除武裝並收窗，背景或鎖屏續跑中關閉即暫停偵測。切背景前請先關閉面板，面板開啟時浮窗可能無法浮起")
+                    "開啟 PiP 開關面板；偵測運行中開啟延至下次啟動偵測前啟用多工相機、本輪切背景暫停，關閉解除武裝並收窗，背景或鎖屏續跑中關閉即暫停偵測。切背景前請先關閉面板，面板開啟時浮窗可能無法浮起")
                 Spacer()
             }
             Spacer()

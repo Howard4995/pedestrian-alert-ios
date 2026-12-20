@@ -363,8 +363,7 @@ final class WarningEngine: ObservableObject {
     /// 相機 session 真的在跑且未中斷（非使用者意圖 isRunning）。
     /// WebUI 權限列誠實狀態（bridge 讀取）。
     var gyroFresh: Bool {
-        isRunning && motionReady
-            && Date().timeIntervalSince(lastMotionAt) < 1
+        isRunning && motionReady && motionAgeSeconds() < 1
     }
     var soundChannelReady: Bool { soundOn && sound.isReady }
     var vibrationChannelReady: Bool { vibrationOn && haptics.isReady }
@@ -525,9 +524,14 @@ final class WarningEngine: ObservableObject {
     /// 任一條件不成立（不支援多工相機/未武裝/浮窗被收起或
     /// 失敗）一律照舊暫停並誠實標示，不假裝背景保護。
     /// 背景不可新啟動偵測，只能延續前景已啟動且 PiP 武裝者
-    /// （start 前景閘保留）。切換立即生效：偵測中開啟立即
-    /// 武裝、關閉立即解除武裝並收起浮窗（背景續跑中關閉
-    /// 同步停偵測）；未偵測時開啟於下次啟動偵測時武裝。
+    /// （start 前景閘保留）。偵測運行中切換不即時切多工相機
+    /// 旗標——運行中切旗標須 stop->set->relaunch 停串流，
+    /// 真機表現為開 PiP 即凍結；運行中開啟只武裝浮窗（暫停
+    /// 卡片），多工啟用延至下次 start 前套用，本輪切背景
+    /// 照舊暫停，文案明示；運行中關閉立即解除武裝收窗，
+    /// 旗標停用延至停止/下次 start 前（資格即時撤銷，切
+    /// 背景照舊暫停，fail-closed 不放寬）。未偵測時開啟於
+    /// 下次啟動偵測時（start 前）啟用並武裝。
     /// didSet 不走 saveSettings 的
     /// invalidatePublishedState——PiP 開關不影響偵測判定，
     /// 不可因切換浮窗把已發布 clear 打成降級/觸發暫停訊號；
@@ -606,6 +610,12 @@ final class WarningEngine: ObservableObject {
     /// 非同步 completion 未回）：確認前資格不成立，切背景
     /// 照舊 suspend，文案明示確認中不假承諾續跑。
     private var pipMultitaskingEnablePending = false
+    /// 運行中開啟 PiP：多工旗標未即時切換，延至下次 start
+    /// 前套用（本輪無背景續跑資格，文案誠實明示）。
+    @Published private(set) var pipMultitaskingDeferredForNextStart = false
+    /// 運行中關閉 PiP/收尾：多工旗標停用延至停止/下次
+    /// start 前套用；期間資格已撤銷，切背景照舊暫停。
+    private var pipMultitaskingDisableDeferred = false
     /// 多工相機支援但啟用未生效（讀回 enabled=false）：
     /// 與不支援同為誠實降級（切背景暫停），文案合併揭露。
     @Published private(set) var pipMultitaskingEnableFailed = false
@@ -623,8 +633,9 @@ final class WarningEngine: ObservableObject {
     /// dismissed 一律先清，成功 completion 才設 true。
     private var pipPreviewAttachVerified = false
     /// attach 驗證失敗有限重驗（session 未組裝/授權未決
-    /// 時 connection 尚不存在）：0.5 秒間隔重跑 prepare，
-    /// 上限後維持無資格誠實降級，不無限重試。
+    /// 時 connection 尚不存在）：退避 0.5→1→2→4 秒（上限）
+    /// 只重 attach 不重切多工旗標，次數有界（12），上限
+    /// 後維持無資格誠實降級；pipAnchorHosted 不重置預算。
     private var pipAttachRetryWork: DispatchWorkItem?
     private var pipAttachRetryAttempts = 0
     /// anchorNotReady 有限重試（anchor 晚掛/版面未定）：
@@ -647,12 +658,21 @@ final class WarningEngine: ObservableObject {
     /// 驗證通過、active 須 pip.isActive 即時為真、多工相機支援/啟用與相機 ready/未中斷/
     /// 預覽未凍結皆查 CameraSession 當下真值。任一不
     /// 成立切背景照舊 suspend，不無浮窗背景續跑。
+    /// attach 驗證即時真值：快取旗標＋CameraSession 當下
+    /// 逐層鏡像（isPreviewConfigurationVerified(for:)）皆
+    /// 須成立。快取可能在 layer 被卸載/connection 失效後
+    /// 仍為 true，資格/文案/橫幅一律查此即時值，不只信快取。
+    private var pipPreviewAttachLiveVerified: Bool {
+        guard pipPreviewAttachVerified, let pip else { return false }
+        return camera.isPreviewConfigurationVerified(
+            for: pip.previewLayer)
+    }
     private var pipBackgroundContinuationEligible: Bool {
         guard pipEnabled, isRunning,
               pipMultitaskingCameraActive,
               pipMultitaskingCameraSupported == true,
               !pipMultitaskingEnablePending,
-              pipPreviewAttachVerified,
+              pipPreviewAttachLiveVerified,
               let generation = pipGeneration,
               pip?.currentGeneration == generation,
               pipUnconfirmedActiveGeneration != generation,
@@ -696,7 +716,12 @@ final class WarningEngine: ObservableObject {
     /// 明示切背景暫停；續跑耗電較高全分支揭露。
     var pipStatusText: String {
         guard pipEnabled else {
-            return "PiP 背景偵測：關閉（切背景偵測暫停，無浮窗）"
+            return pipMultitaskingDisableDeferred && isRunning
+                ? "PiP 背景偵測：已關閉，浮窗已收起；多工相機旗標延至停止偵測後停用，本輪切背景偵測暫停"
+                : "PiP 背景偵測：關閉（切背景偵測暫停，無浮窗）"
+        }
+        if pipMultitaskingDeferredForNextStart, isRunning {
+            return "PiP 已開啟：偵測運行中不即時切換多工相機（避免串流凍結），下次啟動偵測前才啟用；本輪切背景偵測將暫停，浮窗只顯示暫停卡片"
         }
         let multitaskingUnsupported =
             pipMultitaskingCameraSupported == false
@@ -707,6 +732,10 @@ final class WarningEngine: ObservableObject {
         // 即暫停，不無浮窗續跑）。
         switch pipPhase {
         case .active:
+            if isRunning,
+               !pipPreviewAttachLiveVerified || !cameraReady {
+                return "PiP 浮窗顯示中：偵測進行中；PiP 預覽 attach 未驗證或相機未就緒，背景續跑資格不成立，切背景偵測將暫停，浮窗只顯示暫停卡片"
+            }
             if pipBackgroundContinuationActive, isRunning {
                 return "PiP 視訊預覽浮窗顯示中：背景偵測繼續中（相機/推論/聲震續跑，耗電較高）；收起浮窗將立即停止偵測"
             }
@@ -718,6 +747,10 @@ final class WarningEngine: ObservableObject {
                     : "PiP 浮窗顯示中：偵測進行中；多工相機啟用確認中，切背景若未確認將暫停偵測")
                 : "PiP 浮窗顯示中：偵測已暫停，沒有在保護你；回 App 後須手動重新啟動鏡頭"
         case .armed:
+            if isRunning,
+               !pipPreviewAttachLiveVerified || !cameraReady {
+                return "PiP 背景偵測：已武裝，但 PiP 預覽 attach 未驗證或相機未就緒，背景續跑資格不成立；切背景偵測將暫停，浮窗只顯示暫停卡片"
+            }
             if pipPossible == false {
                 return isRunning
                     ? "PiP 背景偵測：已武裝，但系統目前可能不浮起浮窗（待驗證）；切背景浮窗未浮起將暫停偵測"
@@ -907,6 +940,7 @@ final class WarningEngine: ObservableObject {
             return rejected   // 同值重套：不無謂 invalidate
         }
         hotParameters = next
+        refreshSettingsSnapshot()
         hotParameterVersion = effectiveVersion
         hotParameterIgnoredKeys = rejected
         if !rejected.isEmpty {
@@ -1193,8 +1227,6 @@ final class WarningEngine: ObservableObject {
     /// 舊版以「進入 danger 的時刻」起算，danger 持續越久、解除時
     /// 反而越能直跳綠色；改以最後 danger 幀起算才擋得住。
     private var lastDangerAt: Date = .distantPast
-    /// 陀螺儀 Published 節流（30Hz 全量寫入會讓 SwiftUI/bridge 空轉）。
-    private var lastGyroPublishAt: Date = .distantPast
     /// 方向鎖：承諾方向後固定鎖 1.5 秒、不續期（見 resolveAvoidDirection）。
     private static let directionLockDuration: TimeInterval = 1.5
     /// 換向遲滯：新側向須連續出現這麼多幀才可承諾。
@@ -1212,20 +1244,58 @@ final class WarningEngine: ObservableObject {
     private var directionBeforeStop: String?
     private var directionStopSince: Date?
     private var prepared = false
-    private var lastMotionAt: Date = .distantPast
-    /// motion handler 世代（整合接線）：CMMotionManager 以
-    /// .main queue 派送，stop 前已排隊的舊樣本 handler 會在
-    /// stop/start 後才執行，舊版無守衛直接寫入新 session 的
-    /// lastMotionAt/tilt/樣本環，停止前姿態冒充新姿態通過
-    /// 同步/傾角閘門。每次 startMotion 註冊與每次
-    /// clearPostureForSessionChange（stop/start 清理）都遞增，
-    /// handler 捕獲註冊世代、不符即丟棄。主執行緒存取
-    /// （handler 經 MainActor.assumeIsolated 執行）。
-    private var motionSessionGeneration = 0
+    /// motion handler 世代 + 最後樣本時刻（單調 uptime）+
+    /// yaw/轉速：handler 在專屬 OperationQueue 執行（不佔
+    /// 主執行緒——主執行緒被 WebUI/bridge 堵住時陀螺儀
+    /// 樣本與幀 PTS 脫同步、watchdog 誤判無資料），全部
+    /// 以 motionLock 保護。stop 前已排隊的舊樣本 handler
+    /// 世代不符即丟棄，不寫入新 session。lastMotionAt 改
+    /// uptime：牆鐘調整不可洗白/誤殺新鮮度。
+    nonisolated(unsafe) private var motionSessionGeneration = 0
+    nonisolated(unsafe) private var lastMotionAtUptime: TimeInterval = -.infinity
+    nonisolated(unsafe) private var motionYawDeg: Double?
+    nonisolated(unsafe) private var motionYawRateDegPerSec: Double = 0
+    nonisolated(unsafe) private var lastYawSampleUptime: TimeInterval = -.infinity
+    nonisolated(unsafe) private var lastYawSampleDeg: Double?
+    nonisolated(unsafe) private var lastGyroPublishUptime: TimeInterval = -.infinity
+    nonisolated(unsafe) private var lastGyroPublishTilt: Double = .nan
+    /// 陀螺儀專屬佇列（serial）：handler 只寫樣本環/lock
+    /// 狀態，Published 更新節流後派回主執行緒。
+    private let motionQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "pedestrian.motion"
+        q.maxConcurrentOperationCount = 1
+        q.qualityOfService = .userInitiated
+        return q
+    }()
+    /// 最後 motion 樣本年齡秒（單調時鐘；無樣本 inf）。
+    nonisolated func motionAgeSeconds() -> TimeInterval {
+        motionLock.lock(); defer { motionLock.unlock() }
+        return ProcessInfo.processInfo.systemUptime - lastMotionAtUptime
+    }
+    private func setMotionGraceUptime() {
+        motionLock.lock()
+        lastMotionAtUptime = ProcessInfo.processInfo.systemUptime
+        motionLock.unlock()
+    }
     /// 最後一次 publish 所依據幀的擷取時刻（單調時鐘）：
     /// watchdog 以擷取時刻 +1.2 秒降級，舊幀不再替自己續命。
     private var lastPublishCaptureUptime: TimeInterval = -.infinity
     private var watchdog: Timer?
+    /// publish guard 丟棄計數（主執行緒）：guard 靜默丟棄
+    /// 是偵測 1.2 秒未更新卻無痕的主因，計數＋節流 log
+    /// 進診斷（5 秒至多一行），真機可定位是哪道 guard。
+    private(set) var publishGuardDropCount = 0
+    private var lastPublishGuardLogUptime: TimeInterval = -.infinity
+    private func notePublishGuardDrop(_ reason: String) {
+        publishGuardDropCount += 1
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastPublishGuardLogUptime >= 5 else { return }
+        lastPublishGuardLogUptime = now
+        WebDiagnostics.shared.log(
+            "publish guard drop count=\(publishGuardDropCount) reason=\(reason)")
+        Self.log.error("publish guard drop count=\(self.publishGuardDropCount) reason=\(reason, privacy: .public)")
+    }
     private var muteTimer: Timer?
     private var tiltInRange = true
     /// P0 #9 暫停/恢復非視覺訊號：true = 已發過暫停訊號、尚未發恢復
@@ -1267,8 +1337,6 @@ final class WarningEngine: ObservableObject {
     /// 最近 heading 與其變化率（度/秒）：yaw 未量測/快速轉向
     /// 時降級且不給方向（第5輪P1）。nil = attitude 不可用。
     private(set) var yawDeg: Double?
-    private var yawRateDegPerSec: Double = 0
-    private var lastYawSample: (t: Date, yaw: Double)?
     /// 障礙飽和（未知達上限/候選被 maxTracks 拒絕）由
     /// processFrame 隨 publish 傳入，不在此存。
     private var lastCameraRestartAt: Date = .distantPast
@@ -1306,8 +1374,7 @@ final class WarningEngine: ObservableObject {
     /// 嘗試序號與管線 epoch。舊版 inferenceBusy 永真時所有新幀
     /// 被丟、watchdog 只降級＋重啟相機，推論永久沉默無自癒。
     /// 逾時門檻 3 秒：幀齡上限 0.7 秒、publish 降級 1.2 秒，
-    /// 正常推論遠低於此；超過即視為卡死（ANE/模型/Vision 或
-    /// main.sync 死等），watchdog 誠實降級後重建管線。
+    /// 正常推論遠低於此；超過即視為卡死（ANE/模型/Vision 卡死），watchdog 誠實降級後重建管線。
     nonisolated private static let inferenceStallTimeout: TimeInterval = 3.0
     /// 已放棄但尚未返回的卡死任務上限：每個持一張相機 buffer
     /// （約 3.7MB）＋推論啟動記憶體。達上限不再放棄新任務
@@ -1335,6 +1402,57 @@ final class WarningEngine: ObservableObject {
         generationLock.lock(); defer { generationLock.unlock() }
         generationValue += 1
         return generationValue
+    }
+    /// 設定快照（lock 保護）：processFrame 在推論佇列讀取，
+    /// 不可 DispatchQueue.main.sync 同步等主執行緒——主
+    /// 執行緒被 WebUI/bridge/PiP 工作堵住時推論整條卡死、
+    /// 偵測 1.2 秒未更新。主執行緒在設定/狀態變更點呼叫
+    /// refreshSettingsSnapshot() 整組更新，推論只讀快照；
+    /// 設定變更另有 bumpGeneration 使在途舊幀 publish 時
+    /// 失效，快照短暫舊值不會發布舊幾何 clear。
+    struct EngineSettingsSnapshot {
+        var running = false
+        var interrupted = false
+        var height = 1.10
+        var fov = 60.0
+        var scale = 1.0
+        var scaleCalibrated = false
+        var scaleCalibratedModelVersion: String?
+        var geometryCalibrated = false
+        var tiltBias = 0.0
+        var walk = 1.4
+        var depthOn = true
+        var hot = HotParameters()
+        var fovKnowledge: FOVKnowledge = .assumed
+        var calibration: GeometryCalibration?
+        var hardwareFov: Double?
+    }
+    nonisolated private let settingsLock = NSLock()
+    nonisolated(unsafe) private var settingsSnapshotValue =
+        EngineSettingsSnapshot()
+    nonisolated func currentSettingsSnapshot() -> EngineSettingsSnapshot {
+        settingsLock.lock(); defer { settingsLock.unlock() }
+        return settingsSnapshotValue
+    }
+    /// 主執行緒整組刷新設定快照（設定 didSet 經
+    /// saveSettings、hot 參數、FOV 回報、中斷回報、
+    /// start/stop、init 結尾呼叫）。
+    func refreshSettingsSnapshot() {
+        let snap = EngineSettingsSnapshot(
+            running: isRunning, interrupted: cameraInterrupted,
+            height: phoneHeightM, fov: longEdgeFovDeg,
+            scale: depthScale,
+            scaleCalibrated: depthScaleCalibrated,
+            scaleCalibratedModelVersion: depthScaleCalibratedModelVersion,
+            geometryCalibrated: effectiveGeometryCalibrated,
+            tiltBias: tiltBiasDeg, walk: walkSpeed,
+            depthOn: depthOn, hot: hotParameters,
+            fovKnowledge: currentFovKnowledge,
+            calibration: geometryCalibrationRecord,
+            hardwareFov: hardwareFovDeg)
+        settingsLock.lock()
+        settingsSnapshotValue = snap
+        settingsLock.unlock()
     }
     // 深度狀態：inferenceQueue 讀、depthQueue 寫，depthLock 保護。
     // 新鮮度以 DepthMap.captureT/isFresh 判定；失敗不更新圖，
@@ -1499,6 +1617,7 @@ final class WarningEngine: ObservableObject {
         depthOn = d.object(forKey: "depthOn") as? Bool ?? true
         // PiP 開關預設關：無紀錄/損壞值一律關，不自動浮窗。
         pipEnabled = d.object(forKey: "pipEnabled") as? Bool ?? false
+        refreshSettingsSnapshot()
         // 生命週期 fail-closed 觀察者在 init 就裝（不依賴
         // ContentView 掛載/scenePhase）：inactive 暫停、
         // 背景暫停＋armed 洩漏清理＋no-start watchdog、
@@ -1579,6 +1698,13 @@ final class WarningEngine: ObservableObject {
         // 深度快照/track 亦是舊設定幾何，一併清掉，新設定幀
         // 在新深度到達前 depthFresh=false 擋方向、不給綠。
         if changed {
+            // 先 refresh 後 bump（比照 hot 路徑）：bump 後
+            // 蓋章的新 generation 幀必須讀到新快照；舊序
+            // bump→(UserDefaults 寫入)→refresh 之間的新幀
+            // 會以新 generation 配舊幾何快照發布一幀。
+            // refresh 先行時，bump 前蓋章的舊幀 generation
+            // 不符在 publish 被丟棄，不存在新舊混搭窗口。
+            refreshSettingsSnapshot()
             bumpGeneration()
             clearTrackingState(resetTrackIDs: false)
             invalidatePublishedState()
@@ -1627,6 +1753,7 @@ final class WarningEngine: ObservableObject {
         d.set(vibrationOn, forKey: "vibrationOn")
         d.set(depthOn, forKey: "depthOn")
         d.set(pipEnabled, forKey: "pipEnabled")
+        refreshSettingsSnapshot()
     }
 
     func clearSettings() {
@@ -1650,6 +1777,7 @@ final class WarningEngine: ObservableObject {
         depthScale = 1.0
         walkSpeed = 1.4; previewOn = true; soundOn = true
         vibrationOn = true; depthOn = true
+        refreshSettingsSnapshot()
         // pipEnabled 已於函式開頭先設並清理殘留 phase。
     }
 
@@ -1721,6 +1849,7 @@ final class WarningEngine: ObservableObject {
     func markGeometryCalibrated() {
         geometryCalibrated = false
         geometryCalibrationRecord = nil
+        refreshSettingsSnapshot()
     }
 
     /// 幾何校準宣稱（帶證據驗證）：須同時給擬合出的
@@ -1828,10 +1957,14 @@ final class WarningEngine: ObservableObject {
         camera.onInterruption = { [weak self] interrupted, reason in
             Task { @MainActor in
                 guard let self else { return }
-                // P0 #7：中斷起訖都 bump，在途舊幀 publish 時 generation
-                // 不符直接丟棄，不可蓋掉下面的 notReady。
-                self.bumpGeneration()
+                // 只在中斷開始 bump（在途舊幀 publish 時
+                // generation 不符丟棄，不可蓋掉 notReady）；
+                // 恢復（interrupted=false）不 bump——恢復後
+                // 首幀是新 epoch 合格幀，bump 只會把恢復後
+                // 已進推論的新幀誤殺、偵測再停擺一輪。
+                if interrupted { self.bumpGeneration() }
                 self.cameraInterrupted = interrupted
+                self.refreshSettingsSnapshot()
                 if interrupted {
                     // 中斷清軌跡（第3輪整合）：中斷前的 track/
                     // 未知確認/深度圖屬舊場景，恢復後不可沿用
@@ -1856,7 +1989,12 @@ final class WarningEngine: ObservableObject {
         camera.onPreviewInterrupted = { [weak self] frozen, _ in
             Task { @MainActor in
                 guard let self else { return }
-                self.previewFrozen = frozen
+                // 同值不重寫 Published（避免 SwiftUI/bridge
+                // 空轉）；凍結真值只來自串流層，PiP 層驗證
+                // 失敗不經此路徑（見 CameraSession）。
+                if self.previewFrozen != frozen {
+                    self.previewFrozen = frozen
+                }
                 if frozen {
                     self.suspendIfBackgroundContinuationTruthLost()
                 }
@@ -1885,6 +2023,7 @@ final class WarningEngine: ObservableObject {
                     self.fovStatusUnknown = true
                     self.fovUnknownReason = reason
                 }
+                self.refreshSettingsSnapshot()
             }
         }
         // readiness（合格首幀驗證）併入 cameraReady；
@@ -1894,13 +2033,19 @@ final class WarningEngine: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 let wasReady = self.cameraReadyState
-                self.cameraReadyState = ready
+                if self.cameraReadyState != ready {
+                    self.cameraReadyState = ready
+                }
                 self.cameraNotReadyReason = ready ? nil : reason
                 if ready {
-                    self.previewFrozen = false
+                    // ready 當下重評估：串流合格幀已驗證即
+                    // 解除主預覽凍結，不受先前 latch/去重
+                    // 阻擋；PiP 層驗證失敗不影響此解除
+                    // （其資格另由 attachVerified 把關）。
+                    if self.previewFrozen { self.previewFrozen = false }
                     self.updatePiPWarningBanner()
                 } else {
-                    self.previewFrozen = true
+                    if !self.previewFrozen { self.previewFrozen = true }
                     if wasReady, self.isRunning {
                         self.bumpGeneration()
                         self.applyNotReady(reason ?? "相機未就緒")
@@ -1996,30 +2141,33 @@ final class WarningEngine: ObservableObject {
 
     /// stop/start 姿態清理（P0）：舊 session 的樣本環與
     /// tilt/roll/yaw/轉速一律作廢。快速重啟時首幀 PTS 與
-    /// 舊樣本相距可 <0.3 秒、lastMotionAt 亦 <1 秒，若不清
+    /// 舊樣本相距可 <0.3 秒、motion 年齡亦 <1 秒，若不清
     /// 會以停止前姿態通過同步/傾角閘門發布 clear/方向。
     /// 清後 motionSamples 空（首幀走陀螺儀不同步降級）、
     /// tilt=0 不過傾角閘門、blindZone=99 fail-closed，
-    /// 新姿態樣本到達前不給綠/方向；lastGyroPublishAt
-    /// 歸零使首筆新樣本立即發布不被節流擋下。
+    /// 新姿態樣本到達前不給綠/方向；發布節流歸零使
+    /// 首筆新樣本立即發布不被節流擋下。
     private func clearPostureForSessionChange() {
-        // 世代遞增作廢已排隊的舊 handler（整合接線）：
+        // 世代遞增作廢已排隊的舊 handler（motionQueue 上）：
         // stop 後排隊樣本不得在清理後又寫回姿態，快速
         // restart 後亦不得寫入新 session（新註冊另遞增）。
-        motionSessionGeneration += 1
         motionLock.lock()
+        motionSessionGeneration += 1
         motionSamples = []
+        lastMotionAtUptime = -.infinity
+        motionYawDeg = nil
+        motionYawRateDegPerSec = 0
+        lastYawSampleUptime = -.infinity
+        lastYawSampleDeg = nil
+        lastGyroPublishUptime = -.infinity
+        lastGyroPublishTilt = .nan
         motionLock.unlock()
         tiltDeg = 0
         rollDeg = 0
         yawDeg = nil
-        yawRateDegPerSec = 0
-        lastYawSample = nil
         tiltInRange = false
         motionReady = false
         blindZoneM = 99
-        lastMotionAt = .distantPast
-        lastGyroPublishAt = .distantPast
     }
 
     func start() {
@@ -2087,7 +2235,7 @@ final class WarningEngine: ObservableObject {
         // 就回前景重啟，不截斷也不誤停）。
         if vibrationOn { haptics.prepare() } else { haptics.stop() }
         if soundOn { sound.prepare() } else { sound.stop() }
-        previewFrozen = true   // 串流驗證前預覽先遮罩，不沿用上次的即時宣稱
+        if !previewFrozen { previewFrozen = true }   // 串流驗證前先遮罩
         lastDangerAt = .distantPast
         // P0 #7：新 session 新 generation，stop 前在途的舊幀即使在
         // restart 後才推論完，也不可把舊 clear 發布進新 session。
@@ -2096,7 +2244,7 @@ final class WarningEngine: ObservableObject {
         abandonInferenceForSessionChange()
         // 首筆新傾角樣本前不沿用舊姿態（見 helper）：樣本環/
         // tilt/roll/yaw 全清，新姿態到達前不給綠/方向。
-        // 之後 lastMotionAt 寬限只供 watchdog 不誤重啟陀螺儀，
+        // 之後 motion 寬限只供 watchdog 不誤重啟陀螺儀，
         // 發布仍被空樣本環與 tilt=0 閘門擋下。
         clearPostureForSessionChange()
         // P0 #9：新 session 重新武裝暫停訊號；正常啟動（等待第一幀）
@@ -2146,10 +2294,15 @@ final class WarningEngine: ObservableObject {
         // 成功後才 attach preview 並取得背景續跑資格，
         // 武裝在 isRunning 後由 armPiPIfEnabled 完成。
         if pipEnabled {
+            // 新一輪 start 是 attach 重試預算的重置點
+            // （anchorHosted/arm 不重置，見各函式）。
+            pipAttachRetryAttempts = 0
+            cancelPiPAttachRetry()
             preparePiPBackgroundContinuation(allowBeforeRunning: true)
         }
         camera.start()
         isRunning = true
+        refreshSettingsSnapshot()
         // PiP 開關開啟才武裝浮窗（關閉時完全不建 controller）；
         // armPiPIfEnabled 先啟用多工相機、attach PiP preview
         // layer 再武裝，不支援多工相機只降級文案（切背景
@@ -2168,13 +2321,15 @@ final class WarningEngine: ObservableObject {
         }
         // 首幀寬限起算點（此時 state 為啟動中 degraded，非綠）。
         lastPublishCaptureUptime = ProcessInfo.processInfo.systemUptime
-        lastMotionAt = Date()   // 陀螺儀首筆資料的寬限，之後靠 watchdog
+        setMotionGraceUptime()   // 陀螺儀首筆資料寬限（uptime），之後靠 watchdog
         watchdog?.invalidate()
         // P0 #7：0.25 秒檢查、最後幀擷取後 1.2 秒無新幀即降級
         // （舊版以發布時刻起算，0.7 秒舊幀再續命 1.2–1.45 秒，
         // 舊 clear 殘留約 2–2.15 秒）。已是 notReady 不重複
         // apply，否則 state 年齡錨點一直刷新、payload 年齡被洗白。
-        watchdog = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+        // .common modes：捲動/手勢 tracking 期間 watchdog
+        // 照常 tick，不因 runloop mode 切換停擺降級。
+        let watchdogTimer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.isRunning else { return }
                 // fail-closed 週期性重查（不只 PiP 事件當下）：
@@ -2253,14 +2408,18 @@ final class WarningEngine: ObservableObject {
                         self.camera.restartIfStalled()
                     }
                 }
-                if now.timeIntervalSince(self.lastMotionAt) > 1 {
+                if self.motionAgeSeconds() > 1 {
                     if self.state.level != .notReady {
                         self.applyNotReady("陀螺儀無資料，警告暫停")
                     }
                     // A3：同相機，寬限內只降級不重啟陀螺儀。
+                    // 重啟先 stop 再 start（startMotion 內
+                    // 亦然）：只 start 不 stop 時舊註冊可能
+                    // 仍在派送/新註冊被系統忽略，停擺不解。
                     if !inInactiveGrace,
                        now.timeIntervalSince(self.lastMotionRestartAt) > 5 {
                         self.lastMotionRestartAt = now
+                        self.motion.stopDeviceMotionUpdates()
                         self.startMotion()
                     }
                 }
@@ -2323,6 +2482,8 @@ final class WarningEngine: ObservableObject {
                 }
             }
         }
+        RunLoop.main.add(watchdogTimer, forMode: .common)
+        watchdog = watchdogTimer
         if !detectorReady {
             applyNotReady("辨識模型未載入"
                 + (detectorLoadFailure.map { "：\($0)" } ?? ""))
@@ -2370,8 +2531,9 @@ final class WarningEngine: ObservableObject {
         pipBackgroundContinuationActive = false
         camera.stop()
         // 偵測停止即停用多工相機並 detach PiP preview：
-        // 暫停卡片路徑不留凍結預覽幀冒充即時畫面。
-        teardownPiPBackgroundContinuation()
+        // camera.stop 已先排入 camera queue，旗標停用在
+        // 串流停止後執行，不凍結運行中串流。
+        teardownPiPBackgroundContinuation(applyFlagNow: true)
         if preservePiPForBackground {
             // 浮窗內容定版為當下暫停卡片（非凍結幀）；lazy
             // controller 未建立時不為 refresh 而建立。
@@ -2387,9 +2549,10 @@ final class WarningEngine: ObservableObject {
         // 在播訊號延遲 teardown，不截斷背景暫停訊號。
         sound.stop()
         haptics.stop()
-        previewFrozen = true   // 串流已停，預覽是凍結幀，維持遮罩
+        if !previewFrozen { previewFrozen = true }   // 串流已停，維持遮罩
         lastDangerAt = .distantPast
         isRunning = false
+        refreshSettingsSnapshot()
         // 使用者主動停止/切背景（suspendForBackground 走 stop）不發
         // 暫停或恢復訊號：停止是使用者自己的動作，不是警告失效。
         pausedSignalActive = false
@@ -2696,11 +2859,18 @@ final class WarningEngine: ObservableObject {
             pipPendingRearm = false
             pipUnconfirmedActiveGeneration = nil
             pipAnchorRetryAttempts = 0
+            pipAttachRetryAttempts = 0
+            cancelPiPAttachRetry()
             pipArmedForBackgroundSuspend = false
             cancelPiPNoStartWatchdog()
             cancelPiPAnchorRetry()
             pipBackgroundContinuationActive = false
-            if isRunning { armPiPIfEnabled() }
+            if isRunning {
+                if !pipMultitaskingCameraActive {
+                    pipMultitaskingDeferredForNextStart = true
+                }
+                armPiPIfEnabled()
+            }
         } else {
             forceClearPiPState()
         }
@@ -2748,19 +2918,44 @@ final class WarningEngine: ObservableObject {
         suspendForBackground(force: true)
     }
 
-    /// 背景續跑前置（start 前/武裝前呼叫）：非同步啟用
-    /// 多工相機，completion（主執行緒）回報讀回真值後，
-    /// 成功才 attach PiP preview layer 並取得續跑資格；
-    /// 不支援/啟用失敗誠實記錄降級並 detach，之後仍武裝
-    /// 浮窗顯示暫停卡片、切背景照舊 suspend。確認前
-    /// active=false，資格不成立。冪等：重複武裝/
-    /// anchorHosted 重驗可重呼叫，舊 completion 以世代
-    /// 丟棄。運行中切換會重啟串流（CameraSession 誠實
-    /// 回報 interrupted），start 前呼叫可避免空窗。
+    /// 背景續跑前置（start 前呼叫為正路）：非同步啟用
+    /// 多工相機，completion 回報讀回真值後成功才 attach
+    /// PiP preview 並取得續跑資格；不支援/啟用失敗誠實
+    /// 降級 detach，仍武裝浮窗顯示暫停卡片。
+    /// 冪等：已 active 且 attach 已驗證（或啟用確認中）
+    /// 直接 return，不重置 verified、不遞增 requestID
+    /// 作廢在途 completion——舊版每次 arm/anchorHosted
+    /// 都重跑 prepare 先撤 verified 再重驗，資格反覆
+    /// 閃爍、attach 重試預算被重置、真機開 PiP 凍結。
+    /// 運行中（isRunning 且非 start 前）不即時切多工
+    /// 旗標：旗標未啟用者標 deferred 延至下次 start 前
+    /// 套用（本輪無續跑資格）；旗標已啟用但 attach 未
+    /// 驗證者只重 attach（有界退避，見 schedulePiPAttachRetry）。
     private func preparePiPBackgroundContinuation(
         allowBeforeRunning: Bool = false) {
         guard pipEnabled, isRunning || allowBeforeRunning
         else { return }
+        if pipMultitaskingEnablePending { return }
+        if pipMultitaskingCameraActive, pipPreviewAttachVerified,
+           camera.isMultitaskingCameraAccessEnabled {
+            return   // 冪等：不重置 verified
+        }
+        if isRunning, !allowBeforeRunning {
+            if pipMultitaskingCameraActive,
+               camera.isMultitaskingCameraAccessEnabled {
+                attachPiPPreviewOnly()
+            } else {
+                // 運行中開啟：不切旗標、不停串流；延至
+                // 下次 start 前套用，文案由 pipStatusText
+                // 明示本輪切背景暫停（fail-closed）。
+                pipMultitaskingDeferredForNextStart = true
+                pipPreviewAttachVerified = false
+                updatePiPWarningBanner()
+            }
+            return
+        }
+        pipMultitaskingDeferredForNextStart = false
+        pipMultitaskingDisableDeferred = false
         let controller = pipController()
         pipMultitaskingRequestID += 1
         let requestID = pipMultitaskingRequestID
@@ -2784,35 +2979,7 @@ final class WarningEngine: ObservableObject {
                     status.supported && !status.enabled
                 if status.enabled, self.pipEnabled,
                    self.isRunning {
-                    // attach 傳 completion 驗證 connection
-                    // 幾何：驗證通過才給續跑資格；失敗旗標
-                    // 維持 false（layer 留 registry 供 launch
-                    // 重套設定，下次 arm/anchorHosted 重驗），
-                    // 背景續跑中驗證失敗立即 suspend。
-                    self.camera.attachPreviewLayer(
-                        controller.previewLayer) { verified in
-                        MainActor.assumeIsolated {
-                            guard requestID
-                                    == self.pipMultitaskingRequestID
-                            else { return }
-                            self.pipPreviewAttachVerified =
-                                verified && self.pipEnabled
-                                && self.isRunning
-                                && self.camera
-                                    .isMultitaskingCameraAccessEnabled
-                            self.updatePiPWarningBanner()
-                            if self.pipPreviewAttachVerified {
-                                self.pipAttachRetryAttempts = 0
-                                self.cancelPiPAttachRetry()
-                            } else if self.isRunning,
-                               UIApplication.shared.applicationState
-                                   == .background {
-                                self.suspendForBackground(force: true)
-                            } else {
-                                self.schedulePiPAttachRetry()
-                            }
-                        }
-                    }
+                    self.attachPiPPreview(requestID: requestID)
                     self.updatePiPWarningBanner()
                 } else {
                     self.pipPreviewAttachVerified = false
@@ -2820,9 +2987,6 @@ final class WarningEngine: ObservableObject {
                         self.camera.detachPreviewLayer(
                             controller.previewLayer)
                     }
-                    // 多工真值與資格脫鉤（不支援/啟用未生效/
-                    // 開關已關）且背景續跑中：立即撤銷並停，
-                    // 不等 watchdog 週期檢查。
                     if self.isRunning,
                        UIApplication.shared.applicationState
                            == .background,
@@ -2834,25 +2998,79 @@ final class WarningEngine: ObservableObject {
         }
     }
 
-    /// 背景續跑收尾：停用多工相機、detach PiP preview
-    /// （不留凍結幀）；supported 保留供降級文案，active/
-    /// pending 清除並遞增世代使遲到 completion 失效，
-    /// 資格立即不成立。從未啟用/確認中皆無時不送停用
-    /// （避免無謂串流重啟）；controller 未建立時不為
-    /// detach 而建立（lazy 零成本）。
-    private func teardownPiPBackgroundContinuation() {
+    /// attach PiP preview 並驗證 connection 幾何：通過才
+    /// 給續跑資格；失敗旗標維持 false 並排有界退避重試，
+    /// 背景續跑中驗證失敗立即 suspend。主預覽/cameraReady
+    /// 不受本層結果影響（逐層遮罩，見 CameraSession）。
+    private func attachPiPPreview(requestID: Int) {
+        let controller = pipController()
+        camera.attachPreviewLayer(controller.previewLayer) {
+            [weak self] verified in
+            MainActor.assumeIsolated {
+                guard let self,
+                      requestID == self.pipMultitaskingRequestID
+                else { return }
+                self.pipPreviewAttachVerified =
+                    verified && self.pipEnabled && self.isRunning
+                    && self.camera.isMultitaskingCameraAccessEnabled
+                self.updatePiPWarningBanner()
+                if self.pipPreviewAttachVerified {
+                    self.pipAttachRetryAttempts = 0
+                    self.cancelPiPAttachRetry()
+                } else if self.isRunning,
+                   UIApplication.shared.applicationState
+                       == .background {
+                    self.suspendForBackground(force: true)
+                } else {
+                    self.schedulePiPAttachRetry()
+                }
+            }
+        }
+    }
+
+    /// 運行中 attach 重驗（多工旗標已啟用）：只重 attach，
+    /// 不重切旗標。次數有界：每次嘗試計入預算，預算
+    /// 耗盡或已有退避排程時不繞過（arm/anchorHosted
+    /// 反覆呼叫不可灌爆 camera queue 或無限重試）。
+    private func attachPiPPreviewOnly() {
+        guard !pipPreviewAttachVerified,
+              pipAttachRetryWork == nil,
+              pipAttachRetryAttempts < 12 else { return }
+        pipAttachRetryAttempts += 1
+        attachPiPPreview(requestID: pipMultitaskingRequestID)
+    }
+
+    /// 背景續跑收尾：detach PiP preview（不留凍結幀）、
+    /// 資格即時撤銷；supported 保留供降級文案。運行中
+    /// 不即時停用多工旗標（切旗標停串流凍結）：標
+    /// disableDeferred 延至停止/下次 start 前套用，期間
+    /// pipEnabled/資格已撤銷、切背景照舊暫停。
+    /// `applyFlagNow` 只供 stop()（camera.stop 已先排入
+    /// camera queue，旗標在串流停止後才切，無凍結）與
+    /// 未運行收尾。controller 未建立時不為 detach 建立。
+    private func teardownPiPBackgroundContinuation(
+        applyFlagNow: Bool = false) {
         cancelPiPAttachRetry()
         pipMultitaskingRequestID += 1
         let shouldDisable = pipMultitaskingCameraActive
             || pipMultitaskingEnablePending
+            || camera.isMultitaskingCameraAccessEnabled
         pipMultitaskingCameraActive = false
         pipMultitaskingEnablePending = false
         pipPreviewAttachVerified = false
+        pipMultitaskingDeferredForNextStart = false
         if let pip {
             camera.detachPreviewLayer(pip.previewLayer)
         }
-        if shouldDisable {
+        guard shouldDisable else {
+            pipMultitaskingDisableDeferred = false
+            return
+        }
+        if applyFlagNow || !isRunning {
+            pipMultitaskingDisableDeferred = false
             camera.setMultitaskingCameraAccess(enabled: false)
+        } else {
+            pipMultitaskingDisableDeferred = true
         }
     }
 
@@ -2895,6 +3113,16 @@ final class WarningEngine: ObservableObject {
             pip.updateWarning(text: text, level: .degraded)
             return
         }
+        if !pipPreviewAttachLiveVerified {
+            // PiP 層無視覺遮罩：attach 未驗證（快取或即時
+            // 逐層鏡像任一不成立）時浮窗預覽不可信，強制
+            // degraded 灰底，不送 clear 綠橫幅（caution/
+            // danger 亦降灰並明示未驗證，不以未驗證預覽
+            // 背書任何等級）。
+            text = "⚠ PiP 預覽未驗證，無法確認前方是否安全"
+            pip.updateWarning(text: text, level: .degraded)
+            return
+        }
         if !state.gateReady, state.level == .clear {
             // gate 未就緒的 clear 不可送綠（理論上不應發生，
             // fail-closed 改送降級文案）。
@@ -2930,17 +3158,15 @@ final class WarningEngine: ObservableObject {
 
     /// 武裝浮窗（開關開 + 偵測中 + 不在背景才武裝；inactive
     /// 轉換窗允許補武裝，偵測啟動本身仍受 start 前景把關）。
-    /// 武裝前先啟用多工相機＋attach PiP preview（不支援
-    /// 誠實降級、仍武裝暫停卡片）。failed/dismissed 降級
-    /// 保留期不重試（下次 start/切換開關才重試），不洗掉
-    /// 使用者該看到的降級文案。
+    /// prepare 冪等/運行中延後切旗標（見該函式），arm 不
+    /// 重置 attach 重試預算。failed/dismissed 降級保留期
+    /// 不重試（下次 start/切換開關才重試）。
     private func armPiPIfEnabled() {
         guard pipEnabled, isRunning,
               pipPhase != .failed, pipPhase != .dismissed,
               UIApplication.shared.applicationState != .background
         else { return }
         pipAnchorRetryAttempts = 0
-        pipAttachRetryAttempts = 0
         preparePiPBackgroundContinuation()
         applyPiPArmResult(pipController().arm())
     }
@@ -3085,16 +3311,20 @@ final class WarningEngine: ObservableObject {
         pipAttachRetryWork = nil
     }
 
-    /// attach 驗證失敗有限重驗：重跑 prepare（多工同值
-    /// 設定不重啟串流）再 attach 驗證；開關關/停偵測/
-    /// 進背景/已驗證即停，上限 12 次後維持無資格。
+    /// attach 驗證失敗有界退避重驗：延遲 0.5→1→2→4 秒
+    /// （上限）只重 attach 不重切多工旗標；開關關/停
+    /// 偵測/進背景/已驗證即停，嘗試總數上限 12（計入
+    /// 點在 attachPiPPreviewOnly），耗盡維持無資格誠實
+    /// 降級，下次 start/切換開關才重置預算。
     private func schedulePiPAttachRetry() {
         cancelPiPAttachRetry()
         guard pipEnabled, isRunning, !pipPreviewAttachVerified,
+              pipMultitaskingCameraActive,
               pipAttachRetryAttempts < 12,
               UIApplication.shared.applicationState != .background
         else { return }
-        pipAttachRetryAttempts += 1
+        let delay = min(4.0, 0.5 * pow(2.0,
+            Double(min(pipAttachRetryAttempts, 3))))
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, self.pipEnabled, self.isRunning,
@@ -3108,7 +3338,7 @@ final class WarningEngine: ObservableObject {
         }
         pipAttachRetryWork = work
         DispatchQueue.main.asyncAfter(
-            deadline: .now() + 0.5, execute: work)
+            deadline: .now() + delay, execute: work)
     }
 
     /// anchorNotReady 有限重試：0.5 秒間隔、最多 12 次
@@ -3214,9 +3444,11 @@ final class WarningEngine: ObservableObject {
                   self.pipPhase != .dismissed,
                   UIApplication.shared.applicationState != .background
             else { return }
+            // anchor 掛上只重驗/補武裝浮窗：不重跑 prepare
+            // （不重置 verified、不切多工旗標）、不重置
+            // attach 重試預算——chip 反覆掛載不可把有界
+            // 退避洗成無限重試或讓資格反覆閃爍。
             self.pipAnchorRetryAttempts = 0
-            self.pipAttachRetryAttempts = 0
-            self.preparePiPBackgroundContinuation()
             self.applyPiPArmResult(
                 self.pipController().anchorHosted())
         }
@@ -3599,92 +3831,102 @@ final class WarningEngine: ObservableObject {
         }
     }
 
+    /// 陀螺儀啟動/重啟：先 stop 再 start（watchdog 重啟
+    /// 同路徑，只 start 不 stop 時舊註冊可能仍派送或新
+    /// 註冊被忽略）。handler 在專屬 motionQueue 執行，
+    /// 只寫 lock 保護的樣本環/lastMotionAtUptime/yaw；
+    /// Published（tilt/roll/blindZone/motionReady/yawDeg）
+    /// 節流後派回主執行緒——主執行緒被 WebUI/bridge 堵
+    /// 住時樣本照常進環與幀 PTS 同步，不脫同步。
     private func startMotion() {
         guard motion.isDeviceMotionAvailable else { return }
-        motion.deviceMotionUpdateInterval = 1.0 / 15   // P1：30fps 無必要，15Hz 足夠傾角閘門
-        // 新註冊新世代（整合接線）：watchdog 重啟陀螺儀時
-        // 舊註冊排隊樣本一併作廢，只認本註冊的 handler。
+        motion.stopDeviceMotionUpdates()
+        motion.deviceMotionUpdateInterval = 1.0 / 15
+        motionLock.lock()
         motionSessionGeneration += 1
         let motionGeneration = motionSessionGeneration
-        motion.startDeviceMotionUpdates(to: .main) { [weak self] data, _ in
-            guard let data else { return }
+        motionLock.unlock()
+        motion.startDeviceMotionUpdates(to: motionQueue) {
+            [weak self] data, _ in
+            guard let self, let data else { return }
             let gravity = data.gravity
-            // heading（第5輪P1 yaw）：attitude yaw 相對任意
-            // 參考系，只用差值（轉向補償/轉速），不當絕對方位。
             let yaw = data.attitude.yaw * 180 / .pi
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                // 世代守衛（整合接線）：stop/start 前排隊的
-                // 舊樣本世代已遞增作廢，不得寫入新 session
-                // 的 lastMotionAt/tilt/roll/yaw/樣本環。
-                guard motionGeneration
-                        == self.motionSessionGeneration
-                else { return }
-                // watchdog 餵食不節流：每筆資料都更新 lastMotionAt，
-                // 節流只擋 Published 寫入（30Hz 全量寫入讓
-                // SwiftUI/bridge 空轉耗電）。
-                self.lastMotionAt = Date()
-                // 正確姿態分解（第5輪P1）：Geometry.ray 的
-                // tilt 是光軸俯角的補角、roll 是繞光軸旋轉。
-                // 舊 atan2(-gy,-gz) 在有 roll 時把光軸俯角與
-                // 螢幕長軸俯角混在一起（真60/25 估57.5）。
-                // 光軸 = -z：tilt = atan2(|g 的 xy 投影|, -gz)
-                // 恰為光軸與重力夾角的補角，與 roll 無關；
-                // roll = 重力 xy 投影角 atan2(gx,-gy)，恰為
-                // 繞光軸旋轉，與 tilt 無關。兩者不再互相污染
-                // （Python 旋轉矩陣複算見報告）。
-                let tilt = atan2(hypot(gravity.x, gravity.y),
-                                 -gravity.z) * 180 / .pi
-                let roll = atan2(gravity.x, -gravity.y) * 180 / .pi
-                // yaw 轉速（環繞 ±180 展開後差分，EMA 平滑）：
-                // 快速轉向時畫面座標系與障礙 lat 快速失效。
-                if yaw.isFinite {
-                    let nowD = Date()
-                    if let last = self.lastYawSample {
-                        var dy = yaw - last.yaw
-                        while dy > 180 { dy -= 360 }
-                        while dy < -180 { dy += 360 }
-                        let dt = nowD.timeIntervalSince(last.t)
-                        if dt > 0.01 {
-                            let rate = dy / dt
-                            self.yawRateDegPerSec =
-                                self.yawRateDegPerSec * 0.6 + rate * 0.4
-                        }
+            // 光軸 = -z：tilt = atan2(|g 的 xy 投影|, -gz)
+            // 為光軸與重力夾角補角、與 roll 無關；roll =
+            // atan2(gx,-gy) 繞光軸旋轉、與 tilt 無關。
+            let tilt = atan2(hypot(gravity.x, gravity.y),
+                             -gravity.z) * 180 / .pi
+            let roll = atan2(gravity.x, -gravity.y) * 180 / .pi
+            let uptime = ProcessInfo.processInfo.systemUptime
+            self.motionLock.lock()
+            // 世代守衛：stop/start 前排隊舊樣本不寫入。
+            guard motionGeneration == self.motionSessionGeneration
+            else { self.motionLock.unlock(); return }
+            self.lastMotionAtUptime = uptime
+            if yaw.isFinite {
+                if let lastYaw = self.lastYawSampleDeg {
+                    var dy = yaw - lastYaw
+                    while dy > 180 { dy -= 360 }
+                    while dy < -180 { dy += 360 }
+                    let dt = uptime - self.lastYawSampleUptime
+                    if dt > 0.01 {
+                        let rate = dy / dt
+                        self.motionYawRateDegPerSec =
+                            self.motionYawRateDegPerSec * 0.6
+                            + rate * 0.4
                     }
-                    self.lastYawSample = (nowD, yaw)
+                }
+                self.lastYawSampleUptime = uptime
+                self.lastYawSampleDeg = yaw
+                self.motionYawDeg = yaw
+            }
+            // 樣本環以 data.timestamp 蓋章（host clock，
+            // 與幀 PTS 同基準），每筆都記不受節流。
+            self.motionSamples.append(
+                (t: data.timestamp.isFinite && data.timestamp > 0
+                    ? data.timestamp : uptime,
+                 tilt: tilt, roll: roll,
+                 yaw: yaw.isFinite ? yaw : nil))
+            if self.motionSamples.count > 40 {
+                self.motionSamples.removeFirst(
+                    self.motionSamples.count - 40)
+            }
+            // Published 節流判定在 lock 內：10Hz 上限，
+            // 傾角快速變化（≥2°）立即發布，首筆必發布。
+            let shouldPublish =
+                uptime - self.lastGyroPublishUptime >= 0.1
+                || !(abs(tilt - self.lastGyroPublishTilt) < 2)
+            if shouldPublish {
+                self.lastGyroPublishUptime = uptime
+                self.lastGyroPublishTilt = tilt
+            }
+            self.motionLock.unlock()
+            guard shouldPublish else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.motionLock.lock()
+                let current = motionGeneration
+                    == self.motionSessionGeneration
+                self.motionLock.unlock()
+                guard current, self.isRunning else { return }
+                if !self.motionReady { self.motionReady = true }
+                if yaw.isFinite, self.yawDeg != yaw {
                     self.yawDeg = yaw
                 }
-                self.motionReady = true
-                // 樣本環供推論以幀時刻取樣（每筆都記，不受 Published 節流）
-                self.motionLock.lock()
-                // 以 data.timestamp 蓋章（host clock，與幀
-                // PTS 同基準，第5輪整合）：processFrame 以
-                // ptsSeconds 取樣同步，不用接收時刻冒充。
-                self.motionSamples.append(
-                    (t: data.timestamp.isFinite && data.timestamp > 0
-                        ? data.timestamp
-                        : ProcessInfo.processInfo.systemUptime,
-                     tilt: tilt, roll: roll,
-                     yaw: yaw.isFinite ? yaw : nil))
-                if self.motionSamples.count > 40 {
-                    self.motionSamples.removeFirst(
-                        self.motionSamples.count - 40)
+                if abs(tilt - self.tiltDeg) >= 0.5 {
+                    self.tiltDeg = tilt
                 }
-                self.motionLock.unlock()
-                let now = Date()
-                // 10Hz 上限；傾角快速變化（≥2°）立即發布，傾角閘門
-                // 不因節流遲到超過一筆資料。
-                guard now.timeIntervalSince(self.lastGyroPublishAt) >= 0.1
-                        || abs(tilt - self.tiltDeg) >= 2 else { return }
-                self.lastGyroPublishAt = now
-                if abs(tilt - self.tiltDeg) >= 0.5 { self.tiltDeg = tilt }
-                if abs(roll - self.rollDeg) >= 0.5 { self.rollDeg = roll }
-                // 盲區算不出（nil）不可當 0：以 99 觸發降級，fail-closed。
-                // 含 roll、中央欄（走廊中心盲區，P1-18）：舊版
-                // 不傳 roll，側傾時顯示/降級盲區與實際不一致。
-                self.blindZoneM = self.geometrySnapshot()
+                if abs(roll - self.rollDeg) >= 0.5 {
+                    self.rollDeg = roll
+                }
+                // 盲區算不出（nil）以 99 觸發降級，
+                // fail-closed；含 roll 中央欄盲區。
+                let blind = self.geometrySnapshot()
                     .blindZoneM(tiltDeg: tilt, rollDeg: roll,
                                 uCenter: 0.5) ?? 99
+                if blind != self.blindZoneM {
+                    self.blindZoneM = blind
+                }
             }
         }
     }
@@ -3896,6 +4138,7 @@ final class WarningEngine: ObservableObject {
         let motionSample = motionSamples.min {
             abs($0.t - motionRefT) < abs($1.t - motionRefT)
         }
+        let yawRateSnapshot = motionYawRateDegPerSec
         motionLock.unlock()
         guard let motionSample,
               abs(motionSample.t - motionRefT) <= 0.3 else {
@@ -3906,31 +4149,27 @@ final class WarningEngine: ObservableObject {
             }
             return
         }
-        let snap = DispatchQueue.main.sync { () -> (running: Bool, interrupted: Bool,
-            generation: Int, tilt: Double, roll: Double, height: Double, fov: Double,
-            scale: Double, scaleCalibrated: Bool,
-            scaleCalibratedModelVersion: String?,
-            geometryCalibrated: Bool, tiltBias: Double,
-            yaw: Double?, yawRate: Double,
-            walk: Double, depthOn: Bool,
-            hot: HotParameters,
-            fovKnowledge: FOVKnowledge,
-            calibration: GeometryCalibration?,
-            hardwareFov: Double?) in
-            MainActor.assumeIsolated {
-                (isRunning, cameraInterrupted, currentGeneration(),
-                 motionSample.tilt, motionSample.roll,
-                 phoneHeightM, longEdgeFovDeg, depthScale,
-                 depthScaleCalibrated, depthScaleCalibratedModelVersion,
-                 effectiveGeometryCalibrated, tiltBiasDeg,
-                 motionSample.yaw, yawRateDegPerSec,
-                 walkSpeed, depthOn, hotParameters,
-                 currentFovKnowledge, geometryCalibrationRecord,
-                 hardwareFovDeg)
-            }
-        }
-        // main.sync 是潛在卡死點：返回後先核 epoch，期間被
-        // 自癒放棄者中止，不進偵測/融合與新 queue 並行。
+        // 設定快照 lock 讀取（主執行緒變更時整組刷新）：
+        // 不再 DispatchQueue.main.sync 同步等主執行緒，
+        // 主執行緒忙碌不卡推論管線。
+        let settings = currentSettingsSnapshot()
+        let snap = (running: settings.running,
+            interrupted: settings.interrupted,
+            generation: currentGeneration(),
+            tilt: motionSample.tilt, roll: motionSample.roll,
+            height: settings.height, fov: settings.fov,
+            scale: settings.scale,
+            scaleCalibrated: settings.scaleCalibrated,
+            scaleCalibratedModelVersion:
+                settings.scaleCalibratedModelVersion,
+            geometryCalibrated: settings.geometryCalibrated,
+            tiltBias: settings.tiltBias,
+            yaw: motionSample.yaw, yawRate: yawRateSnapshot,
+            walk: settings.walk, depthOn: settings.depthOn,
+            hot: settings.hot,
+            fovKnowledge: settings.fovKnowledge,
+            calibration: settings.calibration,
+            hardwareFov: settings.hardwareFov)
         guard isCurrentInferenceEpoch(epoch) else { return }
         guard snap.running, !snap.interrupted,
               snap.generation == frame.generation else { return }
@@ -6374,20 +6613,42 @@ final class WarningEngine: ObservableObject {
                 self.depthLock.unlock(); return
             }
             if let map {
-                self.lastDepthSnapshot = DepthMapSnapshot(
-                    map: map, pose: pose)
-                self.depthFailures = 0
-                let captureInterval: TimeInterval
-                let finishGap: TimeInterval
-                switch ProcessInfo.processInfo.thermalState {
-                case .critical: captureInterval = 2.0; finishGap = 1.0
-                case .serious: captureInterval = 1.3; finishGap = 0.7
-                case .fair: captureInterval = 0.85; finishGap = 0.45
-                default: captureInterval = 0.7; finishGap = 0.35
+                // 慢成功退避（偵測優先）：推論耗時 D>0.5 秒
+                // 或到達即過期（圖齡 >1.2 秒新鮮窗）視同
+                // 失敗退避——慢深度背靠背連跑會與偵測搶
+                // ANE/熱預算，偵測 1.2 秒未更新。仍新鮮的
+                // 慢圖照存供融合（不浪費），過期圖不存、
+                // 不重置失敗計數。
+                let duration = finishedAt - now
+                let expiredOnArrival = !map.isFresh(now: finishedAt)
+                if duration > 0.5 || expiredOnArrival {
+                    if !expiredOnArrival {
+                        self.lastDepthSnapshot = DepthMapSnapshot(
+                            map: map, pose: pose)
+                    }
+                    self.depthFailures += 1
+                    let delay = min(30.0, 1.2 * pow(2.0,
+                        Double(min(self.depthFailures - 1, 5))))
+                    self.nextDepthAttemptAt = finishedAt + delay
+                    let failures = self.depthFailures
+                    self.depthLock.unlock()
+                    Self.log.error("depth estimate slow success (\(duration) s, expired=\(expiredOnArrival), \(failures) consecutive slow/failed), backing off \(delay) s; detection priority")
+                } else {
+                    self.lastDepthSnapshot = DepthMapSnapshot(
+                        map: map, pose: pose)
+                    self.depthFailures = 0
+                    let captureInterval: TimeInterval
+                    let finishGap: TimeInterval
+                    switch ProcessInfo.processInfo.thermalState {
+                    case .critical: captureInterval = 2.0; finishGap = 1.0
+                    case .serious: captureInterval = 1.3; finishGap = 0.7
+                    case .fair: captureInterval = 0.85; finishGap = 0.45
+                    default: captureInterval = 0.7; finishGap = 0.35
+                    }
+                    self.nextDepthAttemptAt = max(
+                        now + captureInterval, finishedAt + finishGap)
+                    self.depthLock.unlock()
                 }
-                self.nextDepthAttemptAt = max(
-                    now + captureInterval, finishedAt + finishGap)
-                self.depthLock.unlock()
             } else {
                 self.depthFailures += 1
                 let delay = min(30.0, 1.2 * pow(2.0, Double(min(self.depthFailures - 1, 5))))
@@ -6698,6 +6959,7 @@ final class WarningEngine: ObservableObject {
             let swapNow = currentModelSwapState()
             guard !swapNow.swapping,
                   swapNow.generation == swapGeneration else {
+                notePublishGuardDrop("modelSwap")
                 if isRunning {
                     applyNotReady("模型切換中，警告暫停")
                 }
@@ -6715,13 +6977,23 @@ final class WarningEngine: ObservableObject {
         let captureUptime = ProcessInfo.processInfo.systemUptime - frameAge
         pendingStateAnchorUptime = captureUptime
         defer { pendingStateAnchorUptime = nil }
-        guard isRunning, frame.generation == currentGeneration() else { return }
+        guard isRunning, frame.generation == currentGeneration() else {
+            notePublishGuardDrop(isRunning
+                ? "generationMismatch" : "notRunning")
+            return
+        }
         // 綁 CameraSession (generation, launchEpoch)
         // （第5輪整合）：相機重啟換 epoch 後舊幀丟棄。
         guard frame.cameraGeneration == camera.currentGeneration,
               frame.launchEpoch == camera.currentLaunchEpoch
-        else { return }
-        guard frameAge <= FrameStamp.maxAge else { return }
+        else {
+            notePublishGuardDrop("cameraEpochMismatch")
+            return
+        }
+        guard frameAge <= FrameStamp.maxAge else {
+            notePublishGuardDrop("frameTooOld")
+            return
+        }
         if cameraInterrupted {
             applyNotReady("相機中斷")
             return
@@ -6734,7 +7006,8 @@ final class WarningEngine: ObservableObject {
         // 傾角/roll/gyro 用發布當下值，不用推論開始的快照。
         let tilt = tiltDeg
         let roll = rollDeg
-        guard Date().timeIntervalSince(lastMotionAt) < 1 else {
+        guard motionAgeSeconds() < 1 else {
+            notePublishGuardDrop("motionStale")
             applyNotReady("陀螺儀無資料，警告暫停")
             return
         }
@@ -7671,16 +7944,26 @@ final class WarningEngine: ObservableObject {
                                 nearestArrow: "?", nearestTitle: "無法確認前方",
                                 nearestDistance: "", nearestSub: reason,
                                 gateReady: false, modeLabel: "未就緒")
-        // 同一 notReady 重複 apply 不重寫 state：否則 state 年齡
-        // 錨點一直刷新，payload 年齡被洗白（P0 #7）。
+        // 同因真去重：逐 Published 欄位同值不重寫——舊版
+        // 只去重 state，degradedReasons/obstacles 等每幀
+        // 重寫觸發 SwiftUI/bridge 空轉、主執行緒被堵，
+        // 且 state 年齡錨點不可被刷新洗白（P0 #7）。
+        var changed = false
         if state.level != .notReady || state.bannerText != next.bannerText {
-            state = next
+            state = next; changed = true
         }
-        degradedReasons = [reason]
-        directionBlockedReasons = [reason]
-        warnTargetId = nil; nearestId = nil
-        obstacles = []
-        updatePiPWarningBanner()   // 未就緒同步浮窗，不停舊 clear
+        if degradedReasons != [reason] {
+            degradedReasons = [reason]; changed = true
+        }
+        if directionBlockedReasons != [reason] {
+            directionBlockedReasons = [reason]; changed = true
+        }
+        if warnTargetId != nil { warnTargetId = nil; changed = true }
+        if nearestId != nil { nearestId = nil; changed = true }
+        if !obstacles.isEmpty { obstacles = []; changed = true }
+        if changed {
+            updatePiPWarningBanner()   // 未就緒同步浮窗
+        }
         expireDirectionLockIfStale()   // P1-8：未就緒不立即清鎖
         // P0 #9：相機中斷/陀螺儀停/偵測中斷/推論失敗/模型未載入都經
         // 此處轉入未就緒，發一次低音雙聲+長鈍震；watchdog 與推論

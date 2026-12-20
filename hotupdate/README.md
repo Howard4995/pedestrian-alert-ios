@@ -36,7 +36,7 @@ bundle 內建備援；託管預設公開 dist repo 的 GitHub Release 資產
 `minimumPackVersion = "2026.12.20-1"`（低於此版的已簽包一律拒絕）；
 首包 `2026.12.20-1`（歷史）；目前 dist `2026.12.20-6`（含新
 `bridge.js`）；manifest URL（寫死在殼內）=
-`https://raw.githubusercontent.com/Howard4995/pedestrian-alert-ios/main/hotupdate-dist/manifest.json`；
+`https://raw.githubusercontent.com/Howard4995/pedestrian-alert-dist/main/hotupdate-dist/manifest.json`；
 公鑰已寫入殼；seed 在 repo 外
 `~/workspace/pedestrian-hotupdate-keys/seed.b64`（權限 0600、**無離線
 備份**，遺失後果見 §4）。
@@ -355,7 +355,7 @@ git push origin main
   會誤判已部署：
 
   ```bash
-  curl -fsS https://raw.githubusercontent.com/Howard4995/pedestrian-alert-ios/main/hotupdate-dist/manifest.json
+  curl -fsS https://raw.githubusercontent.com/Howard4995/pedestrian-alert-dist/main/hotupdate-dist/manifest.json
   # 確認回傳 version == $VER；再逐檔抓三檔核對雜湊與 manifest 一致
   ```
 

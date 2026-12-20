@@ -96,7 +96,7 @@ pedestrian-native/
   熱更新部署後改介面 = 發熱更新包（下節），不用重簽；部署前仍是
   改三檔後重建殼 + Howard 重新自簽。
 - **熱更新（已接通、尚未部署）**：App 啟動/停止偵測時抓 manifest
-  （`https://raw.githubusercontent.com/Howard4995/pedestrian-alert-ios/main/hotupdate-dist/manifest.json`，
+  （`https://raw.githubusercontent.com/Howard4995/pedestrian-alert-dist/main/hotupdate-dist/manifest.json`，
   三檔與 manifest 同目錄）→ Ed25519 驗簽 → 逐檔雜湊 → A/B 槽切換
   並進入試啟動（pending-trial；`confirmHealthy` 後才記
   lastKnownGood，未確認啟動上限 3 次自動回退 lastKnownGood/

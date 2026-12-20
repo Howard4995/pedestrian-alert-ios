@@ -16,22 +16,31 @@ import AVFoundation
 /// 凍結把關（P0）：verified 不永久沿用——Coordinator 以計時器
 /// 每秒檢查、每 5 秒重驗 attach、8 秒未重驗成功即過期回遮罩
 /// （不只靠 updateUIView，凍結時 SwiftUI 可能不再重繪）；
-/// 本層另以計時器每 250ms 查幀流新鮮度（frameAgeMs =
-/// engine.stateAgeMs，幀擷取時刻起算），>1.2 秒未更新即
-/// 判定畫面凍結：灰藍邊框取代綠框、中央覆蓋「畫面凍結」，
-/// 凍結幀不冒充即時畫面。@MainActor 與 modifier 同隔離，
-/// frameAgeMs 閉包同步讀引擎即時值（非 render 快照）。
+/// 本層另以計時器每 250ms 查真幀年齡（frameAgeMs =
+/// CameraSession.lastQualifiedFrameAgeMs，串流合格幀），
+/// >1.2 秒判定畫面凍結。偵測結果年齡（stateAgeMs）另標
+/// 「偵測過期」：偵測慢/停擺時預覽仍即時、不可誤標凍結，
+/// 但舊 clear 不可冒充目前安全，邊框同改灰藍。兩者分開
+/// 判定、分開文案。@MainActor 與 modifier 同隔離，閉包
+/// 同步讀即時值（非 render 快照）。
 @MainActor
 struct PreviewOverlay: View {
     let camera: CameraSession
     let state: WarningState
-    /// 幀流年齡即時讀取（毫秒）；計時器呼叫，不用快照值。
-    var frameAgeMs: @MainActor () -> Int = { 0 }
+    /// 真幀年齡即時讀取（毫秒，CameraSession 合格幀）；
+    /// 計時器呼叫，不用快照值。預設大值 fail-closed。
+    var frameAgeMs: @MainActor () -> Int = { Int.max / 2 }
+    /// 偵測結果年齡即時讀取（毫秒，engine.stateAgeMs）：
+    /// >1.2 秒標偵測過期，與畫面凍結分開。
+    var detectionAgeMs: @MainActor () -> Int = { 0 }
     /// attachPreviewLayer 驗證結果；初始 false（fail-closed），
     /// completion=true 前遮罩不解除。
     @State private var attachVerified = false
-    /// 幀流凍結（計時器判定）：frameAgeMs > 1200。
+    /// 畫面凍結（計時器判定）：真幀年齡 > 1200ms。
     @State private var frameStale = false
+    /// 偵測過期（計時器判定）：偵測結果年齡 > 1200ms，
+    /// 預覽本身可能仍即時。
+    @State private var detectionStale = false
     /// nil = 由 `!state.gateReady` 推導（啟動中/警告暫停/未就緒皆算暫停）。
     /// 呼叫端若另有暫停訊號（傾角無效等）可明確傳入覆寫。
     var isPaused: Bool? = nil
@@ -45,7 +54,7 @@ struct PreviewOverlay: View {
 
     private var effectivePaused: Bool {
         (isPaused ?? !state.gateReady) || !attachVerified
-            || frameStale
+            || frameStale || detectionStale
     }
 
     /// chip/無障礙文案與遮罩一致（第4輪C P1）：預覽凍結/
@@ -55,6 +64,7 @@ struct PreviewOverlay: View {
     private var displayModeLabel: String {
         if !attachVerified { return "預覽未驗證" }
         if frameStale { return "畫面凍結" }
+        if detectionStale { return "偵測過期" }
         return effectivePaused && state.modeLabel == "偵測中"
             ? "預覽暫停" : state.modeLabel
     }
@@ -102,12 +112,27 @@ struct PreviewOverlay: View {
                 pausedColor.opacity(0.35)
             }
             if frameStale, attachVerified {
-                // 幀流凍結中央覆蓋：明示不是即時畫面，
+                // 畫面凍結中央覆蓋：明示不是即時畫面，
                 // 綠框已由 effectivePaused 改灰藍。
                 VStack(spacing: 2) {
                     Text("畫面凍結")
                         .font(.system(size: 17, weight: .heavy))
                     Text("不是即時畫面")
+                        .font(.system(size: 11.5, weight: .bold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.black.opacity(0.72))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .accessibilityHidden(true)
+            } else if detectionStale, attachVerified {
+                // 偵測過期中央覆蓋：預覽即時但結果未更新，
+                // 不誤標凍結、也不讓舊 clear 冒充安全。
+                VStack(spacing: 2) {
+                    Text("偵測過期")
+                        .font(.system(size: 17, weight: .heavy))
+                    Text("結果未更新，請停下")
                         .font(.system(size: 11.5, weight: .bold))
                 }
                 .foregroundStyle(.white)
@@ -135,14 +160,18 @@ struct PreviewOverlay: View {
         }
     }
 
-    /// 幀流新鮮度計時器：凍結時沒有 @Published 變化觸發
-    /// 重繪/updateUIView，必須主動輪詢即時年齡（>1.2 秒
-    /// 判定凍結）；只在旗標翻轉時寫 @State。frameAgeMs
-    /// 閉包捕捉引擎本體，舊 struct 快照呼叫仍讀到即時值。
+    /// 新鮮度計時器：凍結/停擺時沒有 @Published 變化觸發
+    /// 重繪，必須主動輪詢真幀年齡與偵測結果年齡（各
+    /// >1.2 秒分別判定）；只在旗標翻轉時寫 @State。閉包
+    /// 捕捉引擎/相機本體，舊 struct 快照仍讀即時值。
     private func frameStaleWatchdog() async {
         while !Task.isCancelled {
             let stale = frameAgeMs() > 1200
             if stale != frameStale { frameStale = stale }
+            let detStale = detectionAgeMs() > 1200
+            if detStale != detectionStale {
+                detectionStale = detStale
+            }
             try? await Task.sleep(for: .milliseconds(250))
         }
     }
@@ -408,10 +437,12 @@ struct PreviewOverlayModifier: ViewModifier {
                     PreviewOverlay(
                         camera: engine.camera,
                         state: engine.state,
-                        // 幀流年齡即時讀取（非快照）：預覽計時器
-                        // 每 250ms 查此值判凍結，>1.2 秒顯示
-                        // 「畫面凍結」覆蓋並改灰藍框。
-                        frameAgeMs: { engine.stateAgeMs },
+                        // 真幀年齡（串流合格幀）判畫面凍結；
+                        // 偵測結果年齡另標偵測過期，不混用。
+                        frameAgeMs: {
+                            engine.camera.lastQualifiedFrameAgeMs
+                        },
+                        detectionAgeMs: { engine.stateAgeMs },
                         // previewFrozen：相機中斷/錯誤/啟動中時預覽可能
                         // 凍結在最後一幀，必須遮罩壓暗，不可冒充即時
                         // 畫面（CameraSession.onPreviewInterrupted →

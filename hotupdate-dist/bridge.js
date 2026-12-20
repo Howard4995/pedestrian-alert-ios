@@ -11,14 +11,29 @@
              settingsOpen | settingsClose | settings {values:{...}} |
              clearSettings（單一定版，無別名）
      原生 -> JS：window.PedestrianUI.render(payload)   // 10Hz 快照，見 WebBridge.swift
-       render 成功後經雙 requestAnimationFrame 回 ack{seq,gen}
+       render 經 latest-only coalescing 只畫最新 pending；畫完
+       （含驗證失敗/render 例外/已過期時畫出的 stale 畫面）經
+       雙 requestAnimationFrame 回 ack{seq,gen} 並推進 lastSeq
        （綁快照世代；雙 rAF 不證明已上屏，原生以擷取錨點
        deadline 封頂 ack 效力並偵測 JS 與 paint 凍結）。
      預覽小窗為原生 PreviewOverlay 疊層，網頁 #viewport 保持隱藏。 */
 (function () {
   var $ = function (id) { return document.getElementById(id); };
+  /* send 回傳是否真的交給原生 handler：失敗（handler 不存在/
+     postMessage throw）不可標記已送——ack 不推進 lastAckSentSeq
+     靠 heartbeat 補排、設定不丟棄靠 flushSettings 還原重送，
+     其餘意圖（start/stop/靜音/sheet/清除/ready）本就有未確認
+     重送/逾時揭露。注意回傳 true 只證明交給 WebKit，不證明
+     原生 gate 接受（節流/世代把關在原生端）。 */
   function send(msg) {
-    try { window.webkit.messageHandlers.native.postMessage(msg); } catch (e) {}
+    try {
+      var handler = window.webkit && window.webkit.messageHandlers &&
+        window.webkit.messageHandlers.native;
+      if (!handler || typeof handler.postMessage !== "function")
+        return false;
+      handler.postMessage(msg);
+      return true;
+    } catch (e) { return false; }
   }
   function clamp(v, lo, hi) { return Math.min(hi, Math.max(lo, v)); }
   function esc(s) {
@@ -29,7 +44,7 @@
 
   var bev = $("bev"), bctx = bev.getContext("2d");
   var last = null;          // 最新「成功 render」的原生快照
-  var lastSeq = 0;          // 最新成功 render 的 seq（原生單調遞增，頁面重載歸零）
+  var lastSeq = 0;          // 最新已處理 seq（成功/驗證失敗/例外/過期皆推進；原生單調遞增，頁面重載歸零）
   var lastRenderAt = 0;     // 最新成功 render 的收到時刻（單調 performance.now）
   var lastAgeAtReceiptMs = 0;  // 該快照收到當下的有效年齡（含傳輸）
   /* P0 深度圖齡錨點：depthAgeMs 是組包當下圖齡，顯示期間會繼續
@@ -632,16 +647,32 @@
      120ms 後送一次；change（放開/確認）立即送最終值。原生端另有
      同規格節流，雙邊都不被灌爆。bool 開關即時送。 */
   var pendingSettings = Object.create(null), settingsTimer = null;
-  var pendingSettingsSince = 0;
+  var pendingSettingsSince = 0, settingsSendRetries = 0;
   function flushSettings() {
     if (settingsTimer) { clearTimeout(settingsTimer); settingsTimer = null; }
     pendingSettingsSince = 0;
     if (!Object.keys(pendingSettings).length) return;
     var values = pendingSettings; pendingSettings = Object.create(null);
-    send({ type: "settings", values: values });
+    if (send({ type: "settings", values: values })) {
+      settingsSendRetries = 0;
+      return;
+    }
+    /* send 失敗不標記已送：值還原回 pending（期間新入列的同鍵
+       較新值優先，不被舊值蓋回）並有界重送；清除設定會清
+       pendingSettings + settingsTimer，還原值不會在清除後復活。
+       重送耗盡仍保留 pending，下次改設定/flush 再試並明示。 */
+    Object.keys(values).forEach(function (key) {
+      if (!(key in pendingSettings)) pendingSettings[key] = values[key];
+    });
+    if (++settingsSendRetries <= 10) {
+      settingsTimer = setTimeout(flushSettings, 500);
+    } else {
+      intentNotice("設定未送出（與原生連線中斷），實際值以原生回送為準；請再調整一次。", true);
+    }
   }
   function queueSetting(key, value, immediate) {
     cancelClearRetry();   // 清除重送不可覆蓋清除後的新設定
+    settingsSendRetries = 0;   // 新意圖重新計重送額度
     pendingSettings[key] = value;
     if (immediate) { flushSettings(); return; }
     /* 120ms 合併窗但自最早入列最多等 500ms：連續滑桿 input
@@ -947,9 +978,14 @@
   /* P0 #11：先驗證 schema/seq 才准碰畫面。舊寫法 render 一進來就更新
      lastRenderAt 再存取欄位，中途 throw（欄位缺失/型別錯）會餵飽 stale
      watchdog、殘留上一幀的綠色 clear，且每秒心跳重複 throw 永遠不觸發
-     stale。現在：驗證不過或 render 中途 throw，一律不計時、不更新
-     last/lastSeq，立即打回未就緒（showStale）；只有完整 render 成功
-     才在 render() 結尾計時。 */
+     stale。現在：驗證不過或 render 中途 throw，一律不更新
+     last/lastRenderAt（不餵 stale watchdog、不給綠）、立即打回
+     未就緒（showStale），但推進 lastSeq 並在 stale 畫面雙 rAF
+     後 ack——JS/paint 存活證明與安全宣稱分開，原生不把壞包
+     誤判 bridge 凍結而重載迴圈（ack 效力仍被擷取錨點封頂，
+     stale 畫面非綠）。seq 重複/倒退是亂序/重送，靜默忽略，
+     不 showStale 蓋掉較新畫面。只有完整 render 成功才在
+     processRender 結尾計時。 */
   function isNum(v) { return typeof v === "number" && isFinite(v); }
   function isBool(v) { return typeof v === "boolean"; }
   function isStr(v) { return typeof v === "string"; }
@@ -1486,9 +1522,11 @@
     announceLive(p);
   }
 
-  /* 原生入口：驗證 -> render -> 成功才計時。驗證不過或中途 throw 都
-     立即 showStale 且不餵 watchdog；部分 render 已寫入的綠色也會被
-     showStale 覆蓋，不殘留假安全。 */
+  /* 原生入口 render()：seq 排序 -> 驗證 -> latest-only
+     coalescing -> processRender 畫最新包。驗證不過/收到即過期
+     立即 showStale，render 中途 throw 亦然，皆不餵 watchdog、
+     推進 lastSeq 並 ack stale 畫面；部分 render 已寫入的綠色
+     也會被 showStale 覆蓋，不殘留假安全。 */
   /* P0 #7：快照收到當下的有效年齡 = 組包年齡（錨定擷取）+
      傳輸/佇列時間。傳輸以同機牆鐘差計（收到牆鐘 - tsMs）：
      卡在 eval 佇列 1.9 秒的舊 clear 收到時年齡即 >1.2 秒，
@@ -1515,13 +1553,17 @@
      自行失效）。JS 本身凍結時計時不跑，靠原生 paint-ack
      期限切備援遮罩（見 WebBridge.swift）。 */
   var staleExpiryTimer = null;
-  function scheduleStaleExpiry(p, ageAtReceipt) {
+  function scheduleStaleExpiry(p, ageAtReceipt, receivedMono) {
     if (staleExpiryTimer) {
       clearTimeout(staleExpiryTimer); staleExpiryTimer = null;
     }
     if (!p.isRunning || p.level === "notReady") return;
     var seq = p.seq;
-    var delay = Math.max(0, STALE_STATE_MS - ageAtReceipt + 1);
+    /* delay 扣除收到後已流逝時間（含 coalescing 等待），
+       到期點錨定收到時刻不因 drain 延後而延長綠窗。 */
+    var elapsed = receivedMono == null ? 0 :
+      Math.max(0, monoNow() - receivedMono);
+    var delay = Math.max(0, STALE_STATE_MS - ageAtReceipt - elapsed + 1);
     staleExpiryTimer = setTimeout(function () {
       staleExpiryTimer = null;
       if (lastSeq === seq && lastStale(monoNow())) showStale();
@@ -1551,97 +1593,246 @@
      hidden 時不送 ack（未上屏不宣稱），原生另以擷取錨點
      deadline 上限 ack 的續期效力（見 WebBridge.swift），
      ack 無法把舊狀態的綠窗無限延長。compositor 凍結（JS
-     存活但不上屏）時 rAF 不觸發、ack 停擺，原生到期切備援。 */
-  var pendingAckSeq = 0, pendingAckGen = null, paintAckScheduled = false;
-  var lastAckSentSeq = 0, paintAckRound = 0;
-  function schedulePaintAck(seq, gen) {
-    if (seq > pendingAckSeq) {
+     存活但不上屏）時 rAF 不觸發、ack 停擺，原生到期切備援。
+     多鏈並行 + seq 去重：watchdog/visibility 強制重排只新增
+     一條鏈，永不作廢已進展的鏈（rAF1 已觸發只等 rAF2 的鏈
+     被舊 round token 作廢，是降頻下 ack 永遠送不出的主因）；
+     每條鏈各自完成雙 rAF 才有資格 ack，先完成者送出並推進
+     lastAckSentSeq，其餘鏈見 ackSeq <= lastAckSentSeq 直接
+     收尾不重送。鏈數有上限，rAF 真凍結時不無限增生、ack
+     照常停擺供原生判死。hidden 世代（ackEpoch）跨越的鏈
+     不得 ack：hidden 期間沒有 paint，回前景須以新鏈重新
+     雙 rAF 證明 stale/現行畫面上屏。 */
+  var pendingAckSeq = 0, pendingAckGen = null;
+  var lastAckSentSeq = 0, ackEpoch = 0;
+  var paintAckChains = [];   // 進行中的 ack 鏈（上限 PAINT_ACK_MAX_CHAINS）
+  var PAINT_ACK_WATCHDOG_MS = 1500;  // 自舊 500ms 拉長：容納降頻/熱節流下 >500ms 的幀間隔
+  var PAINT_ACK_MAX_CHAINS = 3;
+  function paintAckScheduled() { return paintAckChains.length > 0; }
+  /* ack gen 解析：快照 gen 合法整數原樣用（舊世代 gen 不冒充
+     現行世代，gate 擋下即不認）；缺失/畸形（驗證失敗包）才
+     退回原生注入本頁的載入世代——ack 證明的是本頁 stale
+     畫面已 paint，世代屬本頁屬實，且原生仍以 pendingSnapshot
+     查 seq+世代把關，偽造/舊 seq 不被認。兩者皆無才無 gen
+     送出（舊殼 best effort）。 */
+  function resolveAckGen(gen) {
+    if (isNum(gen) && Math.floor(gen) === gen && gen >= 0) return gen;
+    var loadGen = window.__pedestrianLoadGeneration;
+    if (typeof loadGen === "number" && Math.floor(loadGen) === loadGen &&
+        loadGen >= 1) return loadGen;
+    return null;
+  }
+  function finishPaintAckChain(chain) {
+    if (chain.done) return;
+    chain.done = true;
+    if (chain.watchdog) { clearTimeout(chain.watchdog); chain.watchdog = null; }
+    var idx = paintAckChains.indexOf(chain);
+    if (idx >= 0) paintAckChains.splice(idx, 1);
+  }
+  /* hidden/pagehide：作廢全部進行中鏈並清旗標（鏈陣列即旗標），
+     pendingAckSeq 保留，回前景由 visibilitychange 強制重排新鏈。
+     舊寫法 hidden 時 watchdog 直接 return 不清 paintAckScheduled，
+     旗標永久卡 true，heartbeat 與回前景補排都被擋死。 */
+  function abandonPaintAckChains() {
+    ackEpoch++;
+    paintAckChains.slice().forEach(finishPaintAckChain);
+  }
+  function schedulePaintAck(seq, gen, force) {
+    if (isNum(seq) && seq > pendingAckSeq) {
       pendingAckSeq = seq;
-      pendingAckGen = isNum(gen) ? gen : null;
+      pendingAckGen = resolveAckGen(gen);
     }
-    if (paintAckScheduled) return;
-    paintAckScheduled = true;
-    var round = ++paintAckRound;
-    /* watchdog：雙 rAF 被降頻/節流拖過 500ms 時重排一輪
-       （仍須雙 rAF 上屏才 ack，不以計時器冒充 paint）；
-       round token 作廢舊輪回呼，避免多鏈重複 ack/搶旗標。
-       compositor 真凍結時 rAF 永不觸發、ack 照常停擺，
-       原生存活逾時仍能判死。 */
-    setTimeout(function () {
-      if (round !== paintAckRound || !paintAckScheduled ||
-          pendingAckSeq <= lastAckSentSeq ||
-          document.visibilityState !== "visible") return;
-      paintAckScheduled = false;
-      schedulePaintAck(pendingAckSeq, pendingAckGen);
-    }, 500);
+    if (pendingAckSeq <= lastAckSentSeq) return;
+    if (document.visibilityState !== "visible") return;
+    if (paintAckChains.length >= PAINT_ACK_MAX_CHAINS) return;
+    if (paintAckScheduled() && !force) return;
+    var chain = { done: false, stage: 0, epoch: ackEpoch,
+                  ackSeq: 0, ackGen: null, watchdog: null };
+    paintAckChains.push(chain);
+    /* watchdog（門檻拉長至 1.5 秒，原生 ack 存活逾時 2.5 秒內）：
+       不作廢已進展的鏈——rAF1 已觸發（stage 1）只等 rAF2，
+       本鏈照常有資格 ack，watchdog 只另開平行鏈（受鏈數上限）
+       以防單鏈 rAF 回呼遺失，多鏈以 seq 去重。鏈滿時只回收
+       stage 0（rAF1 遲遲未觸發、無進展可作廢）的鏈換新鏈，
+       stage 1 鏈永遠保留等 rAF2。hidden 時清本鏈旗標且不
+       重排，pending 保留待回前景強制重排。compositor 真凍結
+       時所有鏈 rAF 永不觸發、ack 照常停擺，原生仍能判死；
+       watchdog 以 1.5 秒節奏有界回收，不忙迴圈增生。 */
+    (function armWatchdog() {
+      chain.watchdog = setTimeout(function () {
+        chain.watchdog = null;
+        if (chain.done) return;
+        if (document.visibilityState !== "visible") {
+          finishPaintAckChain(chain);
+          return;
+        }
+        if (pendingAckSeq <= lastAckSentSeq) {
+          finishPaintAckChain(chain);   // 已被平行鏈 ack，去重收尾
+          return;
+        }
+        if (paintAckChains.length >= PAINT_ACK_MAX_CHAINS &&
+            chain.stage === 0) {
+          finishPaintAckChain(chain);   // 只回收無進展的 stage 0 鏈
+          schedulePaintAck(pendingAckSeq, pendingAckGen, true);
+          return;
+        }
+        schedulePaintAck(pendingAckSeq, pendingAckGen, true);
+        if (!chain.done) armWatchdog();
+      }, PAINT_ACK_WATCHDOG_MS);
+    })();
     requestAnimationFrame(function (ts1) {
-      if (round !== paintAckRound) return;
-      var ackSeq = pendingAckSeq, ackGen = pendingAckGen;
+      if (chain.done) return;
+      chain.stage = 1;   // 已進展：之後只等 rAF2，watchdog 不作廢
+      chain.ackSeq = pendingAckSeq;
+      chain.ackGen = pendingAckGen;
+      if (chain.ackSeq <= lastAckSentSeq) {
+        finishPaintAckChain(chain);   // 平行鏈已 ack 同 seq，去重收尾
+        return;
+      }
       requestAnimationFrame(function (ts2) {
-        if (round !== paintAckRound) return;
-        paintAckScheduled = false;
+        if (chain.done) return;
+        var ackSeq = chain.ackSeq, ackGen = chain.ackGen;
+        var epochOk = chain.epoch === ackEpoch;
+        finishPaintAckChain(chain);
         /* 雙 rAF 本身即兩幀證據；timestamp 相等（同幀註冊/
-           高更新率裝置取整）不代表未 paint，舊寫法 ts2>ts1
-           會把合法 ack 丟掉、原生誤判凍結重載。只擋倒退。
-           倒退/hidden 丟棄的 ack 由下方 heartbeat 補排，
-           不等下一快照才恢復存活證明。 */
-        if (ackSeq > 0 && ts2 >= ts1 &&
+           高更新率裝置取整）不代表未 paint，只擋倒退。跨
+           hidden 世代/hidden 中/倒退一律不 ack，pending 保留
+           由 heartbeat/回前景新鏈補排。send 失敗不標記已送：
+           lastAckSentSeq 不推進，改由 250ms heartbeat 補排
+           重試（不以幀率忙迴圈重送）。 */
+        var ackSendFailed = false;
+        if (epochOk && ackSeq > lastAckSentSeq && ts2 >= ts1 &&
             document.visibilityState === "visible") {
           var msg = { type: "ack", seq: ackSeq };
           if (ackGen != null) msg.gen = ackGen;
-          send(msg);
-          if (ackSeq > lastAckSentSeq) lastAckSentSeq = ackSeq;
+          if (send(msg)) lastAckSentSeq = ackSeq;
+          else ackSendFailed = true;
         }
-        if (pendingAckSeq > ackSeq)
+        if (!ackSendFailed && pendingAckSeq > lastAckSentSeq &&
+            document.visibilityState === "visible")
           schedulePaintAck(pendingAckSeq, pendingAckGen);
       });
     });
   }
   /* ack heartbeat：未送出的 pending ack 每 250ms 補排
-     （hidden 丟棄、rAF 倒退丟棄、watchdog 作廢後皆然），
-     與原生 0.25 秒心跳快照同節奏；已送出不重送、不洗
-     原生 ack 節流桶。靜止畫面靠此維持存活證明。 */
+     （send 失敗、rAF 倒退丟棄、鏈全數收尾後皆然），與原生
+     0.25 秒心跳快照同節奏；已送出不重送、不洗原生 ack
+     節流桶。靜止畫面靠此維持存活證明。 */
   setInterval(function () {
-    if (pendingAckSeq > lastAckSentSeq && !paintAckScheduled &&
+    if (pendingAckSeq > lastAckSentSeq && !paintAckScheduled() &&
         document.visibilityState === "visible")
       schedulePaintAck(pendingAckSeq, pendingAckGen);
   }, 250);
 
-  function render(p) {
-    var receivedMono = monoNow(), receivedWall = Date.now();
-    if (!validatePayload(p)) { showStale(); return; }
+  /* ---------- render latest-only coalescing ----------
+     原生 10Hz 推送在 JS 忙碌/eval 佇列積壓時會連續進來，逐包
+     同步畫（drawBev 等）只會讓畫面落後更多。pending 只保留
+     最新一包（seq 最大者），以 rAF drain（DOM 寫入在該幀
+     paint 前完成，不比同步畫慢一幀）；rAF 被降頻/遮擋拖延
+     時 50ms 計時器兜底 drain，年齡以收到時刻起算、drain 時
+     重判 stale，等待時間計入綠窗不延長。被合併掉的舊包不
+     畫、不逐包 ack——ack 最新 seq 即涵蓋其前 seq（原生以
+     ackSeq 推進並修剪 pending）。驗證失敗/收到即過期的包
+     不進 pending：立即 showStale + 推進 lastSeq + ack，
+     不讓壞包/舊包在 pending 裡延後 fail-closed，也不讓它
+     蓋掉後到更新的合法包（seq 順序把關在入口）。 */
+  var highestSeqSeen = 0;   // 入口見過的最大 seq（含 pending/失敗包）
+  var pendingRender = null; // { p, receivedMono, receivedWall }
+  var pendingRenderRaf = null, pendingRenderTimer = null;
+  function cancelPendingRender() {
+    pendingRender = null;
+    if (pendingRenderRaf != null) {
+      cancelAnimationFrame(pendingRenderRaf);
+      pendingRenderRaf = null;
+    }
+    if (pendingRenderTimer) {
+      clearTimeout(pendingRenderTimer);
+      pendingRenderTimer = null;
+    }
+  }
+  function drainPendingRender() {
+    var item = pendingRender;
+    cancelPendingRender();
+    if (item) processRender(item.p, item.receivedMono, item.receivedWall);
+  }
+  function schedulePendingRender() {
+    if (pendingRenderRaf == null)
+      pendingRenderRaf = requestAnimationFrame(drainPendingRender);
+    if (!pendingRenderTimer)
+      pendingRenderTimer = setTimeout(drainPendingRender, 50);
+  }
+  /* 失敗/過期共用落點：畫面打回 stale、推進 lastSeq、stale
+     畫面雙 rAF 後 ack。不更新 last/lastRenderAt（不餵 stale
+     watchdog、不殘留綠色宣稱）；forceRedraw 時即使 staleShown
+     已真也重畫（renderBody 部分寫入可能已上綠色）。 */
+  function failRender(p, forceRedraw) {
+    cancelPendingRender();
+    if (p.seq > lastSeq) lastSeq = p.seq;
+    if (forceRedraw) staleShown = false;
+    showStale();
+    /* ack 先排（雙 rAF 在同步步驟全跑完後才觸發），後續
+       applyModalInert 即使 throw 也不遺失存活證明。 */
+    schedulePaintAck(p.seq, p.gen);
+    try { applyModalInert(); } catch (e) {}
+  }
+  function processRender(p, receivedMono, receivedWall) {
+    /* drain 時重驗（pending 期間物件若被竄改/狀態漂移仍把關；
+       seq 已在入口以 highestSeqSeen 把關，此處 validate 的
+       seq > lastSeq 仍成立，因 lastSeq 尚未推進到本包）。 */
+    if (!validatePayload(p)) { failRender(p, false); return; }
+    /* hidden 時不畫快照（未上屏不宣稱、回前景第一幀不可是
+       背景期間畫好的舊綠）：打回 stale、推進 seq，ack 記入
+       pending 待回前景強制重排新鏈雙 rAF 後送。 */
+    if (document.visibilityState !== "visible") {
+      failRender(p, false);
+      return;
+    }
     var ageAtReceipt = ageAtReceiptMs(p, receivedWall);
     /* P0 深度圖齡錨定收到時刻：組包圖齡 + 傳輸時間，之後
-       depthAgeLiveMs 以單調時鐘老化；牆鐘倒跳（傳輸為負大值）
-       圖齡不可信記 Infinity，永不新鮮。 */
+       depthAgeLiveMs 以單調時鐘老化（含 coalescing 等待）；
+       牆鐘倒跳（傳輸為負大值）圖齡不可信記 Infinity。 */
     depthAnchorSeq = p.seq;
     depthReceivedMono = receivedMono;
     depthAgeAtReceiptMs = isNum(p.depthAgeMs) ?
       (receivedWall - p.tsMs < -50 ? Infinity :
        p.depthAgeMs + Math.max(0, receivedWall - p.tsMs)) : null;
-    /* 已過期的快照不先畫再蓋：舊寫法 renderBody 先寫入綠色/播報
-       clear 再 showStale，VoiceOver 可能先播假安全。直接進 stale，
-       但 seq/ack 照常推進（ack 等 stale 畫面 paint 後才送，
-       paint 凍結時原生仍能偵測），不誤判 bridge 死亡。 */
-    if (stateStale(p, ageAtReceipt, receivedMono, receivedMono)) {
+    /* 已過期的快照不先畫再蓋：直接進 stale，但 seq/ack 照常
+       推進（ack 等 stale 畫面 paint 後才送，paint 凍結時原生
+       仍能偵測），不誤判 bridge 死亡。年齡含 coalescing 等待
+       （receivedMono 起算），等待不延長綠窗。 */
+    if (stateStale(p, ageAtReceipt, receivedMono, monoNow())) {
       last = p; lastSeq = p.seq; lastRenderAt = receivedMono;
       lastAgeAtReceiptMs = ageAtReceipt;
-      scheduleStaleExpiry(p, ageAtReceipt);
+      scheduleStaleExpiry(p, ageAtReceipt, receivedMono);
       var staleBoot = $("bootLoader");
       if (staleBoot) staleBoot.remove();
       staleShown = false;
       showStale();
-      applyModalInert();
       schedulePaintAck(p.seq, p.gen);
+      try { applyModalInert(); } catch (e) {}
       return;
     }
     try {
       renderBody(p);
     } catch (e) {
-      staleShown = false;   // renderBody 可能已部分畫上綠色，強制覆蓋
-      showStale();
+      /* render 例外也要 ack + 推進 lastSeq：stale 畫面 paint 後
+         ack 證明 JS/paint 存活，原生不誤判凍結重載；last 不
+         更新，綠色不殘留（forceRedraw 覆蓋部分寫入）。 */
+      failRender(p, true);
       return;
     }
+    last = p;
+    lastSeq = p.seq;
+    /* 年齡以收到時刻起算（coalescing 等待 + renderBody 耗時
+       都算在綠窗內，不以畫完時刻重新起算）。 */
+    lastRenderAt = receivedMono;
+    lastAgeAtReceiptMs = ageAtReceipt;
+    /* 快照確認：render 完成且 paint 上螢幕才 ack（雙 rAF，
+       綁 seq+gen），原生以 ack 期限偵測 JS/paint 凍結。ack
+       先排，後續同步步驟（意圖解鎖/到期計時/sheet 同步）
+       即使 throw 也不遺失存活證明；雙 rAF 在同步步驟全跑
+       完後才觸發，ack 仍涵蓋其 DOM 寫入。 */
+    schedulePaintAck(p.seq, p.gen);
     /* 原生快照確認了送出意圖才解鎖主按鈕（render 成功後才清，例外路徑
        不留下已解鎖卻仍 disabled 的按鈕）；在途舊快照（isRunning 與意圖
        相反）不解鎖、不蓋按鈕，逾時解鎖見 setPendingRun。 */
@@ -1653,18 +1844,9 @@
       clearPendingMute();
       paintMuteButton(p.muted, p.muteRemaining, false);
     }
-    last = p;
-    lastSeq = p.seq;
-    /* 年齡以收到時刻起算（renderBody 耗時也算在綠窗內，
-       不以畫完時刻重新起算）。 */
-    lastRenderAt = receivedMono;
-    lastAgeAtReceiptMs = ageAtReceipt;
-    scheduleStaleExpiry(p, ageAtReceipt);
+    scheduleStaleExpiry(p, ageAtReceipt, receivedMono);
     scheduleDepthExpiry(p);
     syncSheetFromNative(p);
-    /* 快照確認：render 完成且 paint 上螢幕才 ack（雙 rAF，
-       綁 seq+gen），原生以 ack 期限偵測 JS/paint 凍結。 */
-    schedulePaintAck(p.seq, p.gen);
     var boot = $("bootLoader");
     if (boot) {
       boot.remove(); applyModalInert();
@@ -1682,6 +1864,37 @@
       paintMuteButton(pendingMute ? pendingMute.muted : p.muted,
         p.muteRemaining, !!pendingMute);
     }
+  }
+  function render(p) {
+    var receivedMono = monoNow(), receivedWall = Date.now();
+    /* seq 順序把關先於驗證：重複/倒退 seq 是亂序或重送，
+       靜默忽略——不 showStale 蓋掉較新畫面、不 ack 舊 seq、
+       不進 pending。seq 本身畸形（缺失/非整數）無從排序與
+       ack，整包 fail-closed 立即 stale 並取消 pending
+       （不畫可能已被壞包取代的舊 pending）。 */
+    if (!p || typeof p !== "object" || Array.isArray(p) ||
+        !isNum(p.seq) || Math.floor(p.seq) !== p.seq || p.seq <= 0) {
+      cancelPendingRender();
+      showStale();
+      return;
+    }
+    if (p.seq <= highestSeqSeen) return;
+    highestSeqSeen = p.seq;
+    /* 驗證失敗立即 fail-closed（不進 coalescing pending 延後
+       stale）：推進 lastSeq、取消較舊 pending、stale 畫面
+       paint 後 ack。後到 seq 更大的合法包照常恢復。 */
+    if (!validatePayload(p)) { failRender(p, false); return; }
+    /* 收到即過期同樣立即 stale，不進 pending 佔位延後恢復包。 */
+    if (stateStale(p, ageAtReceiptMs(p, receivedWall),
+        receivedMono, receivedMono)) {
+      processRender(p, receivedMono, receivedWall);
+      return;
+    }
+    /* latest-only：pending 只留最新包，舊 pending 直接取代
+       不畫。收到時刻隨包保留，年齡/深度圖齡不因等待重置。 */
+    pendingRender = { p: p, receivedMono: receivedMono,
+                      receivedWall: receivedWall };
+    schedulePendingRender();
   }
 
   /* P0 假安全防線：狀態有效年齡 >1.2 秒（引擎停止發布、bridge 只剩
@@ -1719,20 +1932,35 @@
      （seq 前進且未過期）才恢復；pageshow(bfcache) 同理檢查。 */
   document.addEventListener("visibilitychange", function () {
     if (document.visibilityState === "hidden") {
-      if (last && last.isRunning) showStale();
-    } else if (lastStale(monoNow())) {
-      showStale();
-    } else if (pendingAckSeq > 0) {
-      /* hidden 期間未送的 ack 回前景補排（仍須雙 rAF 上屏） */
-      schedulePaintAck(pendingAckSeq, pendingAckGen);
+      /* 清 ack 鏈旗標 + 世代作廢跨 hidden 的鏈，pending render
+         取消（不畫背景舊包）；pendingAckSeq 保留待回前景補 ack。
+         偵測中（含 pending 偵測包未畫）當下打回 stale。 */
+      var pendingRunning = !!(pendingRender && pendingRender.p.isRunning);
+      abandonPaintAckChains();
+      cancelPendingRender();
+      if ((last && last.isRunning) || pendingRunning) showStale();
+    } else {
+      /* 回前景：先 drain pending（年齡重判，過期進 stale），
+         無 pending 且舊狀態過期同樣 stale；之後強制重排 ack
+         新鏈（不論舊鏈旗標狀態，平行鏈 seq 去重），仍須雙
+         rAF 證明現行/stale 畫面上屏才送，不以計時器冒充。 */
+      if (pendingRender) drainPendingRender();
+      else if (lastStale(monoNow())) showStale();
+      schedulePaintAck(pendingAckSeq, pendingAckGen, true);
     }
   });
   window.addEventListener("pagehide", function () {
-    if (last && last.isRunning) showStale();
+    var pendingRunning = !!(pendingRender && pendingRender.p.isRunning);
+    abandonPaintAckChains();
+    cancelPendingRender();
+    if ((last && last.isRunning) || pendingRunning) showStale();
   });
   window.addEventListener("pageshow", function (e) {
-    if (e.persisted && last && last.isRunning) showStale();
+    if (pendingRender) drainPendingRender();
+    else if (e.persisted && last && last.isRunning) showStale();
     else if (lastStale(monoNow())) showStale();
+    /* bfcache 恢復時舊 ack 鏈已死，強制重排新鏈補 ack。 */
+    schedulePaintAck(pendingAckSeq, pendingAckGen, true);
   });
   applyModalInert();   // boot 期間背景 inert（真 modal，停止列除外）
   paintStartButton(false, false);  // boot 未確認：呈現停止且可用

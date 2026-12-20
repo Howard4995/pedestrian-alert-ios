@@ -481,13 +481,24 @@ final class CameraSession: NSObject {
         intentLock.unlock()
     }
 
-    /// 最近合格幀年齡（PTS 年齡與接收年齡取大者；無合格幀 inf）。
-    private func lastQualifiedFrameAge() -> TimeInterval {
+    /// 最近合格幀真年齡（PTS 年齡與接收年齡取大者；無合格幀
+    /// inf）：預覽凍結判定以此為準（串流真幀），不可用偵測
+    /// state 年齡冒充——偵測慢/停擺時預覽仍可能是即時畫面，
+    /// 反之串流凍結時舊 state 年齡亦不可洗白。intentLock
+    /// 保護，任意執行緒可讀。
+    func lastQualifiedFrameAge() -> TimeInterval {
         intentLock.lock()
         let pts = lastQualifiedFramePtsSeconds
         let received = lastQualifiedFrameReceivedUptime
         intentLock.unlock()
         return max(hostNowSeconds() - pts, uptimeNow() - received)
+    }
+
+    /// 最近合格幀年齡毫秒（無合格幀回大值，fail-closed 判凍結）。
+    var lastQualifiedFrameAgeMs: Int {
+        let age = lastQualifiedFrameAge()
+        guard age.isFinite else { return Int.max / 2 }
+        return max(0, Int(min(age, 86_400) * 1000))
     }
 
     private func lastQualifiedFramePts() -> Double {
@@ -1528,11 +1539,18 @@ final class CameraSession: NSObject {
     }
 
     /// 發布預覽驗證聚合狀態（queue）：更新逐層/聚合鏡像，
-    /// 經 onPreviewConfigurationChanged 通知上層；任一層
-    /// 失敗同時要求預覽遮罩（onPreviewInterrupted true），
-    /// 全部通過且已有合格幀才解除遮罩。去重鍵含世代/
-    /// epoch/聚合/reason，同狀態反覆 configureAll 不洗版，
-    /// 換世代/epoch 或結果改變必重報；回呼未設定時不記鍵。
+    /// 經 onPreviewConfigurationChanged 通知上層。逐層幾何
+    /// 驗證失敗只遮罩該層（主預覽看自己的 attach 結果、
+    /// PiP 資格看 pipPreviewAttachVerified），絕不經
+    /// onPreviewInterrupted 拖垮主預覽/cameraReady——PiP 層
+    /// connection 尚未存在/驗證失敗時串流與主預覽仍即時，
+    /// 全域 previewFrozen latch 會把 cameraReady 一併打死
+    /// 且去重後無路徑解除（真機開 PiP 即凍結）。全域凍結
+    /// 只由串流層事件（中斷/啟動中/停止）宣告；全部通過
+    /// 且已有合格幀時在此解除，解除不受去重鍵阻擋（ready
+    /// 當下重評估亦走此路，見 captureOutput 首幀路徑）。
+    /// 去重鍵含世代/epoch/聚合/reason，只去重組態回呼，
+    /// 同狀態反覆 configureAll 不洗版。
     @discardableResult
     private func publishPreviewConfigurationLocked()
         -> PreviewConfigurationStatus {
@@ -1566,14 +1584,16 @@ final class CameraSession: NSObject {
         }
         intentLock.unlock()
         let gen = currentIntent().generation
+        // 解除遮罩先於去重判定：allVerified 當下尚未 ready
+        // 時不解除（fail-closed，首幀前不冒充即時），ready
+        // 後重評估（captureOutput 首幀/格式恢復呼叫本函式）
+        // 即使組態鍵未變也必須解除，去重不可擋解除。
+        if allVerified, isReady {
+            emitPreviewFrozen(false, reason: nil, generation: gen)
+        }
         let key = "\(gen)|\(launchEpoch)|\(allVerified)|"
             + "\(verifiedCount)|\(totalCount)|\(reason ?? "")"
         guard lastEmittedPreviewKey != key else { return status }
-        if totalCount > 0, !allVerified {
-            emitPreviewFrozen(true, reason: reason, generation: gen)
-        } else if allVerified, isReady {
-            emitPreviewFrozen(false, reason: nil, generation: gen)
-        }
         // 鍵一律記錄（含遮罩副作用去重）；回呼後設定者經
         // replayState 補收（該處清鍵並直接回報現況）。
         lastEmittedPreviewKey = key
@@ -2874,6 +2894,10 @@ extension CameraSession: AVCaptureVideoDataOutputSampleBufferDelegate {
             emit(interrupted: false, reason: nil, generation: gen)
             emitReadinessLocked(ready: true, reason: nil,
                                 generation: gen)
+            // ready 當下重評估預覽組態：allVerified 先於
+            // ready 成立時解除被 fail-closed 擋下，此刻
+            // 重跑發布解除遮罩（去重不擋，見該函式）。
+            publishPreviewConfigurationLocked()
         } else if isFormatRecoveryCandidate {
             // 暫時性格式翻轉後新合格幀回來：取消拆組重啟、
             // 清旗標續跑，不永久卡在 interrupted 等手動重啟。
@@ -2890,6 +2914,7 @@ extension CameraSession: AVCaptureVideoDataOutputSampleBufferDelegate {
             emit(interrupted: false, reason: nil, generation: gen)
             emitReadinessLocked(ready: true, reason: nil,
                                 generation: gen)
+            publishPreviewConfigurationLocked()
         }
         lastFramePtsSeconds = ptsSeconds
         markFrameVerified(generation: gen, epoch: epoch,

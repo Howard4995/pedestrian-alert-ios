@@ -214,9 +214,8 @@ final class HotUpdater {
     /// 安裝備份換槽/discard 與 rollback 互斥已修。
     /// 現況（2026-12-20）：公鑰已填入（見 publicKeyBase64）、
     /// manifest URL 已定案、bundle 標記 2026.12.19-1、首包
-    /// 2026.12.20-1、minimumPackVersion="2026.12.20-1"，本機
-    /// 已接通但尚未部署推送。repo 為 private 或 manifest 未
-    /// 部署時 raw URL 抓不到 → outcome=.downloadFailed、誠實
+    /// 2026.12.20-1、minimumPackVersion="2026.12.20-1"，已部署至公開 dist repo
+    /// Howard4995/pedestrian-alert-dist（2026-12-20）。抓不到時 → outcome=.downloadFailed、誠實
     /// 維持 bundled，絕不假裝更新。呼叫端仍須：啟動早期
     /// beginLaunchTrialCheck、偵測狀態 setDetectingActive、
     /// 健康後 confirmHealthy、resolve/activeParameters 套用、
@@ -231,10 +230,10 @@ final class HotUpdater {
     /// 仍逐次驗證其格式/非測試鍵/非小階點。
     static let publicKeyBase64 = "F0fkTjjSivM92ageqdvqfSFhoLHF3utFsGR5voLYrMA="
 
-    /// manifest 託管定案（已接通、未部署推送）：檔案相對此目錄下載，
+    /// manifest 託管定案（已部署公開 dist repo）：檔案相對此目錄下載，
     /// 即 hotupdate-dist/index.html 等三檔與 manifest 同目錄。
     static let defaultManifestURLString =
-        "https://raw.githubusercontent.com/Howard4995/pedestrian-alert-ios/main/hotupdate-dist/manifest.json"
+        "https://raw.githubusercontent.com/Howard4995/pedestrian-alert-dist/main/hotupdate-dist/manifest.json"
     static var defaultManifestURL: URL? {
         URL(string: defaultManifestURLString)
     }
