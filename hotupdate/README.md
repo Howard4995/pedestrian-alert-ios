@@ -135,6 +135,9 @@ App（原生殼）
 | `personThreshold` | 0.35–0.60 | 0.45 |
 | `dangerTtcSeconds` | 1.5–2.2 | 1.8 |
 | `cautionTtcSeconds` | 2.4–3.8 | 3.0 |
+| `predictMissFrames` | 1–10（整數） | 5 |
+| `warningTriggerFrames` | 1–5（整數） | 3 |
+| `warningCancelFrames` | 1–10（整數） | 5 |
 
 跨參數規則以**有效值**（包內值，缺席用上表預設）判定，兩條都要過：
 `cautionTtcSeconds − dangerTtcSeconds ≥ 0.8` 秒，且

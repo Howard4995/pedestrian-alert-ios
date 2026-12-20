@@ -238,12 +238,17 @@ print("reserved-name case-insensitivity ok")
 # caution >= danger * 1.4 (absent key = shell default).
 assert hotupdate.PARAMETER_DEFAULTS == {
     "vehicleNightThreshold": 0.55, "personThreshold": 0.45,
-    "dangerTtcSeconds": 1.8, "cautionTtcSeconds": 3.0}
+    "dangerTtcSeconds": 1.8, "cautionTtcSeconds": 3.0,
+    "predictMissFrames": 5, "warningTriggerFrames": 3,
+    "warningCancelFrames": 5}
 assert hotupdate.PARAMETER_BOUNDS == {
     "vehicleNightThreshold": (0.45, 0.70),
     "personThreshold": (0.35, 0.60),
     "dangerTtcSeconds": (1.5, 2.2),
-    "cautionTtcSeconds": (2.4, 3.8)}
+    "cautionTtcSeconds": (2.4, 3.8),
+    "predictMissFrames": (1, 10),
+    "warningTriggerFrames": (1, 5),
+    "warningCancelFrames": (1, 10)}
 assert hotupdate.MIN_TTC_GAP_SECONDS == 0.8
 assert hotupdate.MIN_CAUTION_DANGER_RATIO == 1.4
 

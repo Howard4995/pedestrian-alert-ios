@@ -208,6 +208,10 @@ struct HotUpdateParameters: Equatable {
     var personThreshold: Double
     var dangerTtcSeconds: Double
     var cautionTtcSeconds: Double
+    /// 追蹤三層幀數（整數值）：消失預測幀／警告觸發幀／警告取消幀。
+    var predictMissFrames: Double
+    var warningTriggerFrames: Double
+    var warningCancelFrames: Double
     var sourceVersion: String
 
     func value(forKey key: String) -> Double? {
@@ -216,6 +220,9 @@ struct HotUpdateParameters: Equatable {
         case "personThreshold": return personThreshold
         case "dangerTtcSeconds": return dangerTtcSeconds
         case "cautionTtcSeconds": return cautionTtcSeconds
+        case "predictMissFrames": return predictMissFrames
+        case "warningTriggerFrames": return warningTriggerFrames
+        case "warningCancelFrames": return warningCancelFrames
         default: return nil
         }
     }
@@ -546,6 +553,9 @@ final class HotUpdater {
         "personThreshold": 0.35...0.60,
         "dangerTtcSeconds": 1.5...2.2,
         "cautionTtcSeconds": 2.4...3.8,
+        "predictMissFrames": 1...10,
+        "warningTriggerFrames": 1...5,
+        "warningCancelFrames": 1...10,
     ]
     static let minimumCautionDangerGapSeconds = 0.8
     static let minimumCautionDangerRatio = 1.4
@@ -560,6 +570,9 @@ final class HotUpdater {
         "personThreshold": 0.45,
         "dangerTtcSeconds": 1.8,
         "cautionTtcSeconds": 3.0,
+        "predictMissFrames": 5,
+        "warningTriggerFrames": 3,
+        "warningCancelFrames": 5,
     ]
 
     /// 全預設參數（bundled / 任何驗證失敗時的消費值）。
@@ -570,6 +583,8 @@ final class HotUpdater {
             ?? HotUpdateParameters(
                 vehicleNightThreshold: 0.55, personThreshold: 0.45,
                 dangerTtcSeconds: 1.8, cautionTtcSeconds: 3.0,
+                predictMissFrames: 5, warningTriggerFrames: 3,
+                warningCancelFrames: 5,
                 sourceVersion: "bundled")
     }
 
@@ -583,6 +598,9 @@ final class HotUpdater {
             guard let bounds = parameterBounds[key],
                   value.isFinite, bounds.contains(value)
             else { return nil }
+            // 幀數參數只收整數值（5.5 幀無語意，整組拒）。
+            if key.hasSuffix("Frames"),
+               value != value.rounded() { return nil }
         }
         // 缺鍵只准用 parameterDefaults；預設表缺鍵是殼 bug，
         // 明確 nil（fail-closed），絕不 ?? 0 靜默代入。
@@ -594,6 +612,9 @@ final class HotUpdater {
               let person = effective("personThreshold"),
               let danger = effective("dangerTtcSeconds"),
               let caution = effective("cautionTtcSeconds"),
+              let predictMiss = effective("predictMissFrames"),
+              let warnTrigger = effective("warningTriggerFrames"),
+              let warnCancel = effective("warningCancelFrames"),
               // 1e-9 浮點容差與簽發端 hotupdate.py / CI 一致：
               // 恰 gap=0.8 的組合（danger 1.6/caution 2.4、
               // 2.0/2.8）在 binary64 差值為 0.7999…，無容差
@@ -608,6 +629,9 @@ final class HotUpdater {
             personThreshold: person,
             dangerTtcSeconds: danger,
             cautionTtcSeconds: caution,
+            predictMissFrames: predictMiss,
+            warningTriggerFrames: warnTrigger,
+            warningCancelFrames: warnCancel,
             sourceVersion: sourceVersion)
     }
 

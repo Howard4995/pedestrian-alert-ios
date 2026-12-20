@@ -1329,9 +1329,15 @@ final class DepthEstimator {
               Double(eligible) >= Double(windowTotal) * 0.50
         else { return nil }
         samples.sort()
-        // p35 而非中位數：框內含背景/較遠身體時中位數系統性報遠
-        // （P0-9）；p35 偏向近端表面，仍避開單點噪聲。
-        return samples[Int(Double(samples.count - 1) * 0.35)]
+        // 框內深度中位數（前景子集）：全框中位數含背景/較遠
+        // 身體時系統性報遠（P0-9），先以全框中位數切前景
+        // （≤中位數×1.25 的近端表面），再取前景子集中位數——
+        // 是中位數的抗噪性、不是單點/低分位噪聲，背景不拉遠。
+        // 之後由 WarningEngine 距離移動平均做時間平滑。
+        let fullMedian = samples[samples.count / 2]
+        let foreground = samples.filter { $0 <= fullMedian * 1.25 }
+        guard !foreground.isEmpty else { return fullMedian }
+        return foreground[foreground.count / 2]
     }
 
     /// 未知障礙區塊：distance 為區塊近面水平距離（p10），latM

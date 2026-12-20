@@ -76,6 +76,9 @@ PARAMETER_BOUNDS = {
     "personThreshold": (0.35, 0.60),
     "dangerTtcSeconds": (1.5, 2.2),
     "cautionTtcSeconds": (2.4, 3.8),
+    "predictMissFrames": (1, 10),
+    "warningTriggerFrames": (1, 5),
+    "warningCancelFrames": (1, 10),
 }
 MIN_TTC_GAP_SECONDS = 0.8
 MIN_CAUTION_DANGER_RATIO = 1.4
@@ -90,6 +93,9 @@ PARAMETER_DEFAULTS = {
     "personThreshold": 0.45,
     "dangerTtcSeconds": 1.8,
     "cautionTtcSeconds": 3.0,
+    "predictMissFrames": 5,
+    "warningTriggerFrames": 3,
+    "warningCancelFrames": 5,
 }
 
 # Resource/data extensions (sync: HotUpdater.allowedExtensions).
@@ -567,6 +573,8 @@ def validate_parameters(params: dict) -> None:
         lo, hi = PARAMETER_BOUNDS[key]
         if not (lo <= float(value) <= hi):
             die(f"parameter {key}={value} outside [{lo}, {hi}]")
+        if key.endswith("Frames") and float(value) != int(float(value)):
+            die(f"parameter {key}={value}: frame counts must be integers")
         if round(float(value), 4) != float(value):
             die(f"parameter {key}={value}: max 4 decimal places "
                 "(canonical formatting limit)")

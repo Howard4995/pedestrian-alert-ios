@@ -3180,6 +3180,36 @@ def measured_width_half_width_errors(file_texts: dict) -> list:
     return errs
 
 
+def check_tracking_filter_contract() -> None:
+    """追蹤三層契約（needle 查原始碼，不依賴 workflow；
+    行為鏡像測試 ci/test_tracking_filter.py）：
+    Kalman 預測框進 IoU 關聯、遲滯觸發/取消接線且
+    cancel 參數不被 predict 遮蔽、距離 MA 與前景中位數、
+    三幀數熱更新參數預設 5/3/5。"""
+    tf = read("Sources/TrackingFilter.swift")
+    engine = read("Sources/WarningEngine.swift")
+    depth = read("Sources/DepthEstimator.swift")
+    hot = read("Sources/HotUpdate.swift")
+    for text, needle, msg in [
+        (tf, "struct BoxKalmanFilter", "缺框 Kalman"),
+        (tf, "struct WarningHysteresis", "缺警告遲滯狀態機"),
+        (tf, "struct DistanceMovingAverage", "缺距離移動平均"),
+        (engine, "predictedBox(at: now)",
+         "IoU 關聯必須用 Kalman 預測框"),
+        (engine, "hysteresisImmediate",
+         "遲滯必須有 danger 豁免"),
+        (engine, "max(snap.hot.predictMissFrames,",
+         "cancel 參數不可被 predict 遮蔽"),
+        (engine, "track.distMA.push(d)", "距離必須入移動平均窗"),
+        (depth, "前景子集", "框內深度必須前景中位數"),
+        (hot, '"predictMissFrames": 5', "預測幀預設必須 5"),
+        (hot, '"warningTriggerFrames": 3', "觸發幀預設必須 3"),
+        (hot, '"warningCancelFrames": 5', "取消幀預設必須 5"),
+    ]:
+        if needle not in text:
+            err(f"tracking filter contract: {msg} ({needle})")
+
+
 def check_unknown_wall_contract() -> None:
     """右牆維修 A+B+C-lite 契約（needle 只查原始碼，
     不依賴 workflow run 行——遠端舊 workflow 未部署
@@ -3345,6 +3375,7 @@ def main() -> int:
     check_pip_landscape_contract()
     check_side_wall_ransac_contract()
     check_unknown_wall_contract()
+    check_tracking_filter_contract()
     check_corridor_60cm_contract()
     for w in warnings:
         print(f"::warning::static checks: {w}")

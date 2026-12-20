@@ -182,6 +182,13 @@ private enum TrackingConfig {
     /// 建 track 累積歷史，接近時不冷啟動；警告門檻不因此放寬。
     static let maxDistanceM: Double = 10.0
     static let maxTracks = 32
+    /// 距離移動平均窗長（幀）：框內深度前景中位數後再 MA 平滑；
+    /// 接近方向繞過 MA（快速通道），只平滑遠離/靜止方向。
+    static let distanceMAWindow = 5
+    // 追蹤三層幀數（消失預測 5／連續觸發 3／消失取消 5）為
+    // 熱更新可調參數 predictMissFrames/warningTriggerFrames/
+    // warningCancelFrames（HotParameters，殼預設 5/3/5），
+    // 不在此寫死；時間上限 coastSeconds 與幀數 whichever-first。
 }
 
 /// 單一障礙物的追蹤狀態：平滑/歷史只屬於這個 track，
@@ -232,6 +239,16 @@ private struct ObstacleTrack {
     /// 最後實測當下 heading：coasting lat 是該座標系，
     /// 發出時須以 Δyaw 旋轉，不可原樣沿用（轉向 P0）。
     var lastYawDeg: Double? = nil
+    /// 框 Kalman（中心+log尺寸+速度）：IoU 關聯預測與消失
+    /// 預測撐框的來源，取代 velX/velY/scaleRate EMA 本體
+    /// （三欄保留為 Kalman 速度鏡像供 cold 成長判定）。
+    var kalman: BoxKalmanFilter? = nil
+    /// 警告遲滯：連續 triggerFrames 幀觸發、消失超過
+    /// cancelFrames 幀取消（danger 等豁免立即觸發）。
+    var hysteresis = WarningHysteresis()
+    /// 距離移動平均窗（遠離方向平滑用）。
+    var distMA = DistanceMovingAverage(
+        capacity: TrackingConfig.distanceMAWindow)
 }
 
 /// 本幀候選偵測（原始距離，未平滑），待 IoU 關聯後才進 track。
@@ -947,6 +964,11 @@ final class WarningEngine: ObservableObject {
             HotUpdater.parameterDefaults["dangerTtcSeconds"] ?? 1.8
         var cautionTtcSeconds: Double =
             HotUpdater.parameterDefaults["cautionTtcSeconds"] ?? 3.0
+        /// 追蹤三層幀數（熱更新可調，預設 5/3/5）：
+        /// 消失預測撐框幀／連續觸發幀／消失取消幀。
+        var predictMissFrames: Int = 5
+        var warningTriggerFrames: Int = 3
+        var warningCancelFrames: Int = 5
     }
     @Published private(set) var hotParameters = HotParameters()
     /// 目前參數來源版號；nil = 殼預設（bundled／未啟用／已退回）。
@@ -979,7 +1001,10 @@ final class WarningEngine: ObservableObject {
             ["vehicleNightThreshold": parameters.vehicleNightThreshold,
              "personThreshold": parameters.personThreshold,
              "dangerTtcSeconds": parameters.dangerTtcSeconds,
-             "cautionTtcSeconds": parameters.cautionTtcSeconds],
+             "cautionTtcSeconds": parameters.cautionTtcSeconds,
+             "predictMissFrames": parameters.predictMissFrames,
+             "warningTriggerFrames": parameters.warningTriggerFrames,
+             "warningCancelFrames": parameters.warningCancelFrames],
             version: version)
     }
 
@@ -1027,6 +1052,19 @@ final class WarningEngine: ObservableObject {
                 next.dangerTtcSeconds = value
             case "cautionTtcSeconds":
                 next.cautionTtcSeconds = value
+            case "predictMissFrames", "warningTriggerFrames",
+                 "warningCancelFrames":
+                // 幀數只收整數，否則整組拒（與 HotUpdater 同語意）。
+                guard value == value.rounded() else {
+                    rejected.append(key); continue
+                }
+                if key == "predictMissFrames" {
+                    next.predictMissFrames = Int(value)
+                } else if key == "warningTriggerFrames" {
+                    next.warningTriggerFrames = Int(value)
+                } else {
+                    next.warningCancelFrames = Int(value)
+                }
             default:
                 // parameterBounds 新增鍵但本檔未接消費端：整組拒，
                 // 不可默默存下假裝生效。
@@ -5105,14 +5143,10 @@ final class WarningEngine: ObservableObject {
         var pairs: [(iou: Double, track: Int, cand: Int)] = []
         for (ti, track) in tracks.enumerated() {
             // 運動預測（P1）：框中心速度＋尺寸變化率外推到本幀。
-            let dtPred = min(max(now - track.lastSeen, 0), 0.5)
-            let scale = exp(min(max(track.scaleRate, -1.5), 1.5) * dtPred)
-            let pw = Double(track.bbox.width) * scale
-            let ph = Double(track.bbox.height) * scale
-            let predicted = CGRect(
-                x: Double(track.bbox.midX) + track.velX * dtPred - pw / 2,
-                y: Double(track.bbox.midY) + track.velY * dtPred - ph / 2,
-                width: pw, height: ph)
+            // Kalman 預測框（中心+log尺寸常速外推，dt 封頂 0.5s
+            // 在 filter 內）；無 filter 的舊 track 退回原框。
+            let predicted = track.kalman?.predictedBox(at: now)
+                ?? track.bbox
             for (ci, cand) in candidates.enumerated() {
                 let sameClass = cand.det.superClass == track.superClass
                     || (!track.fineLabel.isEmpty
@@ -5216,7 +5250,7 @@ final class WarningEngine: ObservableObject {
                 // 新障礙也要進 all 擋車道/綠燈，不可不存在
                 // 讓方向先承諾進它站的車道。近距走廊內由
                 // publish 當警告目標（快速接近不等確認）。
-                func emitProvisional() {
+                func emitProvisional(seenCount: Int = 1) {
                     let hw = 0.35 + (cand.dist ?? 3) * 0.12
                         + (cand.det.widthTruncated ? 0.4 : 0)
                     // 橫向裁切 lat 是界：區間往裁切側延伸
@@ -5244,6 +5278,16 @@ final class WarningEngine: ObservableObject {
                         superClass: cand.det.superClass,
                         areaGrowth: 0, growing: false,
                         hot: snap.hot))
+                    // 警告遲滯（觸發層）：連續未達 triggerFrames
+                    // 且非豁免（danger/裁切/貼臉/極近）時等級壓
+                    // clear——障礙仍進清單擋車道/擋綠，只延遲
+                    // 聲震警告，不延遲存在。danger 永不被遲滯壓。
+                    if seenCount < snap.hot.warningTriggerFrames,
+                       lvl == .caution,
+                       !cand.bottomClipped, !cand.det.tooClose,
+                       (cand.dist ?? 99) > 3.5 {
+                        lvl = .clear
+                    }
                     if cand.bottomClipped || cand.det.tooClose {
                         // 走廊內 danger、走廊外至少 caution
                         // （比照 track 等級下限）：裁切/貼臉
@@ -5383,8 +5427,14 @@ final class WarningEngine: ObservableObject {
                         pendingEntries[idx].count += 1
                         pendingEntries[idx].bbox = cand.det.bbox
                         pendingEntries[idx].t = now
-                        guard pendingEntries[idx].count >= 2 else {
-                            emitProvisional(); continue
+                        // 連續 triggerFrames 幀確認才建 track
+                        // （警告遲滯觸發層，預設 3）；此前每幀
+                        // provisional 進清單擋車道/擋綠。
+                        guard pendingEntries[idx].count
+                                >= snap.hot.warningTriggerFrames else {
+                            emitProvisional(
+                                seenCount: pendingEntries[idx].count)
+                            continue
                         }
                         seedHits = pendingEntries[idx].count
                         seedFirstSeen = pendingEntries[idx].firstT
@@ -5484,7 +5534,8 @@ final class WarningEngine: ObservableObject {
                         if candLevel >= .caution
                             || cand.det.tooClose
                             || cand.bottomClipped {
-                            emitProvisional()
+                            emitProvisional(
+                                seenCount: snap.hot.warningTriggerFrames)
                         }
                     }
                     if let victim {
@@ -5520,6 +5571,15 @@ final class WarningEngine: ObservableObject {
                                       firstSeen: seedFirstSeen,
                                       firstArea: seedFirstArea)
                 nextTrackID += 1
+                // pending 已連續見 seedHits-1 幀（本幀在下方
+                // observeSeen 補滿），遲滯計數繼承不重來。
+                if seedHits > 1 {
+                    for _ in 1..<seedHits {
+                        track.hysteresis.observeSeen(
+                            triggerFrames: snap.hot.warningTriggerFrames,
+                            immediate: false)
+                    }
+                }
             }
 
             // 圖齡補償依運動證據重算：預設全額步速×圖齡
@@ -5623,6 +5683,9 @@ final class WarningEngine: ObservableObject {
                 }
                 track.lastRawDist = d
                 track.lastRawT = now
+                // 距離移動平均入窗（框內深度前景中位數融合後）；
+                // 接近方向下方走快速通道繞過 MA，遠離方向用 MA。
+                let distMAValue = track.distMA.push(d)
                 let recentRaw = Array(track.rawClosingSamples.suffix(3))
                 let rawMedian: Double? = recentRaw.count >= 2
                     ? (recentRaw.count == 2
@@ -5691,8 +5754,11 @@ final class WarningEngine: ObservableObject {
                     } else {
                         track.pendingNearDist = nil
                         let upLimit = max(0.15, 1.2 * dt)
-                        let clamped = min(d, prevDist + upLimit)
-                        dist = prevDist * (1 - alpha) + clamped * alpha
+                        // 遠離方向移動平均（取代 EMA）：MA 仍含
+                        // 近期近值，單幀跳遠被窗平均壓住；不低於
+                        // prevDist（不假裝接近）、不超物理上行限幅。
+                        dist = max(prevDist,
+                                   min(distMAValue, prevDist + upLimit))
                         lat = prevLat * (1 - alpha) + l * alpha
                     }
                 }
@@ -5790,22 +5856,19 @@ final class WarningEngine: ObservableObject {
                 }
             }
             // dist 未知時保留 track 既有平滑值供下幀用，本幀誠實報未知
-            if candTrack[ci] != nil, trackDt > 0.01 {
-                let vx = (Double(cand.det.bbox.midX)
-                          - Double(track.bbox.midX)) / trackDt
-                let vy = (Double(cand.det.bbox.midY)
-                          - Double(track.bbox.midY)) / trackDt
-                track.velX = track.velX * 0.5 + min(max(vx, -1), 1) * 0.5
-                track.velY = track.velY * 0.5 + min(max(vy, -1), 1) * 0.5
-                // 尺寸變化率（P1-15）：面積對數變化率的一半約為
-                // 線性尺寸變化率，供 IoU 預測框放大/縮小。
-                let oldArea = max(Double(track.bbox.width
-                                         * track.bbox.height), 1e-6)
-                let newArea = max(Double(cand.det.bbox.width
-                                         * cand.det.bbox.height), 1e-6)
-                let sr = 0.5 * Darwin.log(newArea / oldArea) / trackDt
-                track.scaleRate = track.scaleRate * 0.5
-                    + min(max(sr, -1.5), 1.5) * 0.5
+            // Kalman 更新：predict 到本幀再融合量測框；
+            // velX/velY/scaleRate 鏡像 filter 速度供 cold 判定。
+            if var kf = track.kalman {
+                kf.update(bbox: cand.det.bbox, t: now)
+                track.kalman = kf
+            } else {
+                track.kalman = BoxKalmanFilter(
+                    bbox: cand.det.bbox, t: now)
+            }
+            if let kf = track.kalman {
+                track.velX = kf.velX
+                track.velY = kf.velY
+                track.scaleRate = kf.scaleRate
             }
             // 跨超類別關聯（P1-15）後類別跟隨最新偵測，標籤誠實。
             track.superClass = cand.det.superClass
@@ -5813,7 +5876,9 @@ final class WarningEngine: ObservableObject {
             track.lastClosingRate = closingRate
             track.lastLevelFactor = cand.levelDistFactor
             track.lastRangeCalibrated = cand.rangeCalibrated
-            track.bbox = cand.det.bbox
+            // track.bbox 存 Kalman 濾波框（抖動平滑後），
+            // 關聯/IoS 以此為準；量測框只進 filter。
+            track.bbox = track.kalman?.box ?? cand.det.bbox
             track.bearing = bearing
             track.lastSeen = now
             track.lastYawDeg = snap.yaw
@@ -5955,6 +6020,20 @@ final class WarningEngine: ObservableObject {
             if cand.bottomClipped || cand.det.tooClose {
                 if inCorridor { level = .danger }
                 else if level < .caution { level = .caution }
+            }
+            // 警告遲滯（觸發層）：連續 triggerFrames 幀才啟動
+            // 聲震等級；豁免立即觸發 = danger/貼臉/裁切/近距
+            // (≤3.5m)/實測短 TTC，遲滯永不遲到危險。未啟動時
+            // caution 壓 clear，障礙仍在清單擋車道/擋綠/雷達。
+            let hysteresisImmediate = level == .danger
+                || cand.det.tooClose || cand.bottomClipped
+                || (dist ?? 99) <= 3.5
+                || (ttcIsMeasured && (ttc ?? 99) <= 2.0)
+            let warningActive = track.hysteresis.observeSeen(
+                triggerFrames: snap.hot.warningTriggerFrames,
+                immediate: hysteresisImmediate)
+            if !warningActive, level == .caution {
+                level = .clear
             }
             let obstacle = Obstacle(
                 id: "track-\(track.id)",
@@ -6098,13 +6177,28 @@ final class WarningEngine: ObservableObject {
             return true
         }
 
-        // Coasting：本幀未關聯、但 0.9 秒內見過的 track 逐一沿用上一幀
-        // （其他物體還在時漏偵測的那個也不消失）；等級保留、TTC 文字清掉
-        // 避免舊倒數冒充即時。超過窗口者已在上方移除。
-        for track in tracks where !emittedTrackIDs.contains(track.id) {
-            // 保留窗（2.5s）只供重現關聯；coasting 顯示
-            // 仍限 coastSeconds，陳舊保留 track 不發出。
-            guard now - track.lastSeen
+        // Coasting（消失預測層）：本幀未關聯的 track 以 Kalman
+        // 預測框撐著沿用上一幀障礙（其他物體還在時漏偵測的
+        // 那個也不消失）；上限 whichever-first：消失
+        // predictMissFrames 幀（預設 5）或 coastSeconds 0.9s，
+        // 過熱降載時時間先到、不讓鬼影變久。警告取消層：
+        // 連續消失超過 warningCancelFrames 幀（預設 5）後
+        // hysteresis 取消、不再發出。保留窗 2.5s 只供重現
+        // 關聯繼承歷史，不發出舊障礙。
+        for ti in tracks.indices
+        where !emittedTrackIDs.contains(tracks[ti].id) {
+            // 每個 evaluable 幀未關聯即記一消失幀（遲滯取消計數）。
+            tracks[ti].hysteresis.observeMissed(
+                cancelFrames: snap.hot.warningCancelFrames)
+            let track = tracks[ti]
+            // 發出上限取預測/取消兩參數大者：cancel>predict 時
+            // 警告撐到取消幀、predict>cancel 時取消後只剩
+            // 預測存在（等級壓 clear，見 append 前），兩參數
+            // 各自有效、互不遮蔽。
+            guard track.hysteresis.missedFrames
+                    <= max(snap.hot.predictMissFrames,
+                           snap.hot.warningCancelFrames),
+                  now - track.lastSeen
                     <= TrackingConfig.coastSeconds,
                   var coasted = track.lastObstacle else { continue }
             // Coasting 只以實測接近速率外推（P0-3/第2輪A
@@ -6213,6 +6307,14 @@ final class WarningEngine: ObservableObject {
                 : coastMeasured
                 ? "短暫漏偵測，距離以實測接近速率外推"
                 : "短暫漏偵測，無實測接近速率，距離未外推，不給閃避方向"
+            // 取消層生效：消失超過 cancelFrames 後警告取消，
+            // 即使預測撐框未到期也只剩 clear 存在標記。
+            if !track.hysteresis.active,
+               track.hysteresis.missedFrames
+                   > snap.hot.warningCancelFrames,
+               coasted.level == .caution {
+                coasted.level = .clear
+            }
             result.append(coasted)
         }
 
