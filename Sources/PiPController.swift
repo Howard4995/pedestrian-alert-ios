@@ -141,6 +141,9 @@ struct PiPRadarState: Sendable, Equatable {
     var rightWallM: Double? = nil
     /// IMU 姿態狀態（非 corrected 時牆線虛線+標註）。
     var sideWallAttitudeStatus: AttitudeStatus = .missing
+    /// 前方車路：range 6 或 10，segments 多邊形 [lat,fwd]
+    var roadRangeM: Double = 6
+    var roadSegments: [[[Double]]] = []
 }
 
 /// PiP 視訊通話型浮窗（運行時開關、預設關，見
@@ -1540,7 +1543,7 @@ private final class PiPRadarView: UIView {
         guard let ctx = UIGraphicsGetCurrentContext() else { return }
         let w = bounds.width, h = bounds.height
         guard w > 40, h > 40 else { return }
-        let rangeM = 6.0
+        let rangeM = state.roadRangeM == 10 ? 10.0 : 6.0
         let egoX = w / 2, egoY = h - 28
         // 橫式窗：上方小字橫幅約 40pt，遠端正方體需
         // 向上留頭部空間，比例以高度為準不溢出橫幅。
@@ -1556,6 +1559,39 @@ private final class PiPRadarView: UIView {
                         y: egoY - rangeM * scale,
                         width: GroundGeometry.corridorWidthM * scale,
                         height: rangeM * scale))
+        // 車行路面（障礙下層）；6-10m 未偵測留空
+        if live, rangeM > 6 {
+            for poly in state.roadSegments.prefix(24)
+            where poly.count >= 3 {
+                ctx.beginPath()
+                for (i, q) in poly.enumerated() where q.count == 2 {
+                    let pt = CGPoint(
+                        x: egoX + min(max(q[0], -3.8), 3.8) * scale,
+                        y: egoY - q[1] * scale)
+                    if i == 0 { ctx.move(to: pt) }
+                    else { ctx.addLine(to: pt) }
+                }
+                ctx.closePath()
+                ctx.setFillColor(UIColor(red: 0.29, green: 0.31,
+                    blue: 0.35, alpha: 0.45).cgColor)
+                ctx.fillPath()
+            }
+            ctx.setStrokeColor(UIColor(red: 0.85, green: 0.60,
+                blue: 0.17, alpha: 0.95).cgColor)
+            ctx.setLineWidth(2)
+            ctx.beginPath()
+            ctx.move(to: CGPoint(x: egoX - 3.4 * scale,
+                                 y: egoY - 6 * scale))
+            ctx.addLine(to: CGPoint(x: egoX + 3.4 * scale,
+                                    y: egoY - 6 * scale))
+            ctx.strokePath()
+            drawText("6–10m 未偵測",
+                     at: CGPoint(x: egoX, y: egoY - 6 * scale - 18),
+                     size: 12, bold: true,
+                     color: UIColor(red: 0.55, green: 0.35,
+                                    blue: 0.04, alpha: 1),
+                     centered: true)
+        }
         // 距離圈
         ctx.setStrokeColor(UIColor(red: 0.31, green: 0.37, blue: 0.43, alpha: 0.7).cgColor)
         ctx.setLineWidth(1.4)
@@ -1591,7 +1627,7 @@ private final class PiPRadarView: UIView {
                 } else if let dist = o.distM {
                     let lat = o.latM ?? sin(min(max(o.bearingDeg, -60), 60) * .pi / 180) * dist
                     x = min(max(egoX + lat * scale, 44), w - 44)
-                    y = min(max(egoY - min(dist, rangeM) * scale, 96), h - 40)
+                    y = min(max(egoY - min(dist, 6.0) * scale, 96), h - 40)
                 } else {
                     let a = min(max(o.bearingDeg * .pi / 180, -1.05), 1.05)
                     x = egoX + sin(a) * (rangeM * scale - 14)
