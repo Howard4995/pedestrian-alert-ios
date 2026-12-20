@@ -5482,6 +5482,7 @@ final class WarningEngine: ObservableObject {
             // 不再以 bbox 貼邊推估。
             let widthTruncated = cand.det.widthTruncated
             let halfWidth: Double
+            var measuredSpan: Double? = nil
             if let dist {
                 // 框緣 lat 用 fail-closed 版；任一緣不可評估
                 // 時跨度以保守值計，不退近似。
@@ -5508,6 +5509,7 @@ final class WarningEngine: ObservableObject {
                     tiltDeg: snap.tilt, rollDeg: snap.roll)
                 let span = (latR != nil && latL != nil)
                     ? abs(latR! - latL!) : 1.2
+                measuredSpan = (latR != nil && latL != nil) ? span : nil
                 // 半寬吸收不確定性（第5輪整合 expandedHalfWidthM
                 // ＋既有距離比例項取大，不縮小既有保守量）：
                 // expanded 含校準/FOV 相對誤差；舊式含未校準
@@ -5629,7 +5631,7 @@ final class WarningEngine: ObservableObject {
                        : cand.src + "；新目標，距離估計中")
                     : cand.src,
                 halfWidth: halfWidth,
-                widthM: dist.map { _ in min(max(span, 0.05), 12.0) },
+                widthM: measuredSpan.map { min(max($0, 0.05), 12.0) },
                 // 數值 TTC：實測優先；新 track 首幀可為 provisional
                 // 先驗（進等級至 caution、不顯示、不冒充實測）；
                 // 皆無時以 dist/walkSpeed 先驗供目標挑選。
@@ -6362,7 +6364,6 @@ final class WarningEngine: ObservableObject {
             let duplicated = latNow.map {
                 mergeCoveredUnknown(latNow: $0,
                                     halfWidth: coastHalfWidth,
-                widthM: min(max(coast.halfWidth*2,0.05),12.0),
                                     distNow: distNow)
             } ?? false
             guard !duplicated else { continue }
@@ -6414,6 +6415,7 @@ final class WarningEngine: ObservableObject {
                     ? "未知障礙短暫未更新，距離以實測速率外推"
                     : "未知障礙短暫未更新，無實測接近速率，不給閃避方向",
                 halfWidth: coastHalfWidth,
+                widthM: min(max(coast.halfWidth*2,0.05),12.0),
                 ttc: distNow / max(abs(coast.rate), 0.6),
                 ttcIsMeasured: coast.rate > 0.3,
                 widthTruncated: coast.widthTruncated,
