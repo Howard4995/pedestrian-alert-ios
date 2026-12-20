@@ -1494,14 +1494,15 @@ private final class PiPVideoCallViewController:
                 red: 0.35, green: 0.35, blue: 0.38, alpha: 0.95)
             bannerLabel.textColor = .white
         }
-    
+    }
+
     func applyRadar(_ state: PiPRadarState) {
         pendingRadar = state
         guard isViewLoaded else { return }
         radarView.state = state
     }
 }
-}
+
 /// PiP 雷達圖（BEV）：淺色底、自己在下方、障礙物 3D 正方體
 /// （邊長 = 實測 widthM）、角度左上角數字、距離圈 3/6m。
 /// stale/未運行時灰化並明示，不假綠、不畫殘留障礙冒充即時。
