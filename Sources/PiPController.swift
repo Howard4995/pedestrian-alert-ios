@@ -3073,7 +3073,7 @@ private final class PiPRadarView: UIView {
         let hpx = min(max(heightM * scale, minPx), bounds.height * 0.6)
         // 斜移遠緣不越 cap 線（同 bridge 2D dx 截斷）
         let dx = min(hpx * 0.18, 18,
-                     2 * max(cy - capY, 0)), dy = -dx
+                     CGFloat(2) * max(cy - capY, 0)), dy = -dx
         let x0 = cx - wpx / 2 - dx / 2, y0 = cy - hpx - dy / 2
         var faces: [UIColor]
         if !state.gateReady {
@@ -3212,7 +3212,7 @@ private final class PiPRadarView: UIView {
                       bounds.height * 0.6)
         // 斜移遠緣不越 cap 線（同 bridge 2D）
         let dx = min(max(depthM * scale * 0.5, 3), 18,
-                     2 * max(cy - capY, 0))
+                     CGFloat(2) * max(cy - capY, 0))
         let dy = -dx
         let x0 = cx - wpx / 2 - dx / 2, y0 = cy - hpx - dy / 2
         let faces = facesForLevel(level).map {

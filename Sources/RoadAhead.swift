@@ -2078,17 +2078,17 @@ enum RoadAhead {
         "disused", "abandoned", "razed", "demolished",
         "destroyed", "removed", "nonexistent", "ruined",
         "erased"]
-    private static let enumKeys: Set<String> = [
+    private static let enumKeys: Set<String> = Set([
         "highway", "area:highway", "service", "amenity", "bridge",
         "tunnel", "covered", "indoor", "location", "motorroad",
         "expressway", "type", "route", "man_made", "area",
-    ].union(lifecycleKeys)
-    private static let filterKeys: Set<String> = [
+    ]).union(lifecycleKeys)
+    private static let filterKeys: Set<String> = Set([
         "bridge", "tunnel", "covered", "indoor", "location",
         "layer", "level", "motorroad", "expressway", "service",
         "amenity", "man_made", "opening_date", "start_date",
         "end_date",
-    ].union(lifecycleKeys)
+    ]).union(lifecycleKeys)
 
     private static func isAccessKey(_ k: String) -> Bool {
         accessRanks.contains { k == $0 || k.hasPrefix($0 + ":") }
