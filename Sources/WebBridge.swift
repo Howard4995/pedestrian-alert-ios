@@ -100,8 +100,8 @@ struct WebUIPayload: Encodable {
         var right: SideWallDTO
         /// IMU 姿態狀態標註（corrected/unstable/uncorrected/
         /// missing）；舊包忽略新欄，缺欄 JS 標未確認。
-        var attitudeStatus: String
-        var imuDelayMs: Int?
+        var attitudeStatus: String = "missing"
+        var imuDelayMs: Int? = nil
     }
     struct Settings: Encodable {
         var phoneHeightM: Double
