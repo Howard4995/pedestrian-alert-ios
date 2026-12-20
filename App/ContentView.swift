@@ -574,6 +574,8 @@ final class HotUpdateSession: ObservableObject {
 
     private func handleOutcome(engine: WarningEngine,
                                outcome: HotUpdateOutcome) {
+        WebDiagnostics.shared.setHotUpdate(
+            "\(outcome) vm=\(HotUpdater.lastVerifyFailure)")
         let state = HotUpdater.readState()
         let maintain = "維持\(effectiveText)\(pendingSuffix)"
         switch outcome {
@@ -667,7 +669,10 @@ final class HotUpdateSession: ObservableObject {
             statusText = "熱更新檢查失敗（下載逾時），\(maintain)"
             scheduleFailureRetry(engine: engine)
         case .slotInvalid:
-            statusText = "熱更新檢查失敗（更新包重驗失敗），\(maintain)"
+            let vm = HotUpdater.lastVerifyFailure
+            WebDiagnostics.shared.setHotUpdate(
+                "slotInvalid \(vm)")
+            statusText = "熱更新檢查失敗（更新包重驗失敗 \(vm)），\(maintain)"
             scheduleFailureRetry(engine: engine)
         case .belowReplayFloor(let version):
             statusText = HotUpdater.packVersionKey(version) != nil
@@ -3564,6 +3569,7 @@ struct ContentView: View {
             Text("document URL：\(webDiag.documentURL)")
             Text("ready：\(webDiag.readyState)")
             Text("ack：\(webDiag.ackState)")
+            Text("熱更新：\(webDiag.hotUpdateState)")
             ForEach(Array(webDiag.lines.suffix(12).enumerated()),
                     id: \.offset) { _, line in
                 Text(line)
