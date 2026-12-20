@@ -109,6 +109,9 @@ final class HotUpdateSession: ObservableObject {
     private var settleRetryTask: Task<Void, Never>?
     private var confirmRetryTask: Task<Void, Never>?
     private var idleRecheckTask: Task<Void, Never>?
+    /// 偵測中定期抓取暫存迴圈（每 300 秒只 checkAndApply，
+    /// 見 startDetectingCheckLoop）；停偵測即取消。
+    private var detectingCheckTask: Task<Void, Never>?
     /// 內建版介面未就緒的有界自動重載（見
     /// scheduleBundledAutoReload）：計數只在 ready 成功或
     /// 使用者手動重載時歸零，失敗本身不歸零，不無限重載。
@@ -234,14 +237,15 @@ final class HotUpdateSession: ObservableObject {
         return (false, nil)
     }
 
-    /// 作用槽是否為參數包（無 UI 檔）：版號須與作用槽相符
-    /// 且 activePackHasUI()==false。參數包的成對形態是
+    /// 作用槽是否為參數包（無 UI 檔）：以
+    /// activePackKind(expectedVersion:) 綁版號判定，槽內容
+    /// 未重驗通過/版號不符一律非參數包（不以「無 UI 檔」
+    /// 把壞槽誤認參數包）。參數包的成對形態是
     /// （介面=nil 內建、參數=新版），不是 split-brain。
     private func activePackIsParamOnly(version: String?) -> Bool {
-        guard let version,
-              HotUpdater.readState().version == version
-        else { return false }
-        return !HotUpdater.activePackHasUI()
+        guard let version else { return false }
+        return HotUpdater.activePackKind(
+            expectedVersion: version) == .paramOnly
     }
 
     /// 介面版/參數版成對判定：同版（含皆 nil 內建一對），
@@ -309,16 +313,23 @@ final class HotUpdateSession: ObservableObject {
         syncDetectingGate(engine: engine)
         let paramVersion = engine.hotParameterVersion
         var blockedReason: String?
+        // ui 判定之前先擋：啟動消費未完成或參數套用驗證
+        // 進行中時，介面/參數成對狀態尚未定案（即使 ui
+        // 已知且暫時同版，套用完成瞬間參數即換版），一律
+        // 不進偵測，等消費/套用結算完成再啟動。
+        if applyInFlightGeneration != nil || !launchConsumed {
+            blockedReason = "熱更新啟動消費/參數套用驗證尚未完成，"
+                + "介面/參數尚未同步成對"
+        }
         let ui = uiPairVersion()
-        if ui.known,
+        if blockedReason == nil, ui.known,
            !uiParamPairMatches(uiVersion: ui.version,
                                paramVersion: paramVersion) {
             blockedReason = "介面版（\(ui.version ?? "內建版")）與"
                 + "參數版（\(paramVersion ?? "殼預設")）不一致"
-        } else if !ui.known,
-                  applyInFlightGeneration != nil || !launchConsumed {
-            // 介面版未知且消費/驗證未完成：作用槽預測版與
-            // 參數不同版時，介面可能已先載新版，擋下等成對。
+        } else if blockedReason == nil, !ui.known {
+            // 介面版未知：作用槽預測版與參數不同版時，
+            // 介面可能已先載新版，擋下等成對。
             let predicted = predictedUIVersion(
                 state: HotUpdater.readState())
             if !uiParamPairMatches(uiVersion: predicted,
@@ -347,7 +358,11 @@ final class HotUpdateSession: ObservableObject {
             lastStartBlockAnnounceUptime = now
             announce("介面與參數版本尚未同步，暫不啟動偵測")
         }
-        if isForeground {
+        // 消費/套用進行中被擋時不結算：settlePending 會
+        // 重入 applyActive、取消進行中的套用驗證；等其
+        // 完成結算（finishApply/checkIfIdle）自然收斂。
+        if isForeground, applyInFlightGeneration == nil,
+           launchConsumed {
             checkStateDrift(engine: engine)
             _ = settlePending(engine: engine)
         }
@@ -429,6 +444,7 @@ final class HotUpdateSession: ObservableObject {
         if running {
             retryTask?.cancel(); retryTask = nil
             idleRecheckTask?.cancel(); idleRecheckTask = nil
+            startDetectingCheckLoop(engine: engine)
             if let staged = HotUpdater.pendingStagedVersion() {
                 statusText = "熱更新 \(staged) 已下載暫存"
                     + "（尚未切換作用槽）；偵測中不切換"
@@ -441,14 +457,27 @@ final class HotUpdateSession: ObservableObject {
                     + "偵測中請勿重新載入介面，以免介面先切新版、"
                     + "參數仍舊版"
             }
-        } else if isForeground {
+        } else {
+            // 停偵測即取消抓取迴圈（背景停偵測亦然）；
+            // 已在飛的 checkAndApply 無取消語意，會自行
+            // 完成並只暫存，下方結算/回前景結算接手。
+            detectingCheckTask?.cancel()
+            detectingCheckTask = nil
+            guard isForeground else { return }
             // 停偵測觸發：先漂移偵測（偵測中 bridge discard
             // 退 bundled 等，pendingSync 在此補記），ready
             // 延後的健康確認補寫，再結算，否則檢查。
             checkStateDrift(engine: engine)
             tryConfirmAwaitingFromReady(engine: engine)
             if !settlePending(engine: engine) {
-                checkIfIdle(engine: engine, force: false)
+                if checking {
+                    // 偵測中抓取仍在飛：暫存尚未落地，
+                    // 等其完成後由結算重試接手套用，
+                    // 不在此疊加 checkIfIdle。
+                    scheduleSettleRetry(engine: engine)
+                } else {
+                    checkIfIdle(engine: engine, force: false)
+                }
             }
         }
         // 背景停偵測（鎖屏 suspend）不在此套用，等回前景。
@@ -911,6 +940,58 @@ final class HotUpdateSession: ObservableObject {
         }
     }
 
+    /// 偵測中定期抓取（每 300 秒）：只呼叫
+    /// updater.checkAndApply() 下載驗證暫存——閘門
+    /// setDetectingActive(true) 使核心只 staged 不切槽；
+    /// 跳過模型下載與 settle（不切 UI/參數、不重建
+    /// WebView），暫存由停偵測且回前景的結算套用。
+    /// onRunningChanged 啟動、停偵測取消；首次抓取在
+    /// 偵測滿 300 秒後（啟動/閒置檢查已涵蓋起點）。
+    private func startDetectingCheckLoop(engine: WarningEngine) {
+        detectingCheckTask?.cancel()
+        detectingCheckTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(300))
+                guard let self, !Task.isCancelled,
+                      engine.isRunning else { return }
+                await self.detectingFetchOnce(engine: engine)
+            }
+        }
+    }
+
+    /// 偵測中單次抓取：與閒置檢查共用 checking 單飛旗標
+    /// （檢查進行中跳過本輪，不疊加 checkAndApply）；
+    /// 殼版號/啟用前提/manifest 不合法時不查（不記失敗）。
+    /// 結果不走 handleOutcome：不排重試/定期重查、不宣讀、
+    /// 不 settle，只在已暫存時更新狀態文案；失敗等下一輪
+    /// 或停偵測後的閒置檢查。
+    private func detectingFetchOnce(engine: WarningEngine) async {
+        guard engine.isRunning, !checking,
+              let shellVersion, HotUpdater.isActivationAllowed,
+              let updater = updater ?? HotUpdater.makeDefault(
+                  shellVersion: shellVersion,
+                  bundledVersion: bundledMarkerVersion ?? "bundled")
+        else { return }
+        self.updater = updater
+        // 抓取前重申閘門：偵測中一律不可切槽，只暫存。
+        HotUpdater.setDetectingActive(true)
+        checking = true
+        lastCheckUptime = ProcessInfo.processInfo.systemUptime
+        _ = await updater.checkAndApply()
+        checking = false
+        if engine.isRunning,
+           let staged = HotUpdater.pendingStagedVersion() {
+            statusText = "熱更新 \(staged) 已下載驗證並暫存"
+                + "（尚未切換作用槽）；偵測中不切換"
+                + "（目前仍為\(effectiveText)），"
+                + "停止偵測且回前景後套用"
+        }
+        // 抓取途中停偵測：暫存已落地者由停偵測結算套用，
+        // 尚未落地者由停偵測排的 scheduleSettleRetry 在
+        // 本呼叫完成後接手（背景停偵測則回前景結算），
+        // 不在此 settle。
+    }
+
     /// 前景待機定期重查（10 分鐘；偵測中/背景不查）。
     private func scheduleIdleRecheck(engine: WarningEngine) {
         idleRecheckTask?.cancel()
@@ -931,6 +1012,12 @@ final class HotUpdateSession: ObservableObject {
         guard isForeground, !engine.isRunning else {
             return false
         }
+        // 參數套用驗證進行中不結算：pending/staged 分支會
+        // 重入 applyActive 取消進行中的驗證，discard/同步
+        // 亦與 finishApply 競態。回 true 表示結算已在進行，
+        // 呼叫端勿再 checkIfIdle 疊加檢查；剩餘待辦由套用
+        // 完成後的檢查/下一個生命週期事件再結算。
+        guard applyInFlightGeneration == nil else { return true }
         // 順序：已切槽 pending 先套用確認（試啟動未確認時
         // 暫存切槽會被核心拒絕並丟棄暫存）；其次 staged
         // 暫存切槽（新包取代舊版 discard/同步）；再 discard。
@@ -1009,6 +1096,9 @@ final class HotUpdateSession: ObservableObject {
 
     /// busy 後重試結算（暫存切槽/discard）：前景未偵測
     /// 且無檢查進行中才真的結算，其餘等待不吃額度。
+    /// 停偵測時偵測中抓取仍在飛（checking）亦走此路：
+    /// 等抓取完成、暫存落地後結算；抓完無暫存則補一輪
+    /// 閒置檢查（節流把關），不讓暫存 stranded。
     private func scheduleSettleRetry(engine: WarningEngine) {
         settleRetryTask?.cancel()
         settleRetryTask = Task { @MainActor [weak self] in
@@ -1017,10 +1107,14 @@ final class HotUpdateSession: ObservableObject {
                 guard let self,
                       self.discardRetry != nil
                           || HotUpdater.hasPendingStagedInstall
+                          || self.checking
                 else { return }
                 if self.isForeground,
                    !engine.isRunning, !self.checking {
-                    _ = self.settlePending(engine: engine)
+                    if !self.settlePending(engine: engine) {
+                        self.checkIfIdle(engine: engine,
+                                         force: false)
+                    }
                     return
                 }
             }
@@ -1801,8 +1895,9 @@ final class HotUpdateSession: ObservableObject {
     }
 
     /// 單一健康 task（新排程取消舊的）：綁版號+世代+失敗集數，
-    /// 只累計前景時間（背景凍結不計、不 discard 好包）；
-    /// 持續失敗 5 秒前景時間才判死。確認窗只做失敗判定與
+    /// 只累計前景未偵測時間（背景/偵測中凍結不計、
+    /// 不 discard 好包）；持續失敗 5 秒才判死。
+    /// 確認窗只做失敗判定與
     /// 退內建後的成對核對，永不以「6 秒未失敗」推論健康
     /// 確認——確認只認 bridge ready 正向證明（參數包認
     /// bundled ready），ready 到達即確認並取消本 task。
@@ -1822,6 +1917,13 @@ final class HotUpdateSession: ObservableObject {
                       generation == self.healthGeneration,
                       self.effectiveVersion == version else { return }
                 guard self.isForeground else { continue }
+                // 偵測中不累計失敗（亦不推進確認窗）：介面
+                // 異常不打斷進行中的偵測、不在此 discard，
+                // 停止偵測後重新累計滿 5 秒才判死。
+                if engine.isRunning {
+                    failureSeconds = 0
+                    continue
+                }
                 activeSeconds += 1
                 if self.loadFailed {
                     failureSeconds += 1

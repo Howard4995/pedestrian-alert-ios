@@ -75,6 +75,14 @@
   解析 Swift 錨點）則改驗讀取證據，兩種形狀都不得靜默漂移）、
   verify_ipa WebUI allowlist 含
   version.json
+- 熱更新狀態機 harness（P0-8）：workflow macOS job 以 swiftc
+  編 Sources/HotUpdate.swift + ci/webdiagnostics_stub.swift +
+  ci/hotupdate_state_check.swift 並實跑（canonical step 同樣
+  帶 stub，兩處編譯都不得拿掉 stub）；harness 內容含
+  installGate/writeState/confirmHealthy/beginLaunchTrialCheck/
+  rollback 案例、隔離 UserDefaults suite、dist 真包 fixture
+  動態版號（寫死包版號/碰標準 defaults 域即紅），stub 維持
+  Foundation-only 且不進 App target
 - verify_model_io.swift：.mlpackage 走 compileModel、含合成推論、
   偵測模型 classLabels 恰為 COCO 80 順序斷言（Detector 載入契約，
   缺了 bundled 標籤錯位會到真機才拒載失明）；verify_models.py
@@ -181,6 +189,11 @@ _COMMAND_NEEDLES = {
     "ci/verify_models.py",
     "ci/verify_model_io.swift",
     "ci/canonical_vector_check.swift",
+    "ci/hotupdate_state_check.swift",
+    "ci/webdiagnostics_stub.swift",
+    # 執行 needle 帶 fixture 參數：編譯行 -o 後的同名路徑
+    # 只是產物、不是執行，不得冒充執行把關。
+    '"$RUNNER_TEMP/hotupdate_state_check" hotupdate-dist',
     "canonical_test_vectors()",
 }
 _SWALLOW_SEGMENTS = ("true", ":", "exit 0")
@@ -499,6 +512,12 @@ WORKFLOW_RUN_REQUIRED = [
     ("canonical_test_vectors()", "python canonical vector check"),
     ("ci/canonical_vector_check.swift",
      "Swift canonical vector check"),
+    ("ci/hotupdate_state_check.swift",
+     "Swift hotupdate state machine check compile"),
+    ('"$RUNNER_TEMP/hotupdate_state_check" hotupdate-dist',
+     "Swift hotupdate state machine check execution"),
+    ("ci/webdiagnostics_stub.swift",
+     "WebDiagnostics stub in Swift harness compiles"),
     ("python3 ci/verify_ipa.py", "IPA structure step"),
     ("ci/verify_models.py", "model hash verification step"),
     ("ci/verify_model_io.swift", "model I/O + inference step"),
@@ -650,7 +669,11 @@ def workflow_required_errors(yml: str) -> list:
     # preflight 那行掩蓋）。
     min_counts = {"python3 ci/static_checks.py": 2,
                   "ci/verify_models.py": 2,
-                  "ci/verify_model_io.swift": 2}
+                  "ci/verify_model_io.swift": 2,
+                  # stub 須同時進 canonical 與狀態機兩處
+                  # swiftc 編譯：只剩一處代表另一 harness
+                  # 被拿掉 stub（編不過或被一併刪除）。
+                  "ci/webdiagnostics_stub.swift": 2}
     for needle, label in WORKFLOW_RUN_REQUIRED:
         found = sum(1 for line in run_lines
                     if line_executes_needle(line, needle))
@@ -1451,6 +1474,96 @@ def check_verify_script():
             ("_class_label_errors", "classLabels order check")]:
         if needle not in models_py:
             err(f"verify_models.py missing {label} ({needle!r})")
+
+
+def hotupdate_state_harness_errors(harness: str,
+                                   stub: str) -> list:
+    """P0-8 狀態機 harness/stub 內容契約（mutation 可測）。
+
+    workflow run 行把關只證明 harness 被編譯/執行；案例本體
+    被刪空、改碰標準 defaults 域、寫死 dist 版號（換版即假
+    紅/假綠）、或 stub 混入 UIKit（CLI 編不過）都必須紅。
+    """
+    errs = []
+    for needle, label in [
+            ("installGate(", "installGate cases"),
+            ("writeState(", "writeState cases"),
+            ("confirmHealthy(", "confirmHealthy cases"),
+            ("beginLaunchTrialCheck(",
+             "beginLaunchTrialCheck cases"),
+            ("rollbackActiveState(", "rollback cases"),
+            ("UserDefaults(suiteName:",
+             "isolated UserDefaults suite"),
+            ("removePersistentDomain",
+             "isolated suite cleanup"),
+            ("baseDirectoryOverride",
+             "temp base directory override"),
+            ("hotupdate-dist", "dist real-pack fixture"),
+            ("manifest.json", "dynamic dist manifest read"),
+            ("slot-complete.json", "slot fixture marker"),
+            ("--phase", "subprocess phase cases "
+             "(trial one-shot/session suppression)")]:
+        if needle not in harness:
+            errs.append(
+                f"ci/hotupdate_state_check.swift missing "
+                f"{label} ({needle!r}); state machine "
+                f"contract cases must not be removed")
+    if "UserDefaults.standard" in harness:
+        errs.append(
+            "ci/hotupdate_state_check.swift touches "
+            "UserDefaults.standard; cases must use isolated "
+            "suites so they cannot pollute/read real state")
+    if re.search(r"\d{4}\.\d{2}\.\d{2}-\d+", harness):
+        errs.append(
+            "ci/hotupdate_state_check.swift hardcodes a "
+            "pack version; dist/bundled versions must be "
+            "read dynamically from the fixture")
+    if "Thread.sleep" in harness or "Task.sleep" in harness:
+        errs.append(
+            "ci/hotupdate_state_check.swift sleeps; "
+            "provisional promotion must be exercised via "
+            "trial attempts, not wall-clock waits")
+    for needle, label in [
+            ("@MainActor", "@MainActor isolation"),
+            ("final class WebDiagnostics",
+             "WebDiagnostics type"),
+            ("static let shared", "shared singleton"),
+            ("func log(_", "log(_:) interface")]:
+        if needle not in stub:
+            errs.append(
+                f"ci/webdiagnostics_stub.swift missing "
+                f"{label} ({needle!r}); HotUpdate.swift "
+                f"links against this exact shape")
+    stub_code = "\n".join(
+        line.split("//", 1)[0] for line in stub.splitlines())
+    for forbidden in ("import UIKit", "import Combine",
+                      "ObservableObject"):
+        if forbidden in stub_code:
+            errs.append(
+                f"ci/webdiagnostics_stub.swift contains "
+                f"{forbidden!r}; stub must stay "
+                f"Foundation-only for CLI swiftc")
+    return errs
+
+
+def check_hotupdate_state_harness():
+    harness = read("ci/hotupdate_state_check.swift")
+    stub = read("ci/webdiagnostics_stub.swift")
+    for e in hotupdate_state_harness_errors(harness, stub):
+        err(e)
+    # stub 只供 CI harness 連結，絕不進 App target：project
+    # 引用 stub 會與真實 WebDiagnostics 重複定義/或取代它。
+    if "webdiagnostics_stub" in read("project.yml"):
+        err("project.yml references ci/webdiagnostics_stub.swift; "
+            "the stub must never enter the app target")
+    if "hotupdate_state_check" in read("project.yml"):
+        err("project.yml references ci/hotupdate_state_check.swift; "
+            "the harness must never enter the app target")
+    # 真實 WebDiagnostics 仍須存在（stub 不是取代品）。
+    real = read("Sources/WebDiagnostics.swift")
+    if "class WebDiagnostics" not in real:
+        err("Sources/WebDiagnostics.swift missing "
+            "WebDiagnostics class; ci stub is not a replacement")
 
 
 PACK_VERSION_RE = re.compile(
@@ -2804,6 +2917,7 @@ def main() -> int:
     check_privacy_and_icon()
     check_sources_readonly()
     check_verify_script()
+    check_hotupdate_state_harness()
     check_hotupdate()
     for w in warnings:
         print(f"::warning::static checks: {w}")
@@ -2823,7 +2937,7 @@ def main() -> int:
           "version sync/seed shape/dist root layout (absent = "
           "fail)/dist-WebUI trio sync + 1200ms/640 contract/"
           "bridge contract tests + public dist repo job in "
-          "workflow)")
+          "workflow + hotupdate state machine harness/stub)")
     return 0
 
 

@@ -7,15 +7,19 @@
    碰不到 safetyGate（見 HotUpdate.swift 邊界）。
    協定：
      JS -> 原生：window.webkit.messageHandlers.native.postMessage({type, ...})
-       type: ready {gen} | ack {seq, gen} | start | stop | toggleMute |
+       type: ready {gen} | ack {seq, gen, render} | start | stop | toggleMute |
              settingsOpen | settingsClose | settings {values:{...}} |
              clearSettings（單一定版，無別名）
      原生 -> JS：window.PedestrianUI.render(payload)   // 10Hz 快照，見 WebBridge.swift
-       render 經 latest-only coalescing 只畫最新 pending；畫完
-       （含驗證失敗/render 例外/已過期時畫出的 stale 畫面）經
-       雙 requestAnimationFrame 回 ack{seq,gen} 並推進 lastSeq
-       （綁快照世代；雙 rAF 不證明已上屏，原生以擷取錨點
-       deadline 封頂 ack 效力並偵測 JS 與 paint 凍結）。
+       render 經 latest-only coalescing 只畫最新 pending；處理完
+       經雙 requestAnimationFrame 回 ack{seq,gen,render} 並推進
+       lastSeq（綁快照世代）。render 為該包實際結果：
+       ok（renderBody 完整成功）| stale（已過期，畫 stale 畫面）|
+       invalid（驗證失敗）| exception（renderBody throw）|
+       hidden（hidden 時收到、未畫）。只有 ok 是 paint 健康證明；
+       非 ok ack 只證明 JS/雙 rAF 存活，原生不據此 paint-confirm、
+       續綠窗、認指紋或確認健康（雙 rAF 本身亦不證明已上屏，
+       原生以擷取錨點 deadline 封頂 ok ack 效力）。
      預覽小窗為原生 PreviewOverlay 疊層，網頁 #viewport 保持隱藏。 */
 (function () {
   var $ = function (id) { return document.getElementById(id); };
@@ -2198,8 +2202,14 @@ drawObstacle2D(x, y, o, isTarget);
      收尾不重送。鏈數有上限，rAF 真凍結時不無限增生、ack
      照常停擺供原生判死。hidden 世代（ackEpoch）跨越的鏈
      不得 ack：hidden 期間沒有 paint，回前景須以新鏈重新
-     雙 rAF 證明 stale/現行畫面上屏。 */
-  var pendingAckSeq = 0, pendingAckGen = null;
+     雙 rAF 證明 stale/現行畫面上屏。
+     render 結果隨 pending 保存、chain 在 rAF1 與 seq/gen
+     一併捕捉：pending 之後被新包推進、或 watchdog/heartbeat/
+     回前景重排，都不可把舊包的 invalid/exception/stale/hidden
+     洗成新包的 ok（反之亦然）。每 seq 的結果只在 pending
+     推進到該 seq 時標定一次；重排呼叫傳 null 沿用已標結果，
+     不重新判定、不改標。 */
+  var pendingAckSeq = 0, pendingAckGen = null, pendingAckRender = null;
   var lastAckSentSeq = 0, ackEpoch = 0;
   var paintAckChains = [];   // 進行中的 ack 鏈（上限 PAINT_ACK_MAX_CHAINS）
   var PAINT_ACK_WATCHDOG_MS = 1500;  // 自舊 500ms 拉長：容納降頻/熱節流下 >500ms 的幀間隔
@@ -2233,17 +2243,25 @@ drawObstacle2D(x, y, o, isTarget);
     ackEpoch++;
     paintAckChains.slice().forEach(finishPaintAckChain);
   }
-  function schedulePaintAck(seq, gen, force) {
+  function validAckRender(r) {
+    return r === "ok" || r === "stale" || r === "invalid" ||
+      r === "exception" || r === "hidden";
+  }
+  function schedulePaintAck(seq, gen, renderResult, force) {
     if (isNum(seq) && seq > pendingAckSeq) {
       pendingAckSeq = seq;
       pendingAckGen = resolveAckGen(gen);
+      /* 未標/標錯結果一律 invalid，永不預設 ok 冒充健康。 */
+      pendingAckRender = validAckRender(renderResult) ?
+        renderResult : "invalid";
     }
     if (pendingAckSeq <= lastAckSentSeq) return;
     if (document.visibilityState !== "visible") return;
     if (paintAckChains.length >= PAINT_ACK_MAX_CHAINS) return;
     if (paintAckScheduled() && !force) return;
     var chain = { done: false, stage: 0, epoch: ackEpoch,
-                  ackSeq: 0, ackGen: null, watchdog: null };
+                  ackSeq: 0, ackGen: null, ackRender: null,
+                  watchdog: null };
     paintAckChains.push(chain);
     /* watchdog（門檻拉長至 1.5 秒，原生 ack 存活逾時 2.5 秒內）：
        不作廢已進展的鏈——rAF1 已觸發（stage 1）只等 rAF2，
@@ -2269,10 +2287,10 @@ drawObstacle2D(x, y, o, isTarget);
         if (paintAckChains.length >= PAINT_ACK_MAX_CHAINS &&
             chain.stage === 0) {
           finishPaintAckChain(chain);   // 只回收無進展的 stage 0 鏈
-          schedulePaintAck(pendingAckSeq, pendingAckGen, true);
+          schedulePaintAck(pendingAckSeq, pendingAckGen, null, true);
           return;
         }
-        schedulePaintAck(pendingAckSeq, pendingAckGen, true);
+        schedulePaintAck(pendingAckSeq, pendingAckGen, null, true);
         if (!chain.done) armWatchdog();
       }, PAINT_ACK_WATCHDOG_MS);
     })();
@@ -2281,13 +2299,15 @@ drawObstacle2D(x, y, o, isTarget);
       chain.stage = 1;   // 已進展：之後只等 rAF2，watchdog 不作廢
       chain.ackSeq = pendingAckSeq;
       chain.ackGen = pendingAckGen;
+      chain.ackRender = pendingAckRender;
       if (chain.ackSeq <= lastAckSentSeq) {
         finishPaintAckChain(chain);   // 平行鏈已 ack 同 seq，去重收尾
         return;
       }
       requestAnimationFrame(function (ts2) {
         if (chain.done) return;
-        var ackSeq = chain.ackSeq, ackGen = chain.ackGen;
+        var ackSeq = chain.ackSeq, ackGen = chain.ackGen,
+            ackRender = chain.ackRender;
         var epochOk = chain.epoch === ackEpoch;
         finishPaintAckChain(chain);
         /* 雙 rAF 本身即兩幀證據；timestamp 相等（同幀註冊/
@@ -2299,14 +2319,16 @@ drawObstacle2D(x, y, o, isTarget);
         var ackSendFailed = false;
         if (epochOk && ackSeq > lastAckSentSeq && ts2 >= ts1 &&
             document.visibilityState === "visible") {
-          var msg = { type: "ack", seq: ackSeq };
+          var msg = { type: "ack", seq: ackSeq,
+                      render: validAckRender(ackRender) ?
+                        ackRender : "invalid" };
           if (ackGen != null) msg.gen = ackGen;
           if (send(msg)) lastAckSentSeq = ackSeq;
           else ackSendFailed = true;
         }
         if (!ackSendFailed && pendingAckSeq > lastAckSentSeq &&
             document.visibilityState === "visible")
-          schedulePaintAck(pendingAckSeq, pendingAckGen);
+          schedulePaintAck(pendingAckSeq, pendingAckGen, null);
       });
     });
   }
@@ -2317,7 +2339,7 @@ drawObstacle2D(x, y, o, isTarget);
   setInterval(function () {
     if (pendingAckSeq > lastAckSentSeq && !paintAckScheduled() &&
         document.visibilityState === "visible")
-      schedulePaintAck(pendingAckSeq, pendingAckGen);
+      schedulePaintAck(pendingAckSeq, pendingAckGen, null);
   }, 250);
 
   /* ---------- render latest-only coalescing ----------
@@ -2357,30 +2379,33 @@ drawObstacle2D(x, y, o, isTarget);
     if (!pendingRenderTimer)
       pendingRenderTimer = setTimeout(drainPendingRender, 50);
   }
-  /* 失敗/過期共用落點：畫面打回 stale、推進 lastSeq、stale
-     畫面雙 rAF 後 ack。不更新 last/lastRenderAt（不餵 stale
+  /* 失敗共用落點：畫面打回 stale、推進 lastSeq、stale
+     畫面雙 rAF 後 ack，renderResult 由呼叫點標實際結果
+     （invalid/exception/hidden），ack 只作存活證明、不是
+     健康證明。不更新 last/lastRenderAt（不餵 stale
      watchdog、不殘留綠色宣稱）；forceRedraw 時即使 staleShown
      已真也重畫（renderBody 部分寫入可能已上綠色）。 */
-  function failRender(p, forceRedraw) {
+  function failRender(p, forceRedraw, renderResult) {
     cancelPendingRender();
     if (p.seq > lastSeq) lastSeq = p.seq;
     if (forceRedraw) staleShown = false;
     showStale();
     /* ack 先排（雙 rAF 在同步步驟全跑完後才觸發），後續
        applyModalInert 即使 throw 也不遺失存活證明。 */
-    schedulePaintAck(p.seq, p.gen);
+    schedulePaintAck(p.seq, p.gen, renderResult);
     try { applyModalInert(); } catch (e) {}
   }
   function processRender(p, receivedMono, receivedWall) {
     /* drain 時重驗（pending 期間物件若被竄改/狀態漂移仍把關；
        seq 已在入口以 highestSeqSeen 把關，此處 validate 的
        seq > lastSeq 仍成立，因 lastSeq 尚未推進到本包）。 */
-    if (!validatePayload(p)) { failRender(p, false); return; }
+    if (!validatePayload(p)) { failRender(p, false, "invalid"); return; }
     /* hidden 時不畫快照（未上屏不宣稱、回前景第一幀不可是
        背景期間畫好的舊綠）：打回 stale、推進 seq，ack 記入
-       pending 待回前景強制重排新鏈雙 rAF 後送。 */
+       pending 待回前景強制重排新鏈雙 rAF 後送，render=hidden
+       只作存活證明，不冒充該包已 paint 健康。 */
     if (document.visibilityState !== "visible") {
-      failRender(p, false);
+      failRender(p, false, "hidden");
       return;
     }
     var ageAtReceipt = ageAtReceiptMs(p, receivedWall);
@@ -2393,7 +2418,8 @@ drawObstacle2D(x, y, o, isTarget);
       (receivedWall - p.tsMs < -50 ? Infinity :
        p.depthAgeMs + Math.max(0, receivedWall - p.tsMs)) : null;
     /* 已過期的快照不先畫再蓋：直接進 stale，但 seq/ack 照常
-       推進（ack 等 stale 畫面 paint 後才送，paint 凍結時原生
+       推進（ack render=stale，等 stale 畫面 paint 後才送，
+       只作存活證明、不續綠窗不確認健康；paint 凍結時原生
        仍能偵測），不誤判 bridge 死亡。年齡含 coalescing 等待
        （receivedMono 起算），等待不延長綠窗。 */
     if (stateStale(p, ageAtReceipt, receivedMono, monoNow())) {
@@ -2404,17 +2430,18 @@ drawObstacle2D(x, y, o, isTarget);
       if (staleBoot) staleBoot.remove();
       staleShown = false;
       showStale();
-      schedulePaintAck(p.seq, p.gen);
+      schedulePaintAck(p.seq, p.gen, "stale");
       try { applyModalInert(); } catch (e) {}
       return;
     }
     try {
       renderBody(p);
     } catch (e) {
-      /* render 例外也要 ack + 推進 lastSeq：stale 畫面 paint 後
-         ack 證明 JS/paint 存活，原生不誤判凍結重載；last 不
+      /* render 例外也要 ack + 推進 lastSeq：render=exception
+         ack 只證明 JS/paint 存活、不冒充健康（連續 20 筆
+         exception/invalid 原生走 evalFailure 恢復）；last 不
          更新，綠色不殘留（forceRedraw 覆蓋部分寫入）。 */
-      failRender(p, true);
+      failRender(p, true, "exception");
       return;
     }
     last = p;
@@ -2423,12 +2450,13 @@ drawObstacle2D(x, y, o, isTarget);
        都算在綠窗內，不以畫完時刻重新起算）。 */
     lastRenderAt = receivedMono;
     lastAgeAtReceiptMs = ageAtReceipt;
-    /* 快照確認：render 完成且 paint 上螢幕才 ack（雙 rAF，
-       綁 seq+gen），原生以 ack 期限偵測 JS/paint 凍結。ack
+    /* 快照確認：render 完整成功才 ack render=ok（雙 rAF，
+       綁 seq+gen），這是唯一 paint 健康證明，原生以 ok ack
+       期限偵測 JS/paint 凍結並續綠窗/認指紋/確認健康。ack
        先排，後續同步步驟（意圖解鎖/到期計時/sheet 同步）
        即使 throw 也不遺失存活證明；雙 rAF 在同步步驟全跑
        完後才觸發，ack 仍涵蓋其 DOM 寫入。 */
-    schedulePaintAck(p.seq, p.gen);
+    schedulePaintAck(p.seq, p.gen, "ok");
     /* 原生快照確認了送出意圖才解鎖主按鈕（render 成功後才清，例外路徑
        不留下已解鎖卻仍 disabled 的按鈕）；在途舊快照（isRunning 與意圖
        相反）不解鎖、不蓋按鈕，逾時解鎖見 setPendingRun。 */
@@ -2483,8 +2511,9 @@ drawObstacle2D(x, y, o, isTarget);
     highestSeqSeen = p.seq;
     /* 驗證失敗立即 fail-closed（不進 coalescing pending 延後
        stale）：推進 lastSeq、取消較舊 pending、stale 畫面
-       paint 後 ack。後到 seq 更大的合法包照常恢復。 */
-    if (!validatePayload(p)) { failRender(p, false); return; }
+       paint 後 ack render=invalid（只存活、不確認健康）。
+       後到 seq 更大的合法包照常恢復。 */
+    if (!validatePayload(p)) { failRender(p, false, "invalid"); return; }
     /* 收到即過期同樣立即 stale，不進 pending 佔位延後恢復包。 */
     if (stateStale(p, ageAtReceiptMs(p, receivedWall),
         receivedMono, receivedMono)) {
@@ -2554,7 +2583,7 @@ drawObstacle2D(x, y, o, isTarget);
          系統回收清空，painted 旗標還在不代表像素還在。 */
       else if (staleShown) { staleBevPainted = false; showStale(); }
       else if (lastStale(monoNow())) showStale();
-      schedulePaintAck(pendingAckSeq, pendingAckGen, true);
+      schedulePaintAck(pendingAckSeq, pendingAckGen, null, true);
     }
   });
   window.addEventListener("pagehide", function () {
@@ -2569,7 +2598,7 @@ drawObstacle2D(x, y, o, isTarget);
     else if (e.persisted && last && last.isRunning) showStale();
     else if (lastStale(monoNow())) showStale();
     /* bfcache 恢復時舊 ack 鏈已死，強制重排新鏈補 ack。 */
-    schedulePaintAck(pendingAckSeq, pendingAckGen, true);
+    schedulePaintAck(pendingAckSeq, pendingAckGen, null, true);
   });
   applyModalInert();   // boot 期間背景 inert（真 modal，停止列除外）
   paintStartButton(false, false);  // boot 未確認：呈現停止且可用

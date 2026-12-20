@@ -188,6 +188,18 @@ enum HotUpdateTrialOutcome: Equatable {
     case busy
 }
 
+/// active 包形態三態（activePackKind）：.ui = 已驗證且含
+/// UI 三檔；.paramOnly = 已驗證且確定不含 UI 三檔（參數型
+/// 包）；.unverified = 無 active（bundled）、版號與預期不符，
+/// 或殼/bundle 版號讀不到、槽重驗不過等一切無法驗證情形。
+/// .unverified 不得當 .paramOnly 處理——無法驗證不等於
+/// 確定是參數包（舊 activePackHasUI 的 false 混同兩者）。
+enum ActivePackKind: Equatable {
+    case ui
+    case paramOnly
+    case unverified
+}
+
 /// 已驗證參數的型別化消費介面（WarningEngine 套用）。
 /// 語意整組取代：包內缺席參數 = parameterDefaults 殼預設，
 /// 絕不沿用上一包。sourceVersion="bundled" 表示全預設。
@@ -650,28 +662,50 @@ final class HotUpdater {
         return params
     }
 
-    /// active 包是否含 UI 三檔（index.html/style.css/
-    /// bridge.js）：以 verifiedSlotManifest 已驗證 manifest
-    /// 判斷（簽章/逐檔雜湊/出處/抑制/冷卻/高水位全過），
-    /// 參數型包（無 UI 檔）回 false 供呼叫端分辨成對形態。
-    /// 無 active（bundled）、殼/bundle 版號讀不到、槽重驗
-    /// 不過、版號與 state 不符，一律回 false（無法驗證
-    /// 不宣稱有 UI）。殼版號讀 bundle、bundle 版號讀
+    /// active 包形態三態：以 verifiedSlotManifest 已驗證
+    /// manifest 判斷（簽章/逐檔雜湊/出處/抑制/冷卻/高水位
+    /// 全過）。expectedVersion 非 nil 時，state 與已驗證
+    /// manifest 版號都必須與其精確相符，否則 .unverified
+    /// （呼叫端預期的包不是目前 active 包，不得拿舊包
+    /// 形態冒充）；傳 nil 表示不指定預期版號，只判目前
+    /// active 包本身。已驗證且含 UI 三檔（index.html/
+    /// style.css/bridge.js）回 .ui；已驗證且確定不含
+    /// UI 三檔（參數型包）回 .paramOnly；無 active
+    /// （bundled）、版號不符、殼/bundle 版號讀不到、槽
+    /// 重驗不過，一律 .unverified（無法驗證不宣稱形態，
+    /// 更不得當參數包）。殼版號讀 bundle、bundle 版號讀
     /// version.json 標記，皆 fail-closed。
-    public static func activePackHasUI(
-        defaults: UserDefaults = .standard) -> Bool {
+    public static func activePackKind(
+        expectedVersion: String? = nil,
+        defaults: UserDefaults = .standard) -> ActivePackKind {
         let state = readState(defaults: defaults)
         guard state.version != "bundled",
+              expectedVersion == nil
+                  || expectedVersion == state.version,
               let shell = resolvedShellVersion(nil),
               let bundled = effectiveBundledVersion(nil),
               let manifest = verifiedSlotManifest(
                   slot: state.slot, shellVersion: shell,
                   bundledVersion: bundled, defaults: defaults),
               manifest.version == state.version,
+              expectedVersion == nil
+                  || expectedVersion == manifest.version,
               readState(defaults: defaults) == state
-        else { return false }
+        else { return .unverified }
         return uiResourcePaths.isSubset(
             of: Set(manifest.files.map(\.path)))
+            ? .ui : .paramOnly
+    }
+
+    /// active 包是否含 UI 三檔：activePackKind 的 wrapper，
+    /// 只有已驗證 .ui 回 true；.paramOnly 與 .unverified
+    /// 都回 false。需要分辨「確定參數包」與「無法驗證」
+    /// 的呼叫端應直接用 activePackKind，不得以本函式
+    /// 的 false 推論參數包。
+    public static func activePackHasUI(
+        defaults: UserDefaults = .standard) -> Bool {
+        activePackKind(expectedVersion: nil,
+                       defaults: defaults) == .ui
     }
 
     /// 版號是否達重播下限（數值比較，含下限本身）。
@@ -798,8 +832,8 @@ final class HotUpdater {
     static let previousKnownGoodKey = "hotUpdate.previousKnownGood"
     /// 暫定健康確認（"version|epoch"）：首幀 ack 只記此
     /// 記錄，不立即晉升 LKG/銷毀備份；持續健康（同程序
-    /// 間隔夠久的再次確認、或次一啟動再次確認、或試啟動
-    /// 次數耗盡前未再故障）才晉升。見 confirmHealthy。
+    /// 間隔夠久的再次確認、或次一啟動再次確認）才晉升，
+    /// 試啟動超限不自動晉升。見 confirmHealthy。
     static let provisionalConfirmKey = "hotUpdate.provisionalConfirm"
     /// transient/shellSide rollback 的同內容重裝許可
     /// （"version|canonicalHash|epoch"）：暫時/殼端原因
@@ -1604,9 +1638,8 @@ final class HotUpdater {
         var version: String
         var attempts: Int
         /// 本輪試啟動首次計數時刻（epoch 秒，0=舊記錄未知）：
-        /// 耗盡判定須同時看跨度——數天內正常使用數次未
-        /// 確認（confirm 呼叫端缺席/延遲）不是崩潰迴圈，
-        /// 不得燒掉好包；短時間連續啟動未確認才是。
+        /// 僅作診斷/格式相容保留，耗盡判定只看 attempts，
+        /// 跨度再長也不重置計數（超限一律耗盡回退）。
         var firstEpoch: TimeInterval = 0
     }
 
@@ -2006,13 +2039,6 @@ final class HotUpdater {
     /// 回退，避免壞包開機迴圈。呼叫端應在 UI ready + 引擎
     /// 正常後儘早 confirmHealthy，不要等到次數耗盡。
     static let maxTrialLaunches = 3
-    /// 試啟動耗盡的跨度門檻（秒）：attempts 超限但本輪
-    /// 試啟動跨度超過此值（數天正常使用、confirm 呼叫
-    /// 端缺席/延遲、與包無關的崩潰）不判耗盡，重置
-    /// 計數續試——燒好包的代價高於多試一輪；短時間
-    /// 連續啟動未確認（崩潰迴圈）才耗盡回退。
-    static let trialExhaustionWindowSeconds: TimeInterval =
-        24 * 3600
     /// 試啟動耗盡後的重裝冷卻（秒）；冷卻內同版不重裝，
     /// 第二次耗盡起由耗盡次數永久擋重裝（不記 packFault，
     /// transient 原因不得封殺好包的 rollback 資格）。
@@ -2235,7 +2261,9 @@ final class HotUpdater {
     /// 計數 +1，超限自動回退到 lastKnownGood 或 bundled。
     /// 第一次耗盡只冷卻不永久封殺（冷啟逾時等暫時原因不得
     /// 殺好包），第二次耗盡起永久擋重裝但不記 packFault。
-    /// 跨度長/已有暫定確認者不耗盡（見下）。若程序在呼叫此
+    /// 超限一律耗盡回退：已有暫定確認不自動晉升、本輪
+    /// 跨度再長也不重置計數續試——晉升只能由呼叫端
+    /// confirmHealthy 的持續健康證據觸發。若程序在呼叫此
     /// 函式前就崩潰，計數不會增加——呼叫端務必儘早呼叫。
     @discardableResult
     static func beginLaunchTrialCheck(
@@ -2306,39 +2334,9 @@ final class HotUpdater {
                 defaults: defaults)
             return .trial(version: pending.version, attempt: attempt)
         }
-        // 已有暫定確認（首幀 ack 曾成功）且未判失敗/抑制、
-        // 槽重驗通過：存活多輪未再故障即持續健康證據，
-        // 晉升而非耗盡——confirm 呼叫端只呼叫一次時
-        // 不得把好包燒掉。晉升保留 previous 退路。
-        if !isFailedVersion(pending.version, defaults: defaults),
-           !isSuppressedForSession(pending.version),
-           provisionalConfirm(defaults: defaults)?.version
-               == pending.version,
-           let bundled = effectiveBundledVersion(bundledVersion),
-           let manifest = verifiedSlotManifest(
-               slot: state.slot, shellVersion: shellVersion,
-               bundledVersion: bundled, defaults: defaults),
-           manifest.version == pending.version,
-           readState(defaults: defaults) == state {
-            promoteToKnownGood(state: state, manifest: manifest,
-                               defaults: defaults)
-            return .noPending
-        }
-        // 跨度寬限：超限但本輪跨度長（正常使用數天未
-        // 確認）不是崩潰迴圈，重置計數續試，不回退、
-        // 不記耗盡。已被判失敗者不適用，照常回退。
-        if !isFailedVersion(pending.version, defaults: defaults),
-           pending.firstEpoch > 0,
-           now - pending.firstEpoch
-               > trialExhaustionWindowSeconds {
-            writePendingTrial(
-                PendingTrial(slot: pending.slot,
-                             version: pending.version,
-                             attempts: 1, firstEpoch: now),
-                defaults: defaults)
-            return .trial(version: pending.version, attempt: 1)
-        }
-        // 超限或已被判失敗：自動回退，不讓壞包開機迴圈。
+        // 超限或已被判失敗：一律耗盡自動回退，不讓壞包
+        // 開機迴圈。暫定確認不自動晉升、跨度長不重置
+        // 計數（見函式註解）。
         // 第一次耗盡冷卻結束後同內容可重裝再試（精確
         // 例外見 isTrialReinstallAllowed）；中間版/低版與
         // 同版異內容仍由最高已裝高水位擋下，不只靠冷卻。
@@ -3153,9 +3151,8 @@ final class HotUpdater {
                 version: version, canonicalHash: canonicalHash)
             // 試啟動記錄先落檔再切 state：崩潰在兩者之間
             // 時 pending 與 state 不符，下次啟動自動清除。
-            // firstEpoch 留 0：跨度自首次計數啟動起算，
-            // 不自安裝時刻起算（安裝後延遲首啟不得誤觸
-            // 跨度寬限多給一輪）。
+            // firstEpoch 留 0：首次計數啟動時才填入
+            // （僅診斷用，耗盡判定不看跨度）。
             Self.writePendingTrial(
                 PendingTrial(slot: targetSlot, version: version,
                              attempts: 0),
@@ -3353,12 +3350,28 @@ final class HotUpdater {
 
     // MARK: - A/B 槽目錄（Application Support/HotUpdate/slotA|slotB）
 
+    /// 測試專用覆寫：非 nil 時 hotUpdateBaseDirectory()
+    /// 直接回傳此目錄（槽為其下 slotA/slotB、備份等
+    /// 一切以 base 為根的路徑隨之改根），供單元測試
+    /// 指向暫存目錄，不碰真實 Application Support。
+    /// 生產路徑永遠 nil；設定/清除時清已驗證快取，
+    /// 避免同路徑換內容或換根後沿用舊槽驗證結果。
+    internal static var baseDirectoryOverride: URL? {
+        didSet { invalidateVerifiedCache() }
+    }
+
     static func hotUpdateBaseDirectory() throws -> URL {
-        let base = try FileManager.default.url(
-            for: .applicationSupportDirectory, in: .userDomainMask,
-            appropriateFor: nil, create: true)
-        let dir = base.appending(path: "HotUpdate",
+        let dir: URL
+        if let baseDirectoryOverride {
+            dir = baseDirectoryOverride
+        } else {
+            let base = try FileManager.default.url(
+                for: .applicationSupportDirectory,
+                in: .userDomainMask,
+                appropriateFor: nil, create: true)
+            dir = base.appending(path: "HotUpdate",
                                  directoryHint: .isDirectory)
+        }
         if FileManager.default.fileExists(atPath: dir.path) {
             let values = try dir.resourceValues(
                 forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
@@ -3936,19 +3949,49 @@ final class HotUpdater {
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = Self.overallDeadlineSeconds
         config.waitsForConnectivity = false
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.requestCachePolicy =
+            .reloadIgnoringLocalAndRemoteCacheData
         config.httpMaximumConnectionsPerHost = 2
         config.tlsMinimumSupportedProtocolVersion = .TLSv12
         return URLSession(configuration: config, delegate: delegate,
                           delegateQueue: nil)
     }
 
+    /// 防快取下載請求（manifest 與逐檔共用）：託管端
+    /// （raw.githubusercontent CDN）可能回舊快取，舊
+    /// manifest 會讓新包永遠看不到、舊檔案會雜湊不符
+    /// 整包失敗。三重繞快取：cache-bust query（每次
+    /// 唯一，CDN 以完整 URL 為快取鍵）、no-cache header
+    /// （要求中介/來源重新驗證）、
+    /// reloadIgnoringLocalAndRemoteCacheData（本地與
+    /// 遠端快取都不用）。query 只加在請求 URL 上，
+    /// manifestURL 本身與 host/port 白名單判定不變。
+    private func noCacheRequest(url: URL,
+                                deadline: Date) -> URLRequest {
+        var components = URLComponents(
+            url: url, resolvingAgainstBaseURL: false)
+        var queryItems = components?.queryItems ?? []
+        queryItems.append(URLQueryItem(
+            name: "_cb", value: UUID().uuidString))
+        components?.queryItems = queryItems
+        let bustedURL = components?.url ?? url
+        var request = URLRequest(
+            url: bustedURL,
+            cachePolicy: .reloadIgnoringLocalAndRemoteCacheData,
+            timeoutInterval: max(1, min(30,
+                deadline.timeIntervalSinceNow)))
+        request.setValue("no-cache",
+                         forHTTPHeaderField: "Cache-Control")
+        request.setValue("no-cache",
+                         forHTTPHeaderField: "Pragma")
+        return request
+    }
+
     private func downloadManifestData(session: URLSession,
                                       redirectGuard: RedirectGuard,
                                       deadline: Date) async throws -> Data {
-        var request = URLRequest(url: manifestURL)
-        request.timeoutInterval = max(1, min(30,
-            deadline.timeIntervalSinceNow))
+        let request = noCacheRequest(url: manifestURL,
+                                     deadline: deadline)
         return try await redirectGuard.downloadData(
             request: request, cap: Self.maxManifestBytes,
             deadline: deadline, session: session)
@@ -4001,9 +4044,8 @@ final class HotUpdater {
             // 即雜湊過的位元組（無 hash-then-reread 窗口）。
             let temp = parent.appending(
                 path: ".download-\(UUID().uuidString).tmp")
-            var request = URLRequest(url: url)
-            request.timeoutInterval = max(1, min(30,
-                deadline.timeIntervalSinceNow))
+            let request = noCacheRequest(url: url,
+                                         deadline: deadline)
             do {
                 let result = try await redirectGuard.downloadFile(
                     request: request, cap: file.size, to: temp,

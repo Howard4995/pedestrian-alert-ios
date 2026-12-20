@@ -2,6 +2,24 @@ import Foundation
 import UIKit
 import WebKit
 
+/// ack 的 render 結果（P0-1 健康證明分級）：JS 在每個 ack
+/// 呼叫點標該包實際結果。只有 .ok（renderBody 完整成功 +
+/// 雙 rAF）准 WebBridge paint-confirm/續綠窗/認指紋/
+/// onLoaded；.stale（過期包）/.invalid（驗證失敗）/
+/// .exception（render throw）/.hidden（hidden 未畫）/
+/// .unknown（缺欄/型別錯/白名單外，含舊版 bridge.js）
+/// 一律只作存活證明。白名單外不猜測、不預設 .ok。
+enum AckRenderResult: String {
+    case ok, stale, invalid, exception, hidden, unknown
+
+    /// 白名單解析：只有五個 JS 合法值原樣成立（.unknown
+    /// 本身亦可由 JS 明送，結果相同）；其餘一律 .unknown。
+    static func parse(_ raw: Any?) -> AckRenderResult {
+        (raw as? String).flatMap(AckRenderResult.init(rawValue:))
+            ?? .unknown
+    }
+}
+
 /// 網頁按鈕事件 -> 原生（JS -> Swift 單向）。
 ///
 /// JS 端呼叫格式（唯一入口，type 必填）：
@@ -12,7 +30,7 @@ import WebKit
 /// window.webkit.messageHandlers.native.postMessage({ type: "settingsOpen" });
 /// window.webkit.messageHandlers.native.postMessage({ type: "settingsClose" });
 /// window.webkit.messageHandlers.native.postMessage({ type: "ready" });
-/// window.webkit.messageHandlers.native.postMessage({ type: "ack", seq: 42, gen: 1 });  // gen 必填，須等於快照 gen，缺/錯被 gate 擋
+/// window.webkit.messageHandlers.native.postMessage({ type: "ack", seq: 42, gen: 1, render: "ok" });  // gen 必填，須等於快照 gen，缺/錯被 gate 擋；render 見 AckRenderResult
 /// window.webkit.messageHandlers.native.postMessage({
 ///   type: "settings",
 ///   values: { phoneHeightM: 1.10, soundOn: true }   // 只送有改的欄位
@@ -21,7 +39,7 @@ import WebKit
 /// ```
 ///
 /// 定版單套：handler 名只有 `native`，bridge.js 同步使用此名。
-/// 事件：ready/ack{seq,gen}/start/stop/toggleMute/settingsOpen/
+/// 事件：ready/ack{seq,gen,render}/start/stop/toggleMute/settingsOpen/
 /// settingsClose/settings{values}/clearSettings。舊別名（mute30/
 /// preview*/settingsToggle 等）一律不受理，避免雙套協定漂移。
 /// 來源檢查（P0-3）：只收主 frame、且 frame URL 恰為目前載入根目錄
@@ -30,7 +48,12 @@ import WebKit
 ///
 /// 事件 -> 原生對應：
 /// - ready            -> 重置 sheet 同步狀態、engine.prepare()、呼叫 onReady
-/// - ack {seq,gen}    -> onAck(seq)（gen 由 gate 驗證等於目前載入世代）（快照確認，WebBridge 凍結偵測用）
+/// - ack {seq,gen,render}
+///                    -> onAck(seq, render)（gen 由 gate 驗證等於目前
+///                       載入世代；render 白名單解析，缺失/型別錯/
+///                       白名單外一律 .unknown，見 AckRenderResult。
+///                       只有 .ok 是 paint 健康證明，非 ok 只作
+///                       存活證明，分級在 WebBridge onAck）
 /// - start            -> engine.start()（已在跑則忽略，避免重啟 watchdog/相機；
 ///                       非前景（inactive/background）一律拒，見下；
 ///                       零警告通道（雙關/靜音＋震動關）拒啟動，A8b）
@@ -68,8 +91,9 @@ final class WebMessageHandler: NSObject, WKScriptMessageHandler {
     var allowedRootURL: URL?
     /// 網頁載入完成（ready）：持有者可在此推送第一份狀態快照回 JS。
     var onReady: (@MainActor () -> Void)?
-    /// JS 成功 render 快照後的確認（seq 為該快照序號）。
-    var onAck: (@MainActor (Int) -> Void)?
+    /// JS 處理快照後的 ack（seq 為該快照序號，render 為
+    /// 該包實際結果；只有 .ok 是健康證明，見 AckRenderResult）。
+    var onAck: (@MainActor (Int, AckRenderResult) -> Void)?
     /// 設定頁開/關請求。未設定時 settingsOpen/Close/Toggle 為 no-op
     /// （網頁 sheet 自己開關，不依賴原生）。
     var onSettingsVisibilityChange: (@MainActor (Bool) -> Void)?
@@ -161,7 +185,11 @@ final class WebMessageHandler: NSObject, WKScriptMessageHandler {
             engine.prepare()
             onReady?()
         case "ack":
-            if let seq = Self.intValue(body["seq"]), seq > 0 { onAck?(seq) }
+            // render 缺失/白名單外解析為 .unknown（舊包不冒充
+            // 健康）；ack 本體仍轉交作存活證明，不在此丟棄。
+            if let seq = Self.intValue(body["seq"]), seq > 0 {
+                onAck?(seq, AckRenderResult.parse(body["render"]))
+            }
         case "start":
             // 背景/inactive 拒絕（不排隊、不自動執行）；
             // engine.start() 另有前景把關縱深防禦。

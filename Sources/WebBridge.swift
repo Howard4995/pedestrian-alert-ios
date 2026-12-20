@@ -14,7 +14,7 @@ import Foundation
 ///
 /// Bridge 協定：
 /// - JS -> 原生：webkit.messageHandlers.native.postMessage({type, ...})（單一定版）
-///   type: ready{gen} | ack{seq,gen} | start | stop | toggleMute |
+///   type: ready{gen} | ack{seq,gen,render} | start | stop | toggleMute |
 ///         settingsOpen | settingsClose | settings{values} | clearSettings
 ///   先經 WebMessageGate（本檔）：type 白名單、ack/settings/control
 ///   token-bucket 節流、未知 type 直接丟棄、ready 每載入世代只收一次
@@ -31,9 +31,15 @@ import Foundation
 ///   runloop mode，UI tracking 不停滯）+ 內容不變不重送（0.25 秒
 ///   心跳除外，去重以已 ack 指紋為準，未 ack 不樂觀假設送達）；
 ///   danger 不等 timer、繞過節流立即推送。
-///   JS render 成功後經雙 requestAnimationFrame 回 ack{seq,gen}
-///   （綁快照序號與載入世代，見 bridge.js schedulePaintAck）；
-///   雙 rAF 不證明 compositor 已上屏，ack 續綠窗效力以擷取錨點
+///   JS 處理快照後經雙 requestAnimationFrame 回
+///   ack{seq,gen,render}（綁快照序號與載入世代，見 bridge.js
+///   schedulePaintAck；render=ok|stale|invalid|exception|hidden，
+///   缺失/白名單外 handler 解析為 unknown）。只有 render=ok
+///   （renderBody 完整成功）是 paint 健康證明：paint-confirm/
+///   續綠窗/認指紋/onLoaded 全只認 ok；非 ok ack 只更新存活
+///   時刻，exception/invalid 連續 20 筆走 evalFailure 恢復
+///   （ok 歸零）。雙 rAF 不證明 compositor 已上屏，ok ack
+///   續綠窗效力以擷取錨點
 ///   封頂（擷取後 1.2 秒 + 1.6 秒寬限），同錨點心跳 ack 不
 ///   續綠窗但維持存活（靜止畫面不誤殺）。eval 回呼與
 ///   paint-ack 雙通道逐包監看凍結（後續
@@ -49,7 +55,9 @@ import Foundation
 ///   編譯失敗 fail-closed 不載入。
 /// - ready 只證明 bridge.js 已執行，不證明首幀已上屏：備援遮罩
 ///   解除與健康確認（onLoadedVersionChange）等第一筆同世代
-///   paint-ack 才發，ready 後無 ack 走凍結恢復，不假就緒/假綠。
+///   render=ok paint-ack 才發，ready 後無 ok ack（只有
+///   stale/invalid/exception/hidden/unknown 存活 ack）不解除
+///   遮罩、不確認健康，不假就緒/假綠。
 ///   導航鎖只准主 frame 以 .other/.reload 載入根目錄 index.html；
 ///   JS 自行 reload 視為新世代（遞增 generation、切備援、排
 ///   ready 逾時），失敗走死亡恢復，不繞世代與備援。
@@ -508,9 +516,9 @@ struct WebUIView: UIViewRepresentable {
     /// 載入失敗回報綁 retryToken：舊 WebView 實例的遲到
     /// async 回報由呼叫端以 token 忽略，不寫新實例狀態。
     var onLoadFailedChange: ((Bool, Int) -> Void)? = nil
-    /// 首幀 paint-ack 已確認的實際載入版號與來源（健康確認
-    /// 用）：非 nil 表示該版 bridge 已 ready 且首幀快照已
-    /// render 上屏，source == .hotUpdate 時呼叫端可
+    /// 首幀 render=ok paint-ack 已確認的實際載入版號與來源
+    /// （健康確認用）：非 nil 表示該版 bridge 已 ready 且首幀
+    /// 快照已 render 成功上屏，source == .hotUpdate 時呼叫端可
     /// HotUpdater.confirmHealthy(version:)；(nil, nil) 表示目前無
     /// 已確認介面（死亡恢復/載入失敗/重載開始/ready 未 paint），
     /// 不可據此確認。第三參數為 retryToken，舊實例遲到回報
@@ -663,9 +671,10 @@ struct WebUIView: UIViewRepresentable {
         /// 在 didStartProvisionalNavigation 綁定）；世代遞增處
         /// 一律先清空，舊物件即刻失效。
         private var currentNavigation: WKNavigation?
-        /// 首幀 paint-ack 已確認的世代：ready 本身不解除備援/
-        /// 不確認健康，第一筆同世代 ack（render 成功 + 雙 rAF）
-        /// 才算介面真的就緒。世代遞增即自動未確認，不需各處重置。
+        /// 首幀 render=ok paint-ack 已確認的世代：ready 本身不
+        /// 解除備援/不確認健康，第一筆同世代 ok ack（render
+        /// 完整成功 + 雙 rAF）才算介面真的就緒；非 ok ack 不算。
+        /// 世代遞增即自動未確認，不需各處重置。
         private var paintConfirmedGeneration = -1
         private var recoveryAttempts = 0  // 連續未 ready 的恢復次數，ready 後歸零
         private var detached = false
@@ -690,7 +699,14 @@ struct WebUIView: UIViewRepresentable {
         private var evalPending: [Int: TimeInterval] = [:]
         private var evalCounter = 0
         private var evalFailures = 0
-        /// 快照確認（P0）：JS render 成功經雙 rAF 回 ack{seq,gen}。
+        /// 連續 exception/invalid ack 筆數（P0-1）：ok ack 歸零，
+        /// stale/hidden/unknown 不增不減；達
+        /// maxConsecutiveRenderFailureAcks 走 evalFailure 恢復。
+        /// ready/load/JS reload/恢復時與 evalFailures 一併歸零，
+        /// 不跨世代累積誤殺新頁面。
+        private var consecutiveRenderFailureAcks = 0
+        /// 快照確認（P0）：JS 處理快照後經雙 rAF 回
+        /// ack{seq,gen,render}，只有 render=ok 是健康證明。
         /// 雙 rAF 不證明 compositor 已上屏，故 ack 的效力以擷取
         /// 錨點封頂：paintAckDeadline 不得晚於被 ack 快照擷取後
         /// 1.2 秒 + paintAckGraceSeconds 寬限，且只有錨點前進
@@ -763,6 +779,11 @@ struct WebUIView: UIViewRepresentable {
         private static let ackTimeoutSeconds: TimeInterval = 1.2
         private static let paintAckGraceSeconds: TimeInterval = 1.6
         private static let ackLivenessTimeoutSeconds: TimeInterval = 2.5
+        /// exception/invalid ack 連續上限：10Hz 推送下約 2 秒
+        /// （去重重送節奏下更久）持續畫不出來即判顯示層死亡，
+        /// 不靠非 ok 存活 ack 無限拖延；單發壞包/偶發例外
+        /// （<20 筆且其間有 ok）不誤殺。
+        private static let maxConsecutiveRenderFailureAcks = 20
         private static let heartbeatIntervalSeconds: TimeInterval = 0.25
 
         init(engine: WarningEngine, initialRetryToken: Int = 0) {
@@ -813,7 +834,7 @@ struct WebUIView: UIViewRepresentable {
                 // phase 拒絕只會把已被 handler 消耗的 ready 丟掉、
                 // 等不到第二個而逾時重載迴圈，故 loading（回呼
                 // 順序競態）亦接受。備援解除/健康確認不在此發，
-                // 等首筆 paint-ack（見 onAck），ready 不假就緒。
+                // 等首筆 render=ok paint-ack（見 onAck），ready 不假就緒。
                 guard let self, !self.detached,
                       self.readyGeneration != self.loadGeneration,
                       self.loadPhase == .loading
@@ -831,6 +852,7 @@ struct WebUIView: UIViewRepresentable {
                 self.loadDeferredForDetecting = false
                 self.evalPending = [:]
                 self.evalFailures = 0
+                self.consecutiveRenderFailureAcks = 0
                 self.lastAckSeq = self.seq
                 self.lastAckAt = self.nowUptime()
                 self.lastAnyAckAt = self.lastAckAt
@@ -854,7 +876,7 @@ struct WebUIView: UIViewRepresentable {
                 // 備援遮罩全程保留，不露未上屏的假介面。
                 self.pushSnapshot(force: true)
             }
-            messageHandler.onAck = { [weak self] ackSeq in
+            messageHandler.onAck = { [weak self] ackSeq, render in
                 guard let self, !self.detached, self.jsReady,
                       ackSeq > self.lastAckSeq, ackSeq <= self.seq,
                       // ack 綁快照世代：查無待 ack 資訊（舊世代/
@@ -865,12 +887,45 @@ struct WebUIView: UIViewRepresentable {
                 else { return }
                 self.lastAckSeq = ackSeq
                 let now = self.nowUptime()
-                // 任一合法 ack（含同錨點心跳）都證明 JS render
-                // + 雙 rAF paint 還活著：更新存活時刻。靜止
-                // 畫面/引擎未發布新幀時靠心跳 ack 維持存活，
-                // 不因綠窗 deadline 到期被誤判凍結（畫面此時
-                // 已由 JS stale 打回 fail-closed，非假綠）。
+                // 任一合法 ack（含非 ok、同錨點心跳）都先證明
+                // JS + 雙 rAF 還活著：更新存活時刻。靜止畫面/
+                // 引擎未發布新幀時靠心跳 ack 維持存活，不因
+                // 綠窗 deadline 到期被誤判凍結（畫面此時已由
+                // JS stale 打回 fail-closed，非假綠）。健康效力
+                // （paint-confirm/續綠窗/指紋/onLoaded）下方
+                // 只給 render == .ok。
                 self.lastAnyAckAt = now
+                // P0-1 ack 健康證明分級：只有 .ok（renderBody
+                // 完整成功 + 雙 rAF）才准 paint-confirm/續綠窗/
+                // 認指紋/onLoaded。stale/invalid/exception/
+                // hidden/unknown（缺欄/白名單外，含舊版包）只
+                // 更新上方存活時刻與序號修剪，不動 deadline/
+                // lastAckAt/錨點/指紋/健康確認——壞包、過期包、
+                // hidden 包的 ack 不再冒充介面健康（指紋不認：
+                // pushSnapshot 以 in-flight 寬限重送該內容，
+                // 不以心跳節奏假設已送達）。exception/invalid
+                // 連續 20 筆（ok 才歸零；stale/hidden/unknown
+                // 不增不減）代表顯示層持續畫不出來，走
+                // evalFailure 死亡恢復，不靠存活 ack 無限拖延。
+                guard render == .ok else {
+                    self.pendingSnapshotInfo = self.pendingSnapshotInfo
+                        .filter { $0.key > ackSeq }
+                    self.pendingFingerprints = self.pendingFingerprints
+                        .filter { $0.key > ackSeq }
+                    if render == .exception || render == .invalid {
+                        self.consecutiveRenderFailureAcks += 1
+                        if self.consecutiveRenderFailureAcks
+                            >= Self.maxConsecutiveRenderFailureAcks {
+                            self.consecutiveRenderFailureAcks = 0
+                            WebDiagnostics.shared.log(
+                                "連續 \(Self.maxConsecutiveRenderFailureAcks) 筆 render=\(render.rawValue) ack，走 evalFailure 恢復 gen=\(self.loadGeneration) seq=\(ackSeq)")
+                            self.recoverFromDeadBridge(
+                                cause: .evalFailure)
+                        }
+                    }
+                    return
+                }
+                self.consecutiveRenderFailureAcks = 0
                 if info.safetyRelevant {
                     // P0 心跳不得續綠窗：錨點未前進（同擷取幀
                     // 的心跳重送或內容變化）不動 deadline/
@@ -899,15 +954,17 @@ struct WebUIView: UIViewRepresentable {
                 }
                 self.pendingSnapshotInfo = self.pendingSnapshotInfo
                     .filter { $0.key > ackSeq }
+                // 指紋只認 ok ack（非 ok 已在上方 return）。
                 if let fingerprint = self.pendingFingerprints[ackSeq] {
                     self.lastAckedPayloadJSON = fingerprint
                 }
                 self.pendingFingerprints = self.pendingFingerprints
                     .filter { $0.key > ackSeq }
-                // 首幀 paint 確認（同世代第一筆 ack）：介面真的
-                // render + 上屏才解除備援遮罩、清恢復額度/失效
-                // 標記並回報實際載入版號供健康確認。stale 畫面
-                // 的 ack 亦算（畫面誠實 slate，非假綠）。
+                // 首幀 paint 確認（同世代第一筆 render=ok ack）：
+                // 介面真的 render 成功 + 上屏才解除備援遮罩、清
+                // 恢復額度/失效標記並回報實際載入版號供健康
+                // 確認。stale/invalid/exception/hidden/unknown
+                // ack 已在上方 return，不解除遮罩、不確認健康。
                 if self.paintConfirmedGeneration != self.loadGeneration {
                     WebDiagnostics.shared.setAck(
                         "首幀 paint-ack gen=\(self.loadGeneration) seq=\(ackSeq)")
@@ -1245,7 +1302,7 @@ struct WebUIView: UIViewRepresentable {
         private func load() {
             // 首次（及每次）load 一開始即切原生備援：介面尚未
             // 首幀 paint 確認前不露空白/舊頁，ready 亦不解除，
-            // 只由同世代首筆 paint-ack（onAck）發 false 解除。
+            // 只由同世代首筆 render=ok paint-ack（onAck）發 false 解除。
             onLoadFailed?(true)
             reloadWork?.cancel(); reloadWork = nil
             reloadDeferred = false
@@ -1389,6 +1446,7 @@ struct WebUIView: UIViewRepresentable {
             lastSentIsRunning = nil
             evalPending = [:]
             evalFailures = 0
+            consecutiveRenderFailureAcks = 0
             pendingSnapshotInfo = [:]
             lastAckSeq = seq
             lastAckAt = nowUptime()
@@ -1847,6 +1905,7 @@ struct WebUIView: UIViewRepresentable {
             paintAckDeadline = .infinity
             lastAckedAnchorUptime = -.infinity
             evalFailures = 0
+            consecutiveRenderFailureAcks = 0
             messageHandler.resetTransientState(rearmReady: true)
             // 重載期間畫面凍結在最後一幀（可能殘留綠色 clear）：先切
             // 原生全屏備援（即時 bannerText），ready 成功後清除。
@@ -2306,6 +2365,7 @@ struct WebUIView: UIViewRepresentable {
                 recovering = false
                 evalPending = [:]
                 evalFailures = 0
+                consecutiveRenderFailureAcks = 0
                 pendingFingerprints = [:]
                 pendingSnapshotInfo = [:]
                 lastPayloadJSON = ""

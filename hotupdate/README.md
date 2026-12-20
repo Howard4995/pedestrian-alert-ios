@@ -1,19 +1,21 @@
 # 熱更新：打包工具、發版流程與金鑰保管
 
-狀態：**已部署至公開 dist repo**（2026-12-20 查證：本機與公開
-`Howard4995/pedestrian-alert-dist` 皆目前 dist `2026.12.20-25`；
-主 repo `pedestrian-alert-ios` 遠端當時落後為 -23，待 push 同步，
-三邊版號須一致才算同步完成）。客戶端（`../Sources/HotUpdate.swift`、
+狀態：**已部署至公開 dist repo**（2026-12-20 查證：本機、公開
+`Howard4995/pedestrian-alert-dist` 與主 repo
+`pedestrian-alert-ios` 三邊皆目前 dist `2026.12.20-26`；
+bundle 標記 `WebUI/version.json` 為 `2026.12.20-25`，dist -26
+數值比較勝出）。客戶端（`../Sources/HotUpdate.swift`、
 `../Sources/WebUILoader.swift`）已實作啟動檢查、Ed25519 驗簽、逐檔雜湊、
 A/B 槽切換、試啟動確認、discard 分級與 rollback 只認 lastKnownGood
 （§5.9）；打包工具 `hotupdate.py` 有 `keygen` / `pack` / `verify` /
 `verify-dist` 四個指令，CI static gate 驗 dist 根佈局、同步常數與
-seed 形狀（§6）。目前 dist `2026.12.20-25`：`hotupdate-dist/`
-根目錄放 manifest + 三檔，`hotupdate-dist/packs/2026.12.20-25/`
+seed 形狀（§6）。目前 dist `2026.12.20-26`：`hotupdate-dist/`
+根目錄放 manifest + 三檔，`hotupdate-dist/packs/2026.12.20-26/`
 為同版存檔（packs 恰一版）；三檔與現行 WebUI 逐位元組相同、
 `parameters` 為 `{}`。首包 `2026.12.20-1` 為歷史。公開 dist repo
-已推送同版（裝置實際抓的那份）；主 repo 遠端與本機 workflow
-尚未同步（§7），真機是否已成功套用仍以裝置回報為準，不可僅憑
+已推送同版（裝置實際抓的那份）；本機 workflow 尚未部署至
+主 repo 遠端（§7，P0-6 待 Howard 補 workflow scope），真機
+是否已成功套用仍以裝置回報為準，不可僅憑
 推送宣稱免重簽更新已在真機驗證。
 
 > App 呼叫端已接線（`../App/ContentView.swift`）：啟動儘早
@@ -39,7 +41,7 @@ bundle 標記以 `WebUI/version.json` 為準（工具每次讀取該檔，
 **不硬編碼** bundled 版號，讀不到/解析失敗直接失敗，見 §3）；
 殼內重播下限
 `minimumPackVersion = "2026.12.20-1"`（低於此版的已簽包一律拒絕）；
-首包 `2026.12.20-1`（歷史）；目前 dist `2026.12.20-25`；manifest URL（寫死在殼內）=
+首包 `2026.12.20-1`（歷史）；目前 dist `2026.12.20-26`；manifest URL（寫死在殼內）=
 `https://raw.githubusercontent.com/Howard4995/pedestrian-alert-dist/main/hotupdate-dist/manifest.json`；
 公鑰已寫入殼；seed 在 repo 外
 `~/workspace/pedestrian-hotupdate-keys/seed.b64`（權限 0600、**無離線
@@ -70,8 +72,8 @@ App（原生殼）
   換託管位置 = 改 URL = 發新殼重新自簽。
 - **部署現況**：已採 (b)：公開 repo
   `Howard4995/pedestrian-alert-dist` 託管 `hotupdate-dist/`，
-  主 repo 維持 private。2026-12-20 查證公開與本機皆
-  目前 dist `2026.12.20-25`，主 repo 遠端落後（-23）待同步。
+  主 repo 維持 private。2026-12-20 查證本機、公開 dist repo
+  與主 repo 三邊皆目前 dist `2026.12.20-26`。
 - **託管三選項（歷史決策記錄，現行採 (b)）：**
 
   **(a) 公開整個 repo**（現行 URL 不變，殼不用改）。後果必須先講清：
@@ -177,7 +179,7 @@ manifest + 三檔 + `packs/`、manifest files 恰為三檔，loader 也只
   `../WebUI/version.json`，讀不到/解析失敗/形狀不對直接
   die，不退回任何硬編碼值），格式與包版號相同、seq
   同樣 ≥ 1（**沒有 seq 0**，舊文件寫 seq 0 是錯的，已統一）。
-  目前 dist `2026.12.20-25`（首包 `2026.12.20-1` 為歷史）數值比較
+  目前 dist `2026.12.20-26`（首包 `2026.12.20-1` 為歷史）數值比較
   勝出 bundle 標記才會被採用；殼升級
   內建了更新的 UI 時，舊熱更新包不得遮蔽新內建版。低於殼內重播下限
   `minimumPackVersion = "2026.12.20-1"` 的已簽包一律拒絕。
@@ -291,7 +293,7 @@ manifest + 三檔 + `packs/`、manifest files 恰為三檔，loader 也只
 
 前提：託管已採 (b) 公開 dist repo（§1），發版須同步推送本機、
 公開 dist repo、主 repo 三邊，版號一致。範例版號用變數表示：
-`2026.12.20-1` 至目前 dist `2026.12.20-25` 皆已用掉，範例不可
+`2026.12.20-1` 至目前 dist `2026.12.20-26` 皆已用掉，範例不可
 原樣重跑——每次發版先選一個**未用過、且大於裝置已安裝版號**的新版號（真實日期 + seq ≥ 1）。
 
 ### 5.1 打包與驗證 packs 存檔
@@ -490,7 +492,7 @@ python3 hotupdate/hotupdate.py pack --src /tmp/killswitch-staging/ \
 ### 5.6 首包 smoke 強度與第二包建議
 
 首包 `2026.12.20-1`（歷史）三檔與當時內建逐位元組相同、
-`parameters {}`；目前 dist `2026.12.20-25` 三檔與現行 WebUI
+`parameters {}`；目前 dist `2026.12.20-26` 三檔與現行 WebUI
 逐位元組相同、`parameters {}`，
 smoke 強度同理。部署
 驗證**只能證明「抓得到、驗得過、切得過去」**，證明不了換 UI 或換
@@ -608,13 +610,11 @@ Swift canonical 向量；bundle/IPA 斷言 WebUI 恰四檔（含
 
 ## 7. 同步狀態 / 待處理（2026-12-20 查證）
 
-- **三邊 dist 版號**：本機目前 dist `2026.12.20-25`、公開
-  `Howard4995/pedestrian-alert-dist` 同為 -25、主 repo
-  `pedestrian-alert-ios` 遠端為 -23（落後，待 push 本機
-  `hotupdate-dist/` 同步；push 後三邊皆 -25 才算一致）。
-  公開 dist 的 packs/ 另殘留歷史版 -20/-21/-22（根版 -25
-  與本機逐位元組相同，但 packs 恰一版規則下 verify-dist
-  紅；待推送刪除該三版目錄才算三邊完全一致）。
+- **三邊 dist 版號**：本機目前 dist `2026.12.20-26`、公開
+  `Howard4995/pedestrian-alert-dist` 同為 -26、主 repo
+  `pedestrian-alert-ios` 遠端同為 -26，三邊一致；bundle
+  標記為 `2026.12.20-25`。公開 dist 的 packs/ 恰留 -26
+  一版（歷史版已移出 dist 至本機存檔區）。
   `ci/verify_dist_repo.py` 明示公開 vs 本機版號漂移；
   `ci/static_checks.py` 另驗本文件「目前 dist」標記與
   manifest 一致，文件漂移即紅。
@@ -629,7 +629,7 @@ Swift canonical 向量；bundle/IPA 斷言 WebUI 恰四檔（含
   不會在遠端自動跑，不可宣稱遠端 CI 已把關。
 - 託管已採 (b) 公開 dist repo（§1），主 repo 維持 private。
 - seed 在 repo 外 `~/workspace/pedestrian-hotupdate-keys/seed.b64`
-  （0600），**無離線備份**；加密離線備份 + 還原演練（§4）
+  （0600），**無離線備份**（P0-7）；加密離線備份 + 還原演練（§4）
   待 Howard 本人以自己的通行碼做，agent 無法代做。
 - 模型下載通道：公開 dist repo 已有 release
   `models-2026.12.20-1`（2026-12-20 查證存在）；資產內容與

@@ -12,8 +12,8 @@ contains 蒙混（背景模式恰 [audio, voip]，多一個 location
 缺失/格式壞、hotupdate-dist seed/私鑰掃描、簽名資產混入；以及正常 IPA 必須通過（防驗證器誤殺）。
 另測 verify_models 形狀規則（depth 輸出名 var_1249 任意名）、
 weights lock / requirements 釘版格式，以及熱更新 CI 把關：
-workflow mutation（註解掉執行行必紅，含 bridge 契約測試與
-公開 dist repo 比對 job）、版號同步（py minimum==Swift
+workflow mutation（註解掉執行行必紅，含 bridge 契約測試、
+公開 dist repo 比對 job 與熱更新狀態機 harness/stub）、版號同步（py minimum==Swift
 minimum、bundled==WebUI/version.json，常數改執行期讀取亦
 相容）、dist 缺席必紅（已宣告部署）、verify_dist_repo 逐
 byte 比對、seed 形狀掃描（改名
@@ -898,6 +898,109 @@ class WorkflowMutationTests(unittest.TestCase):
         self.assertNotEqual(mutated, self.yml)
         self.assertTrue(
             static_checks.workflow_required_errors(mutated))
+
+
+    def test_commented_out_hotupdate_state_check_fails(self):
+        # P0-8：狀態機 harness 編譯行/執行行註解掉、echo
+        # 冒充執行、|| true 吞失敗，都必須紅（編譯行 -o 後
+        # 的同名產物路徑不算執行）。
+        compile_line = (
+            '          "$SWIFTC" -O Sources/HotUpdate.swift '
+            'ci/webdiagnostics_stub.swift '
+            'ci/hotupdate_state_check.swift '
+            '-o "$RUNNER_TEMP/hotupdate_state_check"\n')
+        exec_line = (
+            '          HOME="$RUNNER_TEMP/hotupdate-state-home" '
+            '"$RUNNER_TEMP/hotupdate_state_check" '
+            'hotupdate-dist WebUI/version.json\n')
+        for mutated in (
+                self.yml.replace(
+                    compile_line,
+                    "          # state compile removed\n", 1),
+                self.yml.replace(
+                    exec_line,
+                    "          # state exec removed\n", 1),
+                self.yml.replace(
+                    exec_line,
+                    '          echo "$RUNNER_TEMP/'
+                    'hotupdate_state_check" hotupdate-dist\n',
+                    1),
+                self.yml.replace(
+                    exec_line,
+                    exec_line.rstrip("\n") + " || true\n", 1)):
+            self.assertNotEqual(mutated, self.yml)
+            self.assertTrue(
+                static_checks.workflow_required_errors(mutated))
+
+    def test_stub_removed_from_either_compile_fails(self):
+        # stub 須同時進 canonical 與狀態機兩處 swiftc 編譯：
+        # 任一處拿掉（HotUpdate 連結 WebDiagnostics 形狀）
+        # 必須紅，不得只剩一處假綠。
+        for mutated in (
+                self.yml.replace(
+                    "ci/webdiagnostics_stub.swift "
+                    "ci/canonical_vector_check.swift",
+                    "ci/canonical_vector_check.swift", 1),
+                self.yml.replace(
+                    "ci/webdiagnostics_stub.swift "
+                    "ci/hotupdate_state_check.swift",
+                    "ci/hotupdate_state_check.swift", 1)):
+            self.assertNotEqual(mutated, self.yml)
+            self.assertTrue(
+                static_checks.workflow_required_errors(mutated))
+
+
+class HotUpdateStateHarnessTests(unittest.TestCase):
+    """P0-8：狀態機 harness/stub 內容被刪空/改壞必須紅。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.harness = (ROOT / "ci/hotupdate_state_check.swift")\
+            .read_text()
+        cls.stub = (ROOT / "ci/webdiagnostics_stub.swift")\
+            .read_text()
+
+    def errors(self, harness=None, stub=None):
+        return static_checks.hotupdate_state_harness_errors(
+            self.harness if harness is None else harness,
+            self.stub if stub is None else stub)
+
+    def test_real_harness_and_stub_pass(self):
+        self.assertEqual(self.errors(), [])
+
+    def test_removed_state_machine_cases_fail(self):
+        for needle in ("installGate(", "writeState(",
+                       "confirmHealthy(",
+                       "beginLaunchTrialCheck(",
+                       "rollbackActiveState(",
+                       "baseDirectoryOverride"):
+            mutated = self.harness.replace(needle, "removed(")
+            self.assertNotEqual(mutated, self.harness)
+            self.assertTrue(self.errors(harness=mutated),
+                            needle)
+
+    def test_unisolated_or_hardcoded_harness_fails(self):
+        for mutated in (
+                self.harness + "\nlet d = UserDefaults.standard\n",
+                self.harness.replace(
+                    "UserDefaults(suiteName:",
+                    "UserDefaults(suite:"),
+                self.harness + '\nlet v = "2026.01.01-1"\n',
+                self.harness + "\nThread.sleep(forTimeInterval: 1)\n",
+                ""):
+            self.assertTrue(self.errors(harness=mutated))
+
+    def test_broken_stub_fails(self):
+        for mutated in (
+                self.stub.replace("@MainActor", ""),
+                self.stub.replace("static let shared", "static let x"),
+                self.stub.replace("func log(_", "func record(_"),
+                "import UIKit\n" + self.stub,
+                self.stub.replace(
+                    "final class WebDiagnostics",
+                    "final class WebDiagnostics: ObservableObject"),
+                ""):
+            self.assertTrue(self.errors(stub=mutated))
 
 
 class ShellChangedTests(unittest.TestCase):
