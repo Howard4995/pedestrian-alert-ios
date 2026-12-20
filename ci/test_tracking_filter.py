@@ -107,9 +107,9 @@ class Hysteresis:
 
 def foreground_median(samples):
     s = sorted(samples)
-    full = s[len(s) // 2]
-    fg = [x for x in s if x <= full * 1.25]
-    return fg[len(fg) // 2] if fg else full
+    anchor = s[int((len(s) - 1) * 0.35)]
+    fg = [x for x in s if x <= max(anchor * 1.25, anchor + 0.4)]
+    return fg[len(fg) // 2] if fg else anchor
 
 
 class TrackingFilterTests(unittest.TestCase):
@@ -170,10 +170,10 @@ class TrackingFilterTests(unittest.TestCase):
         # 前景子集中位數仍 2m，不被背景拉遠。
         samples = [2.0] * 60 + [8.0] * 40
         self.assertEqual(foreground_median(samples), 2.0)
-        # 前景 2m 只佔 40%：全框中位數 8m 是已知邊界，
-        # 前景切分救不回——記錄此限制，不假裝。
+        # 前景 2m 只佔 40%：p35 錨點仍在前景，子集中位數 2m，
+        # 不退回背景（舊全框中位數錨點會回 8m）。
         samples = [2.0] * 40 + [8.0] * 60
-        self.assertEqual(foreground_median(samples), 8.0)
+        self.assertEqual(foreground_median(samples), 2.0)
 
     def test_moving_average_damps_jump(self):
         window = []
@@ -206,8 +206,10 @@ class TrackingFilterTests(unittest.TestCase):
         # 前景中位數
         de = (ROOT / "Sources/DepthEstimator.swift").read_text()
         self.assertIn("前景子集", de)
-        self.assertNotIn("0.35)]", de.split("medianHorizontalDistance")[1]
-                         .split("UnknownObstacle")[0])
+        seg = de.split("medianHorizontalDistance")[1] \
+            .split("UnknownObstacle")[0]
+        self.assertIn("return foreground[foreground.count / 2]", seg)
+        self.assertIn("anchor * 1.25", seg)
 
 
 if __name__ == "__main__":

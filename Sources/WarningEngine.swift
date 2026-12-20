@@ -5285,6 +5285,7 @@ final class WarningEngine: ObservableObject {
                     if seenCount < snap.hot.warningTriggerFrames,
                        lvl == .caution,
                        !cand.bottomClipped, !cand.det.tooClose,
+                       cand.det.superClass != .vehicle,
                        (cand.dist ?? 99) > 3.5 {
                         lvl = .clear
                     }
@@ -5430,8 +5431,12 @@ final class WarningEngine: ObservableObject {
                         // 連續 triggerFrames 幀確認才建 track
                         // （警告遲滯觸發層，預設 3）；此前每幀
                         // provisional 進清單擋車道/擋綠。
+                        // 低信心裁切/貼臉維持 2 幀建 track
+                        // （danger 鄰域須有 coast 保護，不等 3 幀）。
                         guard pendingEntries[idx].count
-                                >= snap.hot.warningTriggerFrames else {
+                                >= (lowConfidenceClipped
+                                    ? min(2, snap.hot.warningTriggerFrames)
+                                    : snap.hot.warningTriggerFrames) else {
                             emitProvisional(
                                 seenCount: pendingEntries[idx].count)
                             continue
@@ -6026,6 +6031,7 @@ final class WarningEngine: ObservableObject {
             // (≤3.5m)/實測短 TTC，遲滯永不遲到危險。未啟動時
             // caution 壓 clear，障礙仍在清單擋車道/擋綠/雷達。
             let hysteresisImmediate = level == .danger
+                || cand.det.superClass == .vehicle
                 || cand.det.tooClose || cand.bottomClipped
                 || (dist ?? 99) <= 3.5
                 || (ttcIsMeasured && (ttc ?? 99) <= 2.0)

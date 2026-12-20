@@ -1330,13 +1330,18 @@ final class DepthEstimator {
         else { return nil }
         samples.sort()
         // 框內深度中位數（前景子集）：全框中位數含背景/較遠
-        // 身體時系統性報遠（P0-9），先以全框中位數切前景
-        // （≤中位數×1.25 的近端表面），再取前景子集中位數——
+        // 身體時系統性報遠（P0-9），先以 p35 錨點切前景
+        // 近端表面，再取前景子集中位數——
         // 是中位數的抗噪性、不是單點/低分位噪聲，背景不拉遠。
         // 之後由 WarningEngine 距離移動平均做時間平滑。
-        let fullMedian = samples[samples.count / 2]
-        let foreground = samples.filter { $0 <= fullMedian * 1.25 }
-        guard !foreground.isEmpty else { return fullMedian }
+        // p35 錨點切前景（前景佔比 <50% 時全框中位數已是
+        // 背景、切不出前景，舊 p35 至少還在前景）：子集 =
+        // ≤ max(p35×1.25, p35+0.4m)，取子集中位數。
+        let anchor = samples[Int(Double(samples.count - 1) * 0.35)]
+        let foreground = samples.filter {
+            $0 <= max(anchor * 1.25, anchor + 0.4)
+        }
+        guard !foreground.isEmpty else { return anchor }
         return foreground[foreground.count / 2]
     }
 
