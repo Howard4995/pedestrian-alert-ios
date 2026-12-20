@@ -14,11 +14,13 @@ import Foundation
 ///
 /// Bridge 協定：
 /// - JS -> 原生：webkit.messageHandlers.native.postMessage({type, ...})（單一定版）
-///   type: ready | ack{seq,gen} | start | stop | toggleMute |
+///   type: ready{gen} | ack{seq,gen} | start | stop | toggleMute |
 ///         settingsOpen | settingsClose | settings{values} | clearSettings
 ///   先經 WebMessageGate（本檔）：type 白名單、ack/settings/control
 ///   token-bucket 節流、未知 type 直接丟棄、ready 每載入世代只收一次
-///   且須在該世代 didCommit 後（舊頁 ready 不綁新世代）；stop 永不節流、
+///   且 gen 須恰為目前世代（世代 token 由原生在該導航 didCommit
+///   後 eval 注入該頁，舊頁遲到 ready 帶舊/無 gen 一律丟棄，
+///   不綁新世代）；stop 永不節流、
 ///   載入過渡期也放行（使用者不可被困）。再由 WebMessageHandler 複查
 ///   主 frame 且 URL 恰為載入根目錄 index.html。
 ///   JS 控制邊界：JS 送的只是意圖（start/stop/設定值），警告等級、
@@ -26,14 +28,15 @@ import Foundation
 ///   不可 clearSettings（WebMessageHandler 把關）。
 /// - 原生 -> JS：window.PedestrianUI.render(payload)（唯一入口，不接受
 ///   JS 自行定義的 onNativeState 攔截）。節流 10Hz（timer，.common
-///   runloop mode，UI tracking 不停滯）+ 內容不變不重送（0.5 秒
+///   runloop mode，UI tracking 不停滯）+ 內容不變不重送（0.25 秒
 ///   心跳除外，去重以已 ack 指紋為準，未 ack 不樂觀假設送達）；
 ///   danger 不等 timer、繞過節流立即推送。
 ///   JS render 成功後經雙 requestAnimationFrame 回 ack{seq,gen}
 ///   （綁快照序號與載入世代，見 bridge.js schedulePaintAck）；
-///   雙 rAF 不證明 compositor 已上屏，ack 續期效力以擷取錨點
-///   封頂（擷取後 1.2 秒 + 0.65 秒寬限），同錨點心跳 ack 不
-///   續期。eval 回呼與 paint-ack 雙通道逐包監看凍結（後續
+///   雙 rAF 不證明 compositor 已上屏，ack 續綠窗效力以擷取錨點
+///   封頂（擷取後 1.2 秒 + 1.6 秒寬限），同錨點心跳 ack 不
+///   續綠窗但維持存活（靜止畫面不誤殺）。eval 回呼與
+///   paint-ack 雙通道逐包監看凍結（後續
 ///   10Hz 推送不餵飽最舊未回呼的逾時），任一逾時走死亡恢復
 ///   並切原生全屏備援（ContentView 不透明全屏 + 原生
 ///   banner/按鈕），綠色不無限殘留。
@@ -649,6 +652,14 @@ struct WebUIView: UIViewRepresentable {
         private var reloadDeferred = false  // 退避到期時在背景，回前景再載
         private var loadGeneration = 0
         private var readyGeneration = -1    // ready 每世代只收一次
+        /// 目前世代的導航物件身分（A4）：didCommit/didFinish/
+        /// didFail 回呼只認 === 此物件者。舊導航遲到回呼（commit
+        /// 開 gate、失敗觸發恢復）不得污染/誤殺新世代——phase
+        /// 檢查分不出同為 .loading 的新舊導航。原生載入以
+        /// loadFileURL 回傳值綁定（回 nil 或 JS 自行 reload 則
+        /// 在 didStartProvisionalNavigation 綁定）；世代遞增處
+        /// 一律先清空，舊物件即刻失效。
+        private var currentNavigation: WKNavigation?
         /// 首幀 paint-ack 已確認的世代：ready 本身不解除備援/
         /// 不確認健康，第一筆同世代 ack（render 成功 + 雙 rAF）
         /// 才算介面真的就緒。世代遞增即自動未確認，不需各處重置。
@@ -679,13 +690,24 @@ struct WebUIView: UIViewRepresentable {
         /// 快照確認（P0）：JS render 成功經雙 rAF 回 ack{seq,gen}。
         /// 雙 rAF 不證明 compositor 已上屏，故 ack 的效力以擷取
         /// 錨點封頂：paintAckDeadline 不得晚於被 ack 快照擷取後
-        /// 1.2 秒 + 0.65 秒 paint 寬限，且只有錨點前進（引擎新
-        /// 幀）的 ack 能續期；同錨點心跳 ack 不續期、不更新
-        /// lastAckAt，舊狀態心跳無法無限延長綠窗。eval 回呼只
-        /// 證明 JS 引擎有回應；任一逾時走死亡恢復切原生備援。
+        /// 1.2 秒 + paintAckGraceSeconds 寬限，且只有錨點前進
+        /// （引擎新幀）的 ack 能續期綠窗 deadline；同錨點心跳
+        /// ack 不續期 deadline/lastAckAt（舊狀態不延長綠窗，
+        /// JS 端 stale 計時已把畫面打回 fail-closed），但更新
+        /// lastAnyAckAt 作 JS/paint 存活證明——靜止畫面心跳
+        /// ack 持續回來時不判凍結誤殺好包。eval 回呼只證明
+        /// JS 引擎有回應；存活逾時走死亡恢復切原生備援。
         private var lastAckSeq = 0
         private var lastAckAt: TimeInterval = 0
+        /// 最近任一合法 ack（含同錨點心跳）時刻：凍結判定以
+        /// 此存活時刻為準，不以綠窗續期時刻 lastAckAt 為準。
+        private var lastAnyAckAt: TimeInterval = 0
         private var paintAckDeadline: TimeInterval = .infinity
+        /// 首幀 paint 確認時刻與已清除凍結記錄的世代：同世代
+        /// 健康 ack 持續 60 秒後清除跨啟動凍結記錄，暫時性
+        /// 失敗不累積成日後永久封殺（見 onAck）。
+        private var paintConfirmedAt: TimeInterval = 0
+        private var freezeDeathClearedGeneration = -1
         /// 最近一次「續期」ack 的擷取錨點：同錨點（引擎未發布
         /// 新幀）的心跳/內容變化 ack 不得再續期 deadline。
         private var lastAckedAnchorUptime: TimeInterval = -.infinity
@@ -724,12 +746,21 @@ struct WebUIView: UIViewRepresentable {
         private static let finishedReadyTimeoutSeconds: TimeInterval = 1
         private static let maxRecoveryAttempts = 2
         private static let maxRecoveriesPerMinute = 5
-        /// 凍結/ack 逾時與綠窗一致（擷取後 1.2 秒）：舊值 2/2.5 秒
-        /// 使靜止 clear 時 JS/paint 凍結最長約 2.5 秒才切備援。
-        /// 正常 eval 回呼與雙 rAF ack 皆遠低於此（毫秒級），
-        /// inactive/背景另有豁免，不誤殺。
-        private static let freezeTimeoutSeconds: TimeInterval = 1.2
+        /// 綠窗/ack 逾時 1.2 秒（擷取後狀態年齡上限，與 JS
+        /// stale 一致，不放寬假綠）。但 paint 寬限與存活判定
+        /// 必須容納心跳間隔 + 雙 rAF + IPC 競態：舊寬限
+        /// 0.65 秒僅比 0.5 秒心跳多 0.15 秒，裝置降頻/熱節流/
+        /// PiP 競爭下雙 rAF 與 IPC 稍慢即誤判 jsFreeze 封殺
+        /// 好包。心跳已加密至 0.25 秒，寬限放寬至 1.6 秒
+        /// （deadline 仍封頂擷取後 1.2+1.6 秒，綠窗效力有界；
+        /// 期間 JS stale 計時先把舊綠打回 fail-closed），
+        /// 任一 ack 存活逾時 2.5 秒、eval 未回呼逾時 1.8 秒
+        /// 才判凍結。inactive/背景另有豁免。
+        private static let freezeTimeoutSeconds: TimeInterval = 1.8
         private static let ackTimeoutSeconds: TimeInterval = 1.2
+        private static let paintAckGraceSeconds: TimeInterval = 1.6
+        private static let ackLivenessTimeoutSeconds: TimeInterval = 2.5
+        private static let heartbeatIntervalSeconds: TimeInterval = 0.25
 
         init(engine: WarningEngine, initialRetryToken: Int = 0) {
             self.engine = engine
@@ -771,9 +802,11 @@ struct WebUIView: UIViewRepresentable {
             detached = false
             installLifecycleObservers()
             messageHandler.onReady = { [weak self] in
-                // ready 綁載入世代：每世代只收一次。gate 只在
-                // didCommit 後（accepting）才轉交 ready、commit 前
-                // 短暫保留，世代與 frame URL 亦已把關；此處再以
+                // ready 綁載入世代：每世代只收一次。gate 已驗
+                // ready{gen} 恰為目前世代（A4 token，舊頁遲到
+                // ready 在 gate 即丟棄、不到此處），且只在
+                // didCommit 後（accepting）才轉交、commit 前
+                // 短暫保留，frame URL 亦已把關；此處再以
                 // phase 拒絕只會把已被 handler 消耗的 ready 丟掉、
                 // 等不到第二個而逾時重載迴圈，故 loading（回呼
                 // 順序競態）亦接受。備援解除/健康確認不在此發，
@@ -797,6 +830,7 @@ struct WebUIView: UIViewRepresentable {
                 self.evalFailures = 0
                 self.lastAckSeq = self.seq
                 self.lastAckAt = self.nowUptime()
+                self.lastAnyAckAt = self.lastAckAt
                 self.paintAckDeadline = self.lastAckAt
                     + Self.ackTimeoutSeconds
                 self.lastAckedAnchorUptime = -.infinity
@@ -828,21 +862,30 @@ struct WebUIView: UIViewRepresentable {
                 else { return }
                 self.lastAckSeq = ackSeq
                 let now = self.nowUptime()
+                // 任一合法 ack（含同錨點心跳）都證明 JS render
+                // + 雙 rAF paint 還活著：更新存活時刻。靜止
+                // 畫面/引擎未發布新幀時靠心跳 ack 維持存活，
+                // 不因綠窗 deadline 到期被誤判凍結（畫面此時
+                // 已由 JS stale 打回 fail-closed，非假綠）。
+                self.lastAnyAckAt = now
                 if info.safetyRelevant {
-                    // P0 心跳不得續期：錨點未前進（同擷取幀的
-                    // 心跳重送或內容變化）只推進 lastAckSeq，
-                    // deadline/lastAckAt 不動，舊狀態到期即切
-                    // 備援。錨點前進（引擎新幀）才續期，且
-                    // deadline 封頂擷取後 1.2 秒 + 0.65 秒
-                    // paint 寬限，ack 不能證明上屏的效力有界。
+                    // P0 心跳不得續綠窗：錨點未前進（同擷取幀
+                    // 的心跳重送或內容變化）不動 deadline/
+                    // lastAckAt，舊狀態綠窗不被延長。錨點前進
+                    // （引擎新幀）才續期，deadline 為 ack 後
+                    // paintAckGraceSeconds、封頂擷取後 1.2 秒
+                    // + 寬限，ack 證明上屏的效力有界；寬限須
+                    // 大於心跳 0.25 秒 + 雙 rAF + IPC，否則
+                    // 下一心跳 ack 還在途 deadline 先到期誤殺。
                     if info.anchorUptime
                         > self.lastAckedAnchorUptime + 0.05 {
                         self.lastAckedAnchorUptime = info.anchorUptime
                         self.lastAckAt = now
                         self.paintAckDeadline = min(
-                            now + 0.65,
+                            now + Self.paintAckGraceSeconds,
                             info.anchorUptime
-                                + Self.ackTimeoutSeconds + 0.65)
+                                + Self.ackTimeoutSeconds
+                                + Self.paintAckGraceSeconds)
                     }
                 } else {
                     // 未偵測/notReady 為 fail-closed 畫面，ack
@@ -866,11 +909,28 @@ struct WebUIView: UIViewRepresentable {
                     WebDiagnostics.shared.setAck(
                         "首幀 paint-ack gen=\(self.loadGeneration) seq=\(ackSeq)")
                     self.paintConfirmedGeneration = self.loadGeneration
+                    self.paintConfirmedAt = now
                     self.recoveryAttempts = 0
                     self.invalidatedLoadedVersion = nil
                     self.onLoadFailed?(false)
                     self.onLoadedVersionChange?(self.loadedVersion,
                                                 self.loadedSource)
+                } else if self.freezeDeathClearedGeneration
+                            != self.loadGeneration,
+                          now - self.paintConfirmedAt >= 60,
+                          self.loadedSource == .hotUpdate,
+                          let version = self.loadedVersion,
+                          self.postReadyFreezeDeathCount(
+                            version: version) > 0 {
+                    // 同版健康 ack 持續 60 秒：先前凍結屬暫時性
+                    // （卡頓/競態），清除跨啟動記錄，不讓它與
+                    // 日後另一次暫時失敗累積成永久封殺。
+                    self.freezeDeathClearedGeneration
+                        = self.loadGeneration
+                    UserDefaults.standard.removeObject(
+                        forKey: Self.freezeDeathDefaultsKey)
+                    WebDiagnostics.shared.log(
+                        "健康運行 60s 清除凍結記錄 version=\(version)")
                 }
             }
             // sheet 開/關以原生認知為真相，變更當下強制回送快照同步
@@ -897,12 +957,17 @@ struct WebUIView: UIViewRepresentable {
                         self.load()
                         return
                     }
-                    // P0-1 JS/paint 凍結偵測：最舊未回呼 eval >1.2
-                    // 秒、已送快照 >1.2 秒未獲 paint-ack，或超過
-                    // paintAckDeadline（最後 paint 的狀態已逾擷取後
-                    // 1.2 秒綠窗）仍未獲下一次 ack，走死亡恢復，先切
-                    // 原生全屏備援遮住可能殘留的綠色畫面。
-                    // 逐包追蹤不被後續推送餵飽（見 evalPending 註解）。
+                    // P0-1 JS/paint 凍結偵測：最舊未回呼 eval 逾
+                    // freezeTimeoutSeconds，或綠窗 deadline 到期
+                    // 且任一 ack 存活逾 ackLivenessTimeoutSeconds
+                    // 且無在途快照可等，走死亡恢復，先切原生全屏
+                    // 備援遮住可能殘留的綠色畫面。deadline 到期
+                    // 本身不判死：同錨點心跳 ack 持續回來（靜止
+                    // 畫面，JS 已 stale 打回 fail-closed）或 ack
+                    // 還在雙 rAF/IPC 途中的暫時延遲，都不是凍結，
+                    // 舊寫法以 deadline/lastAckAt 1.2 秒即判死會
+                    // 誤殺好包並觸發 discard 升級。逐包 eval 追蹤
+                    // 不被後續推送餵飽（見 evalPending 註解）。
                     // inactive/背景豁免：JS 被系統節流/凍結不是死亡，
                     // 回前景時年齡扣除背景期間（appDidBecomeActive）。
                     if self.jsReady, self.suspendedAt == nil,
@@ -913,13 +978,24 @@ struct WebUIView: UIViewRepresentable {
                             self.recoverFromDeadBridge(cause: .jsFreeze)
                             return
                         }
-                        // deadline 到期即切備援，不以 seq 已 ack
-                        // 豁免：同錨點心跳 ack 已推進 lastAckSeq
-                        // 卻不續期，若仍要求 seq 未 ack，心跳
-                        // 會以競態無限掩蓋舊狀態到期。
-                        if now > self.paintAckDeadline
-                            || now - self.lastAckAt
-                                > Self.ackTimeoutSeconds {
+                        // 在途延後只認 deadline 前送出、尚未 ack
+                        // 且送出未逾寬限的快照：deadline 後才送的
+                        // 心跳不延後，JS 真凍結時在途包老化後照常
+                        // 判死，不被持續推送無限餵飽。
+                        let ackInFlight = self.pendingSnapshotInfo
+                            .contains { seq, info in
+                                seq > self.lastAckSeq
+                                    && info.generation
+                                        == self.loadGeneration
+                                    && info.sentUptime
+                                        <= self.paintAckDeadline
+                                    && now - info.sentUptime
+                                        < Self.paintAckGraceSeconds
+                            }
+                        if now > self.paintAckDeadline,
+                           now - self.lastAnyAckAt
+                               > Self.ackLivenessTimeoutSeconds,
+                           !ackInFlight {
                             self.recoverFromDeadBridge(cause: .jsFreeze)
                             return
                         }
@@ -988,6 +1064,8 @@ struct WebUIView: UIViewRepresentable {
             if delta > 0 {
                 evalPending = evalPending.mapValues { $0 + delta }
                 lastAckAt += delta
+                lastAnyAckAt += delta
+                if paintConfirmedAt > 0 { paintConfirmedAt += delta }
                 if paintAckDeadline.isFinite { paintAckDeadline += delta }
                 if lastAckedAnchorUptime.isFinite {
                     lastAckedAnchorUptime += delta
@@ -1014,6 +1092,7 @@ struct WebUIView: UIViewRepresentable {
                 if jsReady,
                    paintConfirmedGeneration != loadGeneration {
                     lastAckAt = now
+                    lastAnyAckAt = now
                     paintAckDeadline = now + Self.ackTimeoutSeconds
                 } else if !jsReady, loadPhase != .idle,
                           loadPhase != .ready {
@@ -1072,6 +1151,7 @@ struct WebUIView: UIViewRepresentable {
             jsReady = false
             loadPhase = .idle
             loadGeneration += 1   // 在途 eval/規則編譯回呼一律失效
+            currentNavigation = nil
             evalPending = [:]
             pendingFingerprints = [:]
             pendingSnapshotInfo = [:]
@@ -1183,6 +1263,7 @@ struct WebUIView: UIViewRepresentable {
                 // loadedRootURL 保留供 stop 來源比對，下次 load
                 // 成功即覆寫；導航鎖仍以它為準不放行新導航。
                 loadGeneration += 1
+                currentNavigation = nil
                 messageGate.closeForRecovery()
                 messageHandler.resetTransientState(rearmReady: true)
                 onLoadFailed?(true)
@@ -1299,12 +1380,14 @@ struct WebUIView: UIViewRepresentable {
             pendingSnapshotInfo = [:]
             lastAckSeq = seq
             lastAckAt = nowUptime()
+            lastAnyAckAt = lastAckAt
             paintAckDeadline = lastAckAt + Self.ackTimeoutSeconds
             lastAckedAnchorUptime = -.infinity
             messageHandler.resetTransientState(rearmReady: true)
             // handler/gate 來源檢查與導航鎖共用同一根目錄，載入前先設定。
             messageHandler.allowedRootURL = loadedRootURL
             loadGeneration += 1
+            currentNavigation = nil   // loadFileURL 回傳時再綁新導航
             let generation = loadGeneration
             // gate 綁世代：commit 前只放行 stop，舊頁訊息不進新世代。
             if let loadedRootURL {
@@ -1371,9 +1454,12 @@ struct WebUIView: UIViewRepresentable {
                 self.scheduleReadyDeadline(generation: generation)
                 WebDiagnostics.shared.log(
                     "loadFileURL \(resolutionToLoad.indexURL.absoluteString)")
-                webView.loadFileURL(resolutionToLoad.indexURL,
-                                    allowingReadAccessTo:
-                                        resolutionToLoad.rootURL)
+                // 綁定本世代導航物件身分（A4）：後續 didCommit/
+                // didFinish/didFail 只認此物件。回傳 nil 時由
+                // didStartProvisionalNavigation 綁定。
+                self.currentNavigation = webView.loadFileURL(
+                    resolutionToLoad.indexURL,
+                    allowingReadAccessTo: resolutionToLoad.rootURL)
             }
         }
 
@@ -1438,12 +1524,110 @@ struct WebUIView: UIViewRepresentable {
                                          completion: @escaping @MainActor (Bool) -> Void) {
             guard let webView else { completion(false); return }
             let controller = webView.configuration.userContentController
-            // P0-1 放寬 pattern：舊 exact-match 綁 canonical 根路徑
-            // 拼法（/private 前綴、symlink、percent-encode 任一不符
-            // 即三檔被自己的 block .* 擋死、永不 ready）。改只認
-            // file:// + 任一目錄 + 三檔檔名結尾；實際可讀範圍仍由
-            // loadFileURL allowingReadAccessTo 根目錄鎖死，導航鎖
-            // 亦只放行目前根目錄 index.html，放寬不開新讀取面。
+            // A5 綁定實際 root：舊 ^file://.*/檔名$ 不綁目錄，
+            // sibling 槽/快照目錄的同名三檔亦放行，可混載另一槽
+            // 的 bridge.js/style.css。改每檔綁完整 root 路徑
+            // （root 後必接 /檔名$，root 為前綴的 sibling 目錄
+            // 亦不符）。但不重蹈單一 exact-match 擋死真機：
+            // content blocker 對 canonical URL 比對（ASCII、
+            // percent-encoded），root 拼法可能與字面路徑不同，
+            // 故同一 root 枚舉全部 canonical 變體、每變體一條
+            // 規則（regex 子集無 alternation）：
+            // - standardized 與 resolvingSymlinks 兩種路徑；
+            // - /var、/tmp、/etc 與 /private 前綴互換（WebKit
+            //   正規化方向不保證與 loader 給的寫法一致）；
+            // - percent-encode 寬式（sub-delims 保留字面）與
+            //   嚴式（僅 unreserved 與 / 保留字面，其餘逐
+            //   UTF-8 byte 編碼，hex 字母以 [Aa] 容忍大小寫），
+            //   如 Application Support 的空格必為 %20；
+            // - 純 ASCII 時另加原文式（空格等未編碼寫法），
+            //   非 ASCII 原文會讓整份規則編譯失敗故不產出。
+            guard root.isFileURL, !root.path.isEmpty else {
+                completion(false); return
+            }
+            var rootPaths: [String] = []
+            func addRootPath(_ rawPath: String) {
+                var path = rawPath
+                while path.count > 1 && path.hasSuffix("/") {
+                    path.removeLast()
+                }
+                if path == "/" { path = "" }
+                if !rootPaths.contains(path) { rootPaths.append(path) }
+            }
+            func addRootPathWithPrivateVariant(_ path: String) {
+                addRootPath(path)
+                for name in ["var", "tmp", "etc"] {
+                    if path == "/private/\(name)"
+                        || path.hasPrefix("/private/\(name)/") {
+                        addRootPath(
+                            String(path.dropFirst("/private".count)))
+                    } else if path == "/\(name)"
+                        || path.hasPrefix("/\(name)/") {
+                        addRootPath("/private" + path)
+                    }
+                }
+            }
+            addRootPathWithPrivateVariant(
+                root.standardizedFileURL.path)
+            addRootPathWithPrivateVariant(
+                root.resolvingSymlinksInPath().standardizedFileURL.path)
+            // 只跳 content-blocker 子集支援的 meta 字元（同上方
+            // 說明，不用 NSRegularExpression.escapedPattern）。
+            func escapedLiteral(_ character: Character) -> String {
+                "\\.+?$*^{}()[]|".contains(character)
+                    ? "\\\(character)" : String(character)
+            }
+            func hexDigitFragment(_ nibble: UInt8) -> String {
+                let upper = Array("0123456789ABCDEF")[Int(nibble)]
+                return upper.isLetter
+                    ? "[\(upper.lowercased())\(upper)]" : String(upper)
+            }
+            func percentFragment(_ byte: UInt8) -> String {
+                "%" + hexDigitFragment(byte >> 4)
+                    + hexDigitFragment(byte & 0x0F)
+            }
+            func canonicalFragment(_ path: String,
+                                   encodeSubDelims: Bool) -> String {
+                var fragment = ""
+                for byte in path.utf8 {
+                    let character = Character(UnicodeScalar(byte))
+                    let isAlphanumeric =
+                        (byte >= 48 && byte <= 57)
+                        || (byte >= 65 && byte <= 90)
+                        || (byte >= 97 && byte <= 122)
+                    if isAlphanumeric
+                        || "-._~/".contains(character) {
+                        fragment += escapedLiteral(character)
+                    } else if !encodeSubDelims
+                        && "!$&'()*+,;=:@".contains(character) {
+                        fragment += escapedLiteral(character)
+                    } else {
+                        fragment += percentFragment(byte)
+                    }
+                }
+                return fragment
+            }
+            func rawFragment(_ path: String) -> String? {
+                guard path.utf8.allSatisfy(
+                    { $0 >= 0x20 && $0 <= 0x7E }) else { return nil }
+                var fragment = ""
+                for byte in path.utf8 {
+                    fragment += escapedLiteral(
+                        Character(UnicodeScalar(byte)))
+                }
+                return fragment
+            }
+            var rootFragments: [String] = []
+            for path in rootPaths {
+                for fragment in [
+                    canonicalFragment(path, encodeSubDelims: false),
+                    canonicalFragment(path, encodeSubDelims: true),
+                    rawFragment(path),
+                ].compactMap({ $0 })
+                where !rootFragments.contains(fragment) {
+                    rootFragments.append(fragment)
+                }
+            }
             var ruleObjects: [[String: Any]] = [
                 ["trigger": ["url-filter": ".*"],
                  "action": ["type": "block"]],
@@ -1451,12 +1635,14 @@ struct WebUIView: UIViewRepresentable {
             for fileName in ["index.html", "style.css", "bridge.js"] {
                 let escaped = fileName.replacingOccurrences(
                     of: ".", with: "\\.")
-                let pattern = "^file://.*/\(escaped)$"
-                ruleObjects.append(
-                    ["trigger": ["url-filter": pattern,
-                                 "url-filter-is-case-sensitive": true]
-                        as [String: Any],
-                     "action": ["type": "ignore-previous-rules"]])
+                for fragment in rootFragments {
+                    let pattern = "^file://\(fragment)/\(escaped)$"
+                    ruleObjects.append(
+                        ["trigger": ["url-filter": pattern,
+                                     "url-filter-is-case-sensitive": true]
+                            as [String: Any],
+                         "action": ["type": "ignore-previous-rules"]])
+                }
             }
             // query/fragment 後綴繞過檔名白名單（version.json?x=/bridge.js）
             // 一律再擋：三檔正常引用無 query/fragment。
@@ -1466,7 +1652,7 @@ struct WebUIView: UIViewRepresentable {
                      "action": ["type": "block"]])
             }
             WebDiagnostics.shared.log(
-                "contentRule patterns=3x ^file://.*/檔名$ + block query/fragment root=\(root.absoluteString)")
+                "contentRule patterns=\(rootFragments.count * 3)x ^file://<root變體>/檔名$ 綁 root（含 /private 與 percent 變體）+ block query/fragment root=\(root.absoluteString)")
             // JSONSerialization 產生規則字串，不手寫跳脫（反斜線/
             // 引號跳脫錯誤會讓編譯必失敗、介面永遠進備援）。
             guard let rulesData = try? JSONSerialization.data(
@@ -1566,6 +1752,7 @@ struct WebUIView: UIViewRepresentable {
             jsReady = false
             loadPhase = .idle
             loadGeneration += 1   // 在途 eval 回呼失效，不誤清新頁面狀態
+            currentNavigation = nil   // 死導航遲到 didFail 不再觸發恢復
             messageGate.closeForRecovery()
             evalPending = [:]
             pendingFingerprints = [:]
@@ -1668,10 +1855,12 @@ struct WebUIView: UIViewRepresentable {
         /// - contentRuleFailure：殼端規則編譯失敗，shellSide。
         /// - evalFailure：ready 後 render 連續 throw/缺失，包的
         ///   JS 本身壞，packFault。
-        /// - jsFreeze：ready 後凍結，第一次 transient（本次抑制
-        ///   退 bundled）並記錄；同版再次凍結（跨啟動）才
-        ///   packFault，避免暫時卡頓永久封殺已確認健康的好包，
-        ///   也不讓每啟動必凍的壞包無限重來。
+        /// - jsFreeze：ready 後凍結，前三次 transient（本次抑制
+        ///   退 bundled）並記錄；同版 7 天內第四次凍結才
+        ///   packFault。第二次（乃至第三次）暫時性失敗（卡頓/
+        ///   ack 競態/系統壓力）不永久封殺已確認健康的好包，
+        ///   健康運行 60 秒另清除記錄（見 onAck）；每啟動必凍
+        ///   的壞包仍在第四次被封殺，不無限重來。
         /// - readyTimeout/navigationFailure/webContentTerminated：
         ///   transient（冷啟逾時/暫時 IO/記憶體壓力不得封殺
         ///   好包）；未 ready 的重複失敗由試啟動機制
@@ -1689,7 +1878,7 @@ struct WebUIView: UIViewRepresentable {
             case .evalFailure:
                 return (.packFault, false)
             case .jsFreeze:
-                return postReadyFreezeDeathCount(version: version) >= 1
+                return postReadyFreezeDeathCount(version: version) >= 3
                     ? (.packFault, false) : (.transient, true)
             case .readyTimeout, .navigationFailure,
                  .webContentTerminated:
@@ -1697,7 +1886,8 @@ struct WebUIView: UIViewRepresentable {
             }
         }
 
-        // ready 後凍結死亡的跨啟動記錄（單一版號，30 天過期）：
+        // ready 後凍結死亡的跨啟動記錄（單一版號，7 天過期，
+        // 只累積聚集的失敗；健康運行 60 秒亦清除，見 onAck）：
         // 格式 "version|count|epoch"。只供 jsFreeze 分級升級，
         // 不作其他判定；版號不同即視為無記錄。
         private static let freezeDeathDefaultsKey =
@@ -1711,7 +1901,7 @@ struct WebUIView: UIViewRepresentable {
             guard parts.count == 3, String(parts[0]) == version,
                   let count = Int(parts[1]),
                   let epoch = Double(parts[2]),
-                  Date().timeIntervalSince1970 - epoch < 30 * 24 * 3600
+                  Date().timeIntervalSince1970 - epoch < 7 * 24 * 3600
             else { return 0 }
             return count
         }
@@ -1802,9 +1992,9 @@ struct WebUIView: UIViewRepresentable {
         }
 
         /// 節流推送：一般快照最密 12.5Hz（timer 10Hz 為主節奏）且
-        /// 已 ack 內容不變不重送（0.5 秒心跳除外，心跳帶重算的
+        /// 已 ack 內容不變不重送（0.25 秒心跳除外，心跳帶重算的
         /// stateAgeMs 讓 JS 判 stale；同擷取錨點的心跳 ack 不
-        /// 續期 paint-ack 期限，見 onAck）。danger、settingsOpen/
+        /// 續綠窗期限但維持存活，見 onAck）。danger、settingsOpen/
         /// isRunning 轉換與 force（ready/設定變更/回前景）繞過節流
         /// 立即送；已送未 ack 的相同內容只等 in-flight 寬限就重送，
         /// 不樂觀假設送達而延遲 danger。
@@ -1833,7 +2023,7 @@ struct WebUIView: UIViewRepresentable {
             fingerprintPayload.stateAgeMs = 0
             // depthAgeMs 每包遞增，同 stateAgeMs 不入指紋，否則
             // 去重失效、靜止畫面也 10Hz 重送；depthFresh 翻轉
-            // 仍改指紋即時推送，圖齡顯示靠 0.5 秒心跳更新。
+            // 仍改指紋即時推送，圖齡顯示靠 0.25 秒心跳更新。
             fingerprintPayload.depthAgeMs = nil
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
@@ -1841,12 +2031,15 @@ struct WebUIView: UIViewRepresentable {
                   let fingerprint = String(data: fpData, encoding: .utf8)
             else { return }
             if !force {
-                // 已 ack 且內容相同：0.5 秒心跳前不重送（danger
-                // 亦然，畫面已確認 paint 該 danger）。心跳須密於
-                // paintAckDeadline 寬限 0.65 秒，引擎新幀（錨點
-                // 前進）的心跳 ack 才能續期；同錨點不續期。
+                // 已 ack 且內容相同：心跳間隔前不重送（danger
+                // 亦然，畫面已確認 paint 該 danger）。心跳
+                // 0.25 秒遠密於 paint 寬限 1.6 秒，雙 rAF/IPC
+                // 延遲有充足餘裕；引擎新幀（錨點前進）的心跳
+                // ack 續綠窗，同錨點只維持存活不續綠窗。
                 if fingerprint == lastAckedPayloadJSON,
-                   now - lastSentAt < 0.5 { return }
+                   now - lastSentAt < Self.heartbeatIntervalSeconds {
+                    return
+                }
                 // 已送未 ack 且內容相同：in-flight 寬限後重送，
                 // 不等心跳（eval 遺失/JS 打回時 danger 不被去重困住）。
                 if fingerprint == lastPayloadJSON,
@@ -1990,6 +2183,10 @@ struct WebUIView: UIViewRepresentable {
                     return
                 }
                 loadGeneration += 1
+                // 新導航物件尚未建立（decidePolicy 無 navigation
+                // 參數）：先清舊綁定，didStartProvisional 綁新者；
+                // 舊導航遲到回呼在此之後一律身分不符被忽略。
+                currentNavigation = nil
                 let generation = loadGeneration
                 WebDiagnostics.shared.log(
                     "JS 自行 reload gen=\(generation)")
@@ -2008,6 +2205,7 @@ struct WebUIView: UIViewRepresentable {
                 lastSentIsRunning = nil
                 lastAckSeq = seq
                 lastAckAt = now
+                lastAnyAckAt = now
                 paintAckDeadline = now + Self.ackTimeoutSeconds
                 lastAckedAnchorUptime = -.infinity
                 messageHandler.resetTransientState(rearmReady: true)
@@ -2037,11 +2235,50 @@ struct WebUIView: UIViewRepresentable {
 
         /// 載入階段推進（分段逾時 + gate 世代放行）：didCommit 後
         /// 才接受該世代 ready/一般訊息；didFinish 後 ready 只剩
-        /// 1 秒收尾寬限。舊世代的遲到回呼在 phase 不符時忽略
-        /// （compiling/idle/ready 階段的 commit/finish 不推進）。
+        /// 1 秒收尾寬限。A4 導航身分綁定：回呼只認 === 目前世代
+        /// currentNavigation 者——舊導航遲到 didCommit 不得替新
+        /// 世代開 gate/推進 phase，遲到 didFail 不得誤殺新世代
+        /// 走死亡恢復（phase 檢查分不出同為 .loading 的新舊導航）。
+        func webView(_ webView: WKWebView,
+                     didStartProvisionalNavigation
+                        navigation: WKNavigation!) {
+            guard let navigation else { return }
+            if currentNavigation == nil {
+                // JS 自行 reload（decidePolicy 無 navigation 物件
+                // 可綁）或 loadFileURL 回傳 nil：以本世代第一個
+                // provisional 導航為準綁定。phase 非 .loading 時
+                // 不綁（無進行中世代，遲到 provisional 不冒充）。
+                guard loadPhase == .loading else { return }
+                currentNavigation = navigation
+                WebDiagnostics.shared.log(
+                    "didStartProvisional 綁定導航 gen=\(loadGeneration)")
+            } else if navigation !== currentNavigation {
+                WebDiagnostics.shared.log(
+                    "didStartProvisional 非目前導航忽略 gen=\(loadGeneration)")
+            }
+        }
+
+        /// ready 世代 token 注入（A4）：只在目前導航 didCommit/
+        /// didFinish 後 eval 進已 commit 的該頁，bridge.js 送
+        /// ready{gen} 時原樣回帶，gate 驗 gen 恰為目前世代。
+        /// 舊頁只持有舊世代值（或無值），遲到 ready 無法冒充
+        /// 新世代；token 是世代識別、非秘密（同 ack gen）。
+        /// bridge.js 未跑/已跑皆可：未跑時變數先到、送出時讀；
+        /// 已跑時 300ms ready 重送每輪重讀。didFinish 再注入
+        /// 一次，涵蓋 commit 時 eval 與文件建立競態遺失。
+        private func deliverReadyGenerationToken(to webView: WKWebView) {
+            webView.evaluateJavaScript(
+                "window.__pedestrianLoadGeneration = \(loadGeneration);")
+        }
+
         func webView(_ webView: WKWebView,
                      didCommit navigation: WKNavigation!) {
-            guard loadPhase == .loading else { return }
+            guard let navigation, navigation === currentNavigation,
+                  loadPhase == .loading else {
+                WebDiagnostics.shared.log(
+                    "didCommit 非目前導航/phase 忽略 phase=\(loadPhase) gen=\(loadGeneration)")
+                return
+            }
             WebDiagnostics.shared.log(
                 "didCommit url=\(webView.url?.absoluteString ?? "nil")")
             loadPhase = .committed
@@ -2049,13 +2286,19 @@ struct WebUIView: UIViewRepresentable {
                 nowUptime() + Self.committedReadyTimeoutSeconds,
                 hardDeadlineAt)
             messageGate.setAccepting(true, generation: loadGeneration)
+            deliverReadyGenerationToken(to: webView)
             scheduleReadyDeadline(generation: loadGeneration)
         }
 
         func webView(_ webView: WKWebView,
                      didFinish navigation: WKNavigation!) {
-            guard loadPhase == .loading || loadPhase == .committed
-            else { return }
+            guard let navigation, navigation === currentNavigation,
+                  loadPhase == .loading || loadPhase == .committed
+            else {
+                WebDiagnostics.shared.log(
+                    "didFinish 非目前導航/phase 忽略 phase=\(loadPhase) gen=\(loadGeneration)")
+                return
+            }
             WebDiagnostics.shared.log(
                 "didFinish url=\(webView.url?.absoluteString ?? "nil")")
             loadPhase = .finished
@@ -2063,19 +2306,33 @@ struct WebUIView: UIViewRepresentable {
                 nowUptime() + Self.finishedReadyTimeoutSeconds,
                 hardDeadlineAt)
             messageGate.setAccepting(true, generation: loadGeneration)
+            deliverReadyGenerationToken(to: webView)
             scheduleReadyDeadline(generation: loadGeneration)
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!,
-                     withError error: Error) { handleLoadFailure(error) }
+                     withError error: Error) {
+            handleLoadFailure(navigation, error)
+        }
         func webView(_ webView: WKWebView,
                      didFailProvisionalNavigation navigation: WKNavigation!,
-                     withError error: Error) { handleLoadFailure(error) }
+                     withError error: Error) {
+            handleLoadFailure(navigation, error)
+        }
 
         /// 導航鎖取消（-999）與政策中斷（102）是我們自己擋下的結果，
         /// 不是 bridge 死亡；若也走恢復，JS 試圖導航一次就觸發重載
-        /// 迴圈。其餘失敗才恢復。
-        private func handleLoadFailure(_ error: Error) {
+        /// 迴圈。其餘失敗才恢復。A4：非目前導航的失敗（舊導航被
+        /// 新載入取代、政策取消的 reload 等）一律忽略，不誤殺
+        /// 新世代。
+        private func handleLoadFailure(_ navigation: WKNavigation!,
+                                       _ error: Error) {
+            guard let navigation, navigation === currentNavigation
+            else {
+                WebDiagnostics.shared.log(
+                    "navigationFailure 非目前導航忽略 gen=\(loadGeneration) error=\((error as NSError).domain) code=\((error as NSError).code)")
+                return
+            }
             let nsError = error as NSError
             WebDiagnostics.shared.log(
                 "navigationFailure \(nsError.domain) code=\(nsError.code) \(nsError.localizedDescription) url=\(webView?.url?.absoluteString ?? "nil")")
@@ -2112,11 +2369,13 @@ struct WebUIView: UIViewRepresentable {
 ///   只要求主 frame + URL 恰為目前根目錄 index.html：
 ///   stale/凍結/重載時使用者永遠停得掉（原生備援另有停止鈕）。
 /// - 世代綁定：beginGeneration 後 accepting=false，didCommit 才
-///   放行一般訊息；ready 每世代只轉交一次。commit 前到達的 ready
+///   放行一般訊息；ready{gen} 每世代只轉交一次，gen 須恰為目前
+///   世代（token 於該導航 didCommit 後注入該頁，舊頁帶舊/無
+///   gen 直接丟棄不保留）。gen 相符但 commit 前到達的 ready
 ///   短暫保留（最多 0.5 秒）等 commit——script message 與
 ///   didCommit 回呼順序不保證，保留避免合法 ready 被丟棄後
 ///   handler readyArmed 未消耗卻等不到第二個 ready 而重載迴圈；
-///   逾時未 commit 則丟棄（舊頁 ready 不綁新世代）。
+///   逾時未 commit 則丟棄。
 /// - settingsOpen/Close 間隔不足 0.25 秒時保留最新意圖延遲轉交，
 ///   不被 handler 的 0.2 秒 sheet 節流丟棄——丟棄 close 會讓原生
 ///   認知停在 open，快照同步把 JS 已關的 sheet 重新打開（desync）。
@@ -2195,8 +2454,12 @@ private final class WebMessageGate: NSObject, WKScriptMessageHandler {
     }
 
     /// 死亡恢復：關閉一般訊息，但保留根目錄讓 stop 仍可放行。
+    /// A4：gate 世代一併失效，恢復窗口舊頁 ready{舊 gen}/ack
+    /// 直接世代不符丟棄，不被保留等下個世代 commit flush；
+    /// 下次 beginGeneration 才重新綁定。
     func closeForRecovery() {
         accepting = false
+        generation = -1
         cancelPendingSheet()
         cancelPendingReady()
         cancelPendingSettings()
@@ -2255,6 +2518,25 @@ private final class WebMessageGate: NSObject, WKScriptMessageHandler {
                 return
             }
         case "ready":
+            // A4 ready 綁世代：gen 必須恰為目前載入世代（token
+            // 由原生在該導航 didCommit 後注入該頁，見
+            // deliverReadyGenerationToken）。舊頁遲到 ready 帶
+            // 舊 gen、無 gen（舊版 bridge.js）一律丟棄，不保留
+            // 等 commit、不吃 bucket、不消耗 readySeen——舊寫法
+            // commit 前 ready 被保留並在新世代 commit 後 flush，
+            // 舊頁即可冒充新世代 ready。gen 驗證在 readySeen/
+            // bucket 之前，舊頁重送灌爆也不餓死新頁合法 ready。
+            guard let genNumber = body["gen"] as? NSNumber,
+                  CFGetTypeID(genNumber) != CFBooleanGetTypeID(),
+                  genNumber.doubleValue == Double(generation),
+                  generation >= 1
+            else {
+                MainActor.assumeIsolated {
+                    WebDiagnostics.shared.log(
+                        "gate ready 世代不符丟棄 gen=\(String(describing: body["gen"])) 目前世代=\(generation)")
+                }
+                return
+            }
             // bridge.js 在首幀快照前每 300ms 重送 ready（首送
             // 可能在 commit 前被保留逾時丟棄，單送會等不到
             // 第二個而 ready 逾時迴圈）。已收/保留中的重複

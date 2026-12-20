@@ -12,7 +12,10 @@
   釘版斷言、模型分流（僅雙缺重轉）與 hash 失敗路徑
 - project.yml / App/Info.plist：SWIFT_VERSION 恰一處 "5.0"
   （load-bearing，見檔內註解）、Bundle ID、minOS 18.0、
-  AppIcon/PrivacyInfo 引用、UIBackgroundModes 兩處恰
+  AppIcon/PrivacyInfo 引用、UIDeviceFamily 兩處恰 [1] 且
+  TARGETED_DEVICE_FAMILY 恰兩處（project/target 層）皆 "1"
+  （iPhone only，A6：只寫 project 層時交付 IPA 漂移成
+  [1,2]、verify_ipa 紅）、UIBackgroundModes 兩處恰
   [audio, voip]（audio 警告音；voip 供視訊通話型 PiP
   浮窗（相機預覽＋警告橫幅）在背景存活；PiP 編入正式
   build、運行時開關預設關，僅使用者開啟 PiP 且裝置支援
@@ -777,6 +780,12 @@ def check_workflow():
 # 背景模式恰 [audio, voip]，順序亦算數（equals 不用 contains，
 # 多一個 location、少了 voip、或順序漂移都紅）。
 EXPECTED_BACKGROUND_MODES = ["audio", "voip"]
+# iPhone only（A6）：UIDeviceFamily 恰 [1]（1=iPhone、2=iPad），
+# project.yml info.properties 與 App/Info.plist 片段逐值一致，
+# 且 TARGETED_DEVICE_FAMILY 須 project/target 兩層各明示 "1"
+# ——只寫 project 層時交付 IPA 實測 [1,2]，與 workflow 產物
+# 斷言及 ci/verify_ipa.py 的 [1] equals 不一致（verify_ipa 紅）。
+EXPECTED_DEVICE_FAMILY = [1]
 # 多工相機 entitlement（Apple 需核准的受限 entitlement）：
 # repo 無 entitlements 檔時 CI 無法驗證自簽 profile，只能
 # 明示警告，不得假裝已驗證（見 multitasking_entitlement_
@@ -825,6 +834,63 @@ def background_mode_errors(project_text: str, plist_modes) -> list:
             "PiP; multitasking camera only when the user "
             "enables PiP, default off, and the device "
             "supports it)")
+    return errs
+
+
+def _project_device_family(project_text: str):
+    """project.yml info.properties 的 UIDeviceFamily 清單
+    （恰一處才回 list，元素轉 int；同 _project_background_
+    modes 只認區塊清單寫法，缺席/重複/inline 回 None）。"""
+    blocks = re.findall(
+        r"^\s*UIDeviceFamily:\s*\n"
+        r"((?:[ \t]*-[ \t]*[^ \n#]+(?:#[^\n]*)?\n?)+)",
+        project_text, re.M)
+    if len(blocks) != 1:
+        return None
+    family = []
+    for item in re.findall(r"^[ \t]*-[ \t]*([^ \n#]+)",
+                           blocks[0], re.M):
+        try:
+            family.append(int(item.strip("\"'")))
+        except ValueError:
+            return None
+    return family
+
+
+def device_family_errors(project_text: str, plist_family) -> list:
+    """iPhone only 三處一致檢查（mutation 可測，A6）。
+
+    交付 IPA 曾為 UIDeviceFamily=[1,2]、workflow 與
+    ci/verify_ipa.py 斷言 [1] 而紅：當時 TARGETED_DEVICE_
+    FAMILY 只寫 project 層、info.properties 與 App/Info.plist
+    都缺 UIDeviceFamily。故三處全釘：App/Info.plist 片段恰
+    [1]、project.yml info.properties 恰一處 [1]、
+    TARGETED_DEVICE_FAMILY 恰兩處（project 層 + target 層，
+    刪任一處即回歸風險）且值皆 "1"。註解行不算定義。"""
+    errs = []
+    if plist_family != EXPECTED_DEVICE_FAMILY:
+        errs.append(
+            f"App/Info.plist UIDeviceFamily={plist_family!r}, "
+            f"expected {EXPECTED_DEVICE_FAMILY!r} exactly "
+            "(iPhone only; [1, 2] would reintroduce the A6 "
+            "IPA/workflow mismatch)")
+    project_family = _project_device_family(project_text)
+    if project_family != EXPECTED_DEVICE_FAMILY:
+        errs.append(
+            f"project.yml UIDeviceFamily={project_family!r}, "
+            f"expected {EXPECTED_DEVICE_FAMILY!r} exactly once "
+            "in info.properties (iPhone only, A6)")
+    lines = [line for line in project_text.splitlines()
+             if not line.strip().startswith("#")]
+    targeted = re.findall(
+        r"^\s*TARGETED_DEVICE_FAMILY\s*:\s*\"?([^\"\s#]+)",
+        "\n".join(lines), re.M)
+    if targeted != ["1", "1"]:
+        errs.append(
+            f"project.yml TARGETED_DEVICE_FAMILY={targeted!r}, "
+            "expected exactly ['1', '1'] (project level + "
+            "target level, iPhone only; project-level-only "
+            "shipped UIDeviceFamily=[1, 2], A6)")
     return errs
 
 
@@ -1074,15 +1140,21 @@ def check_pip_contract():
     project_text = read("project.yml")
     plist_path = ROOT / "App" / "Info.plist"
     plist_modes = None
+    plist_family = None
     if plist_path.is_file():
         try:
-            plist_modes = plistlib.loads(
-                plist_path.read_bytes()).get("UIBackgroundModes")
+            plist_dict = plistlib.loads(plist_path.read_bytes())
+            plist_modes = plist_dict.get("UIBackgroundModes")
+            plist_family = plist_dict.get("UIDeviceFamily")
         except Exception as exc:
             err(f"App/Info.plist unparseable: {exc}")
     else:
         err("missing file: App/Info.plist")
     for e in background_mode_errors(project_text, plist_modes):
+        err(e)
+    # iPhone only 三處一致（A6）：plist 片段 / info.properties
+    # UIDeviceFamily 恰 [1]、TARGETED_DEVICE_FAMILY 兩層皆 "1"。
+    for e in device_family_errors(project_text, plist_family):
         err(e)
     file_texts = {}
     for base in ("Sources", "App"):

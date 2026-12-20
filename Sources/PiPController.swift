@@ -328,7 +328,10 @@ final class PiPController: NSObject {
     /// 對外型別維持 UILabel。
     lazy var anchorView: UILabel = {
         let label = PiPAnchorLabel()
-        label.text = "PiP 浮窗已開啟\n切背景繼續偵測"
+        // 預設文案不假保證：ContentView 掛載後依 phase
+        // 覆寫；覆寫前/未武裝時只稱尚未武裝、可能無浮窗，
+        // 不宣稱浮窗已開啟或切背景必繼續偵測。
+        label.text = "PiP 尚未武裝\n切背景可能無浮窗"
         label.numberOfLines = 2
         label.textAlignment = .center
         label.font = .systemFont(ofSize: 12, weight: .bold)
@@ -345,7 +348,7 @@ final class PiPController: NSObject {
         label.layer.masksToBounds = true
         label.isUserInteractionEnabled = false
         label.accessibilityLabel =
-            "PiP 浮窗已開啟，切到背景時浮窗顯示相機畫面與警告狀態"
+            "PiP 浮窗尚未武裝，切到背景可能沒有浮窗"
         return label
     }()
     private var anchorMonitorInstalled = false
@@ -454,6 +457,11 @@ final class PiPController: NSObject {
 
     private func armInternal(explicit: Bool) -> ArmResult {
         if explicit { isAutoRearmSuppressed = false }
+        // 上一輪 disarm 收尾完成時 anchor 本體被隱藏
+        // （見 releaseSlot，chip 不留空白框）；本輪武裝
+        // 意圖已由引擎把關，先取消隱藏再判就緒，否則
+        // readyAnchorWindow 永遠因 hidden 回 anchorNotReady。
+        if anchorView.isHidden { anchorView.isHidden = false }
         installAnchorMonitor()
         if let current {
             return isBusy(current)
@@ -931,6 +939,20 @@ final class PiPController: NSObject {
             warningThrottleTask?.cancel()
             warningThrottleTask = nil
             pendingWarning = nil
+        }
+        if slot.stopRequested {
+            // disarm 收尾已完成（未浮起立即釋放，或浮起中
+            // didStop 後釋放）：隱藏 anchor 本體，關閉後
+            // 保留在階層的 chip 立即消失、不留空白框等
+            // 呼叫端保留上限到期。failed/dismissed 後引擎
+            // 亦會 disarm 走此路，其資訊 chip 由
+            // ContentView host 在非關閉保留期重繪時取消
+            // 隱藏；下次 arm 亦取消隱藏（見 armInternal）。
+            // 隱藏觸發 anchor 監看回呼時 slot 已移出
+            // current/retiring，不會誤發 possibleChanged。
+            anchorView.isHidden = true
+            shared.setAnchorVisible(false)
+            lastAnchorReady = false
         }
         if notifyDisarmed, !slot.disarmedNotified {
             slot.disarmedNotified = true

@@ -32,15 +32,18 @@ import WebKit
 /// - ready            -> 重置 sheet 同步狀態、engine.prepare()、呼叫 onReady
 /// - ack {seq,gen}    -> onAck(seq)（gen 由 gate 驗證等於目前載入世代）（快照確認，WebBridge 凍結偵測用）
 /// - start            -> engine.start()（已在跑則忽略，避免重啟 watchdog/相機；
-///                       非前景（inactive/background）一律拒，見下）
+///                       非前景（inactive/background）一律拒，見下；
+///                       零警告通道（雙關/靜音＋震動關）拒啟動，A8b）
 /// - stop             -> engine.stop()（未在跑則忽略）
-/// - toggleMute       -> engine.toggleMute()（靜音 30 秒，再按取消；只擋聲音不擋震動）
+/// - toggleMute       -> engine.toggleMute()（靜音 30 秒，再按取消；只擋聲音不擋震動；
+///                       震動關閉時拒靜音，避免零警告通道，A8b）
 /// - settingsOpen/Close
 ///                    -> onSettingsVisibilityChange(Bool)
 ///                       設定頁是網頁 sheet（bridge.js setSheet），原生據此
 ///                       壓掉預覽小窗（engine.webSettingsOpen）。
 /// - settings {values}-> 節流合併後逐欄寫入 engine（數值夾在 UI 範圍內；
-///                       偵測中不可把聲音與震動同時關掉、不可 clearSettings）
+///                       不可把聲音與震動同時關掉、靜音中不可關震動、
+///                       不可 clearSettings）
 /// - clearSettings    -> engine.clearSettings()（偵測中拒絕）
 /// 未知 type / 格式錯誤一律忽略，不 crash、不假裝成功。
 /// 前景把關（P0-1）：start/settings/clearSettings 只在
@@ -167,6 +170,13 @@ final class WebMessageHandler: NSObject, WKScriptMessageHandler {
             // start/stop 共用節流鍵：分開計時可交替連按以 3Hz 重啟相機。
             guard controlAllowed("run") else { return }
             flushPendingSettings()
+            // A8b 啟動前零警告通道把關：雙通道關閉、或靜音中
+            // 且震動關閉（舊持久化狀態/靜音先行）一律拒啟動，
+            // 不可啟動後才靠降級橫幅揭露。先 flush 待套設定，
+            // 使用者剛開啟通道的意圖先入帳再檢查。
+            guard engine.vibrationOn
+                    || (engine.soundOn && !engine.muted)
+            else { return }
             if !engine.isRunning { engine.start() }
         case "stop":
             // 停止永不被節流擋下（安全動作）；只記錄時刻，
@@ -176,6 +186,13 @@ final class WebMessageHandler: NSObject, WKScriptMessageHandler {
             if engine.isRunning { engine.stop() }
         case "toggleMute":
             guard controlAllowed("toggleMute") else { return }
+            // A8b：震動關閉（偵測中另看實測就緒）時靜音即零
+            // 警告通道，拒絕進入靜音；取消靜音永遠放行。
+            guard engine.muted
+                    || (engine.isRunning
+                        ? engine.vibrationChannelReady
+                        : engine.vibrationOn)
+            else { return }
             engine.toggleMute()
         case "settingsOpen":
             // open/close 共用節流鍵：分開計時可交替連發讓 sheet 與
@@ -289,29 +306,55 @@ final class WebMessageHandler: NSObject, WKScriptMessageHandler {
     /// 型別不對或非有限數值直接跳過該欄，不整包失敗。
     @MainActor
     private func applySettings(_ values: [String: Any], to engine: WarningEngine) {
+        // A8 同值不寫入：Swift didSet 同值賦值亦觸發，engine
+        // saveSettings 會 bump generation＋清 track/深度快照＋
+        // 失效已發布狀態。滑桿拖動節流 flush 反覆送同值（夾
+        // 範圍後相同亦然）、或未送的 sound/vibration 以現值
+        // 回寫，都不可反覆清警告歷史；真變更才寫入觸發失效。
+        // engine 端 didSet 另有同值把關（縱深防禦）。
         if let v = Self.numberValue(values["phoneHeightM"]) {
-            engine.phoneHeightM = Self.clamp(v, 0.8, 1.4)
+            let clamped = Self.clamp(v, 0.8, 1.4)
+            if clamped != engine.phoneHeightM {
+                engine.phoneHeightM = clamped
+            }
         }
         if let v = Self.numberValue(values["longEdgeFovDeg"]) {
-            engine.longEdgeFovDeg = Self.clamp(v, 40, 85)
+            let clamped = Self.clamp(v, 40, 85)
+            if clamped != engine.longEdgeFovDeg {
+                engine.longEdgeFovDeg = clamped
+            }
         }
         if let v = Self.numberValue(values["depthScale"]) {
-            engine.depthScale = Self.clamp(v, 0.5, 2.0)
+            let clamped = Self.clamp(v, 0.5, 2.0)
+            if clamped != engine.depthScale { engine.depthScale = clamped }
         }
         if let v = Self.numberValue(values["walkSpeed"]) {
-            engine.walkSpeed = Self.clamp(v, 0.6, 2.2)
+            let clamped = Self.clamp(v, 0.6, 2.2)
+            if clamped != engine.walkSpeed { engine.walkSpeed = clamped }
         }
-        if let v = Self.boolValue(values["previewOn"]) { engine.previewOn = v }
-        // JS 控制邊界：偵測中聲音與震動不可同時關閉（至少留一條
-        // 警告通道）；同包同時送兩者也擋。非偵測中維持使用者自由。
+        if let v = Self.boolValue(values["previewOn"]),
+           v != engine.previewOn { engine.previewOn = v }
+        // JS 控制邊界（A8b）：聲音與震動不可同時關閉，不限
+        // 偵測中——未啟動時雙關、啟動即零警告通道；靜音中關
+        // 震動同屬零有效通道，一併擋下。同包同時送兩者也擋。
+        // 例外只開不關（單調開啟）不擋：舊狀態靜音＋雙關時
+        // 開啟聲音雖在靜音期仍零通道，擋下會困死無法修復；
+        // 啟動把關仍擋到靜音結束或震動開啟為止。
         let wantSound = Self.boolValue(values["soundOn"]) ?? engine.soundOn
         let wantVibration = Self.boolValue(values["vibrationOn"])
             ?? engine.vibrationOn
-        if !(engine.isRunning && !wantSound && !wantVibration) {
-            engine.soundOn = wantSound
-            engine.vibrationOn = wantVibration
+        let zeroChannel = !wantVibration
+            && !(wantSound && !engine.muted)
+        let onlyTurningOn = (!engine.soundOn || wantSound)
+            && (!engine.vibrationOn || wantVibration)
+        if !(zeroChannel && !onlyTurningOn) {
+            if wantSound != engine.soundOn { engine.soundOn = wantSound }
+            if wantVibration != engine.vibrationOn {
+                engine.vibrationOn = wantVibration
+            }
         }
-        if let v = Self.boolValue(values["depthOn"]) { engine.depthOn = v }
+        if let v = Self.boolValue(values["depthOn"]),
+           v != engine.depthOn { engine.depthOn = v }
     }
 
     // MARK: - 值萃取（JS 橋接過來的是 NSNumber，需分清 bool 與 number）

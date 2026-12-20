@@ -5,6 +5,10 @@
   實際來源是 project.yml info.properties；本片段須與它逐值一致，
   CI 預檢（ios.yml Preflight）會斷言，改一邊必須同步另一邊。
   - LSRequiresIPhoneOS：安裝鍵，恰 true（CI bundle/IPA 斷言）。
+  - UIDeviceFamily：iPhone only，恰 [1]（A6：須與 project.yml
+    info.properties 及 TARGETED_DEVICE_FAMILY "1"（project/
+    target 兩層）一致；交付 IPA 曾漂移成 [1,2] 與 workflow/
+    verify_ipa 的 [1] 斷言不一致）。
   - NSCameraUsageDescription：相機授權說明（必填，缺了直接
     crash），涵蓋前景偵測與 PiP 開啟時背景/鎖屏浮窗預覽續跑。
   - UIBackgroundModes：
@@ -31,6 +35,10 @@
 <dict>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>UIDeviceFamily</key>
+	<array>
+		<integer>1</integer>
+	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>行走時用後鏡頭偵測前方障礙物並警告；開啟 PiP 浮窗時，切到背景或鎖屏後仍可能用後鏡頭在浮窗顯示預覽並繼續偵測。影像只在本機處理，不上傳。</string>
 	<key>UIBackgroundModes</key>

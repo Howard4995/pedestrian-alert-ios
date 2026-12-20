@@ -197,6 +197,14 @@ class VerifyIpaTests(unittest.TestCase):
             plist=good_plist(UIBackgroundModes=["audio"]))
         self.assertEqual(code, 1, out)
 
+    def test_ipad_device_family_fails(self):
+        # A6 回歸：交付 IPA 曾為 UIDeviceFamily=[1,2] 與
+        # workflow/verify_ipa 的 [1] 斷言不一致，必須紅
+        code, out = self.run_verify(
+            plist=good_plist(UIDeviceFamily=[1, 2]))
+        self.assertEqual(code, 1, out)
+        self.assertIn("UIDeviceFamily", out)
+
     def test_landscape_fails(self):
         code, out = self.run_verify(plist=good_plist(
             UISupportedInterfaceOrientations=[
@@ -688,6 +696,63 @@ class PipContractTests(unittest.TestCase):
         self.assertNotEqual(mutated, yml)
         self.assertTrue(
             static_checks.critical_framework_errors(mutated))
+
+
+class DeviceFamilyTests(unittest.TestCase):
+    """A6 mutation：iPhone only 三處（App/Info.plist 片段、
+    project.yml info.properties UIDeviceFamily、TARGETED_
+    DEVICE_FAMILY project/target 兩層）任一漂移/缺席必須紅。
+    歷史事故：TARGETED 只寫 project 層、兩處 plist 都缺
+    UIDeviceFamily，交付 IPA=[1,2]、verify_ipa 斷言 [1] 紅。"""
+
+    PROJECT = (
+        "    TARGETED_DEVICE_FAMILY: \"1\"\n"
+        "        UIDeviceFamily:\n"
+        "          - 1\n"
+        "        TARGETED_DEVICE_FAMILY: \"1\"\n")
+
+    def test_real_files_pass(self):
+        project = (ROOT / "project.yml").read_text()
+        family = plistlib.loads(
+            (ROOT / "App" / "Info.plist").read_bytes()
+        ).get("UIDeviceFamily")
+        self.assertEqual(family, [1])
+        self.assertEqual(
+            static_checks.device_family_errors(project, family),
+            [])
+
+    def test_good_project_passes(self):
+        self.assertEqual(static_checks.device_family_errors(
+            self.PROJECT, [1]), [])
+
+    def test_plist_drift_fails(self):
+        for family in ([1, 2], [2], [], None, ["1"]):
+            self.assertTrue(static_checks.device_family_errors(
+                self.PROJECT, family), family)
+
+    def test_project_drift_fails(self):
+        for project in (
+                # info.properties 漂移成 [1,2] / 整段缺席 / 重複
+                self.PROJECT.replace(
+                    "          - 1\n",
+                    "          - 1\n          - 2\n"),
+                self.PROJECT.replace(
+                    "        UIDeviceFamily:\n"
+                    "          - 1\n", ""),
+                self.PROJECT + self.PROJECT,
+                # TARGETED 只剩 project 層（A6 原始事故形狀）
+                self.PROJECT.replace(
+                    "        TARGETED_DEVICE_FAMILY: \"1\"\n",
+                    "", 1),
+                # TARGETED 任一層改 1,2
+                self.PROJECT.replace(
+                    'TARGETED_DEVICE_FAMILY: "1"',
+                    'TARGETED_DEVICE_FAMILY: "1,2"', 1),
+                # TARGETED 全缺席
+                self.PROJECT.replace(
+                    'TARGETED_DEVICE_FAMILY: "1"\n', "")):
+            self.assertTrue(static_checks.device_family_errors(
+                project, [1]), project)
 
 
 class WorkflowMutationTests(unittest.TestCase):

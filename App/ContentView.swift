@@ -2068,14 +2068,18 @@ struct ContentView: View {
     /// dismissed），PedestrianApp 可能先於本檔收窗把 phase
     /// 洗回 idle，宣讀仍能講浮窗結果。
     @State private var lastNonIdlePiPPhase: WarningEngine.PiPPhase?
-    /// 關閉 PiP 開關後 anchor 保留：disarm 為非同步收尾
-    /// （didStop/逾時，引擎未公開 disarming 旗標），關開關
-    /// 當下 phase 已回 idle 無法判完成，故保留真 anchor
-    /// （關閉後 engine.pipAnchorView 回 placeholder，須用
-    /// 開啟期間擷取的本體）在階層至保守上限（controller
-    /// 逾時約 3 秒、restore 展延至約 9 秒，取 10 秒）後
-    /// 才移除；期間壓制顯示/VO，不假稱浮窗仍可用。
-    /// 重新開啟即取消保留、改走正常武裝路徑。
+    /// 關閉 PiP 開關後 anchor 保留：僅關閉前浮窗真的浮起
+    /// 中（lastNonIdlePiPPhase == .active）才保留——disarm
+    /// 非同步收尾（didStop/逾時）期間 anchor 仍是還原
+    /// 目標，保留真 anchor（關閉後 engine.pipAnchorView
+    /// 回 placeholder，須用開啟期間擷取的本體）在階層至
+    /// 保守上限（controller 逾時約 3 秒、restore 展延至
+    /// 約 9 秒，取 10 秒）；收尾完成 controller 隱藏
+    /// anchor 本體，chip 先消失、不等上限留空白框。
+    /// 未浮起（armed/idle/failed/dismissed）關閉時 disarm
+    /// 同步釋放，不保留、chip 立即移除。保留期間 chip
+    /// 明示已關閉收起中（不壓制成空白框），不假稱浮窗
+    /// 仍可用。重新開啟即取消保留、改走正常武裝路徑。
     @State private var retainedPiPAnchorView: UIView?
     @State private var pipAnchorRetainedAfterDisable = false
     @State private var pipAnchorRetainToken = 0
@@ -2120,15 +2124,15 @@ struct ContentView: View {
                 // 同版重套不重建洗 JS 狀態；dismantle detach
                 // 舊 coordinator）。
                 .id(hot.reloadToken)
-                // Safe area 由 WebUI CSS env(safe-area-inset-*) 處理
-                // （viewport-fit=cover），原生端全螢幕鋪滿不重複留白。
-                .ignoresSafeArea()
+                // 頂部 safe area 由 WebUI CSS env(safe-area-inset-top)
+                // 處理（viewport-fit=cover）；底部只尊重 safe area
+                // 與下方狀態條 safeAreaInset：狀態條入流佔位、不再
+                // 疊在 WebView 上，BEV 近區/ego 永遠不被它蓋住
+                // （顯示時 BEV 依條高縮小，canvas 比例自行適應）。
+                .ignoresSafeArea(.container, edges: .top)
                 // 備援/遮罩蓋住時，VoiceOver 不可再讀到下層可能過期
                 // 的網頁狀態（視覺遮住但輔助科技仍宣讀綠色同樣是假安全）。
                 .accessibilityHidden(webUILoadFailed || sceneCoverVisible)
-            if showNativeStatusStrip {
-                nativeStatusStrip
-            }
             if showSheetStopPill {
                 sheetStopPill
             }
@@ -2159,7 +2163,17 @@ struct ContentView: View {
         // 註：previewOverlay 擴充函式與 modifier 本體在
         // PreviewOverlay.swift 皆已標 @MainActor（第5輪整合B），
         // 隔離不依賴呼叫端推論。
-        .previewOverlay(isSuppressed: webUILoadFailed
+        // 狀態條入流佔位（見 WebView 底部 safe area 註解）：
+        // 顯示時整體版面下緣上移條高，BEV 縮小但近區/ego
+        // 不被遮；隱藏時不佔位，BEV 用滿收回的底部空間。
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if showNativeStatusStrip {
+                nativeStatusStrip
+            }
+        }
+        .previewOverlay(topPadding: verticalSizeClass == .compact
+                            ? 12 : 69,
+                        isSuppressed: webUILoadFailed
                         || engine.webSettingsOpen
                         || sceneCoverVisible
                         || scenePhase != .active)
@@ -2223,14 +2237,18 @@ struct ContentView: View {
                                phase: scenePhase)
         }
         .onChange(of: engine.pipEnabled) { _, enabled in
-            // 關閉後 anchor 保留至 disarm 非同步收尾完成
-            // （保守上限見 retainedPiPAnchorView 註解）；
+            // 關閉後僅浮起中才保留 anchor 至 disarm 非同步
+            // 收尾（保守上限見 retainedPiPAnchorView 註解，
+            // 收尾完成 controller 隱藏本體先消失）；未浮起
+            // 不保留、chip 立即移除，不留 10 秒空白框。
             // 重新開啟取消保留。背景中亦須保留，故在宣讀
-            // 的前景把關之前處理。
+            // 的前景把關之前處理。phase 在 didSet 已回
+            // idle，以 lastNonIdlePiPPhase 判關閉前是否浮起。
+            let wasActive = lastNonIdlePiPPhase == .active
             pipAnchorRetainToken += 1
             if enabled {
                 pipAnchorRetainedAfterDisable = false
-            } else if retainedPiPAnchorView != nil {
+            } else if wasActive, retainedPiPAnchorView != nil {
                 pipAnchorRetainedAfterDisable = true
                 let token = pipAnchorRetainToken
                 Task { @MainActor in
@@ -2239,6 +2257,8 @@ struct ContentView: View {
                           !engine.pipEnabled else { return }
                     pipAnchorRetainedAfterDisable = false
                 }
+            } else {
+                pipAnchorRetainedAfterDisable = false
             }
             // Toggle 本身已宣讀開/關值，此處只補後果不重複
             // 狀態：PiP 視訊預覽型（背景相機/偵測續跑）。
@@ -2246,7 +2266,9 @@ struct ContentView: View {
             guard scenePhase == .active else { return }
             announce(enabled
                 ? "開啟後偵測中切背景會嘗試浮起視訊預覽窗，不保證浮起；浮起且多工相機啟用成功時相機與偵測繼續、浮窗顯示警告橫幅，聲震依通道開關、靜音與可用性。收起浮窗即暫停偵測；裝置不支援多工相機或多工相機啟用失敗時降級暫停。iOS 18 以上 voip 路徑不需 restricted entitlement（multitasking-camera-access），不要把該 entitlement 塞入自簽 profile。多工相機啟用成功時鎖屏也可能繼續相機與偵測。切背景前請先關閉設定或 PiP 面板，面板開啟時浮窗可能無法浮起。開關會保存，下次開啟 App 仍保持開啟。背景續跑靠 voip 背景模式保活，長時間可能增加耗電與發熱，尚未真機量測"
-                : "已關閉並保存，浮窗收起中；之後切到背景或鎖屏時偵測暫停且無浮窗")
+                : wasActive
+                ? "已關閉並保存，浮窗收起中；之後切到背景或鎖屏時偵測暫停且無浮窗"
+                : "已關閉並保存，浮窗未浮起、已解除武裝；之後切到背景或鎖屏時偵測暫停且無浮窗")
         }
         .onChange(of: engine.pipPhase) { _, phase in
             if phase != .idle { lastNonIdlePiPPhase = phase }
@@ -2688,23 +2710,26 @@ struct ContentView: View {
         return "⚠ 降級：\(degradedReasons.joined(separator: "；"))。\(stale)仍請自己看路。"
     }
 
-    /// 固定在設定鈕＋控制列上方：WebUI body 下 padding 90px、
-    /// 控制列 52px、設定鈕 46px（style.css），直向 bottom
-    /// padding 168（safe area 起算）才不蓋停止鈕；橫向 compact
-    /// 版面下 padding 較小，用 116。global banner 在頂部、
-    /// 原生條在底部，兩者都不蓋停止鈕；不攔截觸控（視覺亦
-    /// 不遮），文字完整換行不截斷。
+    /// 入流佔位在控制列下方（body 的 safeAreaInset）：不再
+    /// 疊在 WebView 上，BEV 近區/ego 與停止鈕都不被蓋；
+    /// 顯示時 BEV 依條高縮小，故條高封頂 + 可捲動，界定
+    /// BEV 最多縮多少（小高度裝置尤其）。文字不截斷：
+    /// 捲動可讀全文，偵測中 VO label 亦為完整文案。
+    /// global banner 在頂部、原生條在底部，互不重疊。
     @ViewBuilder
     private var nativeStatusStrip: some View {
-        // 未偵測時狀態條含 PiP 開關列（可操作、VoiceOver 可達），
-        // 高度上限 + 可捲動，不蓋 BEV 過多；偵測中狀態條純
-        // 顯示不攔觸控、完整呈現降級理由（不捲動截斷安全
-        // 文案），PiP 切換走左上 pill 面板（正常畫面可達）。
+        // 未偵測時狀態條含 PiP 開關列（可操作、VoiceOver 可達）；
+        // 偵測中 PiP 切換走左上 pill 面板（正常畫面可達）。
+        // 兩者皆封頂捲動：compact（橫向）高度更緊、上限更低。
         if engine.isRunning {
             nativeStatusStripLayout {
-                nativeStatusStripCard
+                ScrollView {
+                    nativeStatusStripCard
+                }
+                .frame(maxHeight: verticalSizeClass == .compact
+                       ? 80 : 128)
+                .scrollBounceBehavior(.basedOnSize)
             }
-            .allowsHitTesting(false)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(runningStripAccessibilityLabel)
             .accessibilityAddTraits(.updatesFrequently)
@@ -2714,7 +2739,7 @@ struct ContentView: View {
                     nativeStatusStripCard
                 }
                 .frame(maxHeight: verticalSizeClass == .compact
-                       ? 150 : 230)
+                       ? 104 : 160)
                 .scrollBounceBehavior(.basedOnSize)
             }
             .accessibilityElement(children: .contain)
@@ -2723,13 +2748,11 @@ struct ContentView: View {
 
     private func nativeStatusStripLayout<Content: View>(
         @ViewBuilder content: () -> Content) -> some View {
-        VStack {
-            Spacer()
-            content()
-                .padding(.horizontal, 16)
-                .padding(.bottom,
-                         verticalSizeClass == .compact ? 116 : 168)
-        }
+        content()
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 8)
     }
 
     /// 偵測中狀態條 VO：降級文案 + PiP 失敗結果（單一真相
@@ -2837,19 +2860,21 @@ struct ContentView: View {
             && !engine.webSettingsOpen && !pipSheetOpen
     }
 
-    /// pill 短文案依 phase（failed 不假稱已開啟、armed 只
-    /// 稱嘗試浮起不保證）。
+    /// pill 短文案依 phase（failed 不假稱已開啟；armed
+    /// 前景當下並未在浮起，只稱已武裝未浮起，不稱嘗試
+    /// 浮起誤導為正在浮/切背景必浮；idle 明示重試中，
+    /// 見 pipAnchorChip 的定期補武裝）。
     private var pipPillText: String {
         guard engine.pipEnabled else { return "PiP 關" }
         switch engine.pipPhase {
-        case .idle: return "PiP 未武裝"
+        case .idle: return "PiP 未武裝·重試中"
         case .armed:
             if engine.pipPossible == false { return "PiP 可能不浮起" }
             if pipMultitaskingUnsupported { return "PiP 切背景將暫停" }
             if engine.pipMultitaskingCameraSupported == nil {
                 return "PiP 多工相機確認中"
             }
-            return "PiP 嘗試浮起"
+            return "PiP 已武裝未浮起"
         case .active: return "PiP 顯示中"
         case .failed: return "PiP 未能浮起"
         case .dismissed: return "PiP 已收起"
@@ -2887,7 +2912,9 @@ struct ContentView: View {
         // 單列高度，WebUI 頂部預留此列不重疊 banner。
         .padding(.leading, showPiPAnchor
                  ? 10 + min(pipChipWidth, 120) + 8 : 10)
-        .padding(.top, 69)
+        // compact（橫向小高度）chip 列上移，WebUI 頂部預留
+        // 同步縮小（style.css landscape），BEV 不被頂部吃掉。
+        .padding(.top, verticalSizeClass == .compact ? 12 : 69)
     }
 
     /// 偵測中 PiP 面板（原生 sheet，VO 模態由系統處理，
@@ -2964,46 +2991,51 @@ struct ContentView: View {
 
     /// sheet/遮罩/備援開啟時 chip 視覺壓制（降 alpha 保留
     /// 階層與非零可見度供武裝，VO 隱藏不洩漏到模態外）。
+    /// 關閉後保留期不壓制：chip 明示已關閉收起中，
+    /// 不清空文字留空白框（收尾完成由 controller 隱藏
+    /// anchor 本體使 chip 消失）。
     private var pipChipSuppressed: Bool {
         engine.webSettingsOpen || sceneCoverVisible
             || webUILoadFailed || pipSheetOpen
-            || pipAnchorRetainedAfterDisable
     }
 
     /// chip 短文案依 phase + 多工支援/確認中/不浮起分流
-    /// （與 pipStatusText 同向不矛盾）：armed 不假保證
-    /// 預覽/偵測繼續——不支援只稱暫停卡片、支援未確認
-    /// 稱確認中、possible=false 稱可能不浮起、支援已確認
-    /// 但本輪啟用狀態未公開只稱續跑待確認；failed/
+    /// （與 pipStatusText 同向不矛盾）：armed 前景當下
+    /// 並未在浮起，只稱已武裝未浮起、切背景才嘗試且
+    /// 不保證（不稱嘗試浮起誤導為正在浮/必浮），亦不
+    /// 假保證預覽/偵測繼續——不支援只稱暫停卡片、支援
+    /// 未確認稱確認中、possible=false 稱可能不浮起；
+    /// idle 明示自動重試中（定期補武裝見 pipAnchorChip，
+    /// 引擎有限重試耗盡不卡死在此文案）；failed/
     /// dismissed 依 isRunning 分流，不誤報已暫停。
     private var pipChipText: String {
         if pipAnchorRetainedAfterDisable, !engine.pipEnabled {
-            return "PiP 收起中\n解除武裝完成後移除"
+            return "PiP 已關閉·收起中\n收起完成後移除"
         }
         switch engine.pipPhase {
         case .idle:
             if pipMultitaskingUnsupported {
-                return "PiP 尚未武裝\n多工相機不支援·切背景暫停"
+                return "PiP 未武裝·重試中\n多工不支援·切背景暫停"
             }
             if engine.pipMultitaskingCameraSupported == nil {
-                return "PiP 尚未武裝\n多工相機確認中·可能暫停"
+                return "PiP 未武裝·重試中\n多工確認中·可能暫停"
             }
-            return "PiP 尚未武裝\n切背景可能無浮窗"
+            return "PiP 未武裝·重試中\n切背景可能無浮窗"
         case .armed:
             if engine.pipPossible == false {
-                return "PiP 可能不浮起\n未浮起將暫停偵測"
+                return "PiP 已武裝·可能不浮起\n未浮起將暫停偵測"
             }
             if pipMultitaskingUnsupported {
                 return engine.isRunning
-                    ? "PiP 嘗試浮起\n僅暫停卡片·偵測將暫停"
-                    : "PiP 嘗試浮起\n偵測已暫停·僅暫停卡片"
+                    ? "PiP 已武裝·未浮起\n僅暫停卡片·偵測將暫停"
+                    : "PiP 已武裝·未浮起\n偵測已暫停·僅暫停卡片"
             }
             if engine.pipMultitaskingCameraSupported == nil {
-                return "PiP 嘗試浮起\n多工相機確認中·未確認將暫停"
+                return "PiP 已武裝·未浮起\n多工確認中·未確認將暫停"
             }
             return engine.isRunning
-                ? "PiP 嘗試浮起\n續跑待確認·不保證浮起"
-                : "PiP 嘗試浮起\n偵測已暫停"
+                ? "PiP 已武裝·未浮起\n切背景才嘗試·不保證浮起"
+                : "PiP 已武裝·未浮起\n偵測已暫停"
         case .active:
             if !engine.isRunning {
                 return "PiP 預覽顯示中\n偵測已暫停"
@@ -3040,6 +3072,12 @@ struct ContentView: View {
                     // 壓制時清空文字只留 anchor 本體，避免
                     // 半透明文字與遮罩/備援文字重疊判讀。
                     chipText: pipChipSuppressed ? "" : pipChipText,
+                    // 非關閉保留期取消 controller 收尾隱藏
+                    // （failed/dismissed 資訊 chip 與下次武裝
+                    // 須看得見）；保留期不取消，收尾完成
+                    // 隱藏後 chip 消失、不被重繪復活。
+                    unhideAnchor: !(pipAnchorRetainedAfterDisable
+                        && !engine.pipEnabled),
                     accessibilityText:
                         pipAnchorRetainedAfterDisable
                             && !engine.pipEnabled
@@ -3066,12 +3104,40 @@ struct ContentView: View {
             Spacer()
         }
         .padding(.leading, 10)
-        // 與預覽小窗同高（safe area 起算 69），左上不蓋右上
+        // 與預覽小窗同高（safe area 起算 69；compact 橫向
+        // 小高度改 12 與 WebUI 頂部預留同步），左上不蓋右上
         // 預覽、不蓋底部停止鈕。
-        .padding(.top, 69)
+        .padding(.top, verticalSizeClass == .compact ? 12 : 69)
         .opacity(pipChipSuppressed ? 0.18 : 0.92)
         .allowsHitTesting(false)
         .accessibilityHidden(pipChipSuppressed)
+        // anchor 重試耗盡不卡死：引擎 anchorNotReady 有限
+        // 重試（約 6 秒）耗盡後 phase 停 idle、onAppear
+        // 不重發、phase 不再變化，無人再補武裝。chip 在
+        // 階層期間，idle＋開關開＋偵測中＋前景時每 8 秒
+        // 補一次 pipAnchorHosted（引擎把關 failed/
+        // dismissed/背景，重置其重試次數）；武裝成功
+        // phase 離開 idle 即由 task id 變化取消。
+        .task(id: pipIdleRetryKey) {
+            guard engine.pipEnabled, engine.isRunning,
+                  engine.pipPhase == .idle,
+                  scenePhase == .active else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(8))
+                guard !Task.isCancelled, engine.pipEnabled,
+                      engine.isRunning,
+                      engine.pipPhase == .idle,
+                      scenePhase == .active else { return }
+                engine.pipAnchorHosted()
+            }
+        }
+    }
+
+    /// idle 補武裝 task 身分：任一條件變化即重啟/取消。
+    private var pipIdleRetryKey: String {
+        "\(engine.pipEnabled)-\(engine.isRunning)"
+            + "-\(engine.pipPhase == .idle)"
+            + "-\(scenePhase == .active)"
     }
 
     // MARK: - 設定 sheet 緊急停止
@@ -3571,6 +3637,11 @@ struct ContentView: View {
 private struct PiPAnchorHost: UIViewRepresentable {
     let anchorView: UIView
     let chipText: String
+    /// 是否取消 controller disarm 收尾對 anchor 本體的
+    /// 隱藏：關閉保留期為 false（收尾完成 chip 消失、
+    /// 重繪不復活），其餘為 true（failed/dismissed
+    /// 資訊 chip 與下次武裝須看得見）。
+    let unhideAnchor: Bool
     let accessibilityText: String
 
     func makeUIView(context: Context) -> UIView {
@@ -3583,6 +3654,9 @@ private struct PiPAnchorHost: UIViewRepresentable {
     }
 
     private func applyText() {
+        if unhideAnchor, anchorView.isHidden {
+            anchorView.isHidden = false
+        }
         guard let label = anchorView as? UILabel else {
             anchorView.accessibilityLabel = accessibilityText
             return

@@ -131,7 +131,7 @@ MAX_COMPONENT_CHARS = 128
 # pack refuses it instead of failing silently on device. Update
 # this constant with every shell release; pack/verify cross-check
 # it against ../project.yml so drift fails loudly.
-CURRENT_SHELL_VERSION = "0.1.0"
+CURRENT_SHELL_VERSION = "0.1.1"
 # Replay floor + bundled marker. Sync points (client):
 # HotUpdater.minimumPackVersion in ../Sources/HotUpdate.swift
 # (pack/verify parse it and die on drift) and the bundle

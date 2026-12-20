@@ -398,7 +398,7 @@ final class WarningEngine: ObservableObject {
                 geometryCalibrated = false
                 geometryCalibrationRecord = nil
             }
-            saveSettings()
+            saveSettings(changed: s != oldValue)
         }
     }
     @Published var longEdgeFovDeg: Double = 60 {
@@ -409,7 +409,7 @@ final class WarningEngine: ObservableObject {
                 geometryCalibrated = false
                 geometryCalibrationRecord = nil
             }
-            saveSettings()
+            saveSettings(changed: s != oldValue)
         }
     }
     /// 傾角零偏（校準擬合值，度）：接通 GeometryConfig
@@ -423,7 +423,7 @@ final class WarningEngine: ObservableObject {
                 geometryCalibrated = false
                 geometryCalibrationRecord = nil
             }
-            saveSettings()
+            saveSettings(changed: s != oldValue)
         }
     }
     /// 地面幾何是否完成捲尺擬合＋holdout 驗證（持久化）。
@@ -431,7 +431,7 @@ final class WarningEngine: ObservableObject {
     /// phoneHeightM/longEdgeFovDeg 自動撤銷。未校準時
     /// GeometryConfig.degradedReason 非 nil、永不給綠。
     @Published private(set) var geometryCalibrated: Bool = false {
-        didSet { saveSettings() }
+        didSet { saveSettings(changed: geometryCalibrated != oldValue) }
     }
     @Published var depthScale: Double = 1.0 {
         didSet {
@@ -446,7 +446,7 @@ final class WarningEngine: ObservableObject {
                 depthScaleCalibrated = false
                 depthScaleCalibratedModelVersion = nil
             }
-            saveSettings()
+            saveSettings(changed: s != oldValue)
         }
     }
     /// 深度尺度是否經捲尺校準＋校準當下的模型版本（持久化，
@@ -456,10 +456,13 @@ final class WarningEngine: ObservableObject {
     /// DepthEstimator.applyScaleSetting 寫入，版本與目前載入
     /// 模型不符（換模型/熱更新）宣稱自動不成立。
     @Published private(set) var depthScaleCalibrated: Bool = false {
-        didSet { saveSettings() }
+        didSet { saveSettings(changed: depthScaleCalibrated != oldValue) }
     }
     @Published private(set) var depthScaleCalibratedModelVersion: String? {
-        didSet { saveSettings() }
+        didSet {
+            saveSettings(
+                changed: depthScaleCalibratedModelVersion != oldValue)
+        }
     }
     /// 深度尺度校準證據（擬合點數＋holdout 誤差，與宣稱及
     /// 模型 identity 成對持久化）：無證據的舊宣稱（只有旗標
@@ -472,13 +475,15 @@ final class WarningEngine: ObservableObject {
         didSet {
             let s = Self.sanitizedSetting(walkSpeed, 0.6...2.2, fallback: 1.4)
             if s != walkSpeed { walkSpeed = s }
-            saveSettings()
+            saveSettings(changed: s != oldValue)
         }
     }
-    @Published var previewOn: Bool = true { didSet { saveSettings() } }
+    @Published var previewOn: Bool = true {
+        didSet { saveSettings(changed: previewOn != oldValue) }
+    }
     @Published var soundOn: Bool = true {
         didSet {
-            saveSettings()
+            saveSettings(changed: soundOn != oldValue)
             // 運行中切換即時生效：開啟要啟動 session（否則 degradationReason
             // 永遠「未啟動」），關閉要釋放 session 讓音樂恢復。
             guard isRunning, soundOn != oldValue else { return }
@@ -494,7 +499,7 @@ final class WarningEngine: ObservableObject {
     }
     @Published var vibrationOn: Bool = true {
         didSet {
-            saveSettings()
+            saveSettings(changed: vibrationOn != oldValue)
             // 運行中切換即時生效（第4輪C P0-1，比照 soundOn）：
             // 開啟立即 prepare（舊版等 watchdog 10 秒重試才
             // 啟動，期間震動假不可用）；關閉立即 stop 停
@@ -510,7 +515,9 @@ final class WarningEngine: ObservableObject {
             } else { haptics.stop(immediately: true) }  // 使用者關通道立即截斷（第5輪整合）
         }
     }
-    @Published var depthOn: Bool = true { didSet { saveSettings() } }
+    @Published var depthOn: Bool = true {
+        didSet { saveSettings(changed: depthOn != oldValue) }
+    }
     /// PiP 視訊預覽＋背景偵測開關（預設關、UserDefaults 持久化）。
     /// 誠實邊界：開啟且偵測中時啟用多工相機、attach PiP
     /// preview layer 並武裝浮窗；切背景時浮窗已武裝/顯示且
@@ -1555,7 +1562,14 @@ final class WarningEngine: ObservableObject {
         updatePiPWarningBanner()   // 降級即同步浮窗，不停舊 clear
     }
 
-    private func saveSettings() {
+    /// A8：changed=false（didSet 同值重寫，Swift 同值賦值
+    /// 亦觸發 didSet）只持久化，不 bump、不清 track/深度
+    /// 快照、不失效已發布狀態——滑桿拖動/bridge 同步反覆
+    /// 送同值不可反覆清警告歷史。真變更（或校準入口明示
+    /// 呼叫，預設 true）才走下方失效。數值欄以 sanitized
+    /// 後的值比 oldValue（夾範圍/NaN 回預設後與舊值相同
+    /// 亦屬同值），與校準撤銷判定一致。
+    private func saveSettings(changed: Bool = true) {
         // didSet 路徑才進得來（init 賦值不觸發）：設定變更
         // 當下舊發布狀態失效，不等下一幀（第5輪P1）。
         // markGeometryCalibrated 內部寫入亦同，保守降級一幀。
@@ -1564,9 +1578,11 @@ final class WarningEngine: ObservableObject {
         // 丟棄，不可以新舊混合幾何發布或重新承諾方向；已存
         // 深度快照/track 亦是舊設定幾何，一併清掉，新設定幀
         // 在新深度到達前 depthFresh=false 擋方向、不給綠。
-        bumpGeneration()
-        clearTrackingState(resetTrackIDs: false)
-        invalidatePublishedState()
+        if changed {
+            bumpGeneration()
+            clearTrackingState(resetTrackIDs: false)
+            invalidatePublishedState()
+        }
         let d = UserDefaults.standard
         d.set(phoneHeightM, forKey: "phoneHeightM")
         d.set(geometryCalibrated, forKey: "geometryCalibrated")
@@ -2045,6 +2061,21 @@ final class WarningEngine: ObservableObject {
         // 引擎層冪等：已在跑重複 start 不重啟相機/watchdog/
         // generation（handler 檢查之外的縱深防禦）。
         guard !isRunning else { return }
+        // A8b 引擎層零警告通道閘（handler/JS/原生備援共用）：
+        // 雙關或靜音＋震動關拒啟動，誠實標未啟動。
+        guard vibrationOn || (soundOn && !muted) else {
+            degradedReasons = ["聲音與震動皆不可用，零警告通道，偵測未啟動"]
+            directionBlockedReasons = degradedReasons
+            state = WarningState(
+                level: .notReady,
+                bannerText: "⚠ 零警告通道，偵測未啟動，無法確認前方是否安全",
+                nearestArrow: "?", nearestTitle: "偵測未啟動",
+                nearestDistance: "",
+                nearestSub: "請至少開啟聲音或震動（靜音中請取消靜音或開啟震動）",
+                gateReady: false, modeLabel: "已暫停")
+            updatePiPWarningBanner()
+            return
+        }
         prepare()
         camera.prepare()   // 授權後重試組裝（prepare 成功才 latch）
         // P0 #10：prepare latch 後震動偶發失敗永不重試是假通道；
@@ -2147,28 +2178,44 @@ final class WarningEngine: ObservableObject {
             MainActor.assumeIsolated {
                 guard let self, self.isRunning else { return }
                 // fail-closed 週期性重查（不只 PiP 事件當下）：
-                // 非前景（inactive+background）且偵測在跑立即
-                // suspend；例外一是相機授權未決定期間的
-                // inactive（授權對話框），此時亦不做相機/
-                // 陀螺儀重啟，避免 inactive 重啟相機空窗。
+                // 真背景且 PiP 背景續跑資格不齊備立即 suspend；
+                // 例外一是相機授權未決定期間的 inactive
+                // （授權對話框，尚無舊 clear 可殘留），此時
+                // 不做降級/相機/陀螺儀重啟，避免誤殺啟動流程。
                 // 例外二是 PiP 背景續跑資格齊備（武裝/顯示＋
                 // 多工相機啟用成功）：不 suspend，落入下方
                 // 正常停擺/降級檢查，背景續跑同受 watchdog
                 // 誠實降級（無新幀 applyNotReady＋橫幅更新）。
+                // A3：inactive 寬限（截圖/控制中心等，最長
+                // 8 秒）只延後 suspend、不延後降級——舊版在此
+                // 直接 return，寬限內相機 stall 時幀過期也
+                // 不降級、不發暫停訊號，舊 clear 殘留至寬限
+                // 到期。寬限內照常落入下方停擺檢查：幀齡
+                // >1.2 秒即 applyNotReady 使舊 clear 失效並
+                // 發暫停訊號；幀持續進來則不觸發任何降級，
+                // 截圖短暫 inactive 不中斷偵測。僅硬體/管線
+                // 重啟（相機/陀螺儀/推論自癒/模型通道重試）
+                // 在寬限內暫緩且不吃節流名額，回 active 後
+                // 下一 tick 立即補做，避免 inactive 期間重啟
+                // 相機製造空窗。
+                var inInactiveGrace = false
                 if UIApplication.shared.applicationState != .active,
                    !self.pipBackgroundContinuationEligible {
                     if UIApplication.shared.applicationState == .background {
                         self.suspendForBackground()   // 真背景立即停
-                    } else if AVCaptureDevice.authorizationStatus(for: .video)
-                                != .notDetermined,
-                              self.inactiveGraceWork == nil {
+                        return
+                    }
+                    guard AVCaptureDevice.authorizationStatus(for: .video)
+                            != .notDetermined else { return }
+                    if self.inactiveGraceWork == nil {
                         // inactive 走寬限（截圖/短暫中斷不立即停）；
                         // 無寬限排程者（授權剛決定等）在此補排，
                         // 到期仍 inactive 才 suspend。
                         self.scheduleInactiveGrace(
                             seconds: Self.inactiveGraceSeconds)
+                        guard self.isRunning else { return }
                     }
-                    return
+                    inInactiveGrace = true
                 }
                 let now = Date()
                 // 橫幅過期週期重送（0.25 秒 watchdog）：publish
@@ -2180,8 +2227,12 @@ final class WarningEngine: ObservableObject {
                 }
                 // 推論卡死自癒：busy 逾時先降級再重建管線
                 // （退避/放棄上限在 healInferenceIfStalled 內），
-                // 不再只降級＋重啟相機等永久沉默。
-                self.healInferenceIfStalled()
+                // 不再只降級＋重啟相機等永久沉默。A3：寬限內
+                // 只降級（下方幀過期分支）不重建管線，回
+                // active 後再自癒。
+                if !inInactiveGrace {
+                    self.healInferenceIfStalled()
+                }
                 // 重試不可因已降級就停（第2輪A P1-19）：舊版
                 // level == .notReady 直接 return，相機只重啟一次、
                 // 模型載入失敗永不重試，暫時性故障變永久降級。
@@ -2194,7 +2245,10 @@ final class WarningEngine: ObservableObject {
                     if self.state.level != .notReady {
                         self.applyNotReady("偵測中斷，等待新結果")
                     }
-                    if now.timeIntervalSince(self.lastCameraRestartAt) > 5 {
+                    // A3：寬限內只降級不重啟相機，且不更新
+                    // 節流時刻，回 active 後立即補重啟。
+                    if !inInactiveGrace,
+                       now.timeIntervalSince(self.lastCameraRestartAt) > 5 {
                         self.lastCameraRestartAt = now
                         self.camera.restartIfStalled()
                     }
@@ -2203,7 +2257,9 @@ final class WarningEngine: ObservableObject {
                     if self.state.level != .notReady {
                         self.applyNotReady("陀螺儀無資料，警告暫停")
                     }
-                    if now.timeIntervalSince(self.lastMotionRestartAt) > 5 {
+                    // A3：同相機，寬限內只降級不重啟陀螺儀。
+                    if !inInactiveGrace,
+                       now.timeIntervalSince(self.lastMotionRestartAt) > 5 {
                         self.lastMotionRestartAt = now
                         self.startMotion()
                     }
@@ -2224,7 +2280,10 @@ final class WarningEngine: ObservableObject {
                 }
                 // 模型/通道載入失敗定期重試（10 秒節流）：
                 // prepare 的 latch 不可讓偶發失敗永久化。
-                if (!self.detectorReady || (self.depthOn && !self.depthReady)
+                // A3：寬限內暫緩重試且不吃節流名額（降級與
+                // 未送達暫停訊號重試上方已照常執行）。
+                if !inInactiveGrace,
+                   (!self.detectorReady || (self.depthOn && !self.depthReady)
                     || (self.vibrationOn && !self.haptics.isReady)
                     || (self.soundOn && !self.sound.isReady)),
                    now.timeIntervalSince(self.lastModelRetryAt) > 10 {
@@ -3498,6 +3557,11 @@ final class WarningEngine: ObservableObject {
 
     /// 靜音只擋聲音，不擋震動（對齊網頁版）；再按取消。
     func toggleMute() {
+        // A8b 引擎層：震動關閉（偵測中看實測就緒）時拒進入
+        // 靜音，避免零警告通道；取消靜音永遠放行。
+        if !muted, !(isRunning ? vibrationChannelReady : vibrationOn) {
+            return
+        }
         // 靜音變更使已發布 clear 失效（第5輪P1）：靜音中
         // 不可繼續顯示舊綠；取消靜音同理待新幀確認。
         invalidatePublishedState(reason: "靜音狀態已變更，重新確認中")

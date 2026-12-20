@@ -7,7 +7,7 @@
    碰不到 safetyGate（見 HotUpdate.swift 邊界）。
    協定：
      JS -> 原生：window.webkit.messageHandlers.native.postMessage({type, ...})
-       type: ready | ack {seq, gen} | start | stop | toggleMute |
+       type: ready {gen} | ack {seq, gen} | start | stop | toggleMute |
              settingsOpen | settingsClose | settings {values:{...}} |
              clearSettings（單一定版，無別名）
      原生 -> JS：window.PedestrianUI.render(payload)   // 10Hz 快照，見 WebBridge.swift
@@ -580,6 +580,9 @@
       }, 5000);
     }
   }
+  /* A8b 零通道常駐揭露旗標：只清自己寫的揭露，不每幀
+     清掉其他設定通知（清除設定/被擋說明等）。 */
+  var zeroChannelNoticeShown = false;
   function renderSettings(p) {
     settingEls.forEach(function (row) {
       var el = $(row[0]); if (!el || document.activeElement === el) return;
@@ -605,6 +608,25 @@
     $("setHeightVal").textContent = heightShown.toFixed(2) + "公尺";
     $("setFovVal").textContent = Math.round(fovShown) + "°";
     $("setWalkVal").textContent = walkShown.toFixed(1);
+    /* A8b 零警告通道明確揭露（舊持久化雙關、靜音＋震動關）：
+       不只分列「靜音中（只擋聲音）」「震動已關閉」讓人誤以為
+       另一通道還在；合併明示零通道、不可啟動與修復方式。
+       原生啟動把關同步拒啟動，此為啟動前揭露。 */
+    var zeroChannel = !p.settings.vibrationOn &&
+      !(p.settings.soundOn && !p.muted);
+    if (zeroChannel) {
+      zeroChannelNoticeShown = true;
+      settingsNotice(p.muted && p.settings.soundOn
+        ? "警告：靜音中且震動已關閉，目前零警告通道" +
+          (p.isRunning ? "，警告只剩畫面" : "，無法啟動偵測") +
+          "。請取消靜音、等靜音結束，或開啟震動。"
+        : "警告：聲音與震動皆已關閉，目前零警告通道" +
+          (p.isRunning ? "，警告只剩畫面" : "，無法啟動偵測") +
+          "。請至少開啟聲音或震動。");
+    } else if (zeroChannelNoticeShown) {
+      zeroChannelNoticeShown = false;
+      settingsNotice("");
+    }
   }
   /* P1 設定節流：滑桿 input 連發（可達 60Hz）只合併最新值，
      120ms 後送一次；change（放開/確認）立即送最終值。原生端另有
@@ -647,15 +669,28 @@
           el.value = value;
         }
       }
-      /* 偵測中聲音與震動不可同時關（原生也會擋）：當場還原並說明，
-         不讓開關先顯示已關、下一幀又默默跳回。 */
-      if (row[2] === "bool" && value === false && last && last.isRunning &&
+      /* A8b 聲音與震動不可同時關，不限偵測中（未啟動雙關、
+         啟動即零通道）；靜音中關震動同屬零有效通道。原生
+         也會擋，此處當場還原並說明，不讓開關先顯示已關、
+         下一幀又默默跳回。另一通道以開關當下顯示意圖為準
+         （快照未回的快速連續切換也擋），靜音以快照為準。 */
+      if (row[2] === "bool" && value === false && last &&
           (row[1] === "soundOn" || row[1] === "vibrationOn")) {
-        var otherOn = row[1] === "soundOn" ?
-          last.settings.vibrationOn : last.settings.soundOn;
-        if (!otherOn) {
+        var otherEl = $(row[1] === "soundOn" ?
+          "vibToggle" : "soundToggle");
+        var otherOn = otherEl ? otherEl.checked :
+          (row[1] === "soundOn" ?
+            last.settings.vibrationOn : last.settings.soundOn);
+        var otherUsable = row[1] === "soundOn" ? otherOn :
+          (otherOn && !last.muted);
+        if (!otherUsable) {
           el.checked = true;
-          settingsNotice("偵測中聲音與震動至少要留一個，已維持開啟。");
+          settingsNotice(row[1] === "vibrationOn" &&
+              otherOn && last.muted
+            ? "靜音中關閉震動會變成零警告通道，已維持震動開啟；" +
+              "請先取消靜音或等靜音結束。"
+            : "聲音與震動至少要留一個警告通道，已維持開啟；" +
+              "雙通道關閉無法啟動偵測。");
           return;
         }
       }
@@ -1517,6 +1552,7 @@
      ack 無法把舊狀態的綠窗無限延長。compositor 凍結（JS
      存活但不上屏）時 rAF 不觸發、ack 停擺，原生到期切備援。 */
   var pendingAckSeq = 0, pendingAckGen = null, paintAckScheduled = false;
+  var lastAckSentSeq = 0, paintAckRound = 0;
   function schedulePaintAck(seq, gen) {
     if (seq > pendingAckSeq) {
       pendingAckSeq = seq;
@@ -1524,24 +1560,51 @@
     }
     if (paintAckScheduled) return;
     paintAckScheduled = true;
+    var round = ++paintAckRound;
+    /* watchdog：雙 rAF 被降頻/節流拖過 500ms 時重排一輪
+       （仍須雙 rAF 上屏才 ack，不以計時器冒充 paint）；
+       round token 作廢舊輪回呼，避免多鏈重複 ack/搶旗標。
+       compositor 真凍結時 rAF 永不觸發、ack 照常停擺，
+       原生存活逾時仍能判死。 */
+    setTimeout(function () {
+      if (round !== paintAckRound || !paintAckScheduled ||
+          pendingAckSeq <= lastAckSentSeq ||
+          document.visibilityState !== "visible") return;
+      paintAckScheduled = false;
+      schedulePaintAck(pendingAckSeq, pendingAckGen);
+    }, 500);
     requestAnimationFrame(function (ts1) {
+      if (round !== paintAckRound) return;
       var ackSeq = pendingAckSeq, ackGen = pendingAckGen;
       requestAnimationFrame(function (ts2) {
+        if (round !== paintAckRound) return;
         paintAckScheduled = false;
         /* 雙 rAF 本身即兩幀證據；timestamp 相等（同幀註冊/
            高更新率裝置取整）不代表未 paint，舊寫法 ts2>ts1
-           會把合法 ack 丟掉、原生誤判凍結重載。只擋倒退。 */
+           會把合法 ack 丟掉、原生誤判凍結重載。只擋倒退。
+           倒退/hidden 丟棄的 ack 由下方 heartbeat 補排，
+           不等下一快照才恢復存活證明。 */
         if (ackSeq > 0 && ts2 >= ts1 &&
             document.visibilityState === "visible") {
           var msg = { type: "ack", seq: ackSeq };
           if (ackGen != null) msg.gen = ackGen;
           send(msg);
+          if (ackSeq > lastAckSentSeq) lastAckSentSeq = ackSeq;
         }
         if (pendingAckSeq > ackSeq)
           schedulePaintAck(pendingAckSeq, pendingAckGen);
       });
     });
   }
+  /* ack heartbeat：未送出的 pending ack 每 250ms 補排
+     （hidden 丟棄、rAF 倒退丟棄、watchdog 作廢後皆然），
+     與原生 0.25 秒心跳快照同節奏；已送出不重送、不洗
+     原生 ack 節流桶。靜止畫面靠此維持存活證明。 */
+  setInterval(function () {
+    if (pendingAckSeq > lastAckSentSeq && !paintAckScheduled &&
+        document.visibilityState === "visible")
+      schedulePaintAck(pendingAckSeq, pendingAckGen);
+  }, 250);
 
   function render(p) {
     var receivedMono = monoNow(), receivedWall = Date.now();
@@ -1679,14 +1742,25 @@
      gate 每世代只轉交一次、重複 ready 不吃節流；上限
      40 次（12 秒）後停，仍無首幀由原生恢復接手重載。
      ready 不宣稱安全：boot 畫面保留到首幀 render，綠色
-     仍須原生快照全驗證（greenPrerequisites）。 */
+     仍須原生快照全驗證（greenPrerequisites）。
+     A4 ready 綁世代：gen 為原生在該導航 didCommit 後 eval
+     注入本頁的 __pedestrianLoadGeneration，送出當下重讀並
+     原樣回帶；token 未到（commit 前/舊殼未注入）不送無
+     gen 的 ready——原生 gate 會丟棄舊/無 gen，舊頁遲到
+     ready 無法冒充新世代。重送每輪重讀，token 遲到即補送。 */
+  function sendReady() {
+    var gen = window.__pedestrianLoadGeneration;
+    if (typeof gen !== "number" || Math.floor(gen) !== gen || gen < 1)
+      return;
+    send({ type: "ready", gen: gen });
+  }
   var readyRetries = 0;
-  send({ type: "ready" });
+  sendReady();
   var readyRetryTimer = setInterval(function () {
     if (last || ++readyRetries > 40) {
       clearInterval(readyRetryTimer);
       return;
     }
-    send({ type: "ready" });
+    sendReady();
   }, 300);
 })();
