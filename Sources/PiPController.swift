@@ -2624,7 +2624,8 @@ private final class PiPRadarView: UIView {
         guard let ctx = UIGraphicsGetCurrentContext() else { return }
         let w = bounds.width, h = bounds.height
         // 淺色底先畫：任何窗尺寸都不留空白（第 6 項）。
-        ctx.setFillColor(UIColor(red: 0.851, green: 0.875, blue: 0.902, alpha: 1) // #D9DFE6 雷達島（與 Web 同階）.cgColor)
+        // #D9DFE6 雷達島（與 Web 同階）
+        ctx.setFillColor(UIColor(red: 0.851, green: 0.875, blue: 0.902, alpha: 1).cgColor)
         ctx.fill(bounds)
         guard w > 40, h > 40 else { return }
         // 新鮮度共用謂詞（draw/VO/計時器同源，單調

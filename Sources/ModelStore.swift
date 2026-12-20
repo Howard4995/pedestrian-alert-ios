@@ -895,22 +895,25 @@ final class ModelStore {
     /// 試用閘，不無閘服役、不直接 quarantine）。
     private static func encodePointerState(
         _ state: PointerState) -> String {
-        [state.activeVersion ?? "", state.activeHash ?? "",
-         state.previousVersion ?? "", state.previousHash ?? "",
-         state.pendingVersion ?? "",
-         state.pendingVersion == nil
-            ? "" : String(state.legacyPendingAttempts),
-         String(state.activeTrial.mask),
-         String(state.activeTrial.detectorState.rawValue),
-         String(state.activeTrial.detectorAttempts),
-         String(state.activeTrial.depthState.rawValue),
-         String(state.activeTrial.depthAttempts),
-         String(state.previousTrial.mask),
-         String(state.previousTrial.detectorState.rawValue),
-         String(state.previousTrial.detectorAttempts),
-         String(state.previousTrial.depthState.rawValue),
-         String(state.previousTrial.depthAttempts)]
-            .joined(separator: "|")
+        var parts: [String] = []
+        parts.append(state.activeVersion ?? "")
+        parts.append(state.activeHash ?? "")
+        parts.append(state.previousVersion ?? "")
+        parts.append(state.previousHash ?? "")
+        parts.append(state.pendingVersion ?? "")
+        parts.append(state.pendingVersion == nil
+            ? "" : String(state.legacyPendingAttempts))
+        parts.append(String(state.activeTrial.mask))
+        parts.append(String(state.activeTrial.detectorState.rawValue))
+        parts.append(String(state.activeTrial.detectorAttempts))
+        parts.append(String(state.activeTrial.depthState.rawValue))
+        parts.append(String(state.activeTrial.depthAttempts))
+        parts.append(String(state.previousTrial.mask))
+        parts.append(String(state.previousTrial.detectorState.rawValue))
+        parts.append(String(state.previousTrial.detectorAttempts))
+        parts.append(String(state.previousTrial.depthState.rawValue))
+        parts.append(String(state.previousTrial.depthAttempts))
+        return parts.joined(separator: "|")
     }
 
     /// 舊 pending（單一 attempts）遷移至 activeTrial：
@@ -3459,15 +3462,15 @@ final class ModelStore {
                 to: staging.appending(path: "complete.json"),
                 options: .atomic)
             let stagingVersion = manifest.version
-            guard let stagingModels = await Task.detached(
-                    priority: .utility) {
-                    verifyInstalledDirectory(
-                        staging, version: stagingVersion,
-                        expectedCanonicalHash: canonicalHash,
-                        shellVersion: shellVersion,
-                        defaults: defaults)
-                }.value
-            else {
+            let verifiedStaging = await Task.detached(
+                priority: .utility) {
+                verifyInstalledDirectory(
+                    staging, version: stagingVersion,
+                    expectedCanonicalHash: canonicalHash,
+                    shellVersion: shellVersion,
+                    defaults: defaults)
+            }.value
+            guard let stagingModels = verifiedStaging else {
                 try? FileManager.default.removeItem(at: staging)
                 stagingDir = nil
                 return finish(.verificationFailed)
