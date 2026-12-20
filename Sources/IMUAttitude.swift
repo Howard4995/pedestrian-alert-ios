@@ -183,12 +183,24 @@ struct AttitudeCorrection: Equatable {
     /// （θ = pitch 光軸俯角、φ = roll）
     func rotateCameraPoint(x: Double, y: Double, z: Double)
         -> (lat: Double, heightRel: Double, forward: Double) {
+        prepared().rotate(x: x, y: y, z: z)
+    }
+
+    /// 預算三角函數的旋轉（逐點呼叫不重算 cos/sin）。
+    struct PreparedRotation {
+        var cT: Double, sT: Double, cP: Double, sP: Double
+        func rotate(x: Double, y: Double, z: Double)
+            -> (lat: Double, heightRel: Double, forward: Double) {
+            (lat: cP * x - sP * y,
+             heightRel: -cT * sP * x - cT * cP * y - sT * z,
+             forward: -sT * sP * x - sT * cP * y + cT * z)
+        }
+    }
+
+    func prepared() -> PreparedRotation {
         let th = pitchDeg * .pi / 180
         let ph = rollDeg * .pi / 180
-        let cT = cos(th), sT = sin(th)
-        let cP = cos(ph), sP = sin(ph)
-        return (lat: cP * x - sP * y,
-                heightRel: -cT * sP * x - cT * cP * y - sT * z,
-                forward: -sT * sP * x - sT * cP * y + cT * z)
+        return PreparedRotation(cT: cos(th), sT: sin(th),
+                                cP: cos(ph), sP: sin(ph))
     }
 }

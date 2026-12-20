@@ -177,6 +177,7 @@ enum SideWallDetector {
                              Int(Double(map.validRect.maxY)
                                  * Double(map.height))))
         guard xLo < xHi, yLo < yHi else { return [] }
+        let rotation = eff.prepared()
         let step = max(1, params.sampleStep)
         var points: [Point3] = []
         points.reserveCapacity(((xHi - xLo) / step + 1)
@@ -192,7 +193,7 @@ enum SideWallDetector {
                     if cam.u >= 0, cam.u <= 1, cam.v >= 0, cam.v <= 1,
                        let cp = geometry.cameraPoint(
                            u: cam.u, v: cam.v, depthZ: z) {
-                        let w = eff.rotateCameraPoint(
+                        let w = rotation.rotate(
                             x: cp.x, y: cp.y, z: cp.z)
                         let height = geometry.phoneHeightM
                             + w.heightRel
