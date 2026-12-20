@@ -3150,6 +3150,7 @@ struct ContentView: View {
                 depthBackendRow
                 arWallToggleRow
                 autoSpeedToggleRow
+                roadAheadToggleRow
             }
         }
         .padding(.horizontal, 18)
@@ -3293,6 +3294,33 @@ struct ContentView: View {
                 .foregroundStyle(PedNativeTheme.ink2)
                 .fixedSize(horizontal: false, vertical: true)
             Text(engine.speedStatusText)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(PedNativeTheme.amber)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// 前方車路開關（原生層，預設關）：Overpass 線上查
+    /// 周圍30m車行道路，前方有車路雷達延伸10m。
+    private var roadAheadToggleRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle(isOn: Binding(get: { engine.roadAheadEnabled },
+                                 set: { engine.roadAheadEnabled = $0 })) {
+                Text("前方車路（地圖）")
+                    .font(.headline)
+                    .foregroundStyle(PedNativeTheme.ink)
+            }
+            .tint(PedNativeTheme.amber)
+            .frame(minHeight: 44)
+            .accessibilityHint("開啟後偵測期間座標將送至 OpenStreetMap Overpass 伺服器查詢周圍道路")
+            Text(engine.roadAheadEnabled
+                 ? "偵測期間線上查詢周圍 30 公尺車行道路（小路不顯示），正前方有車路時雷達延伸到 10 公尺，6–10 公尺為未偵測區、留空不代表安全；沒有車路維持 6 公尺。座標四捨五入後送至 OpenStreetMap Overpass 伺服器，不附帳號，關閉即停止查詢並清除快取。未提示不代表無路口。© OpenStreetMap contributors"
+                 : "關閉：不查詢地圖、不送座標，雷達維持 6 公尺。")
+                .font(.footnote)
+                .foregroundStyle(PedNativeTheme.ink2)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(engine.roadAheadState.statusText)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(PedNativeTheme.amber)
                 .fixedSize(horizontal: false, vertical: true)
@@ -3654,6 +3682,7 @@ struct ContentView: View {
             pipToggleRow
             arWallToggleRow
             autoSpeedToggleRow
+            roadAheadToggleRow
             Divider()
                 .background(PedNativeTheme.hairline)
             Text(modelText)
