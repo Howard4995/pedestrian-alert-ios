@@ -662,7 +662,16 @@
     var labelPts = [];
     obstacles.forEach(function (o) {
       var size = cubeSizeM3(o), lat, dist;
-      if (o.tooClose) {
+      /* 牆面（heightM 非空）：寬×高 = planeExtent 實測，
+         同空間比例畫薄板；位置用實際 dist/lat，不走
+         tooClose 的 0.9m 近似（牆面中心/距離是實測）。 */
+      var isWall = isNum(o.heightM);
+      var wallW = isWall ? clamp(o.widthM || 0.3, 0.15, 8.0) : 0;
+      var wallH = isWall ? clamp(o.heightM, 0.15, 8.0) : 0;
+      if (isWall && o.dist != null) {
+        dist = clamp(o.dist, 0.3, rangeM);
+        lat = clamp(o.lat == null ? 0 : o.lat, -3.4, 3.4);
+      } else if (o.tooClose) {
         var br = clamp(o.bearing || 0, -60, 60) * Math.PI / 180;
         lat = Math.sin(br) * 0.9; dist = Math.cos(br) * 0.9;
       } else if (o.dist == null) {
@@ -679,10 +688,12 @@
         o.level === "caution" ? "#D99A2B" :
         ds.green ? "#2E9E57" : "#8A939E";
       /* 影子 */
-      g.quad([lat-size*0.62,0.035,-dist+size*0.62],
-             [lat+size*0.62,0.035,-dist+size*0.62],
-             [lat+size*0.62,0.035,-dist-size*0.62],
-             [lat-size*0.62,0.035,-dist-size*0.62],
+      var shW = isWall ? wallW / 2 : size * 0.62;
+      var shD = isWall ? 0.12 : size * 0.62;
+      g.quad([lat-shW,0.035,-dist+shD],
+             [lat+shW,0.035,-dist+shD],
+             [lat+shW,0.035,-dist-shD],
+             [lat-shW,0.035,-dist-shD],
              rgba("#3A4652", 0.28));
       var height = size;
       if (o.superClass === "person") {
@@ -693,11 +704,15 @@
         g.box(lat + 0.11 * ps, 0, -dist, 0.15 * ps, 0.8 * ps, 0.18 * ps, rgba(hex, 1));
         g.box(lat, 0.8 * ps, -dist, pw, 0.6 * ps, 0.24 * ps, rgba(hex, 1));
         g.box(lat, 1.42 * ps, -dist, 0.26 * ps, 0.28 * ps, 0.26 * ps, rgba(hex, 1));
+      } else if (isWall) {
+        /* 牆面薄板：寬 wallW、高 wallH、厚 0.15m */
+        height = wallH;
+        g.box(lat, 0, -dist, wallW, wallH, 0.15, rgba(hex, 1));
       } else {
         g.cube(lat, -dist, size, rgba(hex, 1));
       }
       if (o === target && p.gateReady) {
-        var e = size / 2 + 0.03;
+        var e = (isWall ? wallW : size) / 2 + 0.03;
         [[-e,-e],[e,-e],[e,e],[-e,e]].forEach(function (c, idx, arr) {
           var n = arr[(idx + 1) % 4];
           lines.quad([lat+c[0],height+0.02,-dist+c[1]],
@@ -995,7 +1010,35 @@
       return (typeof o.widthM === "number" && isFinite(o.widthM))
         ? clamp(o.widthM, 0.15, 4.0) : 0.3;
     }
+    function drawWall2D(cx, cy, o, isTarget) {
+      /* 牆面薄板：寬/高 = planeExtent 實測 × 雷達比例 */
+      var wpx = clamp((o.widthM || 0.3) * scale * 1.15, 32, w - 16);
+      var hpx = clamp(o.heightM * scale * 1.15, 24, h * 0.6);
+      var dx = Math.min(hpx * 0.18, 18), dy = -Math.min(hpx * 0.18, 18);
+      var x0 = cx - wpx / 2 - dx / 2, y0 = cy - hpx - dy / 2;
+      var faces = o.level === "danger" ? ["#E8A49A", "#D97B6C", "#C2452D"] :
+        o.level === "caution" ? ["#F2D492", "#E9B45C", "#B4791F"] :
+        ds.green ? ["#9FE8B4", "#5FD68A", "#2E9E57"] : ["#C9CED4", "#AEB6BF", "#8A939E"];
+      if (!p.gateReady) faces = ["#E4E7EA", "#D4D9DE", "#BFC6CD"];
+      ctx.lineJoin = "round";
+      ctx.fillStyle="rgba(40,50,60,.22)"; ctx.beginPath();
+      ctx.ellipse(cx,cy+4,wpx*0.55,6,0,0,2*Math.PI); ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(x0, y0); ctx.lineTo(x0 + dx, y0 + dy);
+      ctx.lineTo(x0 + wpx + dx, y0 + dy); ctx.lineTo(x0 + wpx, y0);
+      ctx.closePath(); ctx.fillStyle = faces[0]; ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(x0 + wpx, y0); ctx.lineTo(x0 + wpx + dx, y0 + dy);
+      ctx.lineTo(x0 + wpx + dx, y0 + hpx + dy); ctx.lineTo(x0 + wpx, y0 + hpx);
+      ctx.closePath(); ctx.fillStyle = faces[1]; ctx.fill();
+      ctx.fillStyle = faces[2];
+      ctx.fillRect(x0, y0, wpx, hpx);
+      ctx.strokeStyle = isTarget && p.gateReady ? "#111113" : "rgba(55,65,75,.65)";
+      ctx.lineWidth = isTarget ? 2.2 : 1.2;
+      ctx.strokeRect(x0, y0, wpx, hpx);
+    }
     function drawObstacle2D(cx, cy, o, isTarget) {
+      if (isNum(o.heightM)) { drawWall2D(cx, cy, o, isTarget); return; }
       if (o.superClass !== "person") { drawCube(cx, cy, cubeSizeM(o), o.level, isTarget); return; }
       /* 2D 備援路人圖示：頭 + 軀幹 + 雙腿 */
       var col = !p.gateReady ? "#BFC6CD" : o.level === "danger" ? "#C2452D" :
@@ -1647,6 +1690,8 @@ drawObstacle2D(x, y, o, isTarget);
         return false;
       if (!isNum(o.bearing) || o.bearing < -180 || o.bearing > 180) return false;
       if (!(o.widthM == null || (isNum(o.widthM) && o.widthM >= 0.05 && o.widthM <= 12))) return false;
+      /* heightM：ARKit 牆面 planeExtent.height，舊殼無此欄 */
+      if (!(o.heightM == null || (isNum(o.heightM) && o.heightM >= 0.05 && o.heightM <= 12))) return false;
       if (["clear", "caution", "danger"].indexOf(o.level) < 0) return false;
       if (o.levelRaw !== rawByLevel[o.level]) return false;
       if (!isBool(o.inCorridor) || !isBool(o.tooClose) || !isBool(o.depthUnknown))

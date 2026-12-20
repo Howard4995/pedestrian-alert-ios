@@ -41,6 +41,10 @@ struct Obstacle: Identifiable {
     var halfWidth: Double = 0.35
     /// 實測物理寬度（公尺）：bbox 左右緣 lat 跨度（已知）或深度區塊跨度（未知），不含不確定性餘裕。nil=無法反推。
     var widthM: Double? = nil
+    /// 實測物理高度（公尺）：目前只有 ARKit 牆面
+    /// planeExtent.height。非 nil 時雷達畫寬×高牆面薄板
+    /// （同空間比例），不是邊長=widthM 的正方體。
+    var heightM: Double? = nil
     /// 數值 TTC（秒）：實測接近速率算出者優先；無實測時以
     /// dist/walkSpeed 先驗供目標挑選排序（不進等級判定、不顯示文字，
     /// 避免把假設冒充實測倒數）。
@@ -1202,6 +1206,8 @@ final class WarningEngine: ObservableObject {
                 .object(forKey: "depthBackend") as? String ?? "")
             ?? .yolo26Depth
         if chosenBackend == .depthAnythingV2 {
+            // 偵測模型仍用下載版（若有），只換深度後端；
+            // 下載偵測載入失敗隔離該版退 bundled。
             var detectorOK = false
             if let downloaded =
                 ModelStore.verifiedInstalledModels() {
@@ -2632,17 +2638,24 @@ final class WarningEngine: ObservableObject {
             let danger = dist < 1.5 || (arWallDangerActive && dist < 1.8)
             arWallDangerActive = danger
             let level: WarningLevel = danger ? .danger : (dist <= 2.5 ? .caution : .degraded)
+            // 雷達尺寸 = planeExtent 實測寬×高（同空間比例），
+            // 中心 = extent 中心 lat；不再用走廊裁切寬（上限
+            // 1.2m）冒充牆面大小。planeExtent 是已偵測到的
+            // 範圍，牆面實際可能更大，widthTruncated 保留。
+            let planeW = min(max(reading.planeWidthM, 0.3), 12.0)
+            let planeH = min(max(reading.planeHeightM, 0.3), 12.0)
             obstacles = [Obstacle(
                 id: "arkit-wall", label: "前方牆面",
-                superClass: .static, dist: dist, lat: reading.latM,
-                bearing: atan2(reading.latM, dist) * 180 / .pi,
+                superClass: .static, dist: dist,
+                lat: reading.centerLatM,
+                bearing: atan2(reading.centerLatM, dist) * 180 / .pi,
                 level: level, inCorridor: true,
                 tooClose: dist < 0.8, depthUnknown: false,
                 distText: String(format: "約 %.1f 公尺", dist),
                 distRangeText: "", ttcText: "",
                 srcText: "ARKit 平面偵測",
-                halfWidth: max(0.6, reading.widthM / 2),
-                widthM: min(max(reading.widthM, 0.6), 1.2),
+                halfWidth: max(0.6, planeW / 2),
+                widthM: planeW, heightM: planeH,
                 widthTruncated: true, blocksAhead: true)]
             state = WarningState(
                 level: level,
@@ -2651,7 +2664,9 @@ final class WarningEngine: ObservableObject {
                     : String(format: "前方疑似牆面約 %.1f 公尺", dist),
                 nearestArrow: "↑", nearestTitle: "前方牆面",
                 nearestDistance: String(format: "約 %.1f 公尺", dist),
-                nearestSub: "ARKit 牆面模式：YOLO/深度已暫停；素面牆/玻璃可能漏檢",
+                nearestSub: String(
+                    format: "ARKit 牆面模式：寬 %.1f × 高 %.1f 公尺；YOLO/深度已暫停；素面牆/玻璃可能漏檢",
+                    reading.planeWidthM, reading.planeHeightM),
                 gateReady: false, modeLabel: "ARKit 牆面")
             if danger || dist <= 2.5 {
                 if vibrationOn { haptics.warn(level: level, direction: "stop") }
@@ -3267,7 +3282,7 @@ final class WarningEngine: ObservableObject {
             obstacles: obstacles.map { o in
                 PiPRadarObstacle(
                     distM: o.dist, latM: o.lat, bearingDeg: o.bearing,
-                    widthM: o.widthM,
+                    widthM: o.widthM, heightM: o.heightM,
                     level: o.level == .danger ? .danger
                         : o.level == .caution ? .caution
                         : o.level == .clear ? .clear : .degraded,

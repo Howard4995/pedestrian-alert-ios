@@ -106,6 +106,9 @@ struct WebUIPayload: Encodable {
         var lat: Double?
         var bearing: Double
         var widthM: Double?
+        /// 實測高度（ARKit 牆面 planeExtent.height）；非 null
+        /// 時雷達畫寬×高牆面薄板。舊熱更新包忽略此欄。
+        var heightM: Double?
         var level: String          // clear / caution / danger
         var levelRaw: Int          // WarningLevel.rawValue（2/3/4）
         var inCorridor: Bool
@@ -256,7 +259,7 @@ extension WebUIPayload.BEV {
 
 extension WebUIPayload.ObstacleDTO {
     private enum CodingKeys: String, CodingKey {
-        case id, label, superClass, dist, lat, bearing, widthM, level, levelRaw
+        case id, label, superClass, dist, lat, bearing, widthM, heightM, level, levelRaw
         case inCorridor, tooClose, depthUnknown
         case distText, distRangeText, ttcText, srcText, color
     }
@@ -271,6 +274,7 @@ extension WebUIPayload.ObstacleDTO {
         try c.encode(lat, forKey: .lat)
         try c.encode(bearing, forKey: .bearing)
         try c.encode(widthM, forKey: .widthM)
+        try c.encode(heightM, forKey: .heightM)
         try c.encode(level, forKey: .level)
         try c.encode(levelRaw, forKey: .levelRaw)
         try c.encode(inCorridor, forKey: .inCorridor)
@@ -376,6 +380,7 @@ extension WarningEngine {
                     lat: clampOpt(o.lat, -20, 20, 3),
                     bearing: clampFin(o.bearing, -180, 180, 1),
                     widthM: clampOpt(o.widthM, 0.05, 12, 3),
+                    heightM: clampOpt(o.heightM, 0.05, 12, 3),
                     level: levelName(obstacleLevel),
                     levelRaw: obstacleLevel.rawValue,
                     inCorridor: o.inCorridor,

@@ -2934,6 +2934,23 @@ def check_arkit_cover_contract():
             err(f"ARKit cover contract: {msg}（缺 {needle!r}）")
     if "if reading.isFrameReading" not in engine:
         err("ARKit cover contract: 只有 isFrameReading 可刷新新鮮度")
+    # planeExtent 大小進雷達契約：寬/高實測值須一路貫穿
+    # detector -> engine Obstacle.heightM -> bridge DTO ->
+    # bridge.js 牆面薄板，不可退回走廊裁切寬正方體。
+    bridge_swift = read("Sources/WebBridge.swift")
+    bridge_js = read("WebUI/bridge.js")
+    for text, needle, msg in [
+        (detector, "planeWidthM: planeW, planeHeightM: planeH",
+         "Reading 必須帶 planeExtent 寬/高"),
+        (engine, "widthM: planeW, heightM: planeH",
+         "ARKit Obstacle 必須以 planeExtent 寬/高進雷達"),
+        (bridge_swift, "heightM: clampOpt(o.heightM, 0.05, 12, 3)",
+         "bridge DTO 必須輸出 heightM"),
+        (bridge_js, "g.box(lat, 0, -dist, wallW, wallH, 0.15",
+         "3D 雷達必須以 planeExtent 寬/高畫牆面薄板"),
+    ]:
+        if needle not in text:
+            err(f"ARKit planeExtent contract: {msg}（缺 {needle!r}）")
 
 
 

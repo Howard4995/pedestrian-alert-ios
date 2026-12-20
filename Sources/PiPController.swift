@@ -113,6 +113,9 @@ struct PiPRadarObstacle: Sendable, Equatable {
     var latM: Double?
     var bearingDeg: Double
     var widthM: Double?
+    /// 實測高度（ARKit 牆面 planeExtent.height）；非 nil
+    /// 畫寬×高牆面薄板而非正方體。
+    var heightM: Double? = nil
     var level: PiPWarningLevel
     var tooClose: Bool
     var isTarget: Bool
@@ -1574,8 +1577,16 @@ private final class PiPRadarView: UIView {
                     x = egoX + sin(a) * (rangeM * scale - 14)
                     y = egoY - cos(a) * (rangeM * scale - 14)
                 }
-                drawCube(ctx, cx: x, cy: y, sizeM: min(max(o.widthM ?? 0.3, 0.15), 4.0),
-                         scale: scale, level: o.level, isTarget: o.isTarget)
+                if let heightM = o.heightM {
+                    drawWall(ctx, cx: x, cy: y,
+                             widthM: min(max(o.widthM ?? 0.3, 0.15), 8.0),
+                             heightM: min(max(heightM, 0.15), 8.0),
+                             scale: scale, level: o.level,
+                             isTarget: o.isTarget)
+                } else {
+                    drawCube(ctx, cx: x, cy: y, sizeM: min(max(o.widthM ?? 0.3, 0.15), 4.0),
+                             scale: scale, level: o.level, isTarget: o.isTarget)
+                }
                 if let dist = o.distM, o.isTarget {
                     drawText(String(format: "%.1fm", dist),
                              at: CGPoint(x: x, y: y - 58), size: 15, bold: true,
@@ -1594,6 +1605,64 @@ private final class PiPRadarView: UIView {
         let body = UIBezierPath(roundedRect: CGRect(x: egoX - 9, y: egoY - 7, width: 18, height: 24),
                                 cornerRadius: 9)
         body.fill()
+    }
+
+    /// 牆面薄板：寬/高 = planeExtent 實測公尺 × 雷達比例。
+    private func drawWall(_ ctx: CGContext, cx: CGFloat, cy: CGFloat,
+                          widthM: Double, heightM: Double,
+                          scale: CGFloat, level: PiPWarningLevel,
+                          isTarget: Bool) {
+        let wpx = min(max(widthM * scale * 1.15, 32), bounds.width - 16)
+        let hpx = min(max(heightM * scale * 1.15, 24), bounds.height * 0.6)
+        let dx = min(hpx * 0.18, 18), dy = -min(hpx * 0.18, 18)
+        let x0 = cx - wpx / 2 - dx / 2, y0 = cy - hpx - dy / 2
+        let faces: [UIColor]
+        if !state.gateReady {
+            faces = [UIColor(red: 0.89, green: 0.91, blue: 0.92, alpha: 1),
+                     UIColor(red: 0.83, green: 0.85, blue: 0.87, alpha: 1),
+                     UIColor(red: 0.75, green: 0.78, blue: 0.80, alpha: 1)]
+        } else {
+            switch level {
+            case .danger:
+                faces = [UIColor(red: 0.91, green: 0.64, blue: 0.60, alpha: 1),
+                         UIColor(red: 0.85, green: 0.48, blue: 0.42, alpha: 1),
+                         UIColor(red: 0.76, green: 0.27, blue: 0.18, alpha: 1)]
+            case .caution:
+                faces = [UIColor(red: 0.95, green: 0.83, blue: 0.58, alpha: 1),
+                         UIColor(red: 0.91, green: 0.71, blue: 0.36, alpha: 1),
+                         UIColor(red: 0.71, green: 0.47, blue: 0.12, alpha: 1)]
+            case .clear:
+                faces = [UIColor(red: 0.62, green: 0.91, blue: 0.71, alpha: 1),
+                         UIColor(red: 0.37, green: 0.84, blue: 0.54, alpha: 1),
+                         UIColor(red: 0.18, green: 0.62, blue: 0.34, alpha: 1)]
+            case .degraded:
+                faces = [UIColor(red: 0.79, green: 0.81, blue: 0.83, alpha: 1),
+                         UIColor(red: 0.68, green: 0.71, blue: 0.75, alpha: 1),
+                         UIColor(red: 0.54, green: 0.58, blue: 0.62, alpha: 1)]
+            }
+        }
+        ctx.setFillColor(UIColor(red: 0.16, green: 0.2, blue: 0.24, alpha: 0.22).cgColor)
+        ctx.fillEllipse(in: CGRect(x: cx - wpx * 0.55, y: cy + 4 - 6,
+                                    width: wpx * 1.1, height: 12))
+        func poly(_ pts: [CGPoint], _ color: UIColor) {
+            ctx.beginPath(); ctx.move(to: pts[0])
+            for pt in pts.dropFirst() { ctx.addLine(to: pt) }
+            ctx.closePath(); ctx.setFillColor(color.cgColor); ctx.fillPath()
+        }
+        poly([CGPoint(x: x0, y: y0), CGPoint(x: x0 + dx, y: y0 + dy),
+              CGPoint(x: x0 + wpx + dx, y: y0 + dy),
+              CGPoint(x: x0 + wpx, y: y0)], faces[0])
+        poly([CGPoint(x: x0 + wpx, y: y0),
+              CGPoint(x: x0 + wpx + dx, y: y0 + dy),
+              CGPoint(x: x0 + wpx + dx, y: y0 + hpx + dy),
+              CGPoint(x: x0 + wpx, y: y0 + hpx)], faces[1])
+        ctx.setFillColor(faces[2].cgColor)
+        ctx.fill(CGRect(x: x0, y: y0, width: wpx, height: hpx))
+        ctx.setStrokeColor(isTarget && state.gateReady
+            ? UIColor.black.cgColor
+            : UIColor(red: 0.22, green: 0.25, blue: 0.29, alpha: 0.65).cgColor)
+        ctx.setLineWidth(isTarget ? 2.2 : 1.2)
+        ctx.stroke(CGRect(x: x0, y: y0, width: wpx, height: hpx))
     }
 
     private func drawCube(_ ctx: CGContext, cx: CGFloat, cy: CGFloat,

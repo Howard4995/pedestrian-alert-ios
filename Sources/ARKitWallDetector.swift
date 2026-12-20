@@ -22,6 +22,14 @@ final class ARKitWallDetector: NSObject, ARSessionDelegate {
         var forwardM: Double?
         var latM: Double = 0
         var widthM: Double = 0
+        /// ARPlaneAnchor.planeExtent 實測大小（公尺）：雷達牆面
+        /// 薄板寬/高直接用此值（同空間比例），不是走廊裁切寬。
+        /// 0 = 無牆面資料。
+        var planeWidthM: Double = 0
+        var planeHeightM: Double = 0
+        /// planeExtent 中心的橫向位置（公尺，左負右正）：雷達
+        /// 薄板以此為中心，寬度才對得上實際牆面位置。
+        var centerLatM: Double = 0
         var trackingNormal: Bool = false
         /// 是否來自 ARFrame 逐幀評估（新鮮度證據）；start() 的
         /// 初始化佔位讀數為 false，不可冒充新鮮結果解除遮罩。
@@ -249,12 +257,22 @@ final class ARKitWallDetector: NSObject, ARSessionDelegate {
         guard let minF = forwards.min(), minF.isFinite,
               minF > 0 else { return nil }
         let idx = forwards.firstIndex(of: minF) ?? 0
+        let planeW = Double(anchor.planeExtent.width)
+        let planeH = Double(anchor.planeExtent.height)
+        let cw4 = a * SIMD4<Float>(anchor.center.x,
+                                   anchor.center.y,
+                                   anchor.center.z, 1)
+        let cw = SIMD3<Double>(Double(cw4.x), Double(cw4.y),
+                               Double(cw4.z))
         return Reading(
             forwardM: minF, latM: lats[idx],
             widthM: (lats.max() ?? 0) - (lats.min() ?? 0),
+            planeWidthM: planeW, planeHeightM: planeH,
+            centerLatM: simd_dot(cw - p, r),
             trackingNormal: true,
             isFrameReading: true,
             statusText: String(
-                format: "牆面：前方疑似牆面約 %.1f 公尺", minF))
+                format: "牆面：前方疑似牆面約 %.1f 公尺（寬 %.1f × 高 %.1f 公尺）",
+                minF, planeW, planeH))
     }
 }
