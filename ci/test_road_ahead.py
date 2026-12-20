@@ -31,7 +31,7 @@ GPS_QUERY_MAX_ACCURACY_M = 20.0
 GPS_FIX_MAX_AGE_S = 5.0
 
 CAR_HIGHWAYS = {
-    "motorway", "motorway_link", "trunk", "trunk_link", "primary",
+    "trunk", "trunk_link", "primary",
     "primary_link", "secondary", "secondary_link", "tertiary",
     "tertiary_link", "unclassified", "residential",
     "service", "living_street",
@@ -94,23 +94,36 @@ def _parse_float(value):
     return v if math.isfinite(v) else None
 
 def width_estimate(tags):
-    w = _parse_float(tags.get("width"))
-    if w is not None:
-        return min(max(w, 3), 25)
-    lanes = _parse_float(tags.get("lanes"))
-    if lanes is not None and lanes > 0:
-        return min(max(lanes * 3.2, 3), 25)
-    return {"motorway": 10, "trunk": 10, "primary": 10,
-            "secondary": 8, "tertiary": 7,
-            "service": 3.5, "living_street": 4.0}.get(
-                tags.get("highway", ""), 6)
+    def num(v):
+        if v is None: return None
+        return _parse_float(str(v).strip().replace("m", "").strip())
+    for key in ("width:carriageway", "width", "est_width"):
+        w = num(tags.get(key))
+        if w is not None and w > 0:
+            return min(max(w, 2), 25)
+    lanes = num(tags.get("lanes")) or 0
+    if lanes <= 0:
+        lanes = sum(num(tags.get(k)) or 0 for k in
+                    ("lanes:forward", "lanes:backward", "lanes:both_ways"))
+    if lanes > 0:
+        return min(max(lanes * 3.2, 2.5), 25)
+    return {"trunk": 10, "primary": 9, "secondary": 8, "tertiary": 7,
+            "unclassified": 5, "residential": 4.5,
+            "living_street": 4, "service": 3.5}.get(
+                tags.get("highway", ""), 4.5)
 
 def accept(tags):
-    if tags.get("service") == "parking_aisle":
+    h = tags.get("highway") or tags.get("area:highway") or ""
+    if h not in CAR_HIGHWAYS:
+        return False
+    area = tags.get("area:highway")
+    if area is not None and area not in CAR_HIGHWAYS:
+        return False
+    if tags.get("service") in (
+            "parking_aisle", "driveway", "emergency_access",
+            "drive-through"):
         return False
     if tags.get("amenity") == "parking":
-        return False
-    if tags.get("highway") not in CAR_HIGHWAYS:
         return False
     if (tags.get("tunnel") == "yes" or tags.get("covered") == "yes"
             or tags.get("bridge") == "yes"):
@@ -118,8 +131,16 @@ def accept(tags):
     layer = _parse_float(tags.get("layer"))
     if layer is not None and layer != 0:
         return False
-    if (tags.get("access") in ("no", "private")
-            or tags.get("motor_vehicle") == "no"):
+    def val(k):
+        return str(tags.get(k, "")).strip().lower()
+    if (val("access") in ("no", "private")
+            or val("motor_vehicle") == "no"
+            or val("vehicle") == "no"):
+        return False
+    if val("motorcycle") in ("no", "private", "destination",
+                             "permit", "customers"):
+        return False
+    if val("motorroad") in ("yes", "true") or val("expressway") == "yes":
         return False
     return True
 
@@ -256,7 +277,7 @@ class WidthEstimate(unittest.TestCase):
         self.assertAlmostEqual(width_estimate(
             {"highway": "service", "lanes": "2"}), 6.4)
     def test_invalid_width_falls_back_to_lanes(self):
-        for bad in ("", "abc", "5.5 m", "nan", "inf"):
+        for bad in ("", "abc", "nan", "inf"):
             with self.subTest(width=bad):
                 self.assertAlmostEqual(width_estimate(
                     {"highway": "residential", "width": bad,
@@ -265,15 +286,15 @@ class WidthEstimate(unittest.TestCase):
         for bad in ("", "abc", "0", "-1", "nan"):
             with self.subTest(lanes=bad):
                 self.assertEqual(width_estimate(
-                    {"highway": "residential", "lanes": bad}), 6)
+                    {"highway": "residential", "lanes": bad}), 4.5)
     def test_clamp(self):
-        self.assertEqual(width_estimate({"width": "1"}), 3)
+        self.assertEqual(width_estimate({"width": "1"}), 2)
         self.assertEqual(width_estimate({"width": "40"}), 25)
         self.assertEqual(width_estimate({"lanes": "20"}), 25)
     def test_highway_defaults(self):
-        expected = {"motorway": 10, "trunk": 10, "primary": 10,
-                    "secondary": 8, "tertiary": 7, "residential": 6,
-                    "unclassified": 6, "service": 3.5,
+        expected = {"trunk": 10, "primary": 9,
+                    "secondary": 8, "tertiary": 7, "residential": 4.5,
+                    "unclassified": 5, "service": 3.5,
                     "living_street": 4.0}
         for highway, width in expected.items():
             with self.subTest(highway=highway):
@@ -300,7 +321,7 @@ class Accept(unittest.TestCase):
         self.assertTrue(accept({"highway": "service"}))
         self.assertTrue(accept(
             {"highway": "service", "service": "alley"}))
-        self.assertTrue(accept(
+        self.assertFalse(accept(
             {"highway": "service", "service": "driveway"}))
         self.assertTrue(accept({"highway": "living_street"}))
     def test_parking_excluded(self):
@@ -315,7 +336,8 @@ class Accept(unittest.TestCase):
              "width": "6", "lanes": "2"}))
     def test_non_car_highways_excluded(self):
         for highway in ("footway", "path", "pedestrian", "cycleway",
-                        "steps", "track", "construction", "proposed"):
+                        "steps", "track", "construction", "proposed",
+                        "motorway", "motorway_link", "busway"):
             with self.subTest(highway=highway):
                 self.assertFalse(accept({"highway": highway}))
         self.assertFalse(accept({}))
@@ -330,6 +352,46 @@ class Accept(unittest.TestCase):
         self.assertTrue(accept({**base, "layer": "0"}))
         self.assertTrue(accept({**base, "access": "destination"}))
 
+
+    def test_motorcycle_and_pedestrian_filter(self):
+        # 保留：一般 trunk/primary、bus=yes 單獨出現
+        for tags in ({"highway": "trunk"}, {"highway": "trunk_link"},
+                     {"highway": "trunk", "motorroad": "no"},
+                     {"highway": "primary", "bus": "yes"},
+                     {"highway": "residential", "motorcycle": "yes"},
+                     {"area:highway": "residential"}):
+            with self.subTest(tags=tags):
+                self.assertTrue(accept(tags))
+        # 排除：機車禁行、motorroad、vehicle/motor_vehicle=no、
+        # 公車專用組合不開例外、行人專用 area
+        for tags in ({"highway": "trunk", "motorroad": "yes"},
+                     {"highway": "trunk_link", "motorroad": "yes"},
+                     {"highway": "primary", "motorroad": "yes"},
+                     {"highway": "trunk", "motorcycle": "no"},
+                     {"highway": "residential", "motorcycle": "no"},
+                     {"highway": "primary", "vehicle": "no"},
+                     {"highway": "primary", "access": "no", "bus": "yes"},
+                     {"highway": "service", "motor_vehicle": "no",
+                      "bus": "designated"},
+                     {"highway": "primary", "vehicle": "no",
+                      "bus": "yes"},
+                     {"area:highway": "trunk", "motorroad": "yes"},
+                     {"area:highway": "pedestrian"},
+                     {"area:highway": "motorway"},
+                     {"highway": "residential",
+                      "area:highway": "pedestrian"},
+                     {"highway": "primary", "motor_vehicle": "no",
+                      "bus": "yes"},
+                     {"highway": "primary", "motorcycle": "no",
+                      "bus": "yes"},
+                     {"highway": "residential",
+                      "motorcycle": "private"},
+                     {"highway": "trunk", "expressway": "yes"},
+                     {"highway": "primary", "motorcycle": "No "},
+                     {"area:highway": "service",
+                      "service": "parking_aisle"}):
+            with self.subTest(tags=tags):
+                self.assertFalse(accept(tags))
 
 class Expiry(unittest.TestCase):
     def test_fresh_boundary(self):

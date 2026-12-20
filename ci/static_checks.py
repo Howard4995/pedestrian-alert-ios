@@ -3410,6 +3410,28 @@ def check_corridor_60cm_contract() -> None:
             "必須普遍引用半寬常數")
 
 
+def check_road_filter_contract() -> None:
+    """前方車路過濾契約（Howard 2026-12-21）：機車不能走的
+    不顯示（motorway 全刪、motorcycle=no、motorroad=yes），
+    行人專用不顯示（白名單外），vehicle/motor_vehicle=no
+    不顯示且不為 bus=yes 開例外。QL 與 accept 同步。"""
+    road = read("Sources/RoadAhead.swift")
+    if "motorway" in road:
+        err("RoadAhead 不得含 motorway（高速公路不顯示）")
+    for needle in ('val("motorcycle")', 'val("motorroad")',
+                   'val("vehicle") == "no"',
+                   'val("motor_vehicle") == "no"'):
+        if needle not in road:
+            err(f"RoadAhead accept 缺排除 {needle}")
+    for ped in ("pedestrian", "footway", "path", "cycleway", "steps"):
+        if f'"{ped}"' in road:
+            err(f"RoadAhead 白名單/QL 不得含行人專用 {ped}")
+    if 'tags["bus"]' in road:
+        err("RoadAhead 不得為 bus=yes 開例外")
+    if '"highway"~"^(trunk|trunk_link|' not in road:
+        err("RoadAhead QL 必須含 trunk/trunk_link 且不含 motorway")
+
+
 def main() -> int:
     check_workflow()
     check_project()
@@ -3428,6 +3450,7 @@ def main() -> int:
     check_unknown_wall_contract()
     check_tracking_filter_contract()
     check_corridor_60cm_contract()
+    check_road_filter_contract()
     for w in warnings:
         print(f"::warning::static checks: {w}")
     for e in errors:

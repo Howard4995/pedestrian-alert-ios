@@ -3315,8 +3315,8 @@ struct ContentView: View {
             .frame(minHeight: 44)
             .accessibilityHint("開啟後偵測期間，四捨五入到小數 5 位的座標將送至 OpenStreetMap Overpass 伺服器查詢周圍道路")
             Text(engine.roadAheadEnabled
-                 ? "偵測期間線上查詢周圍 30 公尺車行道路（小路不顯示），正前方有車路時雷達延伸到 10 公尺，6–10 公尺為未偵測區、留空不代表安全；沒有車路維持 6 公尺。座標四捨五入到小數 5 位（約 1.1 公尺）後送至 OpenStreetMap Overpass 伺服器，不附帳號或裝置 ID，App 不存軌跡，關閉即停止查詢並清除快取。未提示不代表無路口。© OpenStreetMap contributors"
-                 : "目前關閉：不查詢地圖、不送座標，雷達維持 6 公尺。開啟後會請求定位授權，偵測期間把四捨五入到小數 5 位（約 1.1 公尺）的座標送至 OpenStreetMap Overpass 伺服器，查詢周圍 30 公尺車行道路；不附帳號或裝置 ID，App 不存軌跡，關閉即停止查詢並清除快取。")
+                 ? "偵測期間線上查詢周圍 30 公尺機車可走的車行道路（高速公路、機車禁行路段與行人專用道不顯示），正前方有車路時雷達延伸到 10 公尺，6–10 公尺為未偵測區、留空不代表安全；沒有車路維持 6 公尺。座標四捨五入到小數 5 位（約 1.1 公尺）後送至 OpenStreetMap Overpass 伺服器，不附帳號或裝置 ID，App 不存軌跡，關閉即停止查詢並清除快取。未提示不代表無路口。© OpenStreetMap contributors"
+                 : "目前關閉：不查詢地圖、不送座標，雷達維持 6 公尺。開啟後會請求定位授權，偵測期間把四捨五入到小數 5 位（約 1.1 公尺）的座標送至 OpenStreetMap Overpass 伺服器，查詢周圍 30 公尺機車可走的車行道路（高速公路、機車禁行路段與行人專用道不顯示）；不附帳號或裝置 ID，App 不存軌跡，關閉即停止查詢並清除快取。")
                 .font(.footnote)
                 .foregroundStyle(PedNativeTheme.ink2)
                 .fixedSize(horizontal: false, vertical: true)

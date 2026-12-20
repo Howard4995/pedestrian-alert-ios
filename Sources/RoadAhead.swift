@@ -85,7 +85,7 @@ enum RoadAhead {
             return min(max(lanes * 3.2, 2.5), 25)
         }
         switch tags["highway"] ?? "" {
-        case "motorway", "trunk": return 10
+        case "trunk": return 10
         case "primary": return 9
         case "secondary": return 8
         case "tertiary": return 7
@@ -97,8 +97,9 @@ enum RoadAhead {
         }
     }
 
+    // 機車可走的車行道路；高速公路與行人專用道不顯示。
     static let carHighways: Set<String> = [
-        "motorway","motorway_link","trunk","trunk_link","primary",
+        "trunk","trunk_link","primary",
         "primary_link","secondary","secondary_link","tertiary",
         "tertiary_link","unclassified","residential",
         "living_street","service"]
@@ -106,9 +107,12 @@ enum RoadAhead {
     static func accept(tags: [String: String]) -> Bool {
         let h = tags["highway"] ?? tags["area:highway"] ?? ""
         guard carHighways.contains(h) else { return false }
+        // 雙標籤任一為排除類即拒（area 路面不得繞過）
+        if let area = tags["area:highway"], !carHighways.contains(area) {
+            return false
+        }
         // service 只收一般巷道/社區道路，停車場內部不顯示
-        if h == "service",
-           ["parking_aisle", "driveway", "emergency_access",
+        if ["parking_aisle", "driveway", "emergency_access",
             "drive-through"].contains(tags["service"] ?? "") {
             return false
         }
@@ -117,8 +121,18 @@ enum RoadAhead {
             || tags["bridge"] == "yes" { return false }
         if let layer = tags["layer"].flatMap(Double.init),
            layer != 0 { return false }
-        if tags["access"] == "no" || tags["access"] == "private"
-            || tags["motor_vehicle"] == "no" { return false }
+        func val(_ k: String) -> String {
+            (tags[k] ?? "").trimmingCharacters(in: .whitespaces)
+                .lowercased()
+        }
+        if val("access") == "no" || val("access") == "private"
+            || val("motor_vehicle") == "no"
+            || val("vehicle") == "no" { return false }
+        // 機車禁行/受限不顯示（含公車專用：不為 bus=yes 開例外）。
+        if ["no", "private", "destination", "permit", "customers"]
+            .contains(val("motorcycle")) { return false }
+        if val("motorroad") == "yes" || val("motorroad") == "true"
+            || val("expressway") == "yes" { return false }
         return true
     }
 
@@ -416,9 +430,9 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         let q = """
         [out:json][timeout:5][maxsize:2097152];\
         (way(around:30,\(lat),\(lon))\
-        ["highway"~"^(motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link|unclassified|residential|living_street|service)$"];\
+        ["highway"~"^(trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link|unclassified|residential|living_street|service)$"];\
         way(around:30,\(lat),\(lon))\
-        ["area:highway"~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service)$"];);\
+        ["area:highway"~"^(trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link|unclassified|residential|living_street|service)$"];);\
         out geom qt;
         """
         var req = URLRequest(
