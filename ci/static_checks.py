@@ -2705,7 +2705,7 @@ def dist_layout_errors(base: Path, consts: dict,
 # dist 自身自洽（根三檔 hash 符合自己 manifest、根與 packs
 # 副本相同），驗不出「WebUI 已改、dist 還是舊包」——舊包
 # 2026.12.20-2（bridge 900ms/index 416 文案）落後 WebUI
-# （1200ms/640）時 CI 全綠、裝置卻套到舊 UI。故另加：dist
+# （1200ms/768）時 CI 全綠、裝置卻套到舊 UI。故另加：dist
 # 根三檔（被服務的那份）與 packs/<根版號>/ 三檔，逐檔
 # sha256 必須等於現行 WebUI 三檔；內容漂移（改 WebUI 沒
 # 重打包、或打包後又改 WebUI）即紅，修法是升版號重打包
@@ -2716,7 +2716,7 @@ def dist_layout_errors(base: Path, consts: dict,
 #   DepthEstimator.maxDepthAgeSeconds=1.2s）：STALE_STATE_MS
 #   恰一處 = 1200、depthFresh 判定 <= 1200，不得殘留 900。
 # - index.html 深度模型文案 768×768（YOLO26n-depth 768
-#   輸入），不得殘留 416×416 舊文案。
+#   輸入），不得殘留 640×640 舊文案。
 # 契約值變更（原生改圖齡/換模型尺寸）須同步改這裡與
 # WebUI/dist，CI 紅是刻意的提醒，不是誤報。
 DIST_WEBUI_TRIO = ("index.html", "style.css", "bridge.js")

@@ -89,7 +89,7 @@ push main / 手動觸發（PR 只檢查、不 upload artifact）
   hotupdate 測試/canonical 向量/標記斷言 + macOS Swift canonical
   實跑 + bundle/IPA WebUI 四檔 allowlist）。
 - 釘版（與 `project.yml` / workflow env 同步，升版三處一起改）：
-  App 版本 `MARKETING_VERSION 0.1.0`（`project.yml` 單一來源，CI 斷言
+  App 版本 `MARKETING_VERSION 0.1.2`（`project.yml` 單一來源，CI 斷言
   與 Info.plist `CFBundleShortVersionString` 一致；**不是**由 tag 注入）、
   build number = `run_number*100 + run_attempt`（本機預設 1）、
   Bundle ID `com.howard.pedestrian`、iOS 18.0（deployment target 與
@@ -342,7 +342,7 @@ jobs:
 `ExportOptions-testflight.plist`：`method=app-store-connect`（新版 Xcode 名稱，
 舊版 `app-store`），其餘相同。
 
-版本號：現行 `MARKETING_VERSION 0.1.0` 為 `project.yml` 單一來源
+版本號：現行 `MARKETING_VERSION 0.1.2` 為 `project.yml` 單一來源
 （CI 斷言與 Info.plist 一致），**未**由 tag 注入；未來簽名管線若改由
 tag 注入，須同步改 `project.yml` 與 CI 版本斷言，不可只改 workflow。
 `CURRENT_PROJECT_VERSION`（build number）沿用現行

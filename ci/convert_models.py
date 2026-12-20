@@ -7,7 +7,7 @@
   VNRecognizedObjectObservation 直接可用（Detector.swift）。
 - 深度：yolo26n-depth.pt，imgsz 768（官方訓練/建議尺寸：
   有效內容 432×768、細柱/落差邊緣解析度優先；像素量為 416
-  的約 2.37 倍，排程降為 nominal 約 1.4Hz＋推論耗時自適應、
+  的約 3.41 倍，排程降為 nominal 約 1.4Hz＋推論耗時自適應、
   圖齡上限 1.2s，不可維持 416 的 2.5Hz 背靠背節奏），輸出
   公尺深度圖（DepthEstimator.swift）。舊 416 深度模型同樣
   被契約 fail-closed 拒載。

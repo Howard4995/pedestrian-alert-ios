@@ -4635,7 +4635,7 @@ final class WarningEngine: ObservableObject {
         }
         // 深度快照（上一張成功圖，1.2 秒內才算新鮮；退避期間圖過期
         // → depthFresh=false → publish 降級，不假裝深度還在）＋
-        // 到期就非同步排下一張（640 成功 nominal 約 1.4Hz、過熱降載，
+        // 到期就非同步排下一張（768 成功 nominal 約 1.4Hz、過熱降載，
         // 失敗指數退避；見 scheduleDepthIfDue）。
         // 深度圖與擷取姿態成對取（第3輪整合）：本幀融合/未知
         // 掃描用擷取姿態換算舊圖，不用當下 snap.tilt/roll。
@@ -7132,7 +7132,7 @@ final class WarningEngine: ObservableObject {
     }
 
     /// P0 #4：深度到期才在 depthQueue 非同步跑一張，永遠不擋偵測。
-    /// 成功：640 像素量為 416 的約 2.37 倍，不可維持 416 的
+    /// 成功：768 像素量為 640 的約 1.44 倍，不可維持 416 的
     /// 2.5Hz 背靠背節奏（推論佔空比/發熱不可持續）。下次擷取
     /// 間隔依 thermalState 自適應——nominal 0.7s（約 1.4Hz，
     /// 新鮮度窗 1.2s 內接上新圖）、fair 0.85s、serious 1.3s、

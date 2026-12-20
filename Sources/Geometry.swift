@@ -28,7 +28,7 @@ import Foundation
 ///   量化/小物可見性與深度取樣解析度改變，框底分布與深度
 ///   尺度可能位移——須對 640 偵測＋深度重做捲尺校準（幾何
 ///   擬合＋holdout、深度尺度），不可沿用 416 時代結論。深度
-///   校準證據綁模型內容 identity（DepthEstimator），640 重轉
+///   校準證據綁模型內容 identity（DepthEstimator），768 重轉
 ///   後 identity 變更，舊深度校準自動失效；幾何校準紀錄不
 ///   綁模型 identity，不會自動失效，須人工重校後才可宣稱。
 /// - fail-closed：NaN/inf、u/v 出畫面、傾角出接受域、設定/串流尺寸無效、

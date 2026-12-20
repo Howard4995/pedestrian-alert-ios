@@ -19,7 +19,7 @@ minimum、bundled==WebUI/version.json，常數改執行期讀取亦
 byte 比對、seed 形狀掃描（改名
 backup.b64 必紅、hash/長 base64 不誤紅）、dist 根佈局（根三檔
 過期/manifest 不一致/簽錯鑰/版號關係/參數違規必紅）、dist↔
-WebUI 三檔同步（舊包 900ms/416 落後 WebUI 1200ms/640 必紅、
+WebUI 三檔同步（舊包 900ms/416 落後 WebUI 1200ms/768 必紅、
 兩邊一起退回舊契約亦紅）、同步常數漂移、canonical 首包形狀
 與尾零參數。
 """
@@ -1783,7 +1783,7 @@ TEST_PUBLIC_KEYS = {{bytes.fromhex("{self.test_pub_hex}")}}
 
 class DistWebuiSyncTests(unittest.TestCase):
     """dist↔WebUI 同步（阻斷修復A）：舊包 2026.12.20-2
-    （900ms/416）落後 WebUI（1200ms/640）曾 CI 全綠。
+    （900ms/416）落後 WebUI（1200ms/768）曾 CI 全綠。
     三檔 hash 漂移必紅、兩邊一起退回舊契約值亦紅、真實
     repo 現況必須通過（防誤殺）。"""
 

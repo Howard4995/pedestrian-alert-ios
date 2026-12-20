@@ -120,7 +120,7 @@ final class DepthEstimator {
     /// 深度模型輸入邊長契約（ci/convert_models.py 鎖 depth
     /// imgsz 768（Ultralytics 官方訓練/建議尺寸）：720×1280 內容 432×768，
     /// 細柱/落差邊緣與深度取樣解析度優先；像素量為 416 的
-    /// 約 2.37 倍，排程因此降頻，見 WarningEngine
+    /// 約 3.41 倍（768²/416²），排程因此降頻，見 WarningEngine
     /// scheduleDepthIfDue）。舊 416 模型與新殼不相容：
     /// validateInterface 尺寸不符即拒載（保留舊模型/誠實
     /// 降級），不得默默以錯尺寸推論或錯位還原座標。

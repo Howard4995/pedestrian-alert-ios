@@ -26,7 +26,7 @@
 | 11 | tooCloseEnter/Exit | vBottom≥0.985 進、<0.96 出（遲滯），tooClose 本身即等級輸入 | clippedBottom=maxY≥0.98；tooClose 另須框夠大（寬/高/面積），或 dist<0.8；無 exit 遲滯 | (c) 原版純框底位置＋遲滯；原生小框貼底只靠 bottomClipped 等級下限（走廊內 danger 已覆蓋），但 tooClose 旗標無遲滯會閃爍，連帶 distText/urgent 抖動。補 enter/exit 遲滯 |
 | 12 | staleMaxMs / frozenMs / poseMaxAgeMs | stale 自適應 `clamp(max(1500, detectEma*1.8+600),1500,4500)`；frozen 1000ms；pose>250ms 距離作廢 | 幀齡>0.7s 丟棄、watchdog 1.2s 無 publish 降級；motion 樣本距幀>0.3s 不同步暫停 | (b) 原生以幀 PTS 年齡把關比原版 captureAge 更嚴且不隨推論變慢放寬到 4.5s；慢推論時寧可降級明示，不拿舊畫面給綠 |
 | 13 | detectHangMs | 6000ms 推論卡住→隔離 worker、markStale、重載，3 次失敗誠實 model-failed | 偵測推論卡死無自癒（serial inferenceQueue，`inferenceBusy` 永真），watchdog 只降級 notReady | (c) 原版有隔離＋重試＋終局誠實失敗；原生卡死即永久停擺只剩降級文案。須補推論逾時隔離/重啟路徑（或至少終局提示重啟 App） |
-| 14 | depthIntervalMs / depthMaxAgeMs / depthFusionAgeMs | 間隔 1400ms（perf 降頻至 4000）；圖齡上限 1800；融合圖齡差 ≤1500 | 640 深度成功後 nominal 約 0.7s 排下一張（約 1.4Hz，thermal 降載＋推論耗時自適應）；新鮮度窗 1.2s，融合/未知掃描同窗 | (b) 原生深度圖齡窗更短，舊圖距離高估剩餘距離的風險更低；空窗期誠實降級而非放寬新鮮度 |
+| 14 | depthIntervalMs / depthMaxAgeMs / depthFusionAgeMs | 間隔 1400ms（perf 降頻至 4000）；圖齡上限 1800；融合圖齡差 ≤1500 | 768 深度成功後 nominal 約 0.7s 排下一張（約 1.4Hz，thermal 降載＋推論耗時自適應）；新鮮度窗 1.2s，融合/未知掃描同窗 | (b) 原生深度圖齡窗更短，舊圖距離高估剩餘距離的風險更低；空窗期誠實降級而非放寬新鮮度 |
 | 15 | scoreEntry / scoreSustain / 夜間車輛 | entry 0.45、sustain 0.30；夜間車輛 entry 0.60、sustain 0.40（`isNight` 依畫面亮度） | sustain 0.30；entry 車輛恆 0.55、bicycle 0.40、其餘 0.45，無夜間分級 | (c) 原版白天車輛 0.45 進場、夜間收緊防地磚誤報；原生白天過嚴（0.55 漏檢遠車）、夜間過鬆（0.55<0.60 誤報）。照原版恢復晝夜分級（bicycle 0.40 可保留為註記偏離，但須有回放證據） |
 | 16 | perf 分級 | 5 級 fps 15/12/9/7/5＋depthGap 1400–4000，依推論 EMA 直接跳級、2s 持續、4s 冷卻、恢復需 10s；解析度不降 | fps 上限 12，thermal fair/serious/critical 降 10/6/4；fps<3 降級擋方向 | (b) 原生以 thermalState 降載＋誠實降級，方向一致（降幀率不降解析度）；上限 12<15 是省電取捨，不影響門檻語意 |
 
