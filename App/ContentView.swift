@@ -2036,6 +2036,9 @@ struct ContentView: View {
     @State private var sceneCoverReason = "已切出 App"
     /// 回前景新鮮度檢查的 task 身分；每次 phase/遮罩變化遞增重跑。
     @State private var foregroundCheckToken = 0
+    /// inactive 寬限 token：截圖/短暫系統畫面不立即蓋遮罩，
+    /// 寬限逾期仍 inactive 才蓋（與 engine 寬限同步）。
+    @State private var inactiveCoverToken = 0
     /// 前景凍結 watchdog 結果：偵測中但 stateAgeMs 超過門檻
     /// （引擎不再 publish 新狀態）即 true。凍結時沒有任何
     /// @Published 變化觸發重繪，必須靠 staleWatchdog 計時器
@@ -2180,6 +2183,23 @@ struct ContentView: View {
         .onChange(of: scenePhase) { _, phase in
             handleScenePhase(phase)
         }
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIApplication.userDidTakeScreenshotNotification)) { _ in
+            // 截圖延長遮罩寬限，與 engine 同步不先蓋遮罩。
+            guard scenePhase == .inactive else { return }
+            inactiveCoverToken += 1
+            let token = inactiveCoverToken
+            Task { @MainActor in
+                try? await Task.sleep(
+                    for: .seconds(WarningEngine.screenshotGraceSeconds))
+                guard token == inactiveCoverToken,
+                      scenePhase == .inactive else { return }
+                sceneCoverReason = "畫面被中斷（鎖屏、來電或系統畫面）"
+                sceneCoverVisible = true
+                coverAwaitingFreshSinceUptime = nil
+                foregroundCheckToken += 1
+            }
+        }
         .onChange(of: engine.isRunning) { _, running in
             cameraAuthRefresh += 1
             syncIdleTimer()
@@ -2323,15 +2343,24 @@ struct ContentView: View {
     private func handleScenePhase(_ phase: ScenePhase) {
         switch phase {
         case .inactive:
-            sceneCoverReason = "畫面被中斷（鎖屏、來電或系統畫面）"
-            sceneCoverVisible = true
-            coverAwaitingFreshSinceUptime = nil
-            foregroundCheckToken += 1
-            // 偵測中 inactive 亦暫停，不靜默停；授權對話框期間
-            // engine 內部把關不誤殺啟動流程，遮罩回前景驗證新鮮
-            // 幀後自動解除（見 dismissSceneCoverWhenFresh）。
+            // 寬限期：截圖系統畫面/短暫中斷不立即蓋遮罩、
+            // 不立即暫停（engine 同步寬限）；逾期仍 inactive
+            // 才蓋遮罩。真背景走 .background 立即蓋。
+            inactiveCoverToken += 1
+            let token = inactiveCoverToken
+            Task { @MainActor in
+                try? await Task.sleep(
+                    for: .seconds(WarningEngine.inactiveGraceSeconds))
+                guard token == inactiveCoverToken,
+                      scenePhase == .inactive else { return }
+                sceneCoverReason = "畫面被中斷（鎖屏、來電或系統畫面）"
+                sceneCoverVisible = true
+                coverAwaitingFreshSinceUptime = nil
+                foregroundCheckToken += 1
+            }
             engine.suspendForInactive()
         case .background:
+            inactiveCoverToken += 1
             sceneCoverReason = "已切出 App"
             sceneCoverVisible = true
             coverAwaitingFreshSinceUptime = nil
@@ -2344,6 +2373,7 @@ struct ContentView: View {
                 engine.webSettingsOpen = false
             }
         case .active:
+            inactiveCoverToken += 1
             cameraAuthRefresh += 1
             foregroundCheckToken += 1
             // 先記 phase 再收窗：PedestrianApp 可能已先呼叫
@@ -2834,7 +2864,7 @@ struct ContentView: View {
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 10)
                         .frame(minWidth: 44, minHeight: 44)
-                        .frame(maxWidth: 150)
+                        .frame(maxWidth: showPiPAnchor ? 64 : 150)
                 }
                 .foregroundStyle(engine.pipEnabled
                     && engine.pipPhase == .failed
@@ -2849,10 +2879,11 @@ struct ContentView: View {
             }
             Spacer()
         }
-        .padding(.leading, 10)
-        // chip 在時 pill 排其下，否則佔 chip 位（top 69 與
-        // 預覽同高、不蓋 banner）。
-        .padding(.top, showPiPAnchor ? 69 + pipChipHeight + 8 : 69)
+        // chip 與 pill 同列不上下疊：chip 在時 pill 排其右，
+        // 單列高度，WebUI 頂部預留此列不重疊 banner。
+        .padding(.leading, showPiPAnchor
+                 ? 10 + min(pipChipWidth, 120) + 8 : 10)
+        .padding(.top, 69)
     }
 
     /// 偵測中 PiP 面板（原生 sheet，VO 模態由系統處理，
@@ -3002,7 +3033,9 @@ struct ContentView: View {
                         ? engine.pipAnchorView
                         : (retainedPiPAnchorView
                            ?? engine.pipAnchorView),
-                    chipText: pipChipText,
+                    // 壓制時清空文字只留 anchor 本體，避免
+                    // 半透明文字與遮罩/備援文字重疊判讀。
+                    chipText: pipChipSuppressed ? "" : pipChipText,
                     accessibilityText:
                         pipAnchorRetainedAfterDisable
                             && !engine.pipEnabled
@@ -3012,7 +3045,7 @@ struct ContentView: View {
                     // 10+160+預覽124+20=314 不重疊；高跟隨
                     // 動態字體。壓制時整體降 alpha（見
                     // pipChipSuppressed），保留階層供武裝。
-                    .frame(width: min(pipChipWidth, 160),
+                    .frame(width: min(pipChipWidth, 120),
                            height: pipChipHeight)
                     .onAppear {
                         // 擷取真 anchor 本體供關開關後保留期
@@ -3253,7 +3286,7 @@ struct ContentView: View {
                 }
                 .foregroundStyle(PedNativeTheme.ink)
                 .padding(.horizontal, 20)
-                .padding(.top, 24)
+                .padding(.top, showPiPAnchor ? 69 + pipChipHeight + 16 : 24) // 預留 chip 列不重疊
               }
               VStack(spacing: 12) {
                     channelReopenButtons
@@ -3383,7 +3416,7 @@ struct ContentView: View {
                 }
                 .foregroundStyle(PedNativeTheme.ink)
                 .padding(.horizontal, 20)
-                .padding(.top, 24)
+                .padding(.top, showPiPAnchor ? 69 + pipChipHeight + 16 : 24) // 預留 chip 列不重疊
               }
               /* 操作按鈕固定在捲動區外：橫幅/巨字再長、小螢幕/橫向時
                  停止與重新載入永遠可見可按，不必先捲動找按鈕。 */

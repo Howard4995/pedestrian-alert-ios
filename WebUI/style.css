@@ -126,7 +126,8 @@ html,body{ margin:0; height:100%; overflow:hidden;
 body{ height:100dvh;
   background-image:var(--atmosphere-scenic);
   background-repeat:no-repeat;
-  padding:max(10px, env(safe-area-inset-top,0px))
+  /* 頂部預留原生 PiP chip/pill 單列（69+44），banner 不與其重疊 */
+  padding:calc(env(safe-area-inset-top,0px) + 121px)
           max(16px, env(safe-area-inset-right,0px))
           max(env(safe-area-inset-bottom,0px), var(--bottom-padding,0px))
           max(16px, env(safe-area-inset-left,0px)); }

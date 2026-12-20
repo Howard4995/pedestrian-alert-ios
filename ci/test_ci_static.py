@@ -732,7 +732,7 @@ class WorkflowMutationTests(unittest.TestCase):
     def test_removing_shell_changed_gate_fails(self):
         mutated = self.yml.replace(
             "    if: needs.static-checks.outputs.shell_changed "
-            "== 'true'\n", "", 1)
+            "!= 'false'\n", "", 1)
         self.assertNotEqual(mutated, self.yml)
         self.assertTrue(
             static_checks.workflow_required_errors(mutated))

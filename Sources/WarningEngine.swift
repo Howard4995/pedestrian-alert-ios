@@ -666,6 +666,18 @@ final class WarningEngine: ObservableObject {
     /// silent no-start watchdog：進背景後期限內無 started
     /// 事件標 failed（系統靜默不浮也要誠實降級）。
     private var pipNoStartWork: DispatchWorkItem?
+    /// inactive 寬限（截圖系統畫面/控制中心一閃/來電橫幅等
+    /// 短暫中斷）：willResignActive 後不立即 suspend，寬限
+    /// 內回 active 即取消、偵測不中斷；逾期仍非 active 才
+    /// suspend。真背景（didEnterBackground）不走寬限、立即
+    /// 處理。截圖通知會延長寬限（系統截圖 UI 本身造成
+    /// inactive，不應因此停偵測）。
+    private var inactiveGraceWork: DispatchWorkItem?
+    private var inactiveGraceGeneration = 0
+    private var inactiveGraceDeadline: TimeInterval = 0
+    private var inactiveGraceStartedAt: TimeInterval = 0
+    static let inactiveGraceSeconds: TimeInterval = 3.0
+    static let screenshotGraceSeconds: TimeInterval = 5.0
     /// anchor chip 是否須留在畫面階層（武裝/浮起中）：切背景
     /// suspend 後 isRunning=false，但 source view 不可在此時
     /// 被移除，否則系統無從浮起/還原 PiP。
@@ -1509,6 +1521,15 @@ final class WarningEngine: ObservableObject {
             object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.handleReturnToForeground() }
         }
+        // 截圖：系統截圖 UI 會使 App inactive，延長寬限，
+        // 不因截圖停偵測（真背景仍立即 suspend）。
+        _ = center.addObserver(
+            forName: UIApplication.userDidTakeScreenshotNotification,
+            object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.extendInactiveGraceForScreenshot()
+            }
+        }
     }
 
     /// 設定/靜音變更使已發布狀態失效（第5輪P1）：舊 clear
@@ -2136,10 +2157,16 @@ final class WarningEngine: ObservableObject {
                 // 誠實降級（無新幀 applyNotReady＋橫幅更新）。
                 if UIApplication.shared.applicationState != .active,
                    !self.pipBackgroundContinuationEligible {
-                    if UIApplication.shared.applicationState == .background
-                        || AVCaptureDevice.authorizationStatus(for: .video)
-                            != .notDetermined {
-                        self.suspendForBackground()
+                    if UIApplication.shared.applicationState == .background {
+                        self.suspendForBackground()   // 真背景立即停
+                    } else if AVCaptureDevice.authorizationStatus(for: .video)
+                                != .notDetermined,
+                              self.inactiveGraceWork == nil {
+                        // inactive 走寬限（截圖/短暫中斷不立即停）；
+                        // 無寬限排程者（授權剛決定等）在此補排，
+                        // 到期仍 inactive 才 suspend。
+                        self.scheduleInactiveGrace(
+                            seconds: Self.inactiveGraceSeconds)
                     }
                     return
                 }
@@ -2258,6 +2285,7 @@ final class WarningEngine: ObservableObject {
     /// 浮起。兩條路徑的偵測 fail-closed 語意相同，停止後
     /// PiP 不延續、不恢復偵測。
     func stop(preservePiPForBackground: Bool = false) {
+        cancelInactiveGrace()
         // 引擎層冪等：未在跑重複 stop 不 bump generation/
         // 不洗狀態文案；只做 PiP 收尾（手動停止解除武裝
         // 清 armed 洩漏、背景保留路徑 refresh 暫停卡片），
@@ -2383,19 +2411,76 @@ final class WarningEngine: ObservableObject {
     /// 切 inactive（鎖屏/來電/控制中心）：已在偵測中才暫停，
     /// 授權對話框期間的 inactive 不誤殺啟動流程（P0-10）。
     func suspendForInactive() {
-        // inactive 一律暫停（鎖屏/來電/控制中心/啟動中皆然，
-        // 不再以 gateReady/previewFrozen 放行啟動中空窗）；
-        // 唯一例外收斂為相機授權未決定期間（授權對話框
-        // 本身造成 inactive），授權已決（同意/拒絕）即暫停。
+        // inactive 寬限期：截圖系統畫面/控制中心/來電橫幅等
+        // 短暫中斷不立即暫停；寬限內回 active 取消（見
+        // handleReturnToForeground），逾期仍非 active 才
+        // suspend。真背景不經此路徑（didEnterBackground
+        // 立即處理），鎖屏會進 background 亦立即停。
+        // 授權未決定期間例外不變。
         guard isRunning else { return }
         guard AVCaptureDevice.authorizationStatus(for: .video)
             != .notDetermined else { return }
-        // PiP 背景續跑資格齊備：inactive 是切背景轉換窗，
-        // 不在此 suspend（suspendForBackground 內亦把關）；
-        // 若最終未進背景而回 active，handleReturnToForeground
-        // 處理浮窗狀態，偵測不中斷。
         if pipBackgroundContinuationEligible { return }
-        suspendForBackground()
+        scheduleInactiveGrace(
+            seconds: Self.inactiveGraceSeconds)
+    }
+
+    private func scheduleInactiveGrace(seconds: TimeInterval) {
+        // 不縮短既有期限（截圖延長後 resign 晚到不覆寫回 3 秒）；
+        // 總寬限上限 8 秒，連續截圖不可無限延長。
+        let now = ProcessInfo.processInfo.systemUptime
+        if inactiveGraceWork == nil {
+            inactiveGraceStartedAt = now
+            inactiveGraceDeadline = 0
+        }
+        let deadline = min(
+            max(inactiveGraceDeadline, now + seconds),
+            inactiveGraceStartedAt + 8)
+        guard deadline > now else {
+            suspendForBackground()
+            return
+        }
+        inactiveGraceDeadline = deadline
+        inactiveGraceWork?.cancel()
+        inactiveGraceGeneration += 1
+        let generation = inactiveGraceGeneration
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self,
+                      generation == self.inactiveGraceGeneration
+                else { return }
+                self.inactiveGraceWork = nil
+                self.inactiveGraceDeadline = 0
+                guard self.isRunning,
+                      UIApplication.shared.applicationState != .active,
+                      AVCaptureDevice.authorizationStatus(for: .video)
+                        != .notDetermined,
+                      !self.pipBackgroundContinuationEligible
+                else { return }
+                self.suspendForBackground()
+            }
+        }
+        inactiveGraceWork = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + (deadline - now), execute: work)
+    }
+
+    /// 截圖延長寬限：截圖當下若偵測中，給系統截圖 UI
+    /// 足夠時間消失並回 active，不停偵測。
+    private func extendInactiveGraceForScreenshot() {
+        guard isRunning,
+              UIApplication.shared.applicationState != .active
+                || inactiveGraceWork != nil,
+              !pipBackgroundContinuationEligible else { return }
+        scheduleInactiveGrace(
+            seconds: Self.screenshotGraceSeconds)
+    }
+
+    private func cancelInactiveGrace() {
+        inactiveGraceGeneration += 1
+        inactiveGraceWork?.cancel()
+        inactiveGraceWork = nil
+        inactiveGraceDeadline = 0
     }
 
     /// 進背景（init 觀察者，不依賴 ContentView）：偵測在跑
@@ -2407,6 +2492,7 @@ final class WarningEngine: ObservableObject {
     /// 專用 armed 排 no-start watchdog，系統靜默不浮也要
     /// 標 failed。
     private func handleDidEnterBackground() {
+        cancelInactiveGrace()   // 真背景不走寬限
         if isRunning {
             if pipBackgroundContinuationEligible {
                 pipBackgroundContinuationActive = true
@@ -3087,6 +3173,11 @@ final class WarningEngine: ObservableObject {
     /// - 未偵測：收窗/解除武裝，偵測維持暫停不自動恢復；
     ///   failed/dismissed 文案保留給使用者看，不在此洗掉。
     func handleReturnToForeground() {
+        // 只在真正 active 才取消寬限；willEnterForeground
+        // 當下仍 inactive，取消了又卡 inactive 會無到期停。
+        if UIApplication.shared.applicationState == .active {
+            cancelInactiveGrace()
+        }
         if isRunning {
             if pipBackgroundContinuationActive
                 || pipPhase == .active {
