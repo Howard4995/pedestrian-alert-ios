@@ -2172,7 +2172,7 @@ struct ContentView: View {
             }
         }
         .previewOverlay(topPadding: verticalSizeClass == .compact
-                            ? 12 : 69,
+                            ? 12 : 64,
                         isSuppressed: webUILoadFailed
                         || engine.webSettingsOpen
                         || sceneCoverVisible
@@ -2887,7 +2887,7 @@ struct ContentView: View {
                 Button {
                     pipSheetOpen = true
                 } label: {
-                    Text(pipPillText)
+                    Text(showPiPAnchor ? "PiP ⚙" : pipPillText)
                         .font(.footnote.weight(.semibold))
                         .lineLimit(2)
                         .multilineTextAlignment(.center)
@@ -2914,7 +2914,7 @@ struct ContentView: View {
                  ? 10 + min(pipChipWidth, 120) + 8 : 10)
         // compact（橫向小高度）chip 列上移，WebUI 頂部預留
         // 同步縮小（style.css landscape），BEV 不被頂部吃掉。
-        .padding(.top, verticalSizeClass == .compact ? 12 : 69)
+        .padding(.top, 12)
     }
 
     /// 偵測中 PiP 面板（原生 sheet，VO 模態由系統處理，
@@ -3107,7 +3107,7 @@ struct ContentView: View {
         // 與預覽小窗同高（safe area 起算 69；compact 橫向
         // 小高度改 12 與 WebUI 頂部預留同步），左上不蓋右上
         // 預覽、不蓋底部停止鈕。
-        .padding(.top, verticalSizeClass == .compact ? 12 : 69)
+        .padding(.top, 12)
         .opacity(pipChipSuppressed ? 0.18 : 0.92)
         .allowsHitTesting(false)
         .accessibilityHidden(pipChipSuppressed)
@@ -3358,7 +3358,7 @@ struct ContentView: View {
                 }
                 .foregroundStyle(PedNativeTheme.ink)
                 .padding(.horizontal, 20)
-                .padding(.top, showPiPAnchor ? 69 + pipChipHeight + 16 : 24) // 預留 chip 列不重疊
+                .padding(.top, showPiPAnchor ? 12 + pipChipHeight + 16 : 24) // 預留 chip 列不重疊
               }
               VStack(spacing: 12) {
                     channelReopenButtons
@@ -3489,7 +3489,7 @@ struct ContentView: View {
                 }
                 .foregroundStyle(PedNativeTheme.ink)
                 .padding(.horizontal, 20)
-                .padding(.top, showPiPAnchor ? 69 + pipChipHeight + 16 : 24) // 預留 chip 列不重疊
+                .padding(.top, showPiPAnchor ? 12 + pipChipHeight + 16 : 24) // 預留 chip 列不重疊
               }
               /* 操作按鈕固定在捲動區外：橫幅/巨字再長、小螢幕/橫向時
                  停止與重新載入永遠可見可按，不必先捲動找按鈕。 */
