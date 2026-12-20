@@ -1682,14 +1682,9 @@ drawObstacle2D(x, y, o, isTarget);
     if ("walkSpeedMps" in p && !(p.walkSpeedMps == null ||
         (isNum(p.walkSpeedMps) && p.walkSpeedMps >= 0 &&
          p.walkSpeedMps <= 6))) return false;
-    if ("walkSpeedSource" in p &&
-        ["gps", "pedometer", "stationary", "measured",
-          "setting", "waiting"]
-          .indexOf(p.walkSpeedSource) < 0) return false;
-    if ("effectiveWalkSpeedMps" in p &&
-        !(isNum(p.effectiveWalkSpeedMps) &&
-          p.effectiveWalkSpeedMps >= 0.6 &&
-          p.effectiveWalkSpeedMps <= 2.6)) return false;
+    /* walkSpeedSource/effectiveWalkSpeedMps 不把關整包：
+       來源未知時 render 降級標「量測/設定」，effective 未
+       渲染，未使用欄位不該否決整個介面。 */
     if ("warnTargetId" in p && !(p.warnTargetId == null ||
         (isStr(p.warnTargetId) && p.warnTargetId &&
          p.warnTargetId.length <= 128))) return false;
@@ -2124,7 +2119,7 @@ drawObstacle2D(x, y, o, isTarget);
         (["gps", "pedometer", "stationary"]
           .indexOf(p.walkSpeedSource) >= 0 ?
           srcLabel[p.walkSpeedSource] : "量測") :
-        (p.walkSpeedSource === "waiting" ? "量測中" : "設定");
+        (p.walkSpeedSource === "waiting" ? "設定 · 量測中" : "設定");
       var speedHtml = shownSpeed != null && isFinite(shownSpeed) ?
         "步速 " + shownSpeed.toFixed(1) +
           ' <span class="speed-src">m/s · ' + shownSrc + "</span>" :
