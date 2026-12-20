@@ -3,17 +3,22 @@
 
 預設（bundled 模型）：逐檔 SHA-256 須與 ci/model_hashes.json 完全相符，
 不符直接失敗——不自動重轉、不跳過、不降級成 warning。模型損壞/被換掉
-是必須人看的事件；CI 重轉只允許在兩顆 .mlpackage 完全缺席時發生
-（workflow 分流），且重轉路徑另有權重雜湊與 I/O 驗證把關。
+是必須人看的事件；CI 重轉只允許在兩顆 YOLO .mlpackage 完全缺席時
+發生（workflow 分流），且重轉路徑另有權重雜湊與 I/O 驗證把關。
+DepthAnything V2/V3 為 bundled-only，不重轉：缺席/損壞直接 fail。
 
 --skip-hash：僅供 CI 重轉產物（雜湊必然與 bundled 不同）。跳過雜湊
 比對，但仍做結構檢查；搭配 --require-io 時強制 I/O 驗證，coremltools
 缺席也直接失敗（不假裝驗過）。
 --require-io：以 coremltools 讀 model spec，斷言介面符合 Swift 端契約
-（Detector 640 + coordinates/confidence 兩路 multiArray；DepthEstimator
+（Detector 640 + coordinates/confidence 兩路 multiArray；YOLO 深度
 768 + 恰一路 multiArray 輸出，名稱不限——bundled 深度模型實際輸出名為
 var_1249，ultralytics 匯出不保證叫 depth，寫死名稱會誤殺正常模型；
-Swift 端亦以「恰一路 multiArray」辨識、不認名稱）。同時斷言恰一路
+Swift 端亦以「恰一路 multiArray」辨識、不認名稱；DA2 518x392 image
+輸出 depth；DA3-Small 504x504 輸入、恰一路具名 multiArray 輸出
+depth_inv 且形狀恰 [1,504,504]，inverse depth 越大越近——名稱/形狀/
+方向皆為契約，方向語意另由 ci/test_depth_direction.py 鏡像錨定
+擬合 a>0 把關，寫反成 metric depth 會讓近遠顛倒）。同時斷言恰一路
 image 輸入、無必填非 image 輸入、輸出集合不多不少、浮點型別與形狀，
 以及偵測模型 classLabels 恰為 COCO 80 類且順序相符（Detector 載入
 契約，不符真機拒載失明；此處讀 spec 內的字串向量等效檢查，權威
@@ -27,7 +32,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 HASH_FILE = ROOT / "ci" / "model_hashes.json"
 MODELS = ["Models/YOLO26n.mlpackage", "Models/YOLO26nDepth.mlpackage",
-          "Models/DepthAnythingV2SmallF16.mlpackage"]
+          "Models/DepthAnythingV2SmallF16.mlpackage",
+          "Models/DepthAnythingV3Small.mlpackage"]
 
 # Swift 端介面契約（Detector.swift / DepthEstimator.swift validateInterface）：
 # detect 經 Vision 吃 image、回 coordinates+confidence（nms 已烘入）；
@@ -80,6 +86,21 @@ IO_EXPECT = {
         "class_labels": None,
         "image_output": True,
     },
+    # DA3-Small 契約：image 504x504 -> depth_inv multiArray
+    # 恰 [1,504,504]（exact_shape，不接受 [504,504]/
+    # [1,1,504,504]/彈性維），inverse depth 越大越近
+    # （inverse_depth=True；錨定 1/z=a*d+b 須 a>0，見
+    # ci/test_depth_direction.py）。輸出集合恰 {depth_inv}，
+    # 多一路/改名即拒。
+    "Models/DepthAnythingV3Small.mlpackage": {
+        "image_input": ("image", 504, 504),
+        "named_outputs": ["depth_inv"],
+        "single_array_output": False,
+        "depth_shape": False,
+        "class_labels": None,
+        "exact_shape": [1, 504, 504],
+        "inverse_depth": True,
+    },
 }
 
 # multiArray dataType 以 proto enum 名稱判斷（_is_float_array_type），
@@ -101,8 +122,15 @@ def _is_float_array_type(feat) -> bool:
 
 
 def _shape_errors(model: str, out_name: str, shape: list,
-                  depth_shape: bool) -> list:
+                  depth_shape: bool, exact_shape=None) -> list:
     errors = []
+    if exact_shape is not None:
+        # DA3 depth_inv 恰 [1,504,504]：rank/領先維/彈性維
+        # 一律不放寬（Swift 端讀取以此形狀為契約）。
+        if list(shape) != list(exact_shape):
+            return [f"{model}: output '{out_name}' shape {shape}, "
+                    f"expected exactly {list(exact_shape)}"]
+        return []
     if not shape:
         return [f"{model}: output '{out_name}' has empty shape"]
     for dim in shape:
@@ -387,9 +415,11 @@ def verify_io(models_dir: Path = ROOT / "Models", only=None) -> list:
                     f"{model}: output '{out_name}' dataType is not "
                     "FLOAT16/FLOAT32/DOUBLE")
             shape = _effective_shape(feat)
-            errors += _shape_errors(model, out_name, shape,
-                                    expect["depth_shape"])
-        if not expect["single_array_output"]:
+            errors += _shape_errors(
+                model, out_name, shape, expect["depth_shape"],
+                exact_shape=expect.get("exact_shape"))
+        if not expect["single_array_output"] \
+                and not expect.get("exact_shape"):
             shapes = {n: _effective_shape(outputs[n])
                       for n in expect["named_outputs"]
                       if n in outputs

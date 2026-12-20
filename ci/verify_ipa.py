@@ -8,7 +8,7 @@
 - 恰好一個 Payload/<App>.app/，Payload 根目錄無散檔、無 __MACOSX、
   無巢狀 .ipa / 第二個 .app
 - .app 內必要檔齊全：執行檔（與 .app 同名、具執行位元）、Info.plist、
-  Assets.car（icon）、PrivacyInfo.xcprivacy、兩顆 .mlmodelc 的
+  Assets.car（icon）、PrivacyInfo.xcprivacy、四顆 .mlmodelc 的
   coremldata.bin + 模型定義 + 權重（最低大小，與 workflow 一致；
   偵測模型為 pipeline 佈局 model0/model.mil + model0/weights/*.bin
   + model1/coremldata.bin（NMS 段），深度為單模型 model.mil +
@@ -19,8 +19,8 @@
   無 symlink entry、無絕對路徑/反斜線路徑
 - 不含 embedded.mobileprovision（unsigned 產物混入 profile 代表
   打包路徑被改，Howard 自簽時會被誤導）
-- IPA 總大小下限（擋空殼/截斷打包；兩顆模型權重合計約 15MB，
-  壓縮後仍應遠大於下限）
+- IPA 總大小下限（擋空殼/截斷打包；四顆模型權重合計遠大於
+  下限，壓縮後仍應遠大於下限）
 - 執行檔為 thin arm64 Mach-O（fat/其他架構一律拒：mode==0 無
   unix 權限、fat binary 混入 x86_64 slice 都曾是 false-pass 路徑）、
   LC_BUILD_VERSION platform=iOS/minos=18.0、具執行位元
@@ -42,11 +42,17 @@ import json, plistlib, re, stat, struct, sys, zipfile
 from pathlib import Path
 
 MIN_IPA_BYTES = 5_000_000
-# 與 .github/workflows/ios.yml 的 DETECT/DEPTH_WEIGHT_MIN_BYTES 一致。
+# 與 .github/workflows/ios.yml 的 *_WEIGHT_MIN_BYTES env 一致
+# （ci/static_checks.py da3_model_contract_errors 交叉比對）。
+# DA3 門檻 5MB 為模型檔放入前的保守下限（擋空殼/截斷/LFS
+# pointer；完整性主把關是 model_hashes.json SHA-256）：主線
+# 放入實檔後應依實檔 weight.bin 約 40% 同步上修本值與
+# workflow DEPTH_ANYTHING_V3_WEIGHT_MIN_BYTES，不要默默放寬。
 MLMODELC_WEIGHT_MIN = {
     "YOLO26n.mlmodelc": 2_000_000,
     "YOLO26nDepth.mlmodelc": 4_000_000,
     "DepthAnythingV2SmallF16.mlmodelc": 20_000_000,
+    "DepthAnythingV3Small.mlmodelc": 27_000_000,
 }
 
 # .app 頂層 allowlist（執行檔名另以 app 名加入）。*.lproj 允許
@@ -56,6 +62,7 @@ APP_TOP_LEVEL_ALLOWED = {
     "Info.plist", "PkgInfo", "Assets.car", "PrivacyInfo.xcprivacy",
     "WebUI", "YOLO26n.mlmodelc", "YOLO26nDepth.mlmodelc",
     "DepthAnythingV2SmallF16.mlmodelc",
+    "DepthAnythingV3Small.mlmodelc",
     "AppIcon60x60@2x.png", "AppIcon76x76@2x~ipad.png",
 }
 WEBUI_ALLOWED = {"index.html", "style.css", "bridge.js",
@@ -237,6 +244,7 @@ def main() -> int:
         prefix + "YOLO26n.mlmodelc/coremldata.bin",
         prefix + "YOLO26nDepth.mlmodelc/coremldata.bin",
         prefix + "DepthAnythingV2SmallF16.mlmodelc/coremldata.bin",
+        prefix + "DepthAnythingV3Small.mlmodelc/coremldata.bin",
         prefix + "WebUI/index.html",
         prefix + "WebUI/style.css",
         prefix + "WebUI/bridge.js",

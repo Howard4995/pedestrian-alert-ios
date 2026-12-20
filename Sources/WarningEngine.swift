@@ -393,8 +393,11 @@ final class WarningEngine: ObservableObject {
         isRunning && UIApplication.shared.isIdleTimerDisabled
     }
     /// 校準旗標彙總（WebBridge snapshot 用，唯讀誠實值）。
+    /// 相對後端（V2/DA3-Small）永不成立：地面錨定不是
+    /// 捲尺校準，殘留的 YOLO 校準宣稱不可在相對模式復活。
     var depthScaleCalibratedEffective: Bool {
         depthScaleCalibrated
+            && !depth.backend.isRelativeAnchored
             && depthScaleCalibratedModelVersion == depth.modelVersion
             && depth.modelVersion != "none"
     }
@@ -669,9 +672,10 @@ final class WarningEngine: ObservableObject {
         return (min(max(m, 0), 6.0), src)
     }
     /// 深度模型選擇（並存切換、持久化）：預設 YOLO26n-depth
-    /// （metric、含下載版）；DepthAnythingV2 為相對深度經
-    /// 地面錨定、永遠降級。偵測中切換下次啟動生效，閒置
-    /// 立即重載。舊模型不刪、隨時切回。
+    /// （metric、含下載版）；DepthAnythingV2 與 DA3-Small
+    /// 為相對深度經地面錨定、永遠降級、不可宣稱校準。
+    /// 偵測中切換下次啟動生效，閒置立即重載。舊模型不刪、
+    /// 隨時切回。
     @Published var depthBackend: DepthEstimator.Backend = .yolo26Depth {
         didSet {
             UserDefaults.standard.set(depthBackend.rawValue,
@@ -1298,6 +1302,33 @@ final class WarningEngine: ObservableObject {
         depthReady = loaded.depth
     }
 
+    /// 深度後端載入結果 log（成功也要記）：selected（使用者
+    /// 選擇）/actual（實際載入後端，未載入誠實記 none，
+    /// 不拿 unload 後的預設值冒充）+ 版本與內容 identity。
+    /// OSLog 同步記，另派 MainActor 進 WebDiagnostics 診斷
+    /// log（真機複製回報看得到是哪個後端在跑）。回傳原
+    /// 結果 tuple，讓 loadModels 每個 return 都經此處、
+    /// 不漏記任一條成功/失敗路徑。
+    nonisolated private func logDepthBackendOutcome(
+        selected: DepthEstimator.Backend,
+        result: (detector: Bool, depth: Bool))
+        -> (detector: Bool, depth: Bool) {
+        let actual = depth.isReady
+            ? depth.backend.displayName : "none"
+        let line = "depth backend selected="
+            + "\(selected.displayName)(\(selected.rawValue))"
+            + " actual=\(actual)"
+            + " version=\(depth.plainModelVersion)"
+            + " identity=\(depth.modelVersion)"
+            + " detectorReady=\(result.detector)"
+            + " depthReady=\(result.depth)"
+        Self.log.info("\(line, privacy: .public)")
+        Task { @MainActor in
+            WebDiagnostics.shared.log(line)
+        }
+        return result
+    }
+
     /// 模型載入單一入口（下載式，ModelStore 接線契約）：
     /// downloaded 雙模型一律成對載入——即使呼叫端只缺
     /// 一顆（watchdog/heal 的 needDetector/needDepth
@@ -1321,22 +1352,25 @@ final class WarningEngine: ObservableObject {
     nonisolated func loadModels(needDetector: Bool = true,
                                 needDepth: Bool = true)
         -> (detector: Bool, depth: Bool) {
+        let chosenBackend = DepthEstimator.Backend(
+            rawValue: UserDefaults.standard
+                .object(forKey: "depthBackend") as? String ?? "")
+            ?? .yolo26Depth
         guard needDetector || needDepth else {
-            return (detector.isReady, depth.isReady)
+            return logDepthBackendOutcome(
+                selected: chosenBackend,
+                result: (detector.isReady, depth.isReady))
         }
         modelPairLoadLock.lock()
         defer { modelPairLoadLock.unlock() }
         beginModelSwap()
         defer { endModelSwap() }
-        // DepthAnythingV2 模式：bundled 偵測 + bundled
-        // DepthAnything 成對載入（下載版深度是 YOLO 深度，
-        // 不混搭）；任一失敗卸雙顆誠實未就緒，不自動切回
-        // YOLO 深度冒充使用者選擇。
-        let chosenBackend = DepthEstimator.Backend(
-            rawValue: UserDefaults.standard
-                .object(forKey: "depthBackend") as? String ?? "")
-            ?? .yolo26Depth
-        if chosenBackend == .depthAnythingV2 {
+        // 相對深度模式（DepthAnythingV2/DA3-Small）：偵測
+        // 模型照舊（下載版優先）+ bundled 相對深度成對
+        // 載入（下載版深度是 YOLO metric 深度，不混搭）；
+        // 任一失敗卸雙顆誠實未就緒，不自動切回 YOLO 深度
+        // 冒充使用者選擇（失敗不冒充）。
+        if chosenBackend.isRelativeAnchored {
             // 偵測模型仍用下載版（若有），只換深度後端；
             // 下載偵測載入失敗隔離該版退 bundled。
             var detectorOK = false
@@ -1358,15 +1392,18 @@ final class WarningEngine: ObservableObject {
                 detectorOK = detector.loadBundled()
             }
             let depthOK = depth.loadBundled(
-                backend: .depthAnythingV2)
+                backend: chosenBackend)
             guard detectorOK, depthOK else {
                 detector.unload()
                 depth.unload()
                 Self.log.error(
-                    "depth-anything paired load failed (detector=\(detectorOK, privacy: .public) depth=\(depthOK, privacy: .public)); unloaded both")
-                return (false, false)
+                    "relative depth paired load failed (selected=\(chosenBackend.displayName, privacy: .public) detector=\(detectorOK, privacy: .public) depth=\(depthOK, privacy: .public)); unloaded both")
+                return logDepthBackendOutcome(
+                    selected: chosenBackend,
+                    result: (false, false))
             }
-            return (true, true)
+            return logDepthBackendOutcome(
+                selected: chosenBackend, result: (true, true))
         }
         // 最多試 active＋previous 兩版下載版（外加防
         // verified 回傳同版的保險上限）：每版成對試載，
@@ -1387,7 +1424,9 @@ final class WarningEngine: ObservableObject {
                 modelURL: downloaded.depthURL, version: version)
             if detectorOK, depthOK {
                 ModelStore.confirmVersionHealthy(downloaded.version)
-                return (true, true)
+                return logDepthBackendOutcome(
+                    selected: chosenBackend,
+                    result: (true, true))
             }
             // 任一失敗整對不用：先 unload 雙顆——成功
             // 的那顆已換上本版、失敗的那顆還留著舊版，
@@ -1412,9 +1451,11 @@ final class WarningEngine: ObservableObject {
             depth.unload()
             Self.log.error(
                 "bundled models paired load failed (detector=\(detectorOK, privacy: .public) depth=\(depthOK, privacy: .public)); unloaded both, models not ready")
-            return (false, false)
+            return logDepthBackendOutcome(
+                selected: chosenBackend, result: (false, false))
         }
-        return (true, true)
+        return logDepthBackendOutcome(
+            selected: chosenBackend, result: (true, true))
     }
 
     /// 目前偵測模型版本（downloaded-<版號> / bundled-… /
@@ -2091,7 +2132,8 @@ final class WarningEngine: ObservableObject {
     /// 校準當下的模型 identity。證據不合理（倍率非有限/
     /// 超 0.5–2.0、holdout 誤差 >0.35m 或 >15%、點數 <3）
     /// 或 identity 與目前載入模型不符（換模型後拿舊證據
-    /// 宣稱）一律不宣稱。成立時證據＋identity＋倍率成對
+    /// 宣稱）、或目前為相對後端（V2/DA3-Small，錨定非
+    /// 捲尺校準）一律不宣稱。成立時證據＋identity＋倍率成對
     /// 持久化；換模型後 effective/applyScaleSetting 皆
     /// 失效，且舊倍率不再套用到新模型（scheduleDepthIfDue
     /// 以 1.0 未校準排程），須對新模型重新校準。
@@ -2103,7 +2145,9 @@ final class WarningEngine: ObservableObject {
                                   fitPointCount: Int,
                                   modelIdentity: String) -> Bool {
         let version = depth.modelVersion
-        guard depth.isReady, fittedScale.isFinite,
+        guard depth.isReady,
+              !depth.backend.isRelativeAnchored,
+              fittedScale.isFinite,
               (0.5...2.0).contains(fittedScale),
               holdoutMaxErrorM.isFinite, holdoutMaxErrorM >= 0,
               holdoutMaxErrorM <= 0.35,

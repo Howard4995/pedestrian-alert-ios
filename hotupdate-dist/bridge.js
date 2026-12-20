@@ -2426,7 +2426,8 @@ drawObstacle2D(x, y, o, isTarget);
         "校準狀態未回報") +
       " · 深度尺度" + (p.depthScaleCalibrated === true ? "已校準" :
         p.depthScaleCalibrated === false ?
-          "未捲尺校準，深度距離可能偏差" : "校準狀態未回報");
+          "未校準（相對深度後端不可校準），深度距離僅供參考" :
+          "校準狀態未回報");
     $("modelStatusText").textContent =
       (p.detectorReady ? "YOLO26n 已載入" :
         "YOLO26n 載入失敗，未就緒（App 內沒有重試按鈕；下載新版模型成功會自動重載，否則重新開啟 App 才會重新載入）") +

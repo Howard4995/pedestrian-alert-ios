@@ -2969,7 +2969,13 @@ struct ContentView: View {
         if !engine.geometryCalibrated {
             reasons.append("地面幾何未捲尺校準，距離僅供參考")
         }
-        if engine.depthOn, !engine.depthScaleCalibrated {
+        if engine.depthOn, engine.depthReady,
+           engine.actualDepthBackend.isRelativeAnchored {
+            // 相對後端永遠降級且帶名（DA3-Small/V2），與
+            // DepthMap.degradedReason 同文案、合併時去重。
+            reasons.append(
+                "\(engine.actualDepthBackend.displayName) 相對深度經地面幾何錨定，非公尺校準，距離僅供參考")
+        } else if engine.depthOn, !engine.depthScaleCalibrated {
             reasons.append("深度尺度未捲尺校準，深度距離可能偏差")
         }
         return reasons
@@ -3223,9 +3229,9 @@ struct ContentView: View {
     /// 下次啟動偵測改 ARSession 持有鏡頭，YOLO/深度/PiP
     /// 暫停；<1.5m 警告。未找到平面不代表無牆。
     /// 深度模型切換（原生層）：YOLO26n-depth（預設、
-    /// metric）與 DepthAnythingV2（相對深度地面錨定、
-    /// 永遠降級）並存，舊模型不刪。偵測中切換下次啟動
-    /// 生效，閒置立即重載。
+    /// metric）、DepthAnythingV2 與 DA3-Small（相對深度
+    /// 地面錨定、永遠降級）並存，舊模型不刪。偵測中
+    /// 切換下次啟動生效，閒置立即重載。
     private var depthBackendRow: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("深度模型")
@@ -3234,21 +3240,32 @@ struct ContentView: View {
             Picker("深度模型", selection: Binding(
                 get: { engine.depthBackend },
                 set: { engine.depthBackend = $0 })) {
-                Text("YOLO26n-depth").tag(
-                    DepthEstimator.Backend.yolo26Depth)
-                Text("DepthAnythingV2").tag(
-                    DepthEstimator.Backend.depthAnythingV2)
+                ForEach(DepthEstimator.Backend.allCases,
+                        id: \.self) { backend in
+                    Text(backend.displayName).tag(backend)
+                }
             }
             .pickerStyle(.segmented)
             .frame(minHeight: 44)
-            Text(engine.depthBackend == .depthAnythingV2
-                 ? "DepthAnythingV2：相對深度經地面幾何錨定轉距離，非公尺校準、永遠降級；錨定失敗時誠實無深度。偵測中切換下次啟動生效。"
-                 : "YOLO26n-depth：metric 公尺深度（預設）。切換 DepthAnythingV2 不刪舊模型，隨時切回。")
+            Text(depthBackendDescription)
                 .font(.footnote)
                 .foregroundStyle(PedNativeTheme.ink2)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// 深度後端說明文案（三路 switch，新增後端漏寫會
+    /// 編譯失敗）：相對後端明示非公尺、距離僅供參考。
+    private var depthBackendDescription: String {
+        switch engine.depthBackend {
+        case .yolo26Depth:
+            return "YOLO26n-depth：metric 公尺深度（預設）。切換其他深度模型不刪舊模型，隨時切回。"
+        case .depthAnythingV2:
+            return "DepthAnythingV2：相對深度經地面幾何錨定轉距離，非公尺校準、永遠降級，距離僅供參考；錨定失敗時誠實無深度。偵測中切換下次啟動生效。"
+        case .depthAnythingV3Small:
+            return "DA3-Small：相對深度（inverse depth，越大越近）經地面幾何錨定轉距離，非公尺、非公尺校準、永遠降級，距離僅供參考；錨定失敗時誠實無深度。偵測中切換下次啟動生效。"
+        }
     }
 
     private var arWallToggleRow: some View {

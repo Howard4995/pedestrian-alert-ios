@@ -10,7 +10,10 @@ contains 蒙混（背景模式恰 [audio, voip]，多一個 location
 即紅）、PiP 契約 mutation（背景模式漂移、FEATURE_PIP
 閘門回歸應紅）、allowlist 外檔案、WebUI 多檔、WebUI/version.json 標記
 缺失/格式壞、hotupdate-dist seed/私鑰掃描、簽名資產混入；以及正常 IPA 必須通過（防驗證器誤殺）。
-另測 verify_models 形狀規則（depth 輸出名 var_1249 任意名）、
+另測 verify_models 形狀規則（depth 輸出名 var_1249 任意名、
+DA3 depth_inv 恰 [1,504,504]）、四顆模型跨檔契約 mutation
+（任一面漏接 DA3 必紅；方向擬合 a>0 在
+ci/test_depth_direction.py）、
 weights lock / requirements 釘版格式，以及熱更新 CI 把關：
 workflow mutation（註解掉執行行必紅，含 bridge 契約測試、
 公開 dist repo 比對 job 與熱更新狀態機 harness/stub）、版號同步（py minimum==Swift
@@ -108,6 +111,8 @@ def build_ipa(path, exec_data=None, exec_mode=0o100755, plist=None,
         "YOLO26nDepth.mlmodelc"]
     da_wmin = verify_ipa.MLMODELC_WEIGHT_MIN[
         "DepthAnythingV2SmallF16.mlmodelc"]
+    da3_wmin = verify_ipa.MLMODELC_WEIGHT_MIN[
+        "DepthAnythingV3Small.mlmodelc"]
     for rel, data in [
             ("YOLO26n.mlmodelc/coremldata.bin", b"x" * 100),
             ("YOLO26n.mlmodelc/analytics/coremldata.bin", b"x" * 50),
@@ -130,7 +135,14 @@ def build_ipa(path, exec_data=None, exec_mode=0o100755, plist=None,
              b"x" * 100),
             ("DepthAnythingV2SmallF16.mlmodelc/model.mil", b"mil"),
             ("DepthAnythingV2SmallF16.mlmodelc/weights/weight.bin",
-             b"\x00" * (da_wmin + 10))]:
+             b"\x00" * (da_wmin + 10)),
+            ("DepthAnythingV3Small.mlmodelc/coremldata.bin",
+             b"x" * 100),
+            ("DepthAnythingV3Small.mlmodelc/analytics/coremldata.bin",
+             b"x" * 50),
+            ("DepthAnythingV3Small.mlmodelc/model.mil", b"mil"),
+            ("DepthAnythingV3Small.mlmodelc/weights/weight.bin",
+             b"\x00" * (da3_wmin + 10))]:
         entries[prefix + rel] = (data, 0o100644)
     entries.update(extra or {})
     # ZIP_STORED：合成權重是零 bytes，壓縮後 IPA 會小於
@@ -276,6 +288,23 @@ class VerifyIpaTests(unittest.TestCase):
             "/model0/model.mil",))
         self.assertEqual(code, 1, out)
 
+    def test_missing_da3_model_fails(self):
+        # DA3 整顆缺席（coremldata）/權重缺席/權重截斷
+        # 都必須紅：allowlist 允許不代表可以缺席。
+        for omit in (
+                "Payload/Pedestrian.app/"
+                "DepthAnythingV3Small.mlmodelc/coremldata.bin",
+                "Payload/Pedestrian.app/"
+                "DepthAnythingV3Small.mlmodelc/weights/weight.bin"):
+            code, out = self.run_verify(omit=(omit,))
+            self.assertEqual(code, 1, out)
+            self.assertIn("DepthAnythingV3Small", out)
+        code, out = self.run_verify(extra={
+            "Payload/Pedestrian.app/DepthAnythingV3Small.mlmodelc"
+            "/weights/weight.bin": (b"\x00" * 10, 0o100644)})
+        self.assertEqual(code, 1, out)
+        self.assertIn("DepthAnythingV3Small", out)
+
     def test_truncated_pipeline_weight_fails(self):
         code, out = self.run_verify(extra={
             "Payload/Pedestrian.app/YOLO26n.mlmodelc"
@@ -312,6 +341,41 @@ class ModelShapeTests(unittest.TestCase):
             "Models/DepthAnythingV2SmallF16.mlpackage"]
         self.assertEqual(da["image_input"], ("image", 518, 392))
         self.assertTrue(da["image_output"])
+        # DA3-Small：504x504 -> depth_inv [1,504,504]
+        # inverse depth（越大越近）。
+        da3 = verify_models.IO_EXPECT[
+            "Models/DepthAnythingV3Small.mlpackage"]
+        self.assertEqual(da3["image_input"], ("image", 504, 504))
+        self.assertEqual(da3["named_outputs"], ["depth_inv"])
+        self.assertEqual(da3["exact_shape"], [1, 504, 504])
+        self.assertTrue(da3["inverse_depth"])
+        self.assertFalse(da3.get("image_output"))
+        self.assertEqual(len(verify_models.MODELS), 4)
+        self.assertEqual(
+            set(verify_models.MODELS),
+            set(verify_models.IO_EXPECT))
+        self.assertEqual(
+            set(verify_ipa.MLMODELC_WEIGHT_MIN),
+            {"YOLO26n.mlmodelc", "YOLO26nDepth.mlmodelc",
+             "DepthAnythingV2SmallF16.mlmodelc",
+             "DepthAnythingV3Small.mlmodelc"})
+        self.assertTrue({
+            "YOLO26n.mlmodelc", "YOLO26nDepth.mlmodelc",
+            "DepthAnythingV2SmallF16.mlmodelc",
+            "DepthAnythingV3Small.mlmodelc"}
+            <= verify_ipa.APP_TOP_LEVEL_ALLOWED)
+
+    def test_da3_exact_shape(self):
+        exact = [1, 504, 504]
+        self.assertEqual(verify_models._shape_errors(
+            "da3", "depth_inv", [1, 504, 504], False,
+            exact_shape=exact), [])
+        for bad in ([504, 504], [1, 1, 504, 504],
+                    [1, 504, 503], [-1, 504, 504],
+                    [1, -1, -1], [], [2, 504, 504]):
+            self.assertTrue(verify_models._shape_errors(
+                "da3", "depth_inv", bad, False,
+                exact_shape=exact), bad)
 
     def test_detect_shapes(self):
         self.assertEqual(verify_models._shape_errors(
@@ -320,6 +384,64 @@ class ModelShapeTests(unittest.TestCase):
             "detect", "confidence", [-1, 80], False), [])
         self.assertTrue(verify_models._shape_errors(
             "detect", "confidence", [-1, 20], False))
+
+
+class Da3ModelContractTests(unittest.TestCase):
+    """四顆模型跨檔契約：任一面漏接 DA3 必須紅。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.texts = {
+            "project": (ROOT / "project.yml").read_text(),
+            "verify_models": (CI_DIR / "verify_models.py")
+                .read_text(),
+            "verify_model_io": (CI_DIR / "verify_model_io.swift")
+                .read_text(),
+            "verify_ipa": (CI_DIR / "verify_ipa.py").read_text(),
+            "workflow": (ROOT / ".github/workflows/ios.yml")
+                .read_text(),
+            "direction_test": (CI_DIR / "test_depth_direction.py")
+                .read_text(),
+        }
+
+    def errors(self, **overrides):
+        texts = dict(self.texts)
+        texts.update(overrides)
+        return static_checks.da3_model_contract_errors(texts)
+
+    def test_real_files_pass(self):
+        self.assertEqual(self.errors(), [])
+
+    def test_each_surface_dropping_da3_fails(self):
+        mutations = {
+            "project": self.texts["project"].replace(
+                "Models/DepthAnythingV3Small.mlpackage",
+                "Models/DepthAnythingV3SmallRemoved.mlpackage"),
+            "verify_models": self.texts["verify_models"].replace(
+                '"exact_shape": [1, 504, 504]',
+                '"exact_shape": [504, 504]'),
+            "verify_model_io": self.texts["verify_model_io"]
+                .replace("bases.count != 4", "bases.count != 3"),
+            "verify_ipa": self.texts["verify_ipa"].replace(
+                '"DepthAnythingV3Small.mlmodelc": 27_000_000',
+                '"DepthAnythingV3Small.mlmodelc": 1'),
+            "workflow": self.texts["workflow"].replace(
+                " Models/DepthAnythingV3Small.mlpackage", "", 1),
+            "direction_test": self.texts["direction_test"]
+                .replace("assertGreater(a, 0)",
+                         "assertGreaterEqual(a, 0)"),
+        }
+        for key, mutated in mutations.items():
+            self.assertNotEqual(mutated, self.texts[key], key)
+            self.assertTrue(self.errors(**{key: mutated}), key)
+
+    def test_workflow_direction_gate_commented_fails(self):
+        mutated = self.texts["workflow"].replace(
+            "          python3 ci/test_depth_direction.py\n",
+            "          # python3 ci/test_depth_direction.py\n", 1)
+        self.assertNotEqual(mutated, self.texts["workflow"])
+        self.assertTrue(
+            static_checks.workflow_required_errors(mutated))
 
 
 class LockFormatTests(unittest.TestCase):

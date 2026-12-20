@@ -21,21 +21,55 @@ import os
 /// 見 unknownObstacles），改以本圖地面比值眾數自適應；但自適應只
 /// 調門檻、不宣稱尺度已校準，降級狀態不因此解除。
 final class DepthEstimator {
-    /// 深度後端（設定切換、並存不刪舊）：
+    /// 深度後端（設定切換、並存不刪舊；預設 yolo26Depth）：
     /// - yolo26Depth：metric 公尺深度（原有，含下載版成對載入）。
     /// - depthAnythingV2：Apple DepthAnythingV2SmallF16，相對
-    ///   inverse depth（越大越近、逐幀正規化，非公尺）。進
-    ///   既有公尺管線前以地面幾何做仿射錨定
-    ///   1/z = a·d + b（見 anchorRelativeDepth），錨定失敗
-    ///   誠實回 nil；永不宣稱捲尺校準、永遠降級。
+    ///   inverse depth（越大越近、逐幀正規化，非公尺）。
+    /// - depthAnythingV3Small：bundled DepthAnythingV3Small，
+    ///   輸入 image 504×504、輸出 multiArray depth_inv
+    ///   [1,504,504]，值為相對 inverse depth（越大越近，
+    ///   轉換圖內已取倒數，非公尺）。
+    /// 相對後端進既有公尺管線前以地面幾何做仿射錨定
+    /// 1/z = a·d + b（見 anchorRelativeDepth），錨定失敗
+    /// 誠實回 nil；永不宣稱捲尺校準、永遠降級。相對/metric
+    /// 二元判斷一律走 isRelativeAnchored，禁止在各處再寫
+    /// `== .depthAnythingV2` 之類的二元假設（新增相對後端
+    /// 時會漏改、把新後端當 metric 公尺讀）。
     enum Backend: String, CaseIterable {
         case yolo26Depth
         case depthAnythingV2
+        case depthAnythingV3Small
         var displayName: String {
             switch self {
             case .yolo26Depth: return "YOLO26n-depth"
             case .depthAnythingV2: return "DepthAnythingV2"
+            case .depthAnythingV3Small: return "DA3-Small"
             }
+        }
+        /// 相對 inverse depth 後端（須地面錨定、永遠降級、
+        /// 不可宣稱捲尺校準）；yolo26Depth 為 metric。
+        var isRelativeAnchored: Bool {
+            switch self {
+            case .yolo26Depth: return false
+            case .depthAnythingV2, .depthAnythingV3Small:
+                return true
+            }
+        }
+        /// letterbox 目標尺寸；nil = 用模型 imageConstraint
+        /// （yolo26Depth 768×768 契約，validateInterface 把關）。
+        var letterboxTargetSize: (width: Int, height: Int)? {
+            switch self {
+            case .yolo26Depth: return nil
+            case .depthAnythingV2: return (518, 392)
+            case .depthAnythingV3Small: return (504, 504)
+            }
+        }
+        /// 相對後端的永遠降級文案（帶後端名）；metric 回 nil，
+        /// 其降級只看尺度是否捲尺校準。DepthEstimator 與
+        /// DepthMap 共用此單一來源，文案不可各寫一份。
+        var relativeAnchoredDegradedReason: String? {
+            guard isRelativeAnchored else { return nil }
+            return "\(displayName) 相對深度經地面幾何錨定，非公尺校準，距離僅供參考"
         }
     }
     private var backendStorage: Backend = .yolo26Depth
@@ -182,8 +216,11 @@ final class DepthEstimator {
         get {
             stateLock.lock(); defer { stateLock.unlock() }
             // 防禦性成對核對：旗標、校準 scale、模型 identity
-            // 三者須同時吻合，任一被改動宣稱即不成立。
-            return calibratedStorage
+            // 三者須同時吻合，任一被改動宣稱即不成立。相對
+            // 後端（V2/DA3-Small）永不成立：相對深度錨定
+            // 不是捲尺校準，殘留旗標不可洗成已校準。
+            return !backendStorage.isRelativeAnchored
+                && calibratedStorage
                 && calibratedScaleStorage == scaleStorage
                 && calibratedIdentityStorage == versionStorage
                 && versionStorage != "none" && model != nil
@@ -217,7 +254,9 @@ final class DepthEstimator {
         // 宣稱綁目前載入模型的內容 identity（P1 setScale 未綁
         // 模型）：無模型不可宣稱；宣稱成立時成對記錄 scale，
         // 之後 scale 被改動即撤銷（見 scale setter/apply）。
+        // 相對後端不可宣稱（錨定非捲尺校準）。
         let claim = calibrated && (0.5...2.0).contains(newScale)
+            && !backendStorage.isRelativeAnchored
             && model != nil && versionStorage != "none"
         calibratedStorage = claim
         calibratedScaleStorage = claim ? scaleStorage : nil
@@ -250,6 +289,7 @@ final class DepthEstimator {
         // 否則校準路徑永遠進不來（死碼）。
         var claim = calibrated
             && (0.5...2.0).contains(newScale)
+            && !backendStorage.isRelativeAnchored
             && calibratedModelVersion != nil
             && calibratedModelVersion == versionStorage
             && versionStorage != "none" && model != nil
@@ -273,8 +313,8 @@ final class DepthEstimator {
     /// publish 併入 degraded 清單：未校準深度不可支撐 clear，
     /// 距離只能當區間/第二意見。
     var degradedReason: String? {
-        if backend == .depthAnythingV2 {
-            return "DepthAnythingV2 相對深度經地面幾何錨定，非公尺校準，距離僅供參考"
+        if let reason = backend.relativeAnchoredDegradedReason {
+            return reason
         }
         return isScaleCalibrated ? nil
             : "深度尺度未捲尺校準，深度距離可能偏差達 \(Int(Self.uncalibratedScaleErrorUpperBound * 100))%"
@@ -408,6 +448,11 @@ final class DepthEstimator {
                                           backend: Backend)
         -> (input: String, output: String)? {
         let desc = mlModel.modelDescription
+        // letterbox 只支援四種 32-bit 四通道格式做通道重排；
+        // 0 = 未指定，沿用 BGRA（YOLO/DA3 分支共用）。
+        let supportedFormats: [OSType] = [
+            0, kCVPixelFormatType_32BGRA, kCVPixelFormatType_32ARGB,
+            kCVPixelFormatType_32RGBA, kCVPixelFormatType_32ABGR]
         if backend == .depthAnythingV2 {
             // Apple 轉換版契約：恰一路 image 輸入（518×392
             // 或彈性尺寸，estimate 一律 letterbox 到
@@ -438,6 +483,42 @@ final class DepthEstimator {
             }
             return (input.key, output.key)
         }
+        if backend == .depthAnythingV3Small {
+            // DA3-Small 契約（bundled DepthAnythingV3Small）：
+            // 恰一路 image 輸入恰 504×504、恰一路輸出且為
+            // multiArray（depth_inv [1,504,504] 相對 inverse
+            // depth）、浮點、宣告形狀末兩維恰 504、前導維度
+            // 全為 1（或彈性 -1，實際形狀 estimate 再驗）、
+            // 無必填非 image 輸入。任一不符 fail-closed 拒載，
+            // 不以錯尺寸/錯型別推論或把相對值當公尺讀；load
+            // 保留舊模型，WarningEngine 成對卸載誠實未就緒。
+            let imageInputs = desc.inputDescriptionsByName
+                .filter { $0.value.type == .image }
+            guard imageInputs.count == 1,
+                  let input = imageInputs.first,
+                  !desc.inputDescriptionsByName.values.contains(
+                    where: { $0.type != .image && !$0.isOptional }),
+                  let inC = input.value.imageConstraint,
+                  inC.pixelsWide == 504, inC.pixelsHigh == 504,
+                  supportedFormats.contains(inC.pixelFormatType)
+            else { return nil }
+            let arrayOutputs = desc.outputDescriptionsByName
+                .filter { $0.value.type == .multiArray }
+            guard arrayOutputs.count == 1,
+                  let output = arrayOutputs.first,
+                  desc.outputDescriptionsByName.count == 1,
+                  let outC = output.value.multiArrayConstraint,
+                  [.float16, .float32, .double]
+                    .contains(outC.dataType)
+            else { return nil }
+            let shape = outC.shape.map { $0.intValue }
+            guard (2...4).contains(shape.count),
+                  shape.suffix(2).allSatisfy({ $0 == 504 }),
+                  shape.dropLast(2)
+                    .allSatisfy({ $0 == 1 || $0 == -1 })
+            else { return nil }
+            return (input.key, output.key)
+        }
         let imageInputs = desc.inputDescriptionsByName.filter { $0.value.type == .image }
         guard imageInputs.count == 1, let input = imageInputs.first else { return nil }
         let requiredNonImage = desc.inputDescriptionsByName.values
@@ -450,13 +531,9 @@ final class DepthEstimator {
             // 不默默錯位/降級成未知幾何；load 保留舊模型續行。
             guard constraint.pixelsWide == inputSide,
                   constraint.pixelsHigh == inputSide else { return nil }
-            // 像素格式對應驗證（P1）：letterbox 只支援四種
-            // 32-bit 四通道格式做通道重排；不支援的格式（如
+            // 像素格式對應驗證（P1）：不支援的格式（如
             // 單通道/YCbCr）在此擋下，不可靜默退回 BGRA 餵錯
-            // 通道序還宣稱 isReady。0 = 未指定，沿用 BGRA。
-            let supportedFormats: [OSType] = [
-                0, kCVPixelFormatType_32BGRA, kCVPixelFormatType_32ARGB,
-                kCVPixelFormatType_32RGBA, kCVPixelFormatType_32ABGR]
+            // 通道序還宣稱 isReady。
             guard supportedFormats.contains(constraint.pixelFormatType)
             else { return nil }
         } else {
@@ -499,19 +576,29 @@ final class DepthEstimator {
 
     @discardableResult
     func loadBundled(backend: Backend = .yolo26Depth) -> Bool {
+        // resource/version 三路成對 switch：新增後端漏加
+        // 分支會編譯失敗，不可落入 else 冒充 YOLO 載入。
+        let resource: String
+        let version: String
+        switch backend {
+        case .yolo26Depth:
+            resource = "YOLO26nDepth"
+            version = "bundled-yolo26n-depth"
+        case .depthAnythingV2:
+            resource = "DepthAnythingV2SmallF16"
+            version = "bundled-depth-anything-v2-small-f16"
+        case .depthAnythingV3Small:
+            resource = "DepthAnythingV3Small"
+            version = "bundled-depth-anything-v3-small"
+        }
         // Xcode 會把 .mlpackage 編成 .mlmodelc 放進 bundle，優先找編譯版
-        let resource = backend == .depthAnythingV2
-            ? "DepthAnythingV2SmallF16" : "YOLO26nDepth"
         guard let url = Bundle.main.url(forResource: resource, withExtension: "mlmodelc")
                 ?? Bundle.main.url(forResource: resource, withExtension: "mlpackage")
         else {
             Self.log.error("bundled depth model \(resource, privacy: .public) not found in bundle; keeping previous model \(self.modelVersion, privacy: .public)")
             return false
         }
-        return load(modelURL: url,
-                    version: backend == .depthAnythingV2
-                        ? "bundled-depth-anything-v2-small-f16"
-                        : "bundled-yolo26n-depth",
+        return load(modelURL: url, version: version,
                     backend: backend)
     }
 
@@ -578,9 +665,15 @@ final class DepthEstimator {
         /// expectedTiltDeg/RollDeg 核對配對，不符回 unevaluable。
         var poseTiltDeg: Double?
         var poseRollDeg: Double?
-        /// DepthAnythingV2 相對深度經地面錨定轉公尺的圖：
-        /// 永遠降級、不可宣稱校準（isStructurallySane 把關）。
+        /// 相對深度（DepthAnythingV2/DA3-Small）經地面錨定
+        /// 轉公尺的圖：永遠降級、不可宣稱校準
+        /// （isStructurallySane 把關）。
         var isRelativeAnchored: Bool = false
+        /// 產圖後端出處：降級文案依此帶正確後端名
+        /// （DA3 圖不可寫成 DepthAnythingV2，反之亦然）。
+        /// 手工組圖預設 metric，與 isRelativeAnchored=false
+        /// 成對；兩者不一致視為不健全（fail-closed）。
+        var backend: Backend = .yolo26Depth
 
         /// 圖齡（秒）：now 與 captureT 須同鐘（epoch 秒）。
         func ageSeconds(now: TimeInterval) -> TimeInterval { now - captureT }
@@ -596,7 +689,11 @@ final class DepthEstimator {
         /// WarningEngine 以實際使用的圖判定 degraded。
         var degradedReason: String? {
             if isRelativeAnchored {
-                return "DepthAnythingV2 相對深度經地面幾何錨定，非公尺校準，距離僅供參考"
+                // 帶產圖後端名（DA3-Small/DepthAnythingV2）；
+                // 出處不一致的圖 isStructurallySane 已擋，
+                // 此處仍以 backend 命名、不寫死任一後端。
+                return backend.relativeAnchoredDegradedReason
+                    ?? "相對深度經地面幾何錨定，非公尺校準，距離僅供參考"
             }
             return (scaleCalibrated && modelVersion != "none") ? nil
                 : "深度尺度未捲尺校準，深度距離可能偏差達 \(Int(DepthEstimator.uncalibratedScaleErrorUpperBound * 100))%"
@@ -618,6 +715,9 @@ final class DepthEstimator {
                   // fail-closed 視為不健全（P0-3）。
                   !scaleCalibrated || modelVersion != "none",
                   !isRelativeAnchored || !scaleCalibrated,
+                  // 後端出處與相對旗標須成對：相對圖冒充
+                  // metric（或 metric 圖掛相對旗標）皆不健全。
+                  backend.isRelativeAnchored == isRelativeAnchored,
                   poseTiltDeg?.isFinite ?? true,
                   poseRollDeg?.isFinite ?? true
             else { return false }
@@ -660,8 +760,8 @@ final class DepthEstimator {
         let scaleSnapshot = scaleStorage
         let backendSnapshot = backendStorage
         // 校準快照成對核對（旗標+scale+identity），不讀半套。
-        // DepthAnything 相對深度永不宣稱校準。
-        let calibratedSnapshot = backendSnapshot == .yolo26Depth
+        // 相對深度（V2/DA3-Small）永不宣稱校準。
+        let calibratedSnapshot = !backendSnapshot.isRelativeAnchored
             && calibratedStorage
             && calibratedScaleStorage == scaleStorage
             && calibratedIdentityStorage == versionStorage
@@ -684,6 +784,8 @@ final class DepthEstimator {
             return nil
         }
         let desc = model.modelDescription
+        // 輸出型別依格式契約：V2 灰階 image，YOLO/DA3-Small
+        // multiArray（此為格式差異，非相對/metric 判斷）。
         guard let input = desc.inputDescriptionsByName[inputName],
               input.type == .image,
               desc.outputDescriptionsByName[outputName]?.type
@@ -693,10 +795,12 @@ final class DepthEstimator {
             Self.log.error("depth model description no longer matches validated interface")
             return nil
         }
+        // letterbox 目標依後端契約：YOLO 用 constraint
+        // 768×768、V2 518×392、DA3-Small 504×504。
         guard let prepared = letterbox(
             pixelBuffer, constraint: input.imageConstraint,
-            targetSize: backendSnapshot == .depthAnythingV2
-                ? (518, 392) : nil) else {
+            targetSize: backendSnapshot.letterboxTargetSize
+                .map { ($0.width, $0.height) }) else {
             return nil   // letterbox 已 os_log 原因
         }
         do {
@@ -704,18 +808,42 @@ final class DepthEstimator {
                 inputName: MLFeatureValue(pixelBuffer: prepared.buffer)
             ])
             let out = try model.prediction(from: provider)
-            if backendSnapshot == .depthAnythingV2 {
-                guard let groundZ,
-                      let rel = Self.relativeDepthValues(
+            if backendSnapshot.isRelativeAnchored {
+                // 相對 inverse depth（越大越近、非公尺）：
+                // V2 為灰階 image 輸出，DA3-Small 為
+                // multiArray depth_inv [1,504,504]（讀取走
+                // strides，ANE padding 下不可假設連續）。
+                // 兩者值一律當 inverse depth 走既有地面錨定，
+                // 不疊 YOLO 尺度倍率、不宣稱校準；groundZ
+                // 缺失/錨定失敗誠實回 nil（無深度），不用
+                // 假設尺度硬湊公尺冒充 DA3-Small/V2 在線。
+                let rel: (values: [Float], width: Int,
+                          height: Int)?
+                switch backendSnapshot {
+                case .depthAnythingV2:
+                    rel = Self.relativeDepthValues(
                         from: out.featureValue(for: outputName)?
-                            .imageBufferValue),
+                            .imageBufferValue)
+                case .depthAnythingV3Small:
+                    if let arr = out.featureValue(
+                        for: outputName)?.multiArrayValue,
+                       let values = Self.multiArrayValues(
+                        arr, expectedSide: 504, multiplier: 1) {
+                        rel = (values, 504, 504)
+                    } else {
+                        rel = nil
+                    }
+                case .yolo26Depth:
+                    rel = nil   // isRelativeAnchored 已擋，防禦性
+                }
+                guard let groundZ, let rel,
                       let anchored = Self.anchorRelativeDepth(
                         rel.values, width: rel.width,
                         height: rel.height,
                         validRect: prepared.validRect,
                         groundZ: groundZ)
                 else {
-                    Self.log.error("depth-anything relative depth anchoring failed; honest no-depth")
+                    Self.log.error("relative depth anchoring failed (\(backendSnapshot.displayName, privacy: .public)); honest no-depth")
                     return nil
                 }
                 // 錨定已是公尺：不疊 YOLO 尺度倍率。
@@ -729,107 +857,37 @@ final class DepthEstimator {
                     modelVersion: identitySnapshot,
                     poseTiltDeg: poseTiltDeg,
                     poseRollDeg: poseRollDeg,
-                    isRelativeAnchored: true)
+                    isRelativeAnchored: true,
+                    backend: backendSnapshot)
                 guard Self.isDepthMapSane(map) else { return nil }
-                let fingerprint = Self.fingerprint(of: map)
-                stateLock.lock()
-                let frozen = captureT <= lastEstimateCaptureT
-                    || (lastEstimateFingerprint != nil
-                        && fingerprint == lastEstimateFingerprint)
-                if !frozen {
-                    lastEstimateCaptureT = captureT
-                    lastEstimateFingerprint = fingerprint
-                }
-                stateLock.unlock()
-                guard !frozen else { return nil }
+                guard acceptIfNotFrozen(map) else { return nil }
                 return map
             }
-            guard let arr = out.featureValue(for: outputName)?.multiArrayValue else {
-                Self.log.error("depth output \(outputName, privacy: .public) is not a multiArray")
+            // metric 公尺 multiArray（768×768）：走共用
+            // strides 讀取器並乘尺度倍率（相對後端 multiplier
+            // 為 1、值不當公尺，見上方相對分支）。
+            guard let arr = out.featureValue(for: outputName)?
+                    .multiArrayValue,
+                  let values = Self.multiArrayValues(
+                    arr, expectedSide: Self.inputSide,
+                    multiplier: Float(scaleSnapshot))
+            else {
+                Self.log.error("depth output \(outputName, privacy: .public) is not a valid multiArray")
                 return nil
             }
-            // 形狀 [1,H,W] 或 [1,1,H,W] 或 [H,W]，取最後兩維；
-            // 前導維度必須全為 1（[1,3,H,W] 之類取第一通道是猜，
-            // 不是深度圖）。注意：convert_models.py 以 quantize=16
-            // 匯出，輸出可能是 Float16，不可假設 dataPointer 是
-            // Float32（舊版會讀到垃圾值）；依 dataType 分支，並用
-            // strides 處理非連續排列，索引先驗證不越界。
-            let shape = arr.shape.map { $0.intValue }
-            let strides = arr.strides.map { $0.intValue }
-            guard (2...4).contains(shape.count), strides.count == shape.count,
-                  shape.dropLast(2).allSatisfy({ $0 == 1 }) else {
-                Self.log.error("depth output shape invalid: \(shape.description, privacy: .public)")
-                return nil
-            }
-            let h = shape[shape.count - 2], w = shape[shape.count - 1]
-            // 實際輸出須恰為契約尺寸（宣告 -1 彈性維度在此
-            // 把關；舊尺寸圖不得入庫以 768 幾何還原）。
-            guard w == Self.inputSide, h == Self.inputSide else {
-                Self.log.error("depth output dimensions invalid: \(w)x\(h)")
-                return nil
-            }
-            let rowStride = strides[strides.count - 2]
-            let colStride = strides[strides.count - 1]
-            guard rowStride > 0, colStride > 0,
-                  (h - 1) * rowStride + (w - 1) * colStride < arr.count else {
-                Self.log.error("depth output strides invalid: \(strides.description, privacy: .public) count \(arr.count)")
-                return nil
-            }
-            var values = [Float](repeating: 0, count: w * h)
-            let s = Float(scaleSnapshot)
-            switch arr.dataType {
-            case .float32:
-                let ptr = arr.dataPointer.bindMemory(to: Float.self, capacity: arr.count)
-                for y in 0..<h {
-                    for x in 0..<w {
-                        values[y * w + x] = ptr[y * rowStride + x * colStride] * s
-                    }
-                }
-            case .float16:
-                let ptr = arr.dataPointer.bindMemory(to: UInt16.self, capacity: arr.count)
-                for y in 0..<h {
-                    for x in 0..<w {
-                        values[y * w + x] = Float(Float16(bitPattern: ptr[y * rowStride + x * colStride])) * s
-                    }
-                }
-            case .double:
-                let ptr = arr.dataPointer.bindMemory(to: Double.self, capacity: arr.count)
-                for y in 0..<h {
-                    for x in 0..<w {
-                        values[y * w + x] = Float(ptr[y * rowStride + x * colStride]) * s
-                    }
-                }
-            default:
-                Self.log.error("depth output dataType unsupported: \(arr.dataType.rawValue)")
-                return nil   // int32 等非深度型別：誠實回 nil，不猜
-            }
-            let map = DepthMap(values: values, width: w, height: h,
-                               captureT: captureT, validRect: prepared.validRect,
+            let map = DepthMap(values: values,
+                               width: Self.inputSide,
+                               height: Self.inputSide,
+                               captureT: captureT,
+                               validRect: prepared.validRect,
                                scaleUsed: scaleSnapshot,
                                scaleCalibrated: calibratedSnapshot,
                                modelVersion: identitySnapshot,
                                poseTiltDeg: poseTiltDeg,
-                               poseRollDeg: poseRollDeg)
+                               poseRollDeg: poseRollDeg,
+                               backend: backendSnapshot)
             guard Self.isDepthMapSane(map) else { return nil }   // 已 os_log
-            // 凍結圖偵測（P1）：captureT 未嚴格遞增（同圖重送
-            // 重新蓋章）或內容指紋與上一張逐值全同（凍結緩衝
-            // 配新時間戳）皆拒絕，不讓舊內容成熟成 fresh。
-            // 真實靜止場景相機噪聲使深度值逐幀微變，指紋全同
-            // 只會發生在緩衝凍結。拒絕走呼叫端退避+誠實降級。
-            let fingerprint = Self.fingerprint(of: map)
-            stateLock.lock()
-            let frozen = captureT <= lastEstimateCaptureT
-                || (lastEstimateFingerprint != nil
-                    && fingerprint == lastEstimateFingerprint)
-            if !frozen {
-                lastEstimateCaptureT = captureT
-                lastEstimateFingerprint = fingerprint
-            }
-            stateLock.unlock()
-            guard !frozen else {
-                Self.log.error("depth map frozen/duplicate captureT, rejecting")
-                return nil
-            }
+            guard acceptIfNotFrozen(map) else { return nil }
             return map
         } catch {
             Self.log.error("depth prediction failed: \(error.localizedDescription, privacy: .public)")
@@ -837,7 +895,108 @@ final class DepthEstimator {
         }
     }
 
-    /// DepthAnything 灰階輸出 → 相對 inverse depth 陣列
+    /// multiArray 深度輸出 → row-major [Float]（YOLO metric
+    /// 與 DA3-Small 相對 inverse depth 共用）。
+    /// 形狀 [H,W]/[1,H,W]/[1,1,H,W]，取最後兩維且須恰為
+    /// expectedSide×expectedSide；前導維度必須全為 1
+    /// （[1,3,H,W] 之類取第一通道是猜，不是深度圖）。
+    /// 讀取必須走 strides：ANE 執行時輸出可能帶 padding
+    /// （rowStride > W），假設連續 W×H 線性讀 dataPointer
+    /// 會逐列錯位、把 pad 值當深度。依 dataType 分支
+    /// （Float16 匯出不可假設 Float32），索引先驗證不越界；
+    /// 型別/形狀/strides 任一不合回 nil 誠實無深度。
+    private static func multiArrayValues(
+        _ arr: MLMultiArray, expectedSide: Int,
+        multiplier: Float) -> [Float]? {
+        let shape = arr.shape.map { $0.intValue }
+        let strides = arr.strides.map { $0.intValue }
+        guard (2...4).contains(shape.count),
+              strides.count == shape.count,
+              shape.dropLast(2).allSatisfy({ $0 == 1 })
+        else {
+            log.error("depth output shape invalid: \(shape.description, privacy: .public)")
+            return nil
+        }
+        let h = shape[shape.count - 2], w = shape[shape.count - 1]
+        // 實際輸出須恰為契約尺寸（宣告彈性維度在此把關；
+        // 舊尺寸圖不得入庫以契約幾何還原座標）。
+        guard w == expectedSide, h == expectedSide else {
+            log.error("depth output dimensions invalid: \(w)x\(h), expected \(expectedSide)x\(expectedSide)")
+            return nil
+        }
+        let rowStride = strides[strides.count - 2]
+        let colStride = strides[strides.count - 1]
+        guard rowStride > 0, colStride > 0,
+              rowStride <= arr.count, colStride <= arr.count,
+              (h - 1) * rowStride + (w - 1) * colStride < arr.count
+        else {
+            log.error("depth output strides invalid: \(strides.description, privacy: .public) count \(arr.count)")
+            return nil
+        }
+        var values = [Float](repeating: 0, count: w * h)
+        switch arr.dataType {
+        case .float32:
+            let ptr = arr.dataPointer.bindMemory(
+                to: Float.self, capacity: arr.count)
+            for y in 0..<h {
+                for x in 0..<w {
+                    values[y * w + x] =
+                        ptr[y * rowStride + x * colStride]
+                        * multiplier
+                }
+            }
+        case .float16:
+            let ptr = arr.dataPointer.bindMemory(
+                to: UInt16.self, capacity: arr.count)
+            for y in 0..<h {
+                for x in 0..<w {
+                    values[y * w + x] =
+                        Float(Float16(bitPattern:
+                            ptr[y * rowStride + x * colStride]))
+                        * multiplier
+                }
+            }
+        case .double:
+            let ptr = arr.dataPointer.bindMemory(
+                to: Double.self, capacity: arr.count)
+            for y in 0..<h {
+                for x in 0..<w {
+                    values[y * w + x] =
+                        Float(ptr[y * rowStride + x * colStride])
+                        * multiplier
+                }
+            }
+        default:
+            log.error("depth output dataType unsupported: \(arr.dataType.rawValue)")
+            return nil   // int32 等非深度型別：誠實回 nil，不猜
+        }
+        return values
+    }
+
+    /// 凍結圖偵測（P1）：captureT 未嚴格遞增（同圖重送
+    /// 重新蓋章）或內容指紋與上一張逐值全同（凍結緩衝配
+    /// 新時間戳）皆拒絕，不讓舊內容成熟成 fresh。真實
+    /// 靜止場景相機噪聲使深度值逐幀微變，指紋全同只會
+    /// 發生在緩衝凍結。拒絕走呼叫端退避＋誠實降級。
+    /// 通過才更新閘門狀態（拒絕的圖不佔閘門）。
+    private func acceptIfNotFrozen(_ map: DepthMap) -> Bool {
+        let fingerprint = Self.fingerprint(of: map)
+        stateLock.lock()
+        let frozen = map.captureT <= lastEstimateCaptureT
+            || (lastEstimateFingerprint != nil
+                && fingerprint == lastEstimateFingerprint)
+        if !frozen {
+            lastEstimateCaptureT = map.captureT
+            lastEstimateFingerprint = fingerprint
+        }
+        stateLock.unlock()
+        if frozen {
+            Self.log.error("depth map frozen/duplicate captureT, rejecting")
+        }
+        return !frozen
+    }
+
+    /// DepthAnythingV2 灰階輸出 → 相對 inverse depth 陣列
     /// （越大越近）。支援 OneComponent16Half/32Float/8，
     /// 其餘格式回 nil 不猜通道。
     private static func relativeDepthValues(
@@ -2103,10 +2262,10 @@ final class DepthEstimator {
                 // narrowTall/isWall，兩者皆在此排除）、窄條
                 // 抽取丟棄餘部者（抽出的就是柱）、落差候選
                 // （獨立路徑不經此處）、已知 YOLO（不在此層）。
-                // DepthAnythingV2 相對錨定圖不抑制（安全
+                // 相對錨定圖（V2/DA3-Small）不抑制（安全
                 // 選擇）：相對深度經地面錨定，延伸/斜率的
                 // 公尺判準不可信，誤抑制會把真障礙洗掉；
-                // DA 模式右牆仍發障礙，但 B/C 的實測寬度
+                // 相對模式右牆仍發障礙，但 B/C 的實測寬度
                 // 薄盒＋不對稱區間已修大方塊與假侵入走廊，
                 // 殘留只是該側車道保守阻擋，不假淨空。
                 let depthP05 = pct(sortedDepths, 0.05)

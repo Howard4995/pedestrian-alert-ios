@@ -92,6 +92,12 @@
   偵測模型 classLabels 恰為 COCO 80 順序斷言（Detector 載入契約，
   缺了 bundled 標籤錯位會到真機才拒載失明）；verify_models.py
   亦須含等效 COCO_CLASS_LABELS 檢查
+- DA3-Small 四顆模型契約（da3_model_contract_errors）：project.yml
+  sources / verify_models MODELS+IO_EXPECT / verify_model_io
+  expects+恰四顆 / verify_ipa weight-min+allowlist+required /
+  workflow 模型清單+allowlist+verify 參數+weight-min env /
+  test_depth_direction 方向測試，任一面漏接 DA3（504x504 ->
+  depth_inv [1,504,504] inverse depth）即紅
 
 任一不符印 ::error:: 並 exit 1。檢查本身以 test_ci_static.py
 的合成案例驗證不會 false-pass（mode==0、fat Mach-O 等）。
@@ -187,6 +193,7 @@ _COMMAND_NEEDLES = {
     "python3 ci/static_checks.py",
     "python3 ci/test_ci_static.py",
     "python3 ci/test_bridge_contract.py",
+    "python3 ci/test_depth_direction.py",
     "python3 ci/verify_dist_repo.py",
     "python3 hotupdate/test_hotupdate.py",
     "python3 ci/verify_ipa.py",
@@ -510,6 +517,8 @@ WORKFLOW_RUN_REQUIRED = [
     ("python3 ci/test_ci_static.py", "unit test step"),
     ("python3 ci/test_bridge_contract.py",
      "Swift-Web bridge contract tests in static gate"),
+    ("python3 ci/test_depth_direction.py",
+     "DA3 inverse-depth direction contract tests in static gate"),
     ("python3 ci/verify_dist_repo.py",
      "public dist repo verify + byte-compare job"),
     ("python3 hotupdate/test_hotupdate.py",
@@ -1505,6 +1514,147 @@ def check_sources_readonly():
             "@MainActor @Sendable decisionHandler")
 
 
+
+# 四顆 bundled 模型（DA3-Small 加入後）：任一面漏接都會
+# 造成「打包有模型但沒驗」或「驗了但沒打包」的假綠。
+EXPECTED_MODELS = [
+    "YOLO26n", "YOLO26nDepth",
+    "DepthAnythingV2SmallF16", "DepthAnythingV3Small",
+]
+
+
+def da3_model_contract_errors(texts: dict) -> list:
+    """DA3/四顆模型跨檔契約（mutation 可測）。
+
+    texts keys: project / verify_models / verify_model_io /
+    verify_ipa / workflow / direction_test。檢查每一面都恰
+    接四顆且 DA3 契約（504x504 -> depth_inv [1,504,504]
+    inverse depth、weight-min 兩處一致）完整；註解提及
+    不算數的面（workflow run 行）以 effective_run_lines
+    判讀。模型檔本身與 model_hashes.json 不在此驗（主線
+    放入模型後重寫 hashes，verify_models 逐檔比對）。"""
+    errs = []
+    project = texts.get("project", "")
+    models_py = texts.get("verify_models", "")
+    io_swift = texts.get("verify_model_io", "")
+    ipa_py = texts.get("verify_ipa", "")
+    workflow = texts.get("workflow", "")
+    direction = texts.get("direction_test", "")
+    # project.yml：四顆逐檔 sources 條目（type file +
+    # buildPhase sources），不多不少。
+    pkg_paths = re.findall(
+        r"- path: Models/([A-Za-z0-9]+)\.mlpackage", project)
+    if pkg_paths != EXPECTED_MODELS:
+        errs.append(
+            f"project.yml model sources={pkg_paths}, expected "
+            f"exactly {EXPECTED_MODELS} (DA3 must be packaged)")
+    # verify_models.py：MODELS + IO_EXPECT 恰四顆、DA3 契約。
+    for name in EXPECTED_MODELS:
+        if models_py.count(f"Models/{name}.mlpackage") < 2:
+            errs.append(
+                f"verify_models.py must list {name} in both "
+                "MODELS and IO_EXPECT")
+    for needle, label in [
+            ('"image_input": ("image", 504, 504)',
+             "DA3 504x504 image input"),
+            ('"named_outputs": ["depth_inv"]',
+             "DA3 depth_inv named output"),
+            ('"exact_shape": [1, 504, 504]',
+             "DA3 depth_inv exact shape [1,504,504]"),
+            ('"inverse_depth": True',
+             "DA3 inverse-depth direction flag")]:
+        if needle not in models_py:
+            errs.append(f"verify_models.py missing {label} "
+                        f"({needle!r})")
+    # verify_model_io.swift：expects 恰四顆 + 恰四顆斷言 +
+    # DA3 exactShape/inverseDepth。
+    expect_keys = re.findall(
+        r'^    "([A-Za-z0-9]+)": Expect\(', io_swift, re.M)
+    if expect_keys != EXPECTED_MODELS:
+        errs.append(
+            f"verify_model_io.swift expects={expect_keys}, "
+            f"expected exactly {EXPECTED_MODELS}")
+    for needle, label in [
+            ("expects.count != 4",
+             "exactly-4-models assertion"),
+            ("bases.count != 4",
+             "exactly-4-paths assertion"),
+            ("exactShape: [1, 504, 504]",
+             "DA3 exactShape [1,504,504]"),
+            ('namedOutputs: ["depth_inv"]',
+             "DA3 depth_inv named output"),
+            ("inverseDepth: true",
+             "DA3 inverse-depth flag"),
+            ("imageWidth: 504, imageHeight: 504",
+             "DA3 504x504 image input")]:
+        if needle not in io_swift:
+            errs.append(f"verify_model_io.swift missing {label} "
+                        f"({needle!r})")
+    # verify_ipa.py：weight-min / allowlist / required 恰四顆。
+    for name in EXPECTED_MODELS:
+        if ipa_py.count(f'"{name}.mlmodelc"') < 2:
+            errs.append(
+                f"verify_ipa.py must list {name}.mlmodelc in "
+                "MLMODELC_WEIGHT_MIN and APP_TOP_LEVEL_ALLOWED")
+        if f'prefix + "{name}.mlmodelc/coremldata.bin"' \
+                not in ipa_py:
+            errs.append(
+                f"verify_ipa.py required entries missing "
+                f"{name}.mlmodelc/coremldata.bin")
+    # workflow：env weight-min 與 verify_ipa 一致、run 行
+    # 模型清單/allowlist/verify 參數接 DA3。
+    ipa_min = re.search(
+        r'"DepthAnythingV3Small\.mlmodelc":\s*([0-9_]+)',
+        ipa_py)
+    wf_min = re.search(
+        r'DEPTH_ANYTHING_V3_WEIGHT_MIN_BYTES:\s*"(\d+)"',
+        workflow)
+    if not ipa_min or not wf_min or int(
+            ipa_min.group(1).replace("_", "")) != int(
+            wf_min.group(1)):
+        errs.append(
+            "DA3 weight-min mismatch: verify_ipa "
+            f"{ipa_min.group(1) if ipa_min else None} vs "
+            "workflow DEPTH_ANYTHING_V3_WEIGHT_MIN_BYTES "
+            f"{wf_min.group(1) if wf_min else None}")
+    run_lines, _ = effective_run_lines(workflow)
+    run_text = "\n".join(run_lines)
+    for needle, label in [
+            ("model_ok Models/DepthAnythingV3Small.mlpackage",
+             "workflow DA3 bundled-model presence check"),
+            ('mlmodelc_ok "$APP/DepthAnythingV3Small.mlmodelc"',
+             "workflow DA3 bundle mlmodelc check"),
+            ("DepthAnythingV3Small.mlmodelc|",
+             "workflow .app allowlist DA3 entry"),
+            ("Models/DepthAnythingV3Small.mlpackage",
+             "workflow verify_model_io DA3 mlpackage param"),
+            ('"$APP/DepthAnythingV3Small.mlmodelc"',
+             "workflow verify_model_io DA3 mlmodelc param")]:
+        if needle not in run_text:
+            errs.append(f"workflow run lines missing {label} "
+                        f"({needle!r})")
+    io_runs = [line for line in run_lines
+               if "ci/verify_model_io.swift" in line
+               and "DepthAnythingV3Small" in line]
+    if len(io_runs) < 2:
+        errs.append(
+            "workflow verify_model_io.swift must pass DA3 in "
+            f"both invocations (pre-archive + compiled), "
+            f"found {len(io_runs)}")
+    # 方向測試本體：a>0 斷言與翻轉拒絕不得被刪空。
+    for needle, label in [
+            ("anchor_fit", "anchoring fit mirror"),
+            ("assertGreater(a, 0)", "fit a>0 direction assertion"),
+            ("test_metric_depth_direction_rejected",
+             "flipped-direction rejection case"),
+            ("depth_inv", "depth_inv contract reference")]:
+        if needle not in direction:
+            errs.append(
+                f"ci/test_depth_direction.py missing {label} "
+                f"({needle!r})")
+    return errs
+
+
 def check_verify_script():
     swift = read("ci/verify_model_io.swift")
     for needle, label in [
@@ -1526,6 +1676,15 @@ def check_verify_script():
             ("_class_label_errors", "classLabels order check")]:
         if needle not in models_py:
             err(f"verify_models.py missing {label} ({needle!r})")
+    for e in da3_model_contract_errors({
+            "project": read("project.yml"),
+            "verify_models": models_py,
+            "verify_model_io": swift,
+            "verify_ipa": read("ci/verify_ipa.py"),
+            "workflow": read(".github/workflows/ios.yml"),
+            "direction_test": read(
+                "ci/test_depth_direction.py")}):
+        err(e)
 
 
 def hotupdate_state_harness_errors(harness: str,

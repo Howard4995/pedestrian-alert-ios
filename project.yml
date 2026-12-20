@@ -66,6 +66,15 @@ targets:
         type: file
         buildPhase: sources
         optional: true
+      # DA3-Small：image 504x504 輸入、multiArray depth_inv
+      # [1,504,504] 輸出（inverse depth，越大越近；契約見
+      # ci/verify_models.py IO_EXPECT / ci/verify_model_io.swift）。
+      # 與其他三顆同為逐檔明列；模型檔由主線放入 Models/ 後
+      # 須重寫 ci/model_hashes.json（verify_models.py --write）。
+      - path: Models/DepthAnythingV3Small.mlpackage
+        type: file
+        buildPhase: sources
+        optional: true
       # AppIcon（1024 單尺寸，actool 生成各尺寸進 Assets.car）與
       # privacy manifest 放在 ci/ 下明列引用；缺 icon/privacy 會被
       # CI 產物斷言擋下（Assets.car / PrivacyInfo.xcprivacy 必須進 bundle）。

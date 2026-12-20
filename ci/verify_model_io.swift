@@ -1,6 +1,9 @@
 // 模型 I/O 驗證（macOS runner 上以 CoreML 本體驗，不需 pip coremltools）。
-// 用法：swift ci/verify_model_io.swift Models/YOLO26n.mlpackage Models/YOLO26nDepth.mlpackage
-//       （.mlmodelc 路徑亦可，依檔名分派預期介面；兩顆都必須給、不得重複）
+// 用法：swift ci/verify_model_io.swift Models/YOLO26n.mlpackage \
+//         Models/YOLO26nDepth.mlpackage \
+//         Models/DepthAnythingV2SmallF16.mlpackage \
+//         Models/DepthAnythingV3Small.mlpackage
+//       （.mlmodelc 路徑亦可，依檔名分派預期介面；恰四顆都必須給、不得重複）
 // 斷言與 ci/verify_models.py 的 IO_EXPECT 一致、與 Swift 端
 // validateInterface 契約一致：
 //   YOLO26n      image 輸入 640x640（舊 416 拒載），輸出恰為 coordinates + confidence
@@ -13,12 +16,18 @@
 //                名稱不限（bundled 實檔輸出名為 var_1249，ultralytics
 //                匯出不保證叫 depth；DepthEstimator 亦以「恰一路
 //                multiArray」辨識、不認名稱，寫死名稱會誤殺正常模型）
+//   DepthAnythingV2SmallF16 image 518x392，輸出恰 depth 一路 image
+//   DepthAnythingV3Small image 504x504，輸出恰 depth_inv 一路
+//                multiArray 且形狀恰 [1,504,504]（exactShape，不接受
+//                [504,504]/[1,1,504,504]/彈性維）；inverse depth
+//                越大越近（方向語意由 ci/test_depth_direction.py
+//                鏡像錨定擬合 a>0 把關；此處合成推論驗有限值+正值）
 // 另斷言：恰一路 image 輸入、無必填非 image 輸入（App 不會代填）、
 // 輸出浮點型別與形狀（-1 為彈性維度，見 DepthEstimator 形狀規則）。
 // 介面通過後再做合成推論（灰階圖、CPU only 求可重現）：輸出須存在、
 // 形狀與宣告相符（彈性維度以實際值驗）、數值全有限；偵測兩路實際
 // 列數 N 須相等且 <= 4096（宣告彈性時只有實際值能證明，NMS 兩路
-// 列數不一致或爆量真機配對必錯）；深度另須有正值
+// 列數不一致或爆量真機配對必錯）；深度（含 DA3 depth_inv）另須有正值
 // （全零/NaN 深度圖介面再對也是壞模型）。只驗介面擋不住權重損壞到
 // 輸出 NaN 的模型，故推論檢查不可省。
 // .mlpackage/.mlmodel 必須先 MLModel.compileModel(at:) 編成 .mlmodelc
@@ -33,12 +42,19 @@ import Foundation
 struct Expect {
     let imageWidth: Int
     let imageHeight: Int
-    /// 具名輸出（偵測模型）；深度模型為空，改驗 singleArrayOutput。
+    /// 具名輸出（偵測/DA2/DA3）；YOLO 深度為空，改驗 singleArrayOutput。
     let namedOutputs: [String]
-    /// 恰一路 multiArray 輸出、名稱不限（深度模型）。
+    /// 恰一路 multiArray 輸出、名稱不限（YOLO 深度模型）。
     let singleArrayOutput: Bool
     let isDepth: Bool
     var imageOutput: Bool = false
+    /// 具名 multiArray 輸出的恰確形狀（DA3 depth_inv
+    /// [1,504,504]）；nil 表示走一般形狀規則。
+    var exactShape: [Int]? = nil
+    /// inverse depth（越大越近，DA3）；合成推論正值檢查
+    /// 與 isDepth 共用，方向擬合 a>0 見
+    /// ci/test_depth_direction.py。
+    var inverseDepth: Bool = false
 }
 
 let expects: [String: Expect] = [
@@ -52,6 +68,11 @@ let expects: [String: Expect] = [
         imageWidth: 518, imageHeight: 392,
         namedOutputs: ["depth"], singleArrayOutput: false,
         isDepth: false, imageOutput: true),
+    "DepthAnythingV3Small": Expect(
+        imageWidth: 504, imageHeight: 504,
+        namedOutputs: ["depth_inv"], singleArrayOutput: false,
+        isDepth: true, exactShape: [1, 504, 504],
+        inverseDepth: true),
 ]
 
 /// COCO 80 類順序契約，須與 Sources/Detector.swift 的
@@ -87,6 +108,15 @@ func fail(_ message: String) {
 func checkShape(base: String, name: String, shape: [Int],
                 expect: Expect, declared: Bool = true,
                 constraint: MLMultiArrayConstraint? = nil) {
+    // DA3 depth_inv 恰 [1,504,504]：宣告與實際形狀皆須
+    // 逐維相等，彈性維（-1/0）/rank 漂移一律拒。
+    if let exactShape = expect.exactShape {
+        if shape != exactShape {
+            fail("\(base): output '\(name)' shape \(shape), "
+                + "expected exactly \(exactShape)")
+        }
+        return
+    }
     // 宣告形狀含 0/空時鏡像 Detector 的 shapeRange 證明：
     // 列數 range 上界 >0、末維 range 涵蓋 4/80，固定
     // 0 列壞模型 CI 先擋，不等真機拒載。無界上界哨兵
@@ -306,7 +336,11 @@ func syntheticInference(base: String, model: MLModel, expect: Expect) {
         }
         if expect.isDepth && positive == 0 {
             fail("\(base): depth output '\(name)' has no positive values "
-                + "(min=\(minValue) max=\(maxValue)); not a depth map")
+                + "(min=\(minValue) max=\(maxValue)); not a depth map"
+                + (expect.inverseDepth
+                    ? " (inverse depth must have positive values, "
+                        + "larger = nearer)"
+                    : ""))
         }
         print("[infer] \(base).\(name): shape=\(shape) "
             + "count=\(array.count) min=\(minValue) max=\(maxValue)")
@@ -343,12 +377,18 @@ func syntheticInference(base: String, model: MLModel, expect: Expect) {
 }
 
 let paths = Array(CommandLine.arguments.dropFirst())
-// 兩顆都必須驗、不得重複或缺席：只給一顆就放行等於另一顆沒驗。
+// 恰四顆都必須驗、不得重複或缺席：少給一顆就放行等於
+// 那顆沒驗（DA3 漏給時 inverse-depth 契約完全沒把關）。
 let bases = paths.map {
     URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent
 }
-if Set(bases) != Set(expects.keys) || bases.count != expects.count {
-    fail("expected exactly YOLO26n, YOLO26nDepth and DepthAnythingV2SmallF16 paths, "
+if expects.count != 4 {
+    fail("expects table must define exactly 4 models, "
+        + "found \(expects.count): \(expects.keys.sorted())")
+}
+if Set(bases) != Set(expects.keys) || bases.count != 4 {
+    fail("expected exactly 4 model paths (YOLO26n, YOLO26nDepth, "
+        + "DepthAnythingV2SmallF16, DepthAnythingV3Small), "
         + "got \(bases)")
 }
 
@@ -540,6 +580,7 @@ if failures > 0 {
     print("::error::model I/O verification failed (\(failures) problem(s))")
     exit(1)
 }
-print("Model I/O verified (interface + COCO-80 classLabels order + "
-    + "synthetic inference finite/shaped; depth output is the "
-    + "single multiArray, name-agnostic)")
+print("Model I/O verified (exactly 4 models; interface + "
+    + "COCO-80 classLabels order + synthetic inference "
+    + "finite/shaped/positive depth; DA3 depth_inv exactly "
+    + "[1,504,504] inverse depth)")
