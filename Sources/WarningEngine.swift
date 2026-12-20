@@ -5415,12 +5415,13 @@ final class WarningEngine: ObservableObject {
                         }
                         return s
                     }
-                    let candCorridor = cand.lat.map {
-                        abs($0) <= GroundGeometry.corridorHalfWidthM + 0.35
-                            + (cand.dist ?? 3) * 0.12
-                            + (cand.det.widthTruncated ? 0.4 : 0)
-                    }
-                        ?? (abs(cand.bearing) <= 15)
+                    let candHalfWidth: Double = 0.35
+                        + (cand.dist ?? 3) * 0.12
+                        + (cand.det.widthTruncated ? 0.4 : 0.0)
+                    let candCorridor: Bool = cand.lat.map {
+                        abs($0) <= GroundGeometry.corridorHalfWidthM
+                            + candHalfWidth
+                    } ?? (abs(cand.bearing) <= 15)
                     let candLevel = Self.levelFor(
                         dist: cand.dist.map { $0 * cand.levelDistFactor },
                         inCorridor: candCorridor, ttc: nil, closing: 0, hot: snap.hot)
