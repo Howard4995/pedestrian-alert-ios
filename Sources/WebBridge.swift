@@ -635,7 +635,7 @@ struct WebUIView: UIViewRepresentable {
         private var staleResolutionReloads = 0
         /// bridge 死亡原因（discard reason 分級依據，見
         /// discardReason(for:version:)）。
-        private enum DeadBridgeCause {
+        private enum DeadBridgeCause: String {
             case jsFreeze            // ready 後 eval/ack 逾時
             case evalFailure         // render 連續 throw/缺失
             case readyTimeout        // 分段 ready 逾時（未 ready）
@@ -784,6 +784,8 @@ struct WebUIView: UIViewRepresentable {
                         || self.loadPhase == .committed
                         || self.loadPhase == .finished else { return }
                 self.readyGeneration = self.loadGeneration
+                WebDiagnostics.shared.setReady(
+                    "ready gen=\(self.loadGeneration) url=\(self.webView?.url?.absoluteString ?? "nil")")
                 self.loadPhase = .ready
                 self.jsReady = true
                 // recoveryAttempts / invalidatedLoadedVersion 等
@@ -861,6 +863,8 @@ struct WebUIView: UIViewRepresentable {
                 // 標記並回報實際載入版號供健康確認。stale 畫面
                 // 的 ack 亦算（畫面誠實 slate，非假綠）。
                 if self.paintConfirmedGeneration != self.loadGeneration {
+                    WebDiagnostics.shared.setAck(
+                        "首幀 paint-ack gen=\(self.loadGeneration) seq=\(ackSeq)")
                     self.paintConfirmedGeneration = self.loadGeneration
                     self.recoveryAttempts = 0
                     self.invalidatedLoadedVersion = nil
@@ -1164,6 +1168,8 @@ struct WebUIView: UIViewRepresentable {
             reloadDeferred = false
             recovering = false
             guard var resolution = WebUILoader.resolve() else {
+                WebDiagnostics.shared.setCause("resolve 失敗停備援")
+                WebDiagnostics.shared.setReady("未 ready（resolve 失敗）")
                 readyTimeout?.cancel(); readyTimeout = nil
                 loadPhase = .idle
                 jsReady = false
@@ -1188,6 +1194,8 @@ struct WebUIView: UIViewRepresentable {
             if let pending = pendingDiscard,
                resolution.source == .hotUpdate,
                resolution.version == pending.version {
+                WebDiagnostics.shared.log(
+                    "pendingDiscard 擋載 version=\(pending.version) 停備援")
                 loadPhase = .idle
                 jsReady = false
                 onLoadFailed?(true)
@@ -1273,6 +1281,12 @@ struct WebUIView: UIViewRepresentable {
             loadedVersion = resolution.version
             loadedSource = resolution.source
             loadedRootURL = resolution.rootURL.standardizedFileURL
+            WebDiagnostics.shared.setDocumentURL(
+                resolution.indexURL.absoluteString)
+            WebDiagnostics.shared.log(
+                "load version=\(resolution.version) source=\(resolution.source) root=\(resolution.rootURL.absoluteString)")
+            WebDiagnostics.shared.setReady("載入中（未 ready）")
+            WebDiagnostics.shared.setAck("等待首幀 ack")
             jsReady = false
             lastPayloadJSON = ""
             lastAckedPayloadJSON = ""
@@ -1335,6 +1349,8 @@ struct WebUIView: UIViewRepresentable {
                         resolutionToLoad)
                 guard stillValid else {
                     guard self.staleResolutionReloads < 2 else {
+                        WebDiagnostics.shared.setCause(
+                            "stale resolution 重試超限停備援")
                         self.loadPhase = .idle
                         self.jsReady = false
                         self.readyTimeout?.cancel()
@@ -1353,6 +1369,8 @@ struct WebUIView: UIViewRepresentable {
                     self.nowUptime() + Self.commitTimeoutSeconds,
                     self.hardDeadlineAt)
                 self.scheduleReadyDeadline(generation: generation)
+                WebDiagnostics.shared.log(
+                    "loadFileURL \(resolutionToLoad.indexURL.absoluteString)")
                 webView.loadFileURL(resolutionToLoad.indexURL,
                                     allowingReadAccessTo:
                                         resolutionToLoad.rootURL)
@@ -1380,6 +1398,16 @@ struct WebUIView: UIViewRepresentable {
                           self.suspendedAt == nil,
                           UIApplication.shared.applicationState == .active
                     else { return }
+                    // 子資源探針：分辨 bridge.js 被擋/未載入與 JS 自身壞。
+                    let probeGen = generation
+                    self.webView?.evaluateJavaScript(
+                        "typeof window.PedestrianUI+'|'+document.readyState+'|css='+document.styleSheets.length+'|res='+performance.getEntriesByType('resource').map(r=>r.name.split('/').pop()+':'+Math.round(r.transferSize)).join(',')+'|'+location.href"
+                    ) { result, error in
+                        MainActor.assumeIsolated {
+                            WebDiagnostics.shared.log(
+                                "readyTimeout probe gen=\(probeGen) result=\(String(describing: result)) error=\(String(describing: error))")
+                        }
+                    }
                     self.recoverFromDeadBridge(cause: .readyTimeout)
                 }
             }
@@ -1410,44 +1438,35 @@ struct WebUIView: UIViewRepresentable {
                                          completion: @escaping @MainActor (Bool) -> Void) {
             guard let webView else { completion(false); return }
             let controller = webView.configuration.userContentController
-            var rootStrings: [String] = []
-            for candidate in [root.standardizedFileURL,
-                              root.standardizedFileURL.resolvingSymlinksInPath()] {
-                var string = candidate.absoluteString
-                if !string.hasSuffix("/") { string += "/" }
-                if !rootStrings.contains(string) { rootStrings.append(string) }
-            }
+            // P0-1 放寬 pattern：舊 exact-match 綁 canonical 根路徑
+            // 拼法（/private 前綴、symlink、percent-encode 任一不符
+            // 即三檔被自己的 block .* 擋死、永不 ready）。改只認
+            // file:// + 任一目錄 + 三檔檔名結尾；實際可讀範圍仍由
+            // loadFileURL allowingReadAccessTo 根目錄鎖死，導航鎖
+            // 亦只放行目前根目錄 index.html，放寬不開新讀取面。
             var ruleObjects: [[String: Any]] = [
                 ["trigger": ["url-filter": ".*"],
                  "action": ["type": "block"]],
             ]
-            // 只跳脫 content-blocker regex 子集的 meta 字元；
-            // 其餘（/ : - 等）保持字面。rootString 為
-            // absoluteString（已 percent-encode，純 ASCII），
-            // 符合 url-filter ASCII 限制。
-            func escapeLiteral(_ text: String) -> String {
-                var escaped = ""
-                for character in text {
-                    if "\\.^$*+?()[]{}|".contains(character) {
-                        escaped.append("\\")
-                    }
-                    escaped.append(character)
-                }
-                return escaped
+            for fileName in ["index.html", "style.css", "bridge.js"] {
+                let escaped = fileName.replacingOccurrences(
+                    of: ".", with: "\\.")
+                let pattern = "^file://.*/\(escaped)$"
+                ruleObjects.append(
+                    ["trigger": ["url-filter": pattern,
+                                 "url-filter-is-case-sensitive": true]
+                        as [String: Any],
+                     "action": ["type": "ignore-previous-rules"]])
             }
-            for rootString in rootStrings {
-                // 每檔一條規則（無 alternation，見上方 P0 註解）；
-                // url-filter 預設大小寫不敏感，明示 false，
-                // canonical URL 路徑大小寫（WebUI/UUID）不誤擋。
-                for fileName in ["index.html", "style.css", "bridge.js"] {
-                    let pattern = "^" + escapeLiteral(rootString)
-                        + escapeLiteral(fileName) + "$"
-                    ruleObjects.append(
-                        ["trigger": ["url-filter": pattern,
-                                     "url-filter-is-case-sensitive": false],
-                         "action": ["type": "ignore-previous-rules"]])
-                }
+            // query/fragment 後綴繞過檔名白名單（version.json?x=/bridge.js）
+            // 一律再擋：三檔正常引用無 query/fragment。
+            for suffix in [".*\\?.*", ".*#.*"] {
+                ruleObjects.append(
+                    ["trigger": ["url-filter": suffix],
+                     "action": ["type": "block"]])
             }
+            WebDiagnostics.shared.log(
+                "contentRule patterns=3x ^file://.*/檔名$ + block query/fragment root=\(root.absoluteString)")
             // JSONSerialization 產生規則字串，不手寫跳脫（反斜線/
             // 引號跳脫錯誤會讓編譯必失敗、介面永遠進備援）。
             guard let rulesData = try? JSONSerialization.data(
@@ -1461,16 +1480,24 @@ struct WebUIView: UIViewRepresentable {
             let identifier = "pedestrian-webui-" + String(digest.prefix(32))
             if ruleListController === controller,
                ruleListIdentifier == identifier {
+                WebDiagnostics.shared.setContentRuleError(
+                    "無（cache hit）")
                 completion(true)
                 return
             }
             WKContentRuleListStore.default().compileContentRuleList(
                 forIdentifier: identifier, encodedContentRuleList: rules)
-            { [weak self, weak controller] ruleList, _ in
+            { [weak self, weak controller] ruleList, compileError in
                 MainActor.assumeIsolated {
                     guard let self, !self.detached else { return }
                     let isCurrentGeneration =
                         self.loadGeneration == generation
+                    if ruleList == nil, isCurrentGeneration {
+                        let ns = compileError as NSError?
+                        WebDiagnostics.shared.setContentRuleError(
+                            ns.map { "\($0.domain) code=\($0.code) \($0.localizedDescription)" }
+                                ?? "ruleList=nil 無 error")
+                    }
                     guard let ruleList, let controller,
                           self.webView?.configuration
                             .userContentController === controller
@@ -1486,9 +1513,20 @@ struct WebUIView: UIViewRepresentable {
                     // 現行三檔）。過期者直接丟棄、不呼叫
                     // completion；現行世代自己的 install 負責
                     // 掛規則，導航前必經該步。
-                    guard isCurrentGeneration else { return }
+                    guard isCurrentGeneration else {
+                        WebDiagnostics.shared.log(
+                            "contentRule 過期世代回呼丟棄 gen=\(generation)")
+                        return
+                    }
+                    if let compileError {
+                        let ns = compileError as NSError
+                        WebDiagnostics.shared.setContentRuleError(
+                            "\(ns.domain) code=\(ns.code) \(ns.localizedDescription)")
+                    }
                     controller.removeAllContentRuleLists()
                     controller.add(ruleList)
+                    WebDiagnostics.shared.setContentRuleError(
+                        "無（編譯成功已掛載）")
                     self.ruleListController = controller
                     self.ruleListIdentifier = identifier
                     completion(true)
@@ -1509,11 +1547,21 @@ struct WebUIView: UIViewRepresentable {
         /// 恢復期間只停顯示層推送，原生警告聲音/震動不受影響；
         /// gate 關閉新世代訊息但 stop 仍放行，使用者可停。
         private func recoverFromDeadBridge(cause: DeadBridgeCause) {
-            guard !detached else { return }
+            guard !detached else {
+                WebDiagnostics.shared.log(
+                    "recover 忽略（detached）cause=\(cause.rawValue)")
+                return
+            }
             guard !recovering else {
+                WebDiagnostics.shared.log(
+                    "recover 重複忽略 cause=\(cause.rawValue)")
                 onLoadFailed?(true)
                 return
             }
+            WebDiagnostics.shared.setCause(
+                "\(cause.rawValue) phase=\(loadPhase) gen=\(loadGeneration) url=\(webView?.url?.absoluteString ?? "nil")")
+            WebDiagnostics.shared.log(
+                "死亡前 ready=\(WebDiagnostics.shared.readyState) ack=\(WebDiagnostics.shared.ackState)")
             recovering = true
             jsReady = false
             loadPhase = .idle
@@ -1588,6 +1636,8 @@ struct WebUIView: UIViewRepresentable {
             guard recoveryAttempts < Self.maxRecoveryAttempts,
                   recoveryTimestamps.count <= Self.maxRecoveriesPerMinute
             else {
+                WebDiagnostics.shared.log(
+                    "恢復額度耗盡停備援 attempts=\(recoveryAttempts)")
                 onLoadFailed?(true)   // 停在原生備援，等使用者按重新載入
                 return
             }
@@ -1859,7 +1909,9 @@ struct WebUIView: UIViewRepresentable {
                     guard let self, !self.detached,
                           self.loadGeneration == generation else { return }
                     self.evalPending[evalID] = nil
-                    if error != nil {
+                    if let error {
+                        WebDiagnostics.shared.log(
+                            "eval error gen=\(generation) \((error as NSError).domain) code=\((error as NSError).code) \(error.localizedDescription)")
                         self.evalFailures += 1
                         // 送達失敗不留去重指紋：下一 tick 立即重送，
                         // 不等心跳。
@@ -1912,6 +1964,8 @@ struct WebUIView: UIViewRepresentable {
                     || navigationAction.navigationType == .reload,
                   isAllowedIndexURL(navigationAction.request.url)
             else {
+                WebDiagnostics.shared.log(
+                    "navigation cancel url=\(navigationAction.request.url?.absoluteString ?? "nil") type=\(navigationAction.navigationType.rawValue) main=\(navigationAction.sourceFrame.isMainFrame)")
                 decisionHandler(.cancel)
                 return
             }
@@ -1937,6 +1991,10 @@ struct WebUIView: UIViewRepresentable {
                 }
                 loadGeneration += 1
                 let generation = loadGeneration
+                WebDiagnostics.shared.log(
+                    "JS 自行 reload gen=\(generation)")
+                WebDiagnostics.shared.setReady("JS reload 中（未 ready）")
+                WebDiagnostics.shared.setAck("JS reload 中（未 ack）")
                 jsReady = false
                 recovering = false
                 evalPending = [:]
@@ -1984,6 +2042,8 @@ struct WebUIView: UIViewRepresentable {
         func webView(_ webView: WKWebView,
                      didCommit navigation: WKNavigation!) {
             guard loadPhase == .loading else { return }
+            WebDiagnostics.shared.log(
+                "didCommit url=\(webView.url?.absoluteString ?? "nil")")
             loadPhase = .committed
             phaseDeadlineAt = min(
                 nowUptime() + Self.committedReadyTimeoutSeconds,
@@ -1996,6 +2056,8 @@ struct WebUIView: UIViewRepresentable {
                      didFinish navigation: WKNavigation!) {
             guard loadPhase == .loading || loadPhase == .committed
             else { return }
+            WebDiagnostics.shared.log(
+                "didFinish url=\(webView.url?.absoluteString ?? "nil")")
             loadPhase = .finished
             phaseDeadlineAt = min(
                 nowUptime() + Self.finishedReadyTimeoutSeconds,
@@ -2015,6 +2077,8 @@ struct WebUIView: UIViewRepresentable {
         /// 迴圈。其餘失敗才恢復。
         private func handleLoadFailure(_ error: Error) {
             let nsError = error as NSError
+            WebDiagnostics.shared.log(
+                "navigationFailure \(nsError.domain) code=\(nsError.code) \(nsError.localizedDescription) url=\(webView?.url?.absoluteString ?? "nil")")
             if nsError.code == NSURLErrorCancelled { return }
             // 102 = WebKitErrorDomain 的 frame load interrupted
             // （政策取消導航）；WKError.Code 無此 case（其值為
@@ -2174,7 +2238,13 @@ private final class WebMessageGate: NSObject, WKScriptMessageHandler {
                   genNumber.doubleValue == Double(generation),
                   generation >= 0,
                   consumeBucket("ack", capacity: 40, refillPerSecond: 40)
-            else { return }
+            else {
+                MainActor.assumeIsolated {
+                    WebDiagnostics.shared.log(
+                        "gate ack 丟棄 gen=\(String(describing: body["gen"])) 目前世代=\(generation)")
+                }
+                return
+            }
         case "settings":
             if !consumeBucket("settings", capacity: 20, refillPerSecond: 20) {
                 // 超額不直接丟棄最終值：保留最新一筆延遲轉交，
@@ -2192,12 +2262,24 @@ private final class WebMessageGate: NSObject, WKScriptMessageHandler {
             // 誤殺；每世代仍只轉交一次（readySeen 把關）。
             guard !readySeen, pendingReadyMessage == nil,
                   consumeBucket("ready", capacity: 3, refillPerSecond: 1)
-            else { return }
+            else {
+                MainActor.assumeIsolated {
+                    WebDiagnostics.shared.log(
+                        "gate ready 丟棄 readySeen=\(readySeen) pending=\(pendingReadyMessage != nil) gen=\(generation)")
+                }
+                return
+            }
         default:
             guard consumeBucket("control", capacity: 10, refillPerSecond: 10)
             else { return }
         }
-        guard isAllowedFrame(message) else { return }
+        guard isAllowedFrame(message) else {
+            MainActor.assumeIsolated {
+                WebDiagnostics.shared.log(
+                    "gate frame URL 不符丟棄 type=\(type) url=\(message.frameInfo.request.url?.absoluteString ?? "nil")")
+            }
+            return
+        }
         if type == "ready" {
             guard !readySeen else { return }
             if accepting {

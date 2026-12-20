@@ -2028,6 +2028,9 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var webUILoadFailed = false
+    /// WebUI 橋接診斷 log（備援畫面顯示/複製/分享）。
+    @ObservedObject private var webDiag = WebDiagnostics.shared
+    @State private var logCopied = false
     /// 切出前景（鎖屏/來電/切 App）的不透明原生遮罩。回前景後預設
     /// 保留到使用者明確選擇（啟動/顯示介面），或偵測仍在跑且新鮮幀
     /// 已驗證（授權對話框等短暫 inactive）才自動解除——回前景瞬間
@@ -2131,6 +2134,7 @@ struct ContentView: View {
             }
             if webUILoadFailed {
                 fallback
+                    .accessibilityHidden(sceneCoverVisible)
             }
             if sceneCoverVisible {
                 sceneCover
@@ -3234,6 +3238,7 @@ struct ContentView: View {
         .accessibilityHint(engine.isRunning
             ? "立即停止相機與警告"
             : "啟動後等待第一幀結果前無法確認前方是否安全")
+        .accessibilitySortPriority(10)
     }
 
     // MARK: - 切出前景遮罩
@@ -3283,6 +3288,7 @@ struct ContentView: View {
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
                     statusDetailLines
+                    webDiagnosticsPanel
                 }
                 .foregroundStyle(PedNativeTheme.ink)
                 .padding(.horizontal, 20)
@@ -3413,6 +3419,7 @@ struct ContentView: View {
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
                     statusDetailLines
+                    webDiagnosticsPanel
                 }
                 .foregroundStyle(PedNativeTheme.ink)
                 .padding(.horizontal, 20)
@@ -3473,6 +3480,61 @@ struct ContentView: View {
             }
         }
         .accessibilityElement(children: .contain)
+    }
+
+    /// 診斷 log 面板：死因/content rule 錯誤/document URL/
+    /// ready/ack 狀態 + 最近 log 行，附複製/分享按鈕回報定位。
+    private var webDiagnosticsPanel: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("診斷 log")
+                .font(.system(size: 17, weight: .semibold))
+            Text("死因：\(webDiag.lastCause)")
+            Text("content rule 錯誤：\(webDiag.contentRuleError)")
+            Text("document URL：\(webDiag.documentURL)")
+            Text("ready：\(webDiag.readyState)")
+            Text("ack：\(webDiag.ackState)")
+            ForEach(Array(webDiag.lines.suffix(12).enumerated()),
+                    id: \.offset) { _, line in
+                Text(line)
+                    .font(.system(size: 11, design: .monospaced))
+            }
+            HStack(spacing: 12) {
+                Button {
+                    UIPasteboard.general.setItems([["public.utf8-plain-text": webDiag.exportText()]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(3600)])
+                    logCopied = true
+                } label: {
+                    Text(logCopied ? "已複製 log" : "複製 log")
+                        .font(.system(size: 17, weight: .semibold))
+                        .frame(maxWidth: .infinity, minHeight: 50)
+                }
+                .foregroundStyle(PedNativeTheme.ink)
+                .pedNativeCapsule(fill: PedNativeTheme.glassOverWeb)
+                ShareLink(item: webDiag.exportText()) {
+                    // 偵測中分享 sheet 會蓋停止鈕：停用並明示先停止
+
+                    Text("分享 log")
+                        .font(.system(size: 17, weight: .semibold))
+                        .frame(maxWidth: .infinity, minHeight: 50)
+                }
+                .foregroundStyle(PedNativeTheme.ink)
+                .pedNativeCapsule(fill: PedNativeTheme.glassOverWeb)
+                .disabled(engine.isRunning)
+                .accessibilityHint(engine.isRunning
+                    ? "偵測中請先停止再分享 log" : "分享完整診斷 log")
+            }
+            if engine.isRunning {
+                Text("偵測中分享已停用（避免蓋住停止鈕），請先停止；複製仍可用。")
+            }
+        }
+        .font(.system(size: 13))
+        .foregroundStyle(PedNativeTheme.ink2)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .background(PedNativeTheme.glassOverWeb)
+        .clipShape(RoundedRectangle(cornerRadius: 24,
+                                    style: .continuous))
+        .textSelection(.enabled)
+        .onChange(of: webDiag.lines.last) { _, _ in logCopied = false }
     }
 
     /// 備援橫幅色只由原生等級決定；clear 且閘門未開不給綠（fail-closed）。
