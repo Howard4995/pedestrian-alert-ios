@@ -112,6 +112,10 @@ struct WebUIPayload: Encodable {
         /// 舊殼缺欄，JS 視為未判定（false），文案仍由
         /// statusText 區分。
         var onRoad: Bool = false
+        /// 側邊弱提示（路緣進走廊、中心線未合格）：
+        /// 不報距離、不延伸雷達，膠囊 rangeM=6 仍可見。
+        /// 舊殼缺欄 JS 視為 false，文案仍由 statusText 區分。
+        var sideRoad: Bool = false
         var accuracyM: Double?
         /// 最近車路路寬來源（width:carriageway/width/
         /// est_width/lanes/default/area）與採用寬度；
@@ -119,6 +123,12 @@ struct WebUIPayload: Encodable {
         /// 舊殼缺欄，JS 視為來源不明。
         var widthSource: String? = nil
         var nearestWidthM: Double? = nil
+        /// waiting 原因分流（locating/querying/backoff/
+        /// poorAccuracy/loadShed）與退避/間隔等待約略
+        /// 重試秒數；非 waiting 為 nil（省略 key，舊包
+        /// 忽略、缺欄 JS 只看 statusText）。
+        var waitingReason: String? = nil
+        var retryInS: Int? = nil
         var statusText: String
         var segments: [[[Double]]]  // polygon [lat,fwd]
         var attribution: String = "© OpenStreetMap contributors"
@@ -528,6 +538,31 @@ extension WarningEngine {
             }) else { return nil }
             return ring
         }()
+        // 前方車路 DTO 新鮮度全閘（單一謂詞）：status/
+        // statusText/nearestRoadM/accuracyM 與 segments/
+        // onRoad/widthSource/nearestWidthM/displayRangeM
+        // （含 bev.rangeM）同進同出。舊法只閘後半組，狀態
+        // 過期後膠囊仍殘留舊宣稱（「最近邊約 X 公尺」/
+        // onRoad/poorGPS 文案），與已清空的段/距離自相
+        // 矛盾。未偵測或開關關閉（status=off）一律 off＋
+        // 關閉文案、其餘欄位清空，不把 disabled 誤報成
+        // waiting；偵測中且已啟用但錨點逾 freshnessWindowS
+        // 改 waiting＋過期文案（膠囊可見的誠實降級），
+        // 不沿用舊 status/statusText/距離/精度。
+        let roadFresh = isRunning
+            && roadAheadState.status != "off"
+            && ProcessInfo.processInfo.systemUptime
+                - roadAheadState.updatedUptime
+                <= RoadAhead.Parameters.freshnessWindowS
+        let roadStatus = roadFresh
+            ? roadAheadState.status
+            : (isRunning && roadAheadState.status != "off"
+                ? "waiting" : "off")
+        let roadStatusText = roadFresh
+            ? trunc(roadAheadState.statusText, 100)
+            : (roadStatus == "waiting"
+                ? "前方車路：資料過期，維持 6 公尺，未提示不代表無路口"
+                : "前方車路：關閉")
         return WebUIPayload(
             // JS schema 上限 86400000：超齡狀態夾上限仍是 stale，
             // 不可因年齡欄位本身超限整包被打回、ack 停擺。
@@ -590,10 +625,7 @@ extension WarningEngine {
                             walkSpeed: clampFin(walkSpeed, 0.6, 2.2, 2),
                             previewOn: previewOn, soundOn: soundOn,
                             vibrationOn: vibrationOn, depthOn: depthOn),
-            bev: .init(rangeM: (isRunning
-                           && ProcessInfo.processInfo.systemUptime
-                               - roadAheadState.updatedUptime
-                               <= RoadAhead.Parameters.freshnessWindowS)
+            bev: .init(rangeM: roadFresh
                            ? roadAheadState.displayRangeM : 6.0,
                        corridorHalfM: GroundGeometry.corridorHalfWidthM,
                        hfovDeg: clampFin(hfovDeg, 10, 180, 1),
@@ -602,42 +634,50 @@ extension WarningEngine {
                        visiblePolygon: visiblePolygon),
             obstacles: obstacleDTOs,
             roadAhead: .init(
-                status: roadAheadState.status,
-                displayRangeM: (ProcessInfo.processInfo.systemUptime
-                    - roadAheadState.updatedUptime
-                    <= RoadAhead.Parameters.freshnessWindowS)
+                status: roadStatus,
+                displayRangeM: roadFresh
                     ? roadAheadState.displayRangeM : 6.0,
                 // 整數公尺：GPS/朝向誤差下 0.1m 是假精確
                 nearestRoadM: clampOpt(
-                    roadAheadState.nearestRoadM, 0, 30, 0),
-                onRoad: isRunning
-                    && ProcessInfo.processInfo.systemUptime
-                        - roadAheadState.updatedUptime
-                        <= RoadAhead.Parameters.freshnessWindowS
-                    && roadAheadState.onRoad,
-                accuracyM: clampOpt(roadAheadState.accuracyM, 0, 100, 0),
-                widthSource: (isRunning
-                    && ProcessInfo.processInfo.systemUptime
-                        - roadAheadState.updatedUptime
-                    <= RoadAhead.Parameters.freshnessWindowS)
+                    roadFresh ? roadAheadState.nearestRoadM : nil,
+                    0, 30, 0),
+                onRoad: roadFresh && roadAheadState.onRoad,
+                sideRoad: roadFresh && roadAheadState.sideRoad,
+                accuracyM: clampOpt(
+                    roadFresh ? roadAheadState.accuracyM : nil,
+                    0, 100, 0),
+                widthSource: roadFresh
                     ? roadAheadState.widthSource : nil,
                 nearestWidthM: clampOpt(
-                    (isRunning
-                        && ProcessInfo.processInfo.systemUptime
-                            - roadAheadState.updatedUptime
-                        <= RoadAhead.Parameters.freshnessWindowS)
-                        ? roadAheadState.nearestWidthM : nil,
+                    roadFresh ? roadAheadState.nearestWidthM : nil,
                     0, 60, 1),
-                statusText: trunc(roadAheadState.statusText, 100),
-                segments: ((isRunning
-                    && ProcessInfo.processInfo.systemUptime
-                        - roadAheadState.updatedUptime
-                        <= RoadAhead.Parameters.freshnessWindowS)
+                waitingReason: roadFresh
+                    ? roadAheadState.waitingReason : nil,
+                retryInS: roadFresh
+                    ? roadAheadState.retryInS.map {
+                        min(max($0, 0), 300)
+                    } : nil,
+                statusText: roadStatusText,
+                // 座標 3 位小數（1mm）：舊 0.1m 四捨五入
+                // 會把窄耳/近共線點壓成重複或共線，JS
+                // 耳切找不到耳停損少畫整塊路面。顯示幾何
+                // 精度非距離宣稱（nearest 仍整數公尺）。
+                // 四捨五入後去重（含首尾），<3 點整段丟，
+                // 不送退化段讓 JS sanitize 整段陪葬。
+                segments: (roadFresh
                     ? roadAheadState.segments : [])
-                    .prefix(24).map { seg in
-                        seg.polygon.map {
-                            [fin($0.lat, 1), fin($0.fwd, 1)]
+                    .prefix(24).compactMap { seg in
+                        var pts: [[Double]] = []
+                        for pt in seg.polygon {
+                            let q = [fin(pt.lat, 3),
+                                     fin(pt.fwd, 3)]
+                            if pts.last != q { pts.append(q) }
                         }
+                        if pts.count > 1,
+                           pts.first == pts.last {
+                            pts.removeLast()
+                        }
+                        return pts.count >= 3 ? pts : nil
                     }),
             sideWalls: .init(
                 left: .init(

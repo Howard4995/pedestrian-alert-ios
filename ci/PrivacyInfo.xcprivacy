@@ -8,8 +8,10 @@
   - 唯一蒐集宣告：精確位置（NSPrivacyCollectedDataTypePreciseLocation）。
     前方車路（RoadAhead）開關預設關；使用者開啟且偵測中才定位，
     座標四捨五入小數 5 位（約 1.1m，仍屬 Apple 定義的 precise）
-    送 OpenStreetMap Overpass（overpass-api.de）查前方車行路面，
-    不附帳號/裝置 ID、不存軌跡。故 linked=false（不與身分連結）、
+    送 Overpass（主站 overpass-api.de 或備援站 overpass.kumi.systems）查前方車行路面，
+    不附帳號/裝置 ID、App 不存軌跡；伺服器端可能依其政策
+    記錄 IP 位址、User-Agent 與查詢座標/時間，App 無法
+    控制該記錄（揭露文案已同步 ContentView/index/Info.plist）。故 linked=false（不與身分連結）、
     tracking=false（非跨 App/網站追蹤）、purpose 僅
     AppFunctionality（前方車路顯示）。關閉開關即不定位、不送座標；
     日後若改送出內容/對象/用途，須同步改本宣告。

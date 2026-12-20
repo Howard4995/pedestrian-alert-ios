@@ -625,7 +625,8 @@ final class WarningEngine: ObservableObject {
     /// 開啟當下才請求定位授權；偵測中查周圍30m車行道路，
     /// 前方有車路雷達延伸10m（6-10m未偵測留空），無則6m。
     /// display-only，不影響警告/綠燈。座標四捨五入送
-    /// Overpass（OSM），關閉清快取。
+    /// Overpass（主站 overpass-api.de 或備援站 overpass.kumi.systems），伺服器可能記錄 IP/UA，
+    /// 關閉清快取。
     @Published var roadAheadEnabled: Bool = false {
         didSet {
             UserDefaults.standard.set(roadAheadEnabled,
@@ -2029,6 +2030,8 @@ final class WarningEngine: ObservableObject {
                     + " headingAccDeg=" + (s.headingAccuracyDeg.map {
                         String(format: "%.0f", $0) } ?? "-")
                     + " widthSrc=\(s.widthSource ?? "-")"
+                    + " wait=\(s.waitingReason ?? "-")"
+                    + " retryIn=\(s.retryInS.map(String.init) ?? "-")"
                     + " widthM=" + (s.nearestWidthM.map {
                         String(format: "%.1f", $0) } ?? "-")
                     + " query=\(s.queryStatus)"
@@ -3631,7 +3634,74 @@ final class WarningEngine: ObservableObject {
         guard pipEnabled, let pip,
               pipPhase == .armed || pipPhase == .active
         else { return }
+        // 走廊覆蓋閘門（藍帶宣稱）：gateReady 只代表傾角
+        // 閘門通過，降級中（深度關閉/過期/未掃描、盲區
+        // 過大、未校準、fps 過慢等 degradedReasons 非空）
+        // 仍為 true——只看它 PiP 會畫滿藍帶暗示走廊已全
+        // 偵測。藍帶另須：無降級＋深度開且新鮮＋盲區
+        // ≤danger 半徑＋可見橫向範圍在 danger 距離覆蓋
+        // ±coverageHalf、3m/6m 覆蓋走廊半寬（逐側帶號，
+        // roll 側偏不漏判；算不出即不宣稱）。
+        let pipGeo = geometrySnapshot()
+        let pipTiltDeg = tiltDeg, pipRollDeg = rollDeg
+        func visibleCovers(_ distM: Double,
+                           _ halfM: Double) -> Bool {
+            guard let range = pipGeo.visibleLatRangeM(
+                atForwardM: distM, tiltDeg: pipTiltDeg,
+                rollDeg: pipRollDeg) else { return false }
+            return range.left <= -halfM && range.right >= halfM
+        }
+        let coverageReady = state.gateReady && isRunning
+            && stateAgeMs <= 700
+            && degradedReasons.isEmpty
+            && depthOn && depthFresh
+            && blindZoneM.isFinite && blindZoneM > 0
+            && blindZoneM <= GroundGeometry.dangerDistM
+            && visibleCovers(GroundGeometry.dangerDistM,
+                             GroundGeometry.coverageHalfWidthM)
+            && visibleCovers(3.0,
+                             GroundGeometry.corridorHalfWidthM)
+            && visibleCovers(6.0,
+                             GroundGeometry.corridorHalfWidthM)
+        // 可見地面多邊形（同 WebBridge bev.visiblePolygon
+        // 逐列 0.2m 保守內縮、封頂 6m）：PiP 藍帶與距離圈
+        // 裁到此環內，不以矩形藍帶假覆蓋近盲區/roll 側邊
+        // 未覆蓋區。閘門關/未運行/列數不足回空，PiP 不宣稱
+        // 覆蓋（coverageReady 亦已擋藍帶，雙重 fail-closed）。
+        let pipVisiblePolygon: [[Double]] = {
+            guard isRunning, state.gateReady else { return [] }
+            var left: [[Double]] = []
+            var right: [[Double]] = []
+            var d = 0.2
+            while d <= 6.0 + 0.001 {
+                let dist = min(d, 6.0)
+                guard let range = pipGeo.visibleLatRangeM(
+                    atForwardM: dist, tiltDeg: pipTiltDeg,
+                    rollDeg: pipRollDeg) else {
+                    if left.isEmpty { d += 0.2; continue }
+                    break
+                }
+                let inset = max(0.05,
+                                (range.right - range.left) * 0.03)
+                guard range.right - range.left > inset * 2 else {
+                    if left.isEmpty { d += 0.2; continue }
+                    break
+                }
+                left.append([range.left + inset, dist])
+                right.append([range.right - inset, dist])
+                d += 0.2
+            }
+            guard left.count >= 2 else { return [] }
+            let ring = left + right.reversed()
+            guard ring.allSatisfy({
+                $0[0].isFinite && abs($0[0]) <= 20
+                    && $0[1] >= 0 && $0[1] <= 6.0
+            }) else { return [] }
+            return ring
+        }()
         // PiP 雷達圖與橫幅同源同幀；過期/未運行 stale 灰化。
+        // updatedAt 以 stateAge 回推狀態時刻，雷達自身
+        // 1.2 秒時效由 PiP 端把關，不被橫幅更新洗白。
         pip.updateRadar(PiPRadarState(
             obstacles: obstacles.map { o in
                 PiPRadarObstacle(
@@ -3648,8 +3718,13 @@ final class WarningEngine: ObservableObject {
             },
             isRunning: isRunning,
             gateReady: state.gateReady && isRunning && stateAgeMs <= 700,
+            coverageReady: coverageReady,
+            blindZoneM: blindZoneM.isFinite ? blindZoneM : 6,
+            visiblePolygon: pipVisiblePolygon,
             tiltDeg: motionReady ? tiltDeg : nil,
             stale: !isRunning || stateAgeMs > 700,
+            updatedAt: Date().addingTimeInterval(
+                -Double(max(stateAgeMs, 0)) / 1000),
             leftWallM: sideWalls.left.hasWall
                 ? sideWalls.left.distanceM : nil,
             rightWallM: sideWalls.right.hasWall

@@ -553,6 +553,68 @@ class BridgeContractTest(unittest.TestCase):
                          "JS 讀的障礙 o.* 欄位與 Swift ObstacleDTO "
                          "編碼欄位不符")
 
+    def test_road_ahead_dto_freshness_gate(self):
+        # 前方車路 DTO 新鮮度全閘：status/statusText/
+        # nearestRoadM/accuracyM 與 segments/onRoad/
+        # sideRoad/widthSource/nearestWidthM/
+        # waitingReason/retryInS/displayRangeM（含
+        # bev.rangeM）同由單一 roadFresh 謂詞把關。
+        # 舊法只閘後半組，過期膠囊殘留舊宣稱。新增
+        # DTO 欄位未閘（或未同步本清單）即紅。
+        block = function_block(self.bridge_swift,
+                               "func webPayload()")
+        m = re.search(r"let roadFresh = (.*?)\n        let roadStatus",
+                      block, re.S)
+        self.assertIsNotNone(m, "webPayload 缺 roadFresh 謂詞")
+        predicate = m.group(1)
+        for needle in ("isRunning", 'status != "off"',
+                       "updatedUptime", "freshnessWindowS"):
+            self.assertIn(needle, predicate,
+                          "roadFresh 謂詞缺 %s" % needle)
+        # 過期/關閉替代值：偵測中過期改 waiting＋過期
+        # 文案（膠囊可見的誠實降級），未偵測/關閉改
+        # off＋關閉文案，不沿用舊 status/statusText。
+        for needle in ('"waiting"', '"off"',
+                       "資料過期", "前方車路：關閉",
+                       "let roadStatus = roadFresh",
+                       "let roadStatusText = roadFresh"):
+            self.assertIn(needle, block,
+                          "過期替代邏輯缺 %s" % needle)
+        self.assertIn("rangeM: roadFresh", block,
+                      "bev.rangeM 未以 roadFresh 把關")
+        # DTO 每欄賦值段必須含 roadFresh/roadStatus
+        start = block.index("roadAhead: .init(")
+        end = block.index("sideWalls:", start)
+        dto = block[start:end]
+        fields = [(mm.start(), mm.group(1)) for mm in
+                  re.finditer(r"^                (\w+):",
+                              dto, re.M)]
+        self.assertEqual(
+            [name for _pos, name in fields],
+            ["status", "displayRangeM", "nearestRoadM",
+             "onRoad", "sideRoad", "accuracyM",
+             "widthSource", "nearestWidthM",
+             "waitingReason", "retryInS", "statusText",
+             "segments"],
+            "roadAhead DTO 欄位清單漂移：新增欄位須同步"
+            "新鮮度全閘與本測試")
+        for i, (pos, name) in enumerate(fields):
+            seg_end = fields[i + 1][0] \
+                if i + 1 < len(fields) else len(dto)
+            segment = dto[pos:seg_end]
+            self.assertTrue(
+                "roadFresh" in segment
+                or "roadStatus" in segment,
+                "roadAhead DTO 欄位 %s 未以 roadFresh/"
+                "roadStatus 把關（過期殘留舊宣稱）" % name)
+        # JS 側：waiting 膠囊在 rangeM=6 時可見，過期
+        # 降級文案才看得到，不被 rangeM>6 擋住。
+        visible = function_block(
+            self.js, "function roadStatusVisible(")
+        self.assertIn('"waiting"', visible,
+                      "JS roadStatusVisible 未含 waiting，"
+                      "過期降級膠囊不可見")
+
     def test_level_and_color_contract(self):
         # Swift levelName：case .x: return "y"；JS rawByLevel + validate 清單
         level_block = function_block(self.bridge_swift, "func levelName(")

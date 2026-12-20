@@ -104,25 +104,44 @@
      fwd [-0.5,10]/零面積共線）只丟該段，其餘段與
      nearest/膠囊照常——舊法一段畸形就把整層 roadAhead
      判 null，好段也陪葬。段數超 24 只取前 24 段有效段。
-     回傳有效段陣列；segments 本身非陣列回 null（整層畸形）。 */
+     界外容忍 1e-9 並 snap 回界上：clip 交點浮點內插
+     差 1e-16 量級越界曾整段被丟少畫；真越界（>1e-9）
+     仍整段丟。回傳 snap＋去重（連續/首尾，1e-9 內）
+     後的副本，去重後 <3 點或零面積丟該段；segments
+     本身非陣列回 null（整層畸形）。 */
   function sanitizeRoadSegments(segments) {
     if (!Array.isArray(segments)) return null;
+    var EPS = 1e-9;
     var out = [];
     for (var i = 0; i < segments.length && out.length < 24; i++) {
       var poly = segments[i];
       if (!Array.isArray(poly) || poly.length < 3 ||
           poly.length > 8) continue;
-      var ok = true, area2 = 0;
+      var ok = true, pts = [];
       for (var j = 0; j < poly.length; j++) {
-        var q = poly[j], nxt = poly[(j + 1) % poly.length];
+        var q = poly[j];
         if (!Array.isArray(q) || q.length !== 2 ||
-            !isNum(q[0]) || q[0] < -10 || q[0] > 10 ||
-            !isNum(q[1]) || q[1] < -0.5 || q[1] > 10 ||
-            !Array.isArray(nxt) || nxt.length !== 2 ||
-            !isNum(nxt[0]) || !isNum(nxt[1])) { ok = false; break; }
-        area2 += q[0] * nxt[1] - nxt[0] * q[1];
+            !isNum(q[0]) || q[0] < -10 - EPS || q[0] > 10 + EPS ||
+            !isNum(q[1]) || q[1] < -0.5 - EPS ||
+            q[1] > 10 + EPS) { ok = false; break; }
+        var pt = [clamp(q[0], -10, 10), clamp(q[1], -0.5, 10)];
+        var last = pts[pts.length - 1];
+        if (!last || Math.abs(pt[0] - last[0]) > EPS ||
+            Math.abs(pt[1] - last[1]) > EPS) pts.push(pt);
       }
-      if (ok && Math.abs(area2) > 1e-9) out.push(poly);
+      if (!ok) continue;
+      if (pts.length > 1) {
+        var first = pts[0], tail = pts[pts.length - 1];
+        if (Math.abs(first[0] - tail[0]) <= EPS &&
+            Math.abs(first[1] - tail[1]) <= EPS) pts.pop();
+      }
+      if (pts.length < 3) continue;
+      var area2 = 0;
+      for (var k = 0; k < pts.length; k++) {
+        var cur = pts[k], nxt = pts[(k + 1) % pts.length];
+        area2 += cur[0] * nxt[1] - nxt[0] * cur[1];
+      }
+      if (Math.abs(area2) > 1e-9) out.push(pts);
     }
     return out;
   }
@@ -152,8 +171,10 @@
         var prevIn = keepLE ? prev[axis] <= bound : prev[axis] >= bound;
         if (curIn !== prevIn) {
           var t = (bound - prev[axis]) / (cur[axis] - prev[axis]);
-          out.push([prev[0] + t * (cur[0] - prev[0]),
-                    prev[1] + t * (cur[1] - prev[1])]);
+          var crossPt = [prev[0] + t * (cur[0] - prev[0]),
+                         prev[1] + t * (cur[1] - prev[1])];
+          crossPt[axis] = bound;  // snap：內插浮點差不越界
+          out.push(crossPt);
         }
         if (curIn) out.push(cur);
       }
@@ -181,12 +202,14 @@
      左上堆疊為角度膠囊 y 8–38、步速 DOM 膠囊 top:42 高約
      26.5（底約 68.5，style.css .speed-chip），車路膠囊須
      下移到 y=72 才不被步速膠囊蓋住；改步速位置須同步此值。
-     文案：statusText 為主；最近邊距離只在 nearestRoadM
-     為 0–10m 的數值且文案未含「最近邊」時補上（原生精確
-     狀態的 statusText 已含距離，不重複；誤差大時原生
-     nearestRoadM 為 null，不自行編造精確距離；>10m 不報，
-     與原生「最近邊 ≤10m 才顯示」一致）。statusText 缺失
-     但有最近邊時合成完整句，不沉默。 */
+     文案：statusText 為主，降級原因標籤在最前（截斷
+     先砍尾端也不丟降級標示）；前方入路距離只在
+     nearestRoadM 為 1.5–10m 且文案未含距離/腳邊/
+     無法定距/已在車道時補上（原生精確狀態的
+     statusText 已含距離，不重複；nearest<1.5 不補
+     「前方入路約 1 公尺」與腳邊文案矛盾；無法定距時
+     不補精確距離自相矛盾；>10m 不報）。statusText
+     缺失但有入路距離時合成完整句，不沉默。 */
   var ROAD_CAPSULE_Y = 72;
   function roadStatusLabel(ra) {
     var text = (ra && typeof ra.statusText === "string") ?
@@ -194,42 +217,126 @@
     var nearest = (ra && isNum(ra.nearestRoadM) &&
         ra.nearestRoadM >= 0 && ra.nearestRoadM <= 10) ?
       ra.nearestRoadM : null;
-    /* nearest=0 已由原生文案區分（已在車道上/路緣貼腳），
-       不再貼「最近邊約 0 公尺」把狀態重新混同。 */
-    if (nearest != null && nearest > 0 &&
-        ra.onRoad !== true && text.indexOf("最近邊") < 0) {
-      var nearText = "最近邊約 " + Math.round(nearest) + " 公尺";
+    /* nearest<1.5 已由原生文案區分（已在車道上/路緣
+       貼腳/可能在腳邊），不補「前方入路約 1 公尺」把
+       狀態重新混同或與腳邊文案矛盾；無法定距同理
+       不補精確距離。 */
+    /* nearest 是中心線入路距離：補句說「前方入路」，
+       不說「最近邊」；文案已含入路/最近邊（舊殼）/
+       側邊弱提示時不重複補距離，側邊不假報距離。 */
+    if (nearest != null && nearest >= 1.5 &&
+        ra.onRoad !== true && text.indexOf("入路") < 0 &&
+        text.indexOf("最近邊") < 0 &&
+        text.indexOf("側") < 0 &&
+        text.indexOf("腳邊") < 0 &&
+        text.indexOf("無法定距") < 0 &&
+        text.indexOf("已在車道") < 0) {
+      var nearText = "前方入路約 " + Math.round(nearest) + " 公尺";
       text = text ? text + " · " + nearText :
-        "前方車路" + nearText + "，請留意";
+        nearText + "，請留意";
+    }
+    /* waiting 原因分流（DTO waitingReason/retryInS）：
+       原生文案已含原因與秒數，不重複；文案缺失/舊殼
+       只帶原因時依原因合成，不沉默也不假裝查詢中。 */
+    if (ra.status === "waiting" && ra.waitingReason) {
+      if (!text) {
+        text = { locating: "前方車路：定位中…",
+                 querying: "前方車路：地圖查詢中，維持 6 公尺",
+                 backoff: "前方車路：地圖查詢退避中，維持 6 公尺",
+                 poorAccuracy:
+                   "前方車路：定位精度不足，暫不查詢，維持 6 公尺",
+                 loadShed:
+                   "前方車路：裝置降載，道路層已暫停，維持 6 公尺"
+               }[ra.waitingReason] || "";
+      }
+      if (isNum(ra.retryInS) && ra.retryInS > 0 &&
+          text.indexOf("秒後") < 0) {
+        text += " · 約 " + Math.round(ra.retryInS) + " 秒後重試";
+      }
     }
     return text;
+  }
+  /* 降級判定：status 非 ok，或文案帶前置降級標籤
+     （precise 但在精度遲滯帶內/不確定度大時 status
+     仍 ok/onRoad，靠標籤判降級色，不白底假精確）。 */
+  function roadStatusHasDegradedTag(text) {
+    var t = typeof text === "string" ? text : "";
+    return t.indexOf("誤差") >= 0 || t.indexOf("磁北") >= 0 ||
+      t.indexOf("無法定距") >= 0;
+  }
+  function roadStatusDegraded(ra, text) {
+    if (!ra) return false;
+    if (ra.status !== "ok") return true;
+    return roadStatusHasDegradedTag(
+      typeof text === "string" ? text : ra.statusText);
   }
   /* 不精確/降級狀態主畫面可見：poorGPS/headingUnknown/
      waiting/error 時道路層縮回 6m（rangeM=6），膠囊不可
      被 rangeM>6 擋住，否則使用者無從得知提示已降級。
-     off/noRoad（精確且無路）維持不顯示，避免常駐噪音。 */
+     precise 遲滯帶內 noRoad 文案帶降級標籤亦可見；
+     off/noRoad（精確且無路、無標籤）不顯示避噪音。 */
   function roadStatusVisible(ra, rangeM) {
     if (!ra) return false;
     if (rangeM > 6) return true;
     return ra.status === "poorGPS" ||
       ra.status === "onRoad" || ra.onRoad === true ||
+      ra.status === "sideRoad" || ra.sideRoad === true ||
       ra.status === "headingUnknown" ||
-      ra.status === "waiting" || ra.status === "error";
+      ra.status === "waiting" || ra.status === "error" ||
+      (ra.status === "noRoad" &&
+       roadStatusHasDegradedTag(ra.statusText));
   }
-  function drawRoadStatusCapsule(ctx, w, ra) {
+  /* 膠囊矩形先算後畫：偵測上限標籤與目標 pill 都要避讓它，
+     2D/3D 共用同一矩形與同一圖層序（膠囊次頂、pill 最頂，
+     見 drawBev3D/drawBev2D 尾段），不再一邊 pill 蓋膠囊、
+     一邊膠囊蓋 pill。 */
+  function roadCapsuleRect(ctx, w, ra) {
     var text = roadStatusLabel(ra);
-    if (!text) return;
-    var degraded = ra.status !== "ok";
+    if (!text) return null;
     ctx.font = "700 12px 'PingFang TC',sans-serif";
-    ctx.textAlign = "left";
     while (ctx.measureText(text).width > w - 32 && text.length > 4)
       text = text.slice(0, -2) + "…";
     var rw = Math.min(ctx.measureText(text).width + 16, w - 16);
-    ctx.fillStyle = degraded ? "rgba(255,243,214,.92)" :
+    return { x: 8, y: ROAD_CAPSULE_Y, w: rw, h: 22, text: text,
+             degraded: roadStatusDegraded(ra, text) };
+  }
+  function drawRoadStatusCapsule(ctx, w, ra, rect) {
+    var r = rect || roadCapsuleRect(ctx, w, ra);
+    if (!r) return null;
+    ctx.font = "700 12px 'PingFang TC',sans-serif";
+    ctx.textAlign = "left";
+    ctx.fillStyle = r.degraded ? "rgba(255,243,214,.92)" :
       "rgba(255,255,255,.88)";
-    ctx.fillRect(8, ROAD_CAPSULE_Y, rw, 22);
-    ctx.fillStyle = degraded ? "#6B4A08" : "#333A44";
-    ctx.fillText(text, 16, ROAD_CAPSULE_Y + 11.5);
+    ctx.fillRect(r.x, r.y, r.w, r.h);
+    ctx.fillStyle = r.degraded ? "#6B4A08" : "#333A44";
+    ctx.fillText(r.text, r.x + 8, r.y + 11.5);
+    return r;
+  }
+  /* 矩形避讓：與 avoid 重疊時先下移到 avoid 下方（不蓋步速
+     DOM 膠囊、不蓋車路膠囊），放不下改右移，再放不下維持
+     原位靠圖層序（pill 最頂）至少保住警告距離可讀。 */
+  function avoidOverlap(px, py, pw, ph, avoid, w, h) {
+    if (!avoid) return [px, py];
+    var overlap = px < avoid.x + avoid.w && px + pw > avoid.x &&
+      py < avoid.y + avoid.h && py + ph > avoid.y;
+    if (!overlap) return [px, py];
+    var belowY = avoid.y + avoid.h + 4;
+    if (belowY + ph <= h - 4) return [px, belowY];
+    var rightX = avoid.x + avoid.w + 4;
+    if (rightX + pw <= w - 4) return [rightX, py];
+    return [px, py];
+  }
+  /* 藍帶實際面積（圖例依此宣稱）：ring 與走廊矩形交集
+     bluePoly 面積近零＝藍帶實際消失（roll 使可見區偏離
+     走廊等），圖例不可仍寫「藍帶60cm」。 */
+  function polygonAreaAbs(poly) {
+    if (!Array.isArray(poly) || poly.length < 3) return 0;
+    var a2 = 0;
+    for (var i = 0; i < poly.length; i++) {
+      var cur = poly[i], nxt = poly[(i + 1) % poly.length];
+      a2 += cur[0] * nxt[1] - nxt[0] * cur[1];
+    }
+    return Math.abs(a2) / 2;
   }
   /* 走廊總寬 60cm（Howard 2026-12-20）：半寬 0.3m。舊殼
      payload 仍送 ±0.6，熱更新先把藍帶封頂 60cm；原生提示
@@ -902,6 +1009,22 @@
   Geo.prototype.quad = function (a, b, c, d, col) {
     this.tri(a, b, c, col); this.tri(a, c, d, col);
   };
+  /* 地面三角（y 恆定）：法線必須朝上。可見環是
+     [lat,dist] 左近→遠＋右遠→近，換到 3D（z=-dist）後
+     fan 繞向使法線朝下，shader 光照 dot<0 夾 0、lit 只剩
+     0.62——亮區（#F4F6F8）反而比暗區地面還暗；近盲區扇形
+     與耳切的路面/藍帶（[lat,dist] CCW）同病。此處以
+     ny 符號自動翻轉 b/c，呼叫端不必各自記繞向。 */
+  Geo.prototype.groundTri = function (a, b, c, col) {
+    var ux = b[0]-a[0], uz = b[2]-a[2];
+    var vx = c[0]-a[0], vz = c[2]-a[2];
+    var ny = uz * vx - ux * vz;
+    if (ny < 0) this.tri(a, c, b, col);
+    else this.tri(a, b, c, col);
+  };
+  Geo.prototype.groundQuad = function (a, b, c, d, col) {
+    this.groundTri(a, b, c, col); this.groundTri(a, c, d, col);
+  };
   Geo.prototype.box = function (cx, y0, cz, w, h, d, col) {
     var x0=cx-w/2, x1=cx+w/2, z0=cz-d/2, z1=cz+d/2, y1=y0+h;
     this.quad([x0,y1,z1],[x1,y1,z1],[x1,y1,z0],[x0,y1,z0], col);
@@ -959,6 +1082,15 @@
                clamp(measured, 0.15, 4.0),
              h: 1.25, d: 0.30, safetyHalf: safetyHalf };
   }
+  /* IMU 姿態狀態標註：corrected 實線；unstable/uncorrected/
+     missing（或舊殼缺欄）虛線+第二行小字，不假裝已修正。 */
+  function sideWallAttitude(p) {
+    var st = p.sideWalls && p.sideWalls.attitudeStatus;
+    if (st === "corrected") return { dashed: false, note: "" };
+    if (st === "unstable") return { dashed: true, note: "姿態不穩" };
+    if (st === "uncorrected") return { dashed: true, note: "未修正" };
+    return { dashed: true, note: "姿態未確認" };
+  }
   function drawBev3D(p) {
     var gl = initGL3D();
     if (!gl) return false;
@@ -983,16 +1115,19 @@
       if (!(cw > 0)) return null;
       return [(cx / cw * 0.5 + 0.5) * w, (0.5 - cy / cw * 0.5) * h];
     }
-    /* 分層：g = 不透明（地面/可見區/障礙盒/自己，寫深度）；
-       groundFx = 半透明地面疊層（路面→近盲區→藍帶→不確定帶，
-       依 y 堆疊序發射，渲染時關深度寫入）；lines = 線條標記。
+    /* 分層（2D/3D/PiP 統一堆疊序）：地面底/可見亮區 →
+       路面（≤6m 深、6–10m 淡）→ 近盲區 → 藍帶 → 距離圈 →
+       不確定帶 → 障礙盒 → 側牆/標籤 → 車路膠囊 → 目標 pill。
+       g = 不透明（地面/可見區/障礙盒/自己，寫深度）；
+       groundFx = 半透明地面疊層依上序發射（渲染時關深度
+       寫入）；lines = 線條標記（距離圈/上限線/目標框）。
        原本全擠同一 buffer 且開深度寫入：藍帶 y=0.025 先畫寫入
        深度，路面 y=0.018 後畫、深度測試被藍帶擋掉，路面在
        藍帶下整片消失（半透明疊層互遮）。 */
     var g = new Geo(), groundFx = new Geo(), lines = new Geo();
     function rgba(hex, a) { var c = hexRGB(hex); return [c[0], c[1], c[2], a]; }
     /* 地面：淺色底大平面（未覆蓋區） */
-    g.quad([-14,0,3],[14,0,3],[14,0,-rangeM-14],[-14,0,-rangeM-14],
+    g.groundQuad([-14,0,3],[14,0,3],[14,0,-rangeM-14],[-14,0,-rangeM-14],
            rgba("#D6DADE", 1));
     /* 可見地面多邊形（原生幾何）亮區：原生環在
        nativeVisiblePolygon 內截斷至 6m，重建直接以
@@ -1006,11 +1141,13 @@
       .concat(vis.right.slice().reverse().map(function (pt) {
         return [pt.lat, pt.dist]; }));
     if (ring && ring.length >= 3) {
+      /* groundTri 修 fan 繞向：法線朝上亮區才真的亮 */
       var c0 = [ring[0][0], 0.012, -ring[0][1]];
       for (var i = 1; i + 1 < ring.length; i++)
-        g.tri(c0, [ring[i][0],0.012,-ring[i][1]],
+        g.groundTri(c0, [ring[i][0],0.012,-ring[i][1]],
               [ring[i+1][0],0.012,-ring[i+1][1]], rgba("#F4F6F8", 1));
     }
+    var bluePoly = [];
     /* 半透明地面疊層依堆疊序發射（y 由低到高）：路面 0.018 →
        近盲區 0.02 → 藍帶 0.025 → 不確定帶 0.035（障礙迴圈）。
        渲染時 groundFx 關深度寫入、保留深度測試：疊層彼此
@@ -1020,20 +1157,27 @@
     var road = roadAheadOf(p);
     if (p.isRunning && road && rangeM > 6) {
       road.segments.slice(0, 24).forEach(function (poly) {
-        if (!Array.isArray(poly) || poly.length < 3) return;
-        if (!poly.every(function (q) {
-          return Array.isArray(q) && isNum(q[0]) && isNum(q[1]);
-        })) return;  // 退化段只跳該段，不影響其他段
-        /* 凹多邊形耳切三角化（第20項）：舊 fan 以 poly[0]
-           為扇心，area 凹口（路口缺角/凸出最近邊）會被
-           三角形溢出填滿、畫出路面外假覆蓋。耳切找不到
-           耳（退化環）就少畫，不溢出。 */
-        triangulatePolygon(poly).forEach(function (pts) {
-          var far = pts.some(function (q) { return q[1] > 6; });
-          groundFx.tri([pts[0][0],0.018,-pts[0][1]],
-                [pts[1][0],0.018,-pts[1][1]],
-                [pts[2][0],0.018,-pts[2][1]],
-                rgba("#4A5058", far ? 0.38 : 0.62));
+        /* 先真裁剪到顯示範圍 lat ±3.8、fwd [-0.5,rangeM]
+           （同 2D/PiP clipRoadPoly）：舊法直接耳切原多邊形，
+           lat ±10 的遠角在 3D 畫出畫面外大片假路面；任一點
+           畸形整段回 [] 只跳該段。再以 fwd=6 切成近/遠兩塊
+           分別上 alpha：舊法逐三角形看任一頂點 >6 整塊淡化，
+           淡化邊界沿三角形對角線斜切、不是 6m 線。 */
+        var clipped = clipRoadPoly(poly, rangeM);
+        if (clipped.length < 3) return;
+        [[clipPolygonToRect(clipped, -3.8, 3.8, -0.5, 6), 0.62],
+         [clipPolygonToRect(clipped, -3.8, 3.8, 6, rangeM), 0.38]
+        ].forEach(function (part) {
+          /* 凹多邊形耳切三角化（第20項）：舊 fan 以 poly[0]
+             為扇心，area 凹口（路口缺角/凸出最近邊）會被
+             三角形溢出填滿、畫出路面外假覆蓋。耳切找不到
+             耳（退化環）就少畫，不溢出。 */
+          triangulatePolygon(part[0]).forEach(function (pts) {
+            groundFx.groundTri([pts[0][0],0.018,-pts[0][1]],
+                  [pts[1][0],0.018,-pts[1][1]],
+                  [pts[2][0],0.018,-pts[2][1]],
+                  rgba("#4A5058", part[1]));
+          });
         });
       });
       /* 6m 視覺上限琥珀線 */
@@ -1045,34 +1189,42 @@
       /* 近盲區（路面之上、藍帶之下）：盲區扇形染色蓋路面，
          不再靠深度寫入把路面整片擋掉 */
       if (vis.nearD > 0.3 && vis.left && vis.right)
-        groundFx.tri([0,0.02,0], [vis.left[0].lat,0.02,-vis.left[0].dist],
+        groundFx.groundTri([0,0.02,0],
+              [vis.left[0].lat,0.02,-vis.left[0].dist],
               [vis.right[0].lat,0.02,-vis.right[0].dist],
               rgba("#E8D9B0", 0.85));
       /* 通道帶（藍色走廊）：走廊矩形與可見地面環求交後才畫，
          封頂 detectM；近盲區與左右未覆蓋區不畫藍，不暗示
-         區外有覆蓋（同 2D clip 語意）。交集非凸，耳切三角化。 */
-      var bluePoly = clipPolygonToRect(ring, -corridorHalf,
+         區外有覆蓋（同 2D clip 語意）。交集非凸，耳切三角化。
+         bluePoly 同時供圖例判斷藍帶是否實際存在。 */
+      bluePoly = clipPolygonToRect(ring, -corridorHalf,
         corridorHalf, 0, detectM);
       triangulatePolygon(bluePoly).forEach(function (tri) {
-        groundFx.tri(
+        groundFx.groundTri(
           [tri[0][0],0.025,-tri[0][1]],
           [tri[1][0],0.025,-tri[1][1]],
           [tri[2][0],0.025,-tri[2][1]],
           rgba("#9CC4E8", 0.55));
       });
     }
-    /* 距離圈 3/6m：3D 地面圓弧線（不超封頂） */
+    /* 距離圈 3/6m：3D 地面圓弧線（不超封頂），且逐段裁到
+       可見環內（同 2D ctx.clip 語意）：舊法只要 ring 存在
+       就畫滿 ±70°，弧線穿進近盲區/左右未覆蓋暗區，暗示
+       該處也在偵測範圍。2° 細分、兩端都在環內才畫該段
+       （保守，邊界段寧可缺一小段不溢出）。 */
     [3, 6].forEach(function (d) {
       if (d > detectM || !ring) return;
-      var prev = null;
-      for (var a = -70; a <= 70; a += 5) {
+      var prev = null, prevIn = false;
+      for (var a = -70; a <= 70; a += 2) {
         var rad = a * Math.PI / 180;
-        var pt = [Math.sin(rad) * d, 0.03, -Math.cos(rad) * d];
-        if (prev) lines.quad(
+        var lat = Math.sin(rad) * d, fwd = Math.cos(rad) * d;
+        var pt = [lat, 0.03, -fwd];
+        var inside = pointInPolygon(lat, fwd - 0.01, ring);  // 6m 弧頂在環邊界，內縮 1cm 判
+        if (prev && prevIn && inside) lines.quad(
           [prev[0],0.03,prev[2]],[pt[0],0.03,pt[2]],
           [pt[0],0.045,pt[2]],[prev[0],0.045,prev[2]],
           rgba("#5A6B7A", 0.9));
-        prev = pt;
+        prev = pt; prevIn = inside;
       }
     });
     /* 障礙物：路人用 3D 路人模型，其他用三軸薄盒
@@ -1127,7 +1279,7 @@
          時透明度更低（真寬超出帶外未知）。 */
       var bandHalf = dims.safetyHalf != null ?
         dims.safetyHalf : dims.w / 2;
-      groundFx.quad([lat-bandHalf,0.035,-dist],
+      groundFx.groundQuad([lat-bandHalf,0.035,-dist],
              [lat+bandHalf,0.035,-dist],
              [lat+bandHalf,0.035,-bandFar],
              [lat-bandHalf,0.035,-bandFar],
@@ -1165,7 +1317,7 @@
       var r = disc[0], col = rgba(disc[1], 1), y = disc[2];
       for (var k = 0; k < 24; k++) {
         var a0 = k / 24 * 2 * Math.PI, a1 = (k + 1) / 24 * 2 * Math.PI;
-        g.tri([0, y, 0],
+        g.groundTri([0, y, 0],
               [Math.cos(a0) * r, y, Math.sin(a0) * r],
               [Math.cos(a1) * r, y, Math.sin(a1) * r], col);
       }
@@ -1218,11 +1370,21 @@
     ctx.fill();
     ctx.fillStyle = "#22282F";
     ctx.fillText(ang, 16, 24);
+    /* 車路膠囊矩形先算（畫在 pill 前一層，見尾段）：上限
+       標籤與 pill 位置都避讓它。y=72 在步速膠囊（底約
+       68.5）下方；不精確時 rangeM=6 仍顯示降級狀態。 */
+    var capsuleRect = (p.isRunning &&
+        roadStatusVisible(roadAheadOf(p), rangeM)) ?
+      roadCapsuleRect(ctx, w, roadAheadOf(p)) : null;
     if (p.isRunning) {
       ctx.font = "11px 'PingFang TC',sans-serif";
+      /* 圖例依 bluePoly 實際面積：藍帶消失（交集近零）
+         不再宣稱「藍帶60cm」 */
+      var blueShown = polygonAreaAbs(bluePoly) > 0.05;
       var legend = ring ?
-        (vis && vis.ring ? "亮區=可見·暗區=未覆蓋·藍帶60cm" :
-         "亮區=可見（保守）·暗區=未覆蓋·藍帶60cm") :
+        ((vis && vis.ring ? "亮區=可見·暗區=未覆蓋·" :
+          "亮區=可見（保守）·暗區=未覆蓋·") +
+         (blueShown ? "藍帶60cm" : "藍帶不可見")) :
         "地面可見區未知，不宣稱覆蓋";
       var lw = Math.min(ctx.measureText(legend).width + 12, w - aw - 24);
       ctx.fillStyle = "rgba(255,255,255,.78)";
@@ -1231,6 +1393,8 @@
       ctx.fillText(legend, w - lw, 18.5);
       if (ring) [3, 6].forEach(function (d) {
         if (d > detectM) return;
+        /* 距離標籤同弧線裁剪：標籤點不在可見環內不標 */
+        if (!pointInPolygon(0.15, d - 0.01, ring)) return;
         var pt = project(0.15, 0, -d);
         if (pt) { ctx.font = "12px 'PingFang TC',sans-serif";
           ctx.fillStyle = "rgba(50,62,74,.95)";
@@ -1240,14 +1404,16 @@
         var rp = project(0, 0, -6);
         if (rp) { ctx.font = "700 11px 'PingFang TC',sans-serif";
           ctx.fillStyle = "rgba(140,90,10,.98)"; ctx.textAlign = "center";
+          /* BEV 高 340–440 時 6m 投影 y≈81–105，標籤置中
+             長文字與左上車路膠囊（y72–94）重疊被蓋：有膠囊
+             時標籤移到琥珀線下方且不低於膠囊底+10；無膠囊
+             維持線上方。 */
+          var capLabelY = capsuleRect ?
+            Math.max(rp[1] + 14, capsuleRect.y + capsuleRect.h + 10) :
+            Math.max(46, rp[1] - 8);
           ctx.fillText("視覺偵測上限 6m · 6–10m 未偵測，不代表安全",
-                       w / 2, Math.max(46, rp[1] - 8));
+                       w / 2, capLabelY);
           ctx.textAlign = "left"; }
-      }
-      if (roadStatusVisible(roadAheadOf(p), rangeM)) {
-        /* y=72 在步速膠囊（底約 68.5）下方，不重疊；
-           不精確時 rangeM=6 仍顯示降級狀態 */
-        drawRoadStatusCapsule(ctx, w, roadAheadOf(p));
       }
       if (ring && vis.nearD > 0.3 && isNum(p.blindZoneM)) {
         var bp = project(0.55, 0, -Math.max(0.4, vis.nearD));
@@ -1286,15 +1452,6 @@
       }
       ctx.textAlign = "left";
     });
-    /* IMU 姿態狀態標註：corrected 實線；unstable/uncorrected/
-       missing（或舊殼缺欄）虛線+第二行小字，不假裝已修正。 */
-    function sideWallAttitude(p) {
-      var st = p.sideWalls && p.sideWalls.attitudeStatus;
-      if (st === "corrected") return { dashed: false, note: "" };
-      if (st === "unstable") return { dashed: true, note: "姿態不穩" };
-      if (st === "uncorrected") return { dashed: true, note: "未修正" };
-      return { dashed: true, note: "姿態未確認" };
-    }
     /* 左右側牆細線（深度 RANSAC）：只有有牆那側畫，
        無牆側什麼都不畫；距離為參考值。 */
     if (p.isRunning && p.sideWalls) {
@@ -1328,6 +1485,10 @@
         }
       });
     }
+    /* 統一圖層序（同 2D）：車路膠囊次頂、目標 pill 最頂；
+       pill 位置先避讓膠囊矩形，不互蓋 */
+    if (capsuleRect)
+      drawRoadStatusCapsule(ctx, w, roadAheadOf(p), capsuleRect);
     if (target && p.gateReady && p.isRunning) {
       var text = verifiedDistText(target);
       ctx.font = "700 14px 'PingFang TC','Microsoft JhengHei',sans-serif";
@@ -1337,6 +1498,8 @@
       var px = clamp((target._bevX || w/2) - pw / 2, 4, Math.max(4, w - pw - 4));
       var py = clamp((target._bevY || h/2) - ph - 12, 44,
         Math.max(44, h - ph - 4));
+      var avoided = avoidOverlap(px, py, pw, ph, capsuleRect, w, h);
+      px = avoided[0]; py = avoided[1];
       ctx.fillStyle = obstacleDisplayColor(target, ds.green);
       ctx.beginPath();
       if (ctx.roundRect) ctx.roundRect(px, py, pw, ph, 9);
@@ -1385,6 +1548,21 @@
           return toXY(pt.lat, pt.dist);
         }));
     }
+    /* [lat,dist] 環與藍帶交集：圖例依 bluePoly 實際面積
+       宣稱（同 3D），藍帶消失不寫「藍帶60cm」 */
+    var visRing = null;
+    if (vis && vis.ring) visRing = vis.ring;
+    else if (vis) visRing = vis.left.map(function (pt) {
+      return [pt.lat, pt.dist];
+    }).concat(vis.right.slice().reverse().map(function (pt) {
+      return [pt.lat, pt.dist];
+    }));
+    var bluePoly2 = visRing ? clipPolygonToRect(visRing,
+      -corridorHalf, corridorHalf, 0, detectM) : [];
+    /* 統一堆疊序（同 3D/PiP）：地面底/可見亮區 → 路面 →
+       近盲區 → 藍帶 → 距離圈 → 不確定帶/障礙 → 側牆/標籤
+       → 車路膠囊 → 目標 pill。舊 2D 路面畫在藍帶之後，
+       路面蓋掉藍帶與盲區，與 3D 相反。 */
     ctx.fillStyle = "#E9EBEE"; ctx.fillRect(0, 0, w, h);
     ctx.fillStyle = "rgba(90,100,112,.42)";
     ctx.beginPath(); ctx.rect(0, 0, w, h);
@@ -1402,25 +1580,54 @@
       ctx.fillStyle = "rgba(255,255,255,.55)"; ctx.fill();
       ctx.strokeStyle = "rgba(90,105,120,.85)"; ctx.lineWidth = 2;
       ctx.stroke();
-      /* 近盲區形狀：ego 到可見區前緣之間的扇形（roll 時不對稱） */
-      if (vis.nearD > 0.3) {
-        var nl = toXY(vis.left[0].lat, vis.left[0].dist);
-        var nr = toXY(vis.right[0].lat, vis.right[0].dist);
-        ctx.beginPath(); ctx.moveTo(egoX, egoY);
-        ctx.lineTo(nl[0], nl[1]); ctx.lineTo(nr[0], nr[1]);
+    }
+    /* 車行路面（藍帶/盲區之下）：clipRoadPoly 真裁剪 ±3.8，
+       fwd=6 切分近深遠淡（同 3D，不沿對角線淡化） */
+    var road2 = roadAheadOf(p);
+    if (p.isRunning && road2 && rangeM > 6) {
+      road2.segments.slice(0, 24).forEach(function (poly) {
+        var clipped = clipRoadPoly(poly, rangeM);
+        if (clipped.length < 3) return;
+        [[clipPolygonToRect(clipped, -3.8, 3.8, -0.5, 6),
+          "rgba(74,80,88,.45)"],
+         [clipPolygonToRect(clipped, -3.8, 3.8, 6, rangeM),
+          "rgba(74,80,88,.28)"]].forEach(function (part) {
+          if (part[0].length < 3) return;
+          ctx.beginPath();
+          part[0].forEach(function (q, qi) {
+            var xy = toXY(q[0], q[1]);
+            if (qi === 0) ctx.moveTo(xy[0], xy[1]);
+            else ctx.lineTo(xy[0], xy[1]);
+          });
+          ctx.closePath();
+          ctx.fillStyle = part[1]; ctx.fill();
+        });
+        ctx.beginPath();
+        clipped.forEach(function (q, qi) {
+          var xy = toXY(q[0], q[1]);
+          if (qi === 0) ctx.moveTo(xy[0], xy[1]);
+          else ctx.lineTo(xy[0], xy[1]);
+        });
         ctx.closePath();
-        ctx.fillStyle = p.blindZoneM > 1.2 ?
-          "rgba(242,201,122,.45)" : "rgba(160,170,180,.30)";
-        ctx.fill();
-        ctx.strokeStyle = "rgba(180,121,31,.55)"; ctx.lineWidth = 1;
-        ctx.setLineDash([4, 4]); ctx.stroke(); ctx.setLineDash([]);
-        ctx.fillStyle = "rgba(124,85,20,.95)";
-        ctx.font = "700 11.5px 'PingFang TC',sans-serif";
-        ctx.textAlign = "center"; ctx.textBaseline = "middle";
-        ctx.fillText("近盲區約 " + p.blindZoneM.toFixed(1) + "m",
-          egoX + 64, Math.min(egoY - 16, (nl[1] + nr[1]) / 2 + 12));
-        ctx.textAlign = "left";
-      }
+        ctx.strokeStyle = "rgba(74,80,88,.8)";
+        ctx.setLineDash([5, 4]); ctx.stroke(); ctx.setLineDash([]);
+      });
+    }
+    /* 近盲區扇形（路面之上、藍帶之下；roll 時不對稱） */
+    var blindLabelPt = null;
+    if (visPoly && vis.nearD > 0.3) {
+      var nl = toXY(vis.left[0].lat, vis.left[0].dist);
+      var nr = toXY(vis.right[0].lat, vis.right[0].dist);
+      ctx.beginPath(); ctx.moveTo(egoX, egoY);
+      ctx.lineTo(nl[0], nl[1]); ctx.lineTo(nr[0], nr[1]);
+      ctx.closePath();
+      ctx.fillStyle = p.blindZoneM > 1.2 ?
+        "rgba(242,201,122,.45)" : "rgba(160,170,180,.30)";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(180,121,31,.55)"; ctx.lineWidth = 1;
+      ctx.setLineDash([4, 4]); ctx.stroke(); ctx.setLineDash([]);
+      blindLabelPt = [egoX + 64,
+        Math.min(egoY - 16, (nl[1] + nr[1]) / 2 + 12)];
     }
     /* 通道帶與距離圈只畫在可見區內，不暗示區外有覆蓋 */
     ctx.save();
@@ -1448,24 +1655,15 @@
       ctx.stroke();
     });
     ctx.restore();
-    var road2 = roadAheadOf(p);
+    if (blindLabelPt && isNum(p.blindZoneM)) {
+      ctx.fillStyle = "rgba(124,85,20,.95)";
+      ctx.font = "700 11.5px 'PingFang TC',sans-serif";
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillText("近盲區約 " + p.blindZoneM.toFixed(1) + "m",
+        blindLabelPt[0], blindLabelPt[1]);
+      ctx.textAlign = "left";
+    }
     if (p.isRunning && road2 && rangeM > 6) {
-      road2.segments.slice(0, 24).forEach(function (poly) {
-        /* 真裁剪到顯示範圍（clipRoadPoly），不逐點 clamp
-           lat——長斜段遠角拉回 ±3.8 會成貼腳大三角形 */
-        var clipped = clipRoadPoly(poly, rangeM);
-        if (clipped.length < 3) return;
-        ctx.beginPath();
-        clipped.forEach(function (q, i) {
-          var xy = toXY(q[0], q[1]);
-          if (i === 0) ctx.moveTo(xy[0], xy[1]);
-          else ctx.lineTo(xy[0], xy[1]);
-        });
-        ctx.closePath();
-        ctx.fillStyle = "rgba(74,80,88,.45)"; ctx.fill();
-        ctx.strokeStyle = "rgba(74,80,88,.8)";
-        ctx.setLineDash([5, 4]); ctx.stroke(); ctx.setLineDash([]);
-      });
       ctx.strokeStyle = "#D99A2B"; ctx.lineWidth = 2;
       ctx.beginPath();
       ctx.moveTo(egoX - 3.4 * scale, egoY - 6 * scale);
@@ -1481,15 +1679,19 @@
       ctx.fillStyle = "rgba(50,62,74,.95)";
       ctx.font = "12px 'PingFang TC',sans-serif";
       ctx.textAlign = "left"; ctx.textBaseline = "middle";
-      if (visPoly) [3, 6].forEach(function (d) {
-        if (d <= detectM) ctx.fillText(d + "m", egoX + 6, egoY - d * scale);
+      if (visRing) [3, 6].forEach(function (d) {
+        /* 距離標籤同弧線裁剪：不在可見環內不標 */
+        if (d <= detectM && pointInPolygon(0.15, d - 0.01, visRing))
+          ctx.fillText(d + "m", egoX + 6, egoY - d * scale);
       });
-      /* 圖例：亮/黃/暗語意誠實標示，保守估計不冒充精確覆蓋 */
+      /* 圖例依 bluePoly2：藍帶消失不宣稱藍帶60cm */
       ctx.font = "11px 'PingFang TC',sans-serif";
       ctx.fillStyle = "rgba(255,255,255,.78)";
       var legend = visPoly ?
-        (vis && vis.ring ? "亮區=可見·暗區=未覆蓋·藍帶60cm" :
-         "亮區=可見（保守）·暗區=未覆蓋·藍帶60cm") :
+        ((vis && vis.ring ? "亮區=可見·暗區=未覆蓋·" :
+          "亮區=可見（保守）·暗區=未覆蓋·") +
+         (polygonAreaAbs(bluePoly2) > 0.05 ?
+          "藍帶60cm" : "藍帶不可見")) :
         "地面可見區未知，不宣稱覆蓋";
       var lw = Math.min(ctx.measureText(legend).width + 12, w - 12);
       ctx.fillRect(w - lw - 6, 6, lw, 20);
@@ -1626,23 +1828,6 @@ drawObstacle2D(x, y, o, isTarget);
       }
       o._bevX = x; o._bevY = y;
     });
-    if (target && p.gateReady && p.isRunning) {
-      var text = verifiedDistText(target);
-      ctx.font = "700 14px 'PingFang TC','Microsoft JhengHei',sans-serif";
-      while (ctx.measureText(text).width > w - 24 && text.length > 4)
-        text = text.slice(0, -2) + "…";
-      var pw = Math.min(ctx.measureText(text).width + 16, w - 8), ph = 24;
-      var px = clamp((target._bevX || egoX) - pw / 2, 4, Math.max(4, w - pw - 4));
-      var py = clamp((target._bevY || egoY - 60) - ph - 12, 32,
-        Math.max(32, h - ph - 4));
-      ctx.fillStyle = obstacleDisplayColor(target, ds.green);
-      ctx.beginPath();
-      if (ctx.roundRect) ctx.roundRect(px, py, pw, ph, 9); else ctx.rect(px, py, pw, ph);
-      ctx.fill();
-      ctx.fillStyle = "#0a0e13"; ctx.textAlign = "center";
-      ctx.textBaseline = "middle"; ctx.fillText(text, px + pw / 2, py + ph / 2 + 0.5);
-      ctx.textAlign = "left";
-    }
     /* 左右側牆細線（2D 備援，同 3D overlay 語意） */
     if (p.isRunning && p.sideWalls) {
       [["left", -1, "左牆"], ["right", 1, "右牆"]].forEach(function (cfg) {
@@ -1668,19 +1853,39 @@ drawObstacle2D(x, y, o, isTarget);
         ctx.textAlign = "left";
       });
     }
-    /* 車路狀態膠囊（與 3D 同位置 y=72、同文案含最近邊距離）：
-       2D 備援先前只有道路多邊形與 6m 上限字，無狀態/距離。
-       畫在障礙/側牆之後（UI 膠囊不被障礙盒蓋住），仍在
-       步速 DOM 膠囊（底約 68.5）下方不重疊。條件與 3D
-       一致（roadStatusVisible）：延伸至 10m 或不精確/
-       降級狀態都顯示，off/noRoad 不顯示。 */
-    if (p.isRunning && roadStatusVisible(road2, rangeM))
-      drawRoadStatusCapsule(ctx, w, road2);
     /* 自己：平面原點標記（圓點，無行人圖示） */
     ctx.beginPath(); ctx.arc(egoX, egoY, 9, 0, 2 * Math.PI);
     ctx.fillStyle = "#FFFFFF"; ctx.fill();
     ctx.beginPath(); ctx.arc(egoX, egoY, 6, 0, 2 * Math.PI);
     ctx.fillStyle = "#2B2F36"; ctx.fill();
+    /* 統一圖層序（同 3D）：車路膠囊次頂、目標 pill 最頂；
+       舊 2D 膠囊畫在 pill 之後蓋 pill，與 3D 相反。膠囊
+       y=72 在步速 DOM 膠囊（底約 68.5）下方；條件與 3D
+       一致（roadStatusVisible）。pill 位置避讓膠囊矩形。 */
+    var capsuleRect2 = (p.isRunning &&
+        roadStatusVisible(road2, rangeM)) ?
+      roadCapsuleRect(ctx, w, road2) : null;
+    if (capsuleRect2)
+      drawRoadStatusCapsule(ctx, w, road2, capsuleRect2);
+    if (target && p.gateReady && p.isRunning) {
+      var text = verifiedDistText(target);
+      ctx.font = "700 14px 'PingFang TC','Microsoft JhengHei',sans-serif";
+      while (ctx.measureText(text).width > w - 24 && text.length > 4)
+        text = text.slice(0, -2) + "…";
+      var pw = Math.min(ctx.measureText(text).width + 16, w - 8), ph = 24;
+      var px = clamp((target._bevX || egoX) - pw / 2, 4, Math.max(4, w - pw - 4));
+      var py = clamp((target._bevY || egoY - 60) - ph - 12, 32,
+        Math.max(32, h - ph - 4));
+      var avoided = avoidOverlap(px, py, pw, ph, capsuleRect2, w, h);
+      px = avoided[0]; py = avoided[1];
+      ctx.fillStyle = obstacleDisplayColor(target, ds.green);
+      ctx.beginPath();
+      if (ctx.roundRect) ctx.roundRect(px, py, pw, ph, 9); else ctx.rect(px, py, pw, ph);
+      ctx.fill();
+      ctx.fillStyle = "#0a0e13"; ctx.textAlign = "center";
+      ctx.textBaseline = "middle"; ctx.fillText(text, px + pw / 2, py + ph / 2 + 0.5);
+      ctx.textAlign = "left";
+    }
   }
 
   /* ---------- 巨字自適應縮字（移植 fitNearestText） ---------- */
@@ -2243,12 +2448,20 @@ drawObstacle2D(x, y, o, isTarget);
           !isNum(raV.displayRangeM) ||
           (raV.displayRangeM !== 6 && raV.displayRangeM !== 10) ||
           ("onRoad" in raV && !isBool(raV.onRoad)) ||
+          ("sideRoad" in raV && !isBool(raV.sideRoad)) ||
           ("widthSource" in raV && raV.widthSource != null &&
            (!isStr(raV.widthSource) ||
             raV.widthSource.length > 32)) ||
           ("nearestWidthM" in raV && raV.nearestWidthM != null &&
            (!isNum(raV.nearestWidthM) ||
             raV.nearestWidthM < 0 || raV.nearestWidthM > 60)) ||
+          ("waitingReason" in raV && raV.waitingReason != null &&
+           (!isStr(raV.waitingReason) ||
+            raV.waitingReason.length > 32)) ||
+          ("retryInS" in raV && raV.retryInS != null &&
+           (!isNum(raV.retryInS) ||
+            Math.floor(raV.retryInS) !== raV.retryInS ||
+            raV.retryInS < 0 || raV.retryInS > 300)) ||
           !Array.isArray(raV.segments)) {
         p.roadAhead = null;  // display-only 畸形只降級道路層
       } else {

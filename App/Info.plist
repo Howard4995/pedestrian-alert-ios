@@ -42,7 +42,7 @@
 	<key>NSCameraUsageDescription</key>
 	<string>行走時用後鏡頭偵測前方障礙物並警告；開啟 PiP 浮窗時，切到背景或鎖屏後仍可能用後鏡頭在浮窗顯示預覽並繼續偵測。影像只在本機處理，不上傳。</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>偵測期間估計步行速度調整警告時機；開啟前方車路時，座標四捨五入後送至 OpenStreetMap Overpass 伺服器查詢周圍道路。不儲存軌跡。</string>
+	<string>偵測期間估計步行速度調整警告時機；開啟前方車路時，座標四捨五入後送至 Overpass 伺服器（主站 overpass-api.de 或備援站 overpass.kumi.systems）查詢周圍道路，伺服器可能記錄 IP 位址與 User-Agent。本 App 不儲存軌跡。</string>
 	<key>NSMotionUsageDescription</key>
 	<string>偵測期間用步態感測估計步行速度以調整警告時機；只在本機計算，不儲存或上傳。</string>
 	<key>UIBackgroundModes</key>

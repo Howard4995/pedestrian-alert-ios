@@ -1504,14 +1504,19 @@ def check_privacy_and_icon():
 def check_sources_readonly():
     # URLSession delegate @Sendable（唯讀檢查，不改 Sources；
     # 修復屬 Sources 代理，CI 在此吵而不是靜默失效）。
-    hot = read("Sources/HotUpdate.swift")
-    for m in re.finditer(
-            r"func urlSession\([^)]*?completionHandler:\s*"
-            r"@escaping\s*(@Sendable\s*)?\(", hot, re.S):
-        if not m.group(1):
-            err("Sources/HotUpdate.swift URLSession delegate "
-                "completionHandler missing @Sendable (iOS 18 SDK "
-                "signature; nearly-matches = delegate never called)")
+    # HotUpdate RedirectGuard＋RoadAhead OverpassTransport
+    # 兩處 delegate 都查（後者串流上限/重導向把關，
+    # delegate 不被呼叫等於上限全失效）。
+    for rel in ("Sources/HotUpdate.swift",
+                "Sources/RoadAhead.swift"):
+        src = read(rel)
+        for m in re.finditer(
+                r"func urlSession\([^)]*?completionHandler:\s*"
+                r"@escaping\s*(@Sendable\s*)?\(", src, re.S):
+            if not m.group(1):
+                err(f"{rel} URLSession delegate "
+                    "completionHandler missing @Sendable (iOS 18 SDK "
+                    "signature; nearly-matches = delegate never called)")
     nav = read("Sources/WebBridge.swift")
     if "WKNavigationDelegate" in nav and "@MainActor @Sendable" not in nav:
         err("Sources/WebBridge.swift navigation delegate missing "
@@ -3650,31 +3655,69 @@ def check_corridor_60cm_contract() -> None:
 
 
 def check_road_filter_contract() -> None:
-    """前方車路過濾契約（Howard 2026-12-21＋第19項矩陣）：
-    機車不能走的不顯示（motorway 全刪、motorroad=yes），
-    行人專用不顯示（白名單外），不為 bus=yes 開例外。
-    access 階層最特定者決定有效機車權限、條件標籤限制型
-    排除、橋隧變體與 layer/level 非地面排除、正規化後
+    """前方車路過濾契約（Howard 2026-12-21＋第19項矩陣
+    ＋台灣組）：機車不能走的不顯示（motorway 全刪、
+    motorroad=yes），行人專用無機車證據不顯示，不為
+    bus=yes 開例外。access 階層最特定者決定、unknown
+    不覆蓋、條件標籤逐向＋同階層生效＋基本時段評估、
+    尺寸條件不排除；單 layer -1/0/1、level 0/1、
+    covered=arcade 不排除，bridge/tunnel 強證據仍排除；
+    cycleway/path+motorcycle=designated、track/
+    pedestrian+motor_vehicle=yes、road 納入。正規化後
     判定；QL 查 relation 路面與帶限制的父 relation，
-    regex 不分大小寫。QL 與 accept 同步。"""
+    regex 不分大小寫、容忍多 token/連字號變體，條件型
+    highway 以機車證據過濾查詢。QL 與 accept 同步。"""
     road = read("Sources/RoadAhead.swift")
     if "motorway" in road:
         err("RoadAhead 不得含 motorway（高速公路不顯示）")
     for needle in ('"access", "vehicle", "motor_vehicle", "motorcycle"',
                    "motorcycleGeneral", "conditionalEntries",
+                   "conditionalActiveAllow", "conditionState",
+                   "condRank >= bestRank",
                    "groundLevel", "normalizedTags",
                    "mergeFilterTags", "relationIsRoad",
+                   "highwayTokenAcceptable",
                    'rel(bw.roads)', '"\\(roadRe)",i',
-                   "living[ _-]street"):
+                   # parse/relation 組：父 relation 收緊
+                   # multipolygon、成員 way tags 查表、膨脹
+                   # 降級 way-only、截斷 incomplete 降 waiting
+                   'rel(bw.roads)["type"~"^ *multipolygon *$",i]',
+                   "way(r.roads)(around:30,",
+                   "relationInheritsRestrictions(",
+                   "shouldDegradeToWayOnly(",
+                   "degradedWayOnlyCooldownS = 300.0",
+                   "maxRelationElements = 128",
+                   "mergedElement(existing, el)",
+                   "incompleteNoRoad",
+                   "wayTagsById[",
+                   "trunk[ _-]+link", "living[ _-]+street",
+                   "(^|;) *(cycleway|path) *(;|$)",
+                   "(^|;) *(track|pedestrian) *(;|$)",
+                   "(^|;) *designated *(;|$)",
+                   "(^|;) *yes *(;|$)",
+                   "motor[-_ ]?cycle", "motor[ _-]vehicle",
+                   "area[:_-]highway",
+                   '"living_street","service","road"',
+                   '"arcade"',
+                   '("layer", [-1.0, 0.0, 1.0])',
+                   '("level", [0.0, 1.0])',
+                   '$0 != "unknown"'):
         if needle not in road:
             err(f"RoadAhead accept 缺排除 {needle}")
-    for ped in ("pedestrian", "footway", "path", "cycleway", "steps"):
+    # footway/steps 無機車證據例外，不得進白名單/QL；
+    # cycleway/path/pedestrian 只准條件型（證據把關，
+    # 上方 needle 已驗 QL 證據過濾與 accept 判定存在）
+    for ped in ("footway", "steps"):
         if f'"{ped}"' in road:
             err(f"RoadAhead 白名單/QL 不得含行人專用 {ped}")
     if 'tags["bus"]' in road:
         err("RoadAhead 不得為 bus=yes 開例外")
-    if '"^ *(trunk|trunk_link|' not in road:
-        err("RoadAhead QL 必須含 trunk/trunk_link 且不含 motorway")
+    if "elements.prefix(p.maxElements)" in road:
+        err("RoadAhead parse 不得 prefix 截斷 elements"
+            "（relation 吃 way 額度假判 noRoad）")
+    if '"(^|;) *(trunk[ _-]+link|trunk|' not in road:
+        err("RoadAhead QL 必須含 trunk/trunk-link 變體"
+            "且不含 motorway")
 
 
 def check_road_width_contract() -> None:
@@ -3682,8 +3725,12 @@ def check_road_width_contract() -> None:
     法規下限推估取最大值；lanes×法規車道寬與預設取大；
     width 真值優先。數值漂移即紅。第12項：單位解析＋
     1.8–60m 範圍驗證取代 clamp 25、est_width 同量級
-    驗證、oneway/分隔單向車道面預設取半、來源欄位
-    （State/DTO/log/文案）不得消失。"""
+    驗證、來源欄位（State/DTO/log/文案）不得消失。
+    路寬組修復：oneway 本身不減半（須分隔標籤/圓環
+    或 oneway+車道數證據，減半下限 4.5）、est 收緊
+    0.5–2 倍且 lanes 優先不得窄於候選、實測相對
+    檢查 0.25–5 倍、範圍單位繼承＋全形正規化、
+    車道數等級上限。"""
     road = read("Sources/RoadAhead.swift")
     for needle in ('case "trunk": return 13',
                    'case "primary": return 12',
@@ -3699,10 +3746,16 @@ def check_road_width_contract() -> None:
                    'case "trunk", "trunk_link": return 3.25',
                    'max(byLanes, fallback)',
                    'static func parseLengthM',
+                   'static func normalizeFullwidth',
                    'static func isSingleCarriageway',
                    'singleCarriageway: Bool',
+                   'max(base / 2, 4.5)',
+                   'static func maxLanes(highway: String)',
+                   'totalLanes(tags: tags, highway: highway)',
                    'widthEstimateWithSource',
-                   'reference * 0.25', 'reference * 3.5',
+                   'reference * 0.25', 'reference * 5',
+                   'reference * 0.5', 'reference * 2',
+                   'byLanes == nil || w >= reference',
                    'maxPlausibleWidthM = 60.0',
                    'minPlausibleWidthM = 1.8',
                    'maxPlausibleLanes = 16',
