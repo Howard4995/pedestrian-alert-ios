@@ -311,6 +311,10 @@ final class WarningEngine: ObservableObject {
             - stateAnchorUptime) * 1000))
     }
     @Published private(set) var obstacles: [Obstacle] = []
+    /// 左右側牆（深度點雲 RANSAC，5 幀中位數平滑後）。
+    /// 只供顯示細線＋參考距離，不進等級/方向判定，
+    /// 無牆不支撐綠燈（見 SideWallDetector）。
+    @Published private(set) var sideWalls = SideWallDetector.Pair()
     @Published private(set) var isRunning = false
     @Published private(set) var tiltDeg: Double = 0   // 無資料前不假設 90°（P0-12）
     @Published private(set) var motionReady = false
@@ -1047,6 +1051,7 @@ final class WarningEngine: ObservableObject {
         bumpGeneration()
         clearDirectionLock()
         obstacles = []
+        sideWalls = SideWallDetector.Pair()
         warnTargetId = nil
         nearestId = nil
         // 套用只在未偵測時發生：已發布結果全清、回到未開始
@@ -1154,6 +1159,8 @@ final class WarningEngine: ObservableObject {
             self.unknownLaneUnevaluableRight = false
             self.unknownDropOffUnevaluable = false
             self.unknownScannedCaptureT = -1
+            self.sideWallTracker.reset()
+            self.sideWallSmoothed = SideWallDetector.Pair()
             self.pendingEntries = []
         }
         // ready 旗標與已發布狀態窗口期誠實失效；仍在
@@ -1642,6 +1649,11 @@ final class WarningEngine: ObservableObject {
     /// truncated 不含此因而完全沉默。存在即降級＋擋
     /// 方向（落差可能在任一側漏檢），同上生命週期。
     nonisolated(unsafe) private var unknownDropOffUnevaluable = false
+    /// 側牆平滑器與最近平滑結果（inferenceQueue 存取）：
+    /// 每張新深度圖更新一次，同圖多幀不重複計入 5 幀窗。
+    nonisolated(unsafe) private var sideWallTracker = SideWallTracker()
+    nonisolated(unsafe) private var sideWallSmoothed
+        = SideWallDetector.Pair()
     nonisolated(unsafe) private var frameTimes: [TimeInterval] = []
     /// 傾角樣本環（主執行緒寫、推論讀）：以幀 PTS 取最近樣本，
     /// 傾角與幀同步（P0-12），不用推論開始時的最新值冒充幀時刻。
@@ -2730,6 +2742,7 @@ final class WarningEngine: ObservableObject {
         } else {
             arWallDangerActive = false
             obstacles = []
+            sideWalls = SideWallDetector.Pair()
             state = WarningState(
                 level: .degraded,
                 bannerText: "⚠ \(reading.statusText)，無法確認前方是否安全",
@@ -2814,6 +2827,7 @@ final class WarningEngine: ObservableObject {
         clearPostureForSessionChange()
         webSettingsOpen = false
         obstacles = []
+        sideWalls = SideWallDetector.Pair()
         degradedReasons = ["尚未開始偵測"]
         directionBlockedReasons = ["尚未開始偵測"]
         warnTargetId = nil; nearestId = nil
@@ -2867,6 +2881,8 @@ final class WarningEngine: ObservableObject {
             self.unknownLaneUnevaluableRight = false
             self.unknownDropOffUnevaluable = false
             self.unknownScannedCaptureT = -1
+            self.sideWallTracker.reset()
+            self.sideWallSmoothed = SideWallDetector.Pair()
             self.pendingEntries = []
             self.frameTimes = []   // fps 不跨 session 沿用（P1-5）
         }
@@ -3349,7 +3365,11 @@ final class WarningEngine: ObservableObject {
             isRunning: isRunning,
             gateReady: state.gateReady && isRunning && stateAgeMs <= 700,
             tiltDeg: motionReady ? tiltDeg : nil,
-            stale: !isRunning || stateAgeMs > 700))
+            stale: !isRunning || stateAgeMs > 700,
+            leftWallM: sideWalls.left.hasWall
+                ? sideWalls.left.distanceM : nil,
+            rightWallM: sideWalls.right.hasWall
+                ? sideWalls.right.distanceM : nil))
         let level: PiPController.WarningLevel
         switch state.level {
         case .danger: level = .danger
@@ -6228,6 +6248,17 @@ final class WarningEngine: ObservableObject {
                             rollDeg: depthPose.rollDeg)
                     })
                 let unknowns = scan.evaluable ? scan.obstacles : []
+                // 左右側牆（深度點雲 RANSAC）：與未知掃描同圖
+                // 同姿態，只在新圖可評估時更新平滑窗；結果只供
+                // 顯示，不進等級/走廊/方向判定。
+                if scan.evaluable {
+                    let rawSideWalls = SideWallDetector.detect(
+                        map: depthMap, geometry: depthGeo,
+                        tiltDeg: depthPose.tiltDeg,
+                        rollDeg: depthPose.rollDeg)
+                    sideWallSmoothed = sideWallTracker.update(
+                        rawSideWalls)
+                }
                 if !scan.evaluable {
                     // 內部判定 unevaluable（覆蓋率/姿態不符
                     // 等）：不當「沒看到」，舊快取轉
@@ -6738,6 +6769,8 @@ final class WarningEngine: ObservableObject {
             calibrationReasons.append(reason)
         }
         let final = result
+        let sideWallsNow = depthFresh ? sideWallSmoothed
+            : SideWallDetector.Pair()
         Task { @MainActor in
             // 融合期間成對換版已開始/完成：舊世代結果不
             // publish，誠實暫停等新版第一幀。
@@ -6768,7 +6801,8 @@ final class WarningEngine: ObservableObject {
                          frameYaw: snap.yaw,
                          frameYawRate: snap.yawRate,
                          yawMeasured: snap.yaw != nil,
-                         swapGeneration: swapGeneration)
+                         swapGeneration: swapGeneration,
+                         sideWalls: sideWallsNow)
         }
     }
 
@@ -7228,7 +7262,8 @@ final class WarningEngine: ObservableObject {
                          frameYaw: Double? = nil,
                          frameYawRate: Double = 0,
                          yawMeasured: Bool = false,
-                         swapGeneration: Int? = nil) {
+                         swapGeneration: Int? = nil,
+                         sideWalls newSideWalls: SideWallDetector.Pair? = nil) {
         // 成對換版發布邊界重驗：呼叫端核對與 publish
         // 執行之間 beginModelSwap 可插入（背景執行緒，
         // 不需 MainActor），舊世代結果不得在 swapping
@@ -7331,6 +7366,9 @@ final class WarningEngine: ObservableObject {
         // 又讀到 NaN 原清單）。
         let newObstacles = sanitizedObstacles
         obstacles = newObstacles
+        // 側牆顯示與本幀同源；nil（非 processFrame 路徑）
+        // 清空，不殘留舊牆線。
+        sideWalls = newSideWalls ?? SideWallDetector.Pair()
         lastDepthCaptureT = depthCaptureT
         // 傾角閘門改 Geometry tiltGate（第5輪整合，含 bias
         // 與遲滯帶）：accepted 才可評估/給 clear/方向；
@@ -7374,6 +7412,7 @@ final class WarningEngine: ObservableObject {
                 : "角度太直，警告暫停"
             degradedReasons = [reason]
             directionBlockedReasons = [reason]
+            sideWalls = SideWallDetector.Pair()
             warnTargetId = nil; nearestId = nil
             state = WarningState(level: .degraded,
                                  bannerText: "⚠ \(reason)，無法確認前方是否安全",
@@ -8239,6 +8278,9 @@ final class WarningEngine: ObservableObject {
         if warnTargetId != nil { warnTargetId = nil; changed = true }
         if nearestId != nil { nearestId = nil; changed = true }
         if !obstacles.isEmpty { obstacles = []; changed = true }
+        if sideWalls.left.hasWall || sideWalls.right.hasWall {
+            sideWalls = SideWallDetector.Pair(); changed = true
+        }
         if changed {
             updatePiPWarningBanner()   // 未就緒同步浮窗
         }

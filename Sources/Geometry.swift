@@ -686,6 +686,27 @@ struct GroundGeometry {
         return z.isFinite && z > 0 ? z : nil
     }
 
+    /// 深度反投影（側牆點雲用）：光軸深度 z × 射線分量 →
+    /// (forward 前進、lat 橫向左負右正、heightAboveGround 離地高)，
+    /// 皆公尺、相機座標系。與 expectedGroundZ 同定義
+    /// （地面點 heightAboveGround ≈ 0）。射線不可評估、
+    /// z 非有限/非正回 nil，不外推。
+    func backProject(u: Double, v: Double, depthZ: Double,
+                     tiltDeg: Double, rollDeg: Double = 0)
+        -> (forward: Double, lat: Double,
+            heightAboveGround: Double)? {
+        guard depthZ.isFinite, depthZ > 0,
+              let r = ray(u: u, v: v, tiltDeg: tiltDeg,
+                          rollDeg: rollDeg)
+        else { return nil }
+        let forward = depthZ * r.forward
+        let lat = depthZ * r.right
+        let height = config.safePhoneHeightM + depthZ * r.up
+        guard forward.isFinite, lat.isFinite, height.isFinite
+        else { return nil }
+        return (forward, lat, height)
+    }
+
     /// 光軸 z → 前進水平距離倍率 = 射線 forward 分量。
     func depthZToHorizontalFactor(v: Double, tiltDeg: Double,
                                   uCenter: Double = 0.5,

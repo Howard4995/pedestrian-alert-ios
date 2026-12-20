@@ -128,6 +128,9 @@ struct PiPRadarState: Sendable, Equatable {
     var gateReady: Bool = false
     var tiltDeg: Double? = nil
     var stale: Bool = true
+    /// 左右側牆參考距離（深度 RANSAC）：nil = 無牆不畫線。
+    var leftWallM: Double? = nil
+    var rightWallM: Double? = nil
 }
 
 /// PiP 視訊通話型浮窗（運行時開關、預設關，見
@@ -1597,6 +1600,29 @@ private final class PiPRadarView: UIView {
                              at: CGPoint(x: x, y: y - 58), size: 15, bold: true,
                              color: .black, centered: true)
                 }
+            }
+        }
+        // 左右側牆細線（與主雷達一致）：有牆才畫，距離參考值
+        if live {
+            for (distM, sign, label) in
+                [(state.leftWallM, -1.0, "左牆"),
+                 (state.rightWallM, 1.0, "右牆")] {
+                guard let distM else { continue }
+                let xw = egoX + sign * min(max(distM, 0.1), 3.4) * scale
+                ctx.setStrokeColor(UIColor(
+                    red: 0.17, green: 0.37, blue: 0.55, alpha: 0.95).cgColor)
+                ctx.setLineWidth(2.4)
+                ctx.beginPath()
+                ctx.move(to: CGPoint(x: xw, y: egoY - 0.2 * scale))
+                ctx.addLine(to: CGPoint(
+                    x: xw, y: egoY - min(rangeM, 3.2) * scale))
+                ctx.strokePath()
+                drawText(String(format: "%@ %.1fm 參考", label, distM),
+                         at: CGPoint(x: sign < 0 ? xw - 118 : xw + 6,
+                                     y: egoY - 1.6 * scale - 8),
+                         size: 14, bold: true,
+                         color: UIColor(red: 0.17, green: 0.37,
+                                        blue: 0.55, alpha: 1))
             }
         }
         // 自己：下方平面原點（與主雷達一致，白外圈＋深色內點）

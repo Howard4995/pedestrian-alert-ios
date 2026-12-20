@@ -2975,6 +2975,40 @@ def check_pip_landscape_contract() -> None:
     if "CGSize(width: 360, height: 640)" in pip:
         err("PiP landscape contract: 不得退回直式 360×640")
 
+def check_side_wall_ransac_contract() -> None:
+    """左右側牆深度點雲 RANSAC 契約：濾地板 0.15m、左右
+    獨立、延伸>=0.8m、牆距中位數、5 幀平滑、無牆不畫線。"""
+    detector = read("Sources/SideWallDetector.swift")
+    engine = read("Sources/WarningEngine.swift")
+    bridge_swift = read("Sources/WebBridge.swift")
+    bridge_js = read("WebUI/bridge.js")
+    geometry = read("Sources/Geometry.swift")
+    for text, needle, msg in [
+        (detector, "var groundClearanceM: Double = 0.15",
+         "離地門檻必須集中參數 0.15m"),
+        (detector, "var minForwardExtentM: Double = 0.8",
+         "延伸門檻必須集中參數 0.8m"),
+        (detector, "var smoothingWindow: Int = 5",
+         "平滑窗必須集中參數 5 幀"),
+        (detector, "sideSign: -1", "左側必須獨立偵測"),
+        (detector, "sideSign: 1", "右側必須獨立偵測"),
+        (detector, "median(inliers.map { abs($0.lat) })",
+         "牆距必須內點橫向距離中位數"),
+        (geometry, "func backProject(", "幾何必須提供反投影"),
+        (engine, "SideWallDetector.detect(",
+         "engine 必須呼叫側牆偵測"),
+        (engine, "sideWallTracker.update(",
+         "engine 必須經 5 幀平滑"),
+        (bridge_swift, "var sideWalls: SideWallsDTO",
+         "bridge DTO 必須輸出 sideWalls"),
+        (bridge_js, '"左牆"', "雷達必須標左牆"),
+        (bridge_js, '"右牆"', "雷達必須標右牆"),
+        (bridge_js, "m 參考", "側牆距離必須標參考值"),
+    ]:
+        if needle not in text:
+            err(f"side-wall RANSAC contract: {msg}（缺 {needle!r}）")
+
+
 def main() -> int:
     check_workflow()
     check_project()
@@ -2989,6 +3023,7 @@ def main() -> int:
     check_hotupdate()
     check_arkit_cover_contract()
     check_pip_landscape_contract()
+    check_side_wall_ransac_contract()
     for w in warnings:
         print(f"::warning::static checks: {w}")
     for e in errors:

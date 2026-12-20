@@ -88,6 +88,17 @@ struct WebUIPayload: Encodable {
         /// JS 退回保守重建或不宣稱覆蓋，不可假造。
         var visiblePolygon: [[Double]]? = nil
     }
+    /// 左右側牆（深度點雲 RANSAC）：hasWall=false 時
+    /// distanceM=null，JS 不畫線；距離為參考值。
+    struct SideWallDTO: Encodable {
+        var hasWall: Bool
+        var distanceM: Double?
+        var confidence: Double
+    }
+    struct SideWallsDTO: Encodable {
+        var left: SideWallDTO
+        var right: SideWallDTO
+    }
     struct Settings: Encodable {
         var phoneHeightM: Double
         var longEdgeFovDeg: Double
@@ -178,6 +189,9 @@ struct WebUIPayload: Encodable {
     var settings: Settings
     var bev: BEV
     var obstacles: [ObstacleDTO]
+    var sideWalls: SideWallsDTO = .init(
+        left: .init(hasWall: false, distanceM: nil, confidence: 0),
+        right: .init(hasWall: false, distanceM: nil, confidence: 0))
 }
 
 extension WebUIPayload {
@@ -190,7 +204,7 @@ extension WebUIPayload {
         case vibrationReady, muted, muteRemaining, settingsOpen
         case warnTargetId, nearestId, depthFresh, depthAgeMs
         case wakeLockHeld, geometryCalibrated, depthScaleCalibrated
-        case settings, bev, obstacles
+        case settings, bev, obstacles, sideWalls
     }
     /// Optional 欄位輸出明確 null（合成 Encodable 會省略 key）：
     /// null = 未知/無目標，JS 維持誠實降級顯示（近似挑目標、
@@ -238,6 +252,7 @@ extension WebUIPayload {
         try c.encode(settings, forKey: .settings)
         try c.encode(bev, forKey: .bev)
         try c.encode(obstacles, forKey: .obstacles)
+        try c.encode(sideWalls, forKey: .sideWalls)
     }
 }
 
@@ -501,7 +516,22 @@ extension WarningEngine {
                        blindZoneM: clampFin(blindZoneM, 0, 99, 2),
                        gateReady: state.gateReady,
                        visiblePolygon: visiblePolygon),
-            obstacles: obstacleDTOs)
+            obstacles: obstacleDTOs,
+            sideWalls: .init(
+                left: .init(
+                    hasWall: sideWalls.left.hasWall,
+                    distanceM: sideWalls.left.hasWall
+                        ? clampOpt(sideWalls.left.distanceM, 0, 20, 2)
+                        : nil,
+                    confidence: clampFin(
+                        sideWalls.left.confidence, 0, 1, 3)),
+                right: .init(
+                    hasWall: sideWalls.right.hasWall,
+                    distanceM: sideWalls.right.hasWall
+                        ? clampOpt(sideWalls.right.distanceM, 0, 20, 2)
+                        : nil,
+                    confidence: clampFin(
+                        sideWalls.right.confidence, 0, 1, 3))))
     }
 
 }

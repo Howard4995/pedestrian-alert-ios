@@ -832,6 +832,31 @@
       }
       ctx.textAlign = "left";
     });
+    /* 左右側牆細線（深度 RANSAC）：只有有牆那側畫，
+       無牆側什麼都不畫；距離為參考值。 */
+    if (p.isRunning && p.sideWalls) {
+      [["left", -1, "左牆"], ["right", 1, "右牆"]].forEach(function (cfg) {
+        var sd = p.sideWalls[cfg[0]];
+        if (!sd || !sd.hasWall || !isNum(sd.distanceM)) return;
+        var latW = cfg[1] * clamp(sd.distanceM, 0.1, 3.4);
+        var aPt = project(latW, 0.03, -0.2);
+        var bPt = project(latW, 0.03, -Math.min(rangeM, 3.2));
+        if (!aPt || !bPt) return;
+        ctx.strokeStyle = "rgba(43,94,140,.95)";
+        ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.moveTo(aPt[0], aPt[1]);
+        ctx.lineTo(bPt[0], bPt[1]); ctx.stroke();
+        var midPt = project(latW, 0.03, -1.6);
+        if (midPt) {
+          ctx.font = "700 11.5px 'PingFang TC',sans-serif";
+          ctx.textAlign = cfg[1] < 0 ? "right" : "left";
+          ctx.fillStyle = "rgba(43,94,140,.98)";
+          ctx.fillText(cfg[2] + " " + sd.distanceM.toFixed(1) + "m 參考",
+                       midPt[0] + (cfg[1] < 0 ? -4 : 4), midPt[1]);
+          ctx.textAlign = "left";
+        }
+      });
+    }
     if (target && p.gateReady && p.isRunning) {
       var text = verifiedDistText(target);
       ctx.font = "700 14px 'PingFang TC','Microsoft JhengHei',sans-serif";
@@ -1121,6 +1146,23 @@ drawObstacle2D(x, y, o, isTarget);
       ctx.fillStyle = "#0a0e13"; ctx.textAlign = "center";
       ctx.textBaseline = "middle"; ctx.fillText(text, px + pw / 2, py + ph / 2 + 0.5);
       ctx.textAlign = "left";
+    }
+    /* 左右側牆細線（2D 備援，同 3D overlay 語意） */
+    if (p.isRunning && p.sideWalls) {
+      [["left", -1, "左牆"], ["right", 1, "右牆"]].forEach(function (cfg) {
+        var sd = p.sideWalls[cfg[0]];
+        if (!sd || !sd.hasWall || !isNum(sd.distanceM)) return;
+        var xw = egoX + cfg[1] * clamp(sd.distanceM, 0.1, 3.4) * scale;
+        ctx.strokeStyle = "rgba(43,94,140,.95)"; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.moveTo(xw, egoY - 0.2 * scale);
+        ctx.lineTo(xw, egoY - Math.min(rangeM, 3.2) * scale); ctx.stroke();
+        ctx.font = "700 11.5px 'PingFang TC',sans-serif";
+        ctx.textAlign = cfg[1] < 0 ? "right" : "left";
+        ctx.fillStyle = "rgba(43,94,140,.98)";
+        ctx.fillText(cfg[2] + " " + sd.distanceM.toFixed(1) + "m 參考",
+                     xw + (cfg[1] < 0 ? -4 : 4), egoY - 1.6 * scale);
+        ctx.textAlign = "left";
+      });
     }
     /* 自己：平面原點標記（圓點，無行人圖示） */
     ctx.beginPath(); ctx.arc(egoX, egoY, 9, 0, 2 * Math.PI);
@@ -1696,6 +1738,24 @@ drawObstacle2D(x, y, o, isTarget);
       if (o.levelRaw !== rawByLevel[o.level]) return false;
       if (!isBool(o.inCorridor) || !isBool(o.tooClose) || !isBool(o.depthUnknown))
         return false;
+    }
+    /* sideWalls（深度點雲 RANSAC 左右側牆）：舊殼缺欄放行
+       （不畫線）；帶了須合規，hasWall 時距離必填。 */
+    if ("sideWalls" in p && p.sideWalls != null) {
+      var sw = p.sideWalls;
+      if (!sw || typeof sw !== "object" || Array.isArray(sw)) return false;
+      var swSides = [sw.left, sw.right];
+      for (var si = 0; si < 2; si++) {
+        var sd = swSides[si];
+        if (!sd || typeof sd !== "object" || Array.isArray(sd)) return false;
+        if (!isBool(sd.hasWall)) return false;
+        if (!(sd.distanceM == null ||
+              (isNum(sd.distanceM) && sd.distanceM >= 0 &&
+               sd.distanceM <= 20))) return false;
+        if (sd.hasWall && sd.distanceM == null) return false;
+        if (!isNum(sd.confidence) || sd.confidence < 0 ||
+            sd.confidence > 1) return false;
+      }
     }
     return true;
   }
