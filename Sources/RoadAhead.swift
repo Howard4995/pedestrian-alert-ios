@@ -136,6 +136,11 @@ enum RoadAhead {
         // 已入廊者重疊退到0.45m才解除（遲滯）。
         static let diagonalEnterOverlapM = 0.9
         static let diagonalExitOverlapM = 0.45
+        // 中心線段接頭 miter 長度上限（×半寬）：轉角
+        // 愈銳 miter 尖角愈長，無上限會在髮夾彎伸出
+        // 數倍路寬的假路面；封頂後相鄰段仍共用同一
+        // 接頭邊（無缺口），只是外角切平近似圓接。
+        static let miterLimitRatio = 2.5
         // 精度門檻與幾何尺度匹配：走廊半寬0.9m、顯示10m，
         // GPS誤差>5m或朝向誤差>15°時多邊形位置不可信，
         // 只給方向性提示、不畫精確多邊形。門檻帶遲滯：
@@ -269,8 +274,25 @@ enum RoadAhead {
         // display-only，預算超支只不畫該段（nearest 已計），
         // 單段子預算防一條巨環吃光整輪、餓死其他段。
         static let areaCleanWorkBudget = 300_000
+        // clean 單 way 子上限：單一巨環/多洞不得吃光
+        // 全輪預算餓死後續近路；超支該 way 隔離並
+        // 以 bbox 判 incomplete 相關性（見 evaluate）。
+        static let areaCleanWorkPerWay = 100_000
         static let areaSimplifyWorkBudget = 180_000
         static let areaSimplifyWorkPerSegment = 60_000
+        // 同路 covered 邊測試工作預算（每輪 evaluate）：
+        // 超支 fail-open 不抑制中心線（寧重複顯示、
+        // 不漏路）並標 incompleteRelevant，不靜默
+        // 截斷改變抑制語意。結果另以 SegmentKey 快取。
+        static let coveredWorkBudget = 400_000
+        // 背景 evaluate 派工退避：下次派工間隔至少
+        // max(load 間隔, min(2s, 上次耗時))，慢評估
+        // 不以 5Hz 吃滿一核；失效完成同輸入退避。
+        static let evaluateDispatchMaxIntervalS = 2.0
+        // 舊投影發布門檻：錨點年齡 ≤1s 照套用保遲滯
+        // 鏈；更舊且有更新 pending 時不發布舊投影，
+        // 只把 updatedTriggerState 注入 pending。
+        static let staleProjectionAnchorAgeS = 1.0
         // 抽稀弦偏差上限：弦與原折線鏈最大偏差 >0.3m 的
         // 移除不准（凹口弦填假覆蓋封頂 0.3m 深）；減不到
         // 8 點就整段不畫，不拿假覆蓋換顯示。
@@ -279,6 +301,61 @@ enum RoadAhead {
         // （fail-closed），不丟洞把交通島誤判成路面。
         static let maxHolesPerWay = 8
         static let maxHolePointsPerWay = 256
+        // parse 全域工作預算（兩階段）：先廉價排名
+        // （tags 接受/bbox 抽樣距離），再做 merge/完整
+        // 幾何/stitch/clip；所有迴圈先扣 work token，
+        // 超支一律 incomplete（近路保留標降級、查無路
+        // 只能 waiting），不靠調高 cap 掩蓋放大。
+        // area relation 另有子預算（工作/幾何各 1/4），
+        // 父 relation members 另有 maxRelationMembers，
+        // 三者不互相吃光一般 way 的近處額度。
+        static let parseWorkBudget = 1_200_000
+        static let parseAreaWorkBudget = 300_000
+        static let parseRankSampleBudget = 262_144
+        static let parseRankSamplesPerElement = 16
+        static let maxTagEntriesPerElement = 64
+        static let maxTagCharsPerElement = 4_096
+        static let maxMergedTagValueChars = 512
+    }
+
+    /// 熱更新可調的 road 關鍵參數（第30項後半）：預設
+    /// 全取 Parameters 集中常數，熱更新包以
+    /// roadQueryRadiusM/roadEnterM/roadExitM/roadHoldS/
+    /// roadQueryMinIntervalS 五鍵有界覆寫（bounds 與
+    /// exit-enter≥0.5 跨參數規則見 HotUpdate.swift
+    /// parameterBounds/minimumRoadExitEnterGapM，簽發端
+    /// hotupdate.py 同步）。其餘 road 參數（走廊/精度/
+    /// 退避/資源上限等）仍集中 Parameters、不可熱更新，
+    /// 改之須升殼。衍生量一律由 queryRadiusM 推導，
+    /// 不再各寫一份：空間有效半徑=半徑-顯示10m（預設
+    /// 20）、恢復半徑=有效-2（18）、移動觸發=
+    /// min(15,有效-5)、觸發上限=有效-2（18）、靜止
+    /// 觸發=有效+5（25）、幾何保留=2×半徑（60）。
+    struct HotParameters: Equatable, Sendable {
+        var queryRadiusM: Double = Parameters.queryRadiusM
+        var roadEnterM: Double = Parameters.roadEnterM
+        var roadExitM: Double = Parameters.roadExitM
+        var roadHoldS: Double = Parameters.roadHoldS
+        var queryMinIntervalS: Double =
+            Parameters.queryMinIntervalS
+        static let defaults = HotParameters()
+        var cacheValidRadiusM: Double {
+            queryRadiusM - Parameters.displayRoadM
+        }
+        var cacheValidEnterRadiusM: Double {
+            cacheValidRadiusM - 2
+        }
+        var queryMoveTriggerM: Double {
+            min(Parameters.queryMoveTriggerM,
+                cacheValidRadiusM - 5)
+        }
+        var queryMoveTriggerMaxM: Double {
+            cacheValidRadiusM - 2
+        }
+        var stationaryMoveTriggerM: Double {
+            cacheValidRadiusM + 5
+        }
+        var keepRadiusM: Double { queryRadiusM * 2 }
     }
 
     /// 熱/低電量降載參數（第18項）：本層 display-only，
@@ -300,7 +377,7 @@ enum RoadAhead {
     /// 門檻至 30m（queryMaxAccuracyM，查詢半徑同值），
     /// 精確門檻不放寬（誤差 10m 畫精確多邊形是假精確），
     /// 改以 note 明示降載 label 與精確條件；label 另進
-    /// queryStatus log，降載狀態文案/log 都看得到。
+    /// loadLabel log 欄，降載狀態文案/log 都看得到。
     struct LoadParams: Equatable, Sendable {
         var recomputeIntervalS: Double
         var queryMinIntervalS: Double
@@ -318,7 +395,8 @@ enum RoadAhead {
 
     static func loadParams(
         thermal: ProcessInfo.ThermalState,
-        lowPower: Bool) -> LoadParams {
+        lowPower: Bool,
+        hot: HotParameters = .defaults) -> LoadParams {
         switch thermal {
         case .critical:
             return LoadParams(
@@ -329,7 +407,7 @@ enum RoadAhead {
                     kCLLocationAccuracyNearestTenMeters,
                 pausesAutomatically: false,
                 suspended: true, label: "thermal-critical",
-                queryMaxAccuracyM: Parameters.queryRadiusM,
+                queryMaxAccuracyM: hot.queryRadiusM,
                 note: "（降載 thermal-critical）")
         case .serious:
             let label = lowPower
@@ -338,7 +416,7 @@ enum RoadAhead {
             return LoadParams(
                 recomputeIntervalS: 1.0,
                 queryMinIntervalS: max(
-                    Parameters.queryMinIntervalS
+                    hot.queryMinIntervalS
                         * (lowPower ? 4 : 3),
                     lowPower ? 45 : 30),
                 queryIntervalFloorS: 12.0,
@@ -346,7 +424,7 @@ enum RoadAhead {
                     kCLLocationAccuracyNearestTenMeters,
                 pausesAutomatically: false,
                 suspended: false, label: label,
-                queryMaxAccuracyM: Parameters.queryRadiusM,
+                queryMaxAccuracyM: hot.queryRadiusM,
                 note: "（降載 \(label)：定位精度降低，"
                     + "精確投影需誤差≤5公尺）")
         case .fair where !lowPower:
@@ -355,7 +433,7 @@ enum RoadAhead {
             return LoadParams(
                 recomputeIntervalS: 0.35,
                 queryMinIntervalS:
-                    Parameters.queryMinIntervalS * 1.5,
+                    hot.queryMinIntervalS * 1.5,
                 desiredAccuracyM: kCLLocationAccuracyBest,
                 pausesAutomatically: false,
                 suspended: false, label: "thermal-fair",
@@ -367,18 +445,18 @@ enum RoadAhead {
                 return LoadParams(
                     recomputeIntervalS: 0.5,
                     queryMinIntervalS: max(
-                        Parameters.queryMinIntervalS * 2, 20),
+                        hot.queryMinIntervalS * 2, 20),
                     desiredAccuracyM:
                         kCLLocationAccuracyNearestTenMeters,
                     pausesAutomatically: false,
                     suspended: false, label: "lowpower",
-                    queryMaxAccuracyM: Parameters.queryRadiusM,
+                    queryMaxAccuracyM: hot.queryRadiusM,
                     note: "（降載 lowpower：定位精度降低，"
                         + "精確投影需誤差≤5公尺）")
             }
             return LoadParams(
                 recomputeIntervalS: 0.2,
-                queryMinIntervalS: Parameters.queryMinIntervalS,
+                queryMinIntervalS: hot.queryMinIntervalS,
                 desiredAccuracyM: kCLLocationAccuracyBest,
                 pausesAutomatically: false,
                 suspended: false, label: "nominal",
@@ -405,17 +483,18 @@ enum RoadAhead {
     /// 放大到25m：15–20m 跳點快取仍空間有效，不查；
     /// 真偏移>25m 再靠持續確認＋30s冷卻把關。
     static func effectiveMoveTriggerM(
-        accuracyM: Double, stationary: Bool = false) -> Double {
+        accuracyM: Double, stationary: Bool = false,
+        hot: HotParameters = .defaults) -> Double {
         let base: Double
         if accuracyM.isFinite, accuracyM >= 0 {
-            base = min(max(Parameters.queryMoveTriggerM,
+            base = min(max(hot.queryMoveTriggerM,
                            accuracyM),
-                       Parameters.queryMoveTriggerMaxM)
+                       hot.queryMoveTriggerMaxM)
         } else {
-            base = Parameters.queryMoveTriggerM
+            base = hot.queryMoveTriggerM
         }
         return stationary
-            ? max(base, Parameters.stationaryMoveTriggerM)
+            ? max(base, hot.stationaryMoveTriggerM)
             : base
     }
 
@@ -480,7 +559,8 @@ enum RoadAhead {
     static func effectiveQueryIntervalS(
         loadIntervalS: Double, loadFloorS: Double,
         speedMps: Double?, speedAccuracyMps: Double?,
-        centerShiftM: Double) -> Double {
+        centerShiftM: Double,
+        hot: HotParameters = .defaults) -> Double {
         guard loadIntervalS.isFinite else { return .infinity }
         guard let speed = trustedSpeedMps(
                 speedMps: speedMps,
@@ -491,7 +571,7 @@ enum RoadAhead {
             ? min(max(centerShiftM, 0),
                   Parameters.prefetchMaxShiftM) : 0
         let coverageCap = (shift
-            + Parameters.cacheValidRadiusM) / speed
+            + hot.cacheValidRadiusM) / speed
             - Parameters.queryLatencyBudgetS
         return min(loadIntervalS,
                    max(loadFloorS, coverageCap))
@@ -523,7 +603,8 @@ enum RoadAhead {
         speedMps: Double?, speedAccuracyMps: Double?,
         radialSpeedMps: Double?, centerShiftM: Double,
         moveCandidateAgeS: Double,
-        moveCandidateNewFix: Bool) -> QuerySchedule {
+        moveCandidateNewFix: Bool,
+        hot: HotParameters = .defaults) -> QuerySchedule {
         let stationary = isStationary(
             speedMps: speedMps,
             speedAccuracyMps: speedAccuracyMps)
@@ -531,7 +612,8 @@ enum RoadAhead {
             speedMps: speedMps,
             speedAccuracyMps: speedAccuracyMps)
         let trigger = effectiveMoveTriggerM(
-            accuracyM: accuracyM, stationary: stationary)
+            accuracyM: accuracyM, stationary: stationary,
+            hot: hot)
         let fresh = movedM != nil
             && now - lastSuccessAt <= Parameters.cacheTTLS
         let moved = movedM ?? .infinity
@@ -542,16 +624,16 @@ enum RoadAhead {
                                    speedAccuracyMps) ?? 0
         let dueByPrediction = fresh && moving && radial > 0.5
             && moved + radial * Parameters.queryLatencyBudgetS
-                >= Parameters.cacheValidRadiusM
+                >= hot.cacheValidRadiusM
         let due = !fresh || dueByMove || dueByPrediction
         var interval = effectiveQueryIntervalS(
             loadIntervalS: loadIntervalS, loadFloorS: loadFloorS,
             speedMps: speedMps,
             speedAccuracyMps: speedAccuracyMps,
-            centerShiftM: centerShiftM)
+            centerShiftM: centerShiftM, hot: hot)
         // 已空間失效：繞過降載間隔至下限（靜止跳點除外，
         // 靜止走確認＋冷卻，不拿跳點繞降載）。
-        if fresh, moved > Parameters.cacheValidRadiusM,
+        if fresh, moved > hot.cacheValidRadiusM,
            !stationary {
             interval = min(interval, loadFloorS)
         }
@@ -579,13 +661,12 @@ enum RoadAhead {
     /// 空間有效遲滯閂：有效時 >20m 才失效，失效後
     /// ≤18m 才恢復（見 cacheValidEnterRadiusM）。
     static func updateSpatialLatch(
-        previous: Bool, distFromCenterM: Double) -> Bool {
+        previous: Bool, distFromCenterM: Double,
+        hot: HotParameters = .defaults) -> Bool {
         guard distFromCenterM.isFinite else { return false }
         return previous
-            ? distFromCenterM
-                <= Parameters.cacheValidRadiusM
-            : distFromCenterM
-                <= Parameters.cacheValidEnterRadiusM
+            ? distFromCenterM <= hot.cacheValidRadiusM
+            : distFromCenterM <= hot.cacheValidEnterRadiusM
     }
 
     /// waiting 原因（DTO waitingReason rawValue）：
@@ -593,6 +674,63 @@ enum RoadAhead {
     /// 文案與 DTO 同源，不再一律「過期或查詢中」。
     enum WaitingReason: String, Equatable, Sendable {
         case locating, querying, backoff, poorAccuracy, loadShed
+    }
+
+    /// 授權問題（第21項前半，DTO/State
+    /// authorizationIssue rawValue）：拒絕/受限/精確
+    /// 定位關閉/尚未決定分流，不得一律「定位中」
+    /// 永遠等不到、也不得精確關閉靜默死亡只剩
+    /// 「精度不足」。denied/restricted/reducedAccuracy
+    /// 須引導至系統設定（ContentView 按鈕）；
+    /// notDetermined 等系統授權框，不引導設定。
+    enum AuthorizationIssue: String, Equatable, Sendable {
+        case denied, restricted, reducedAccuracy, notDetermined
+    }
+
+    /// 授權判定（純函式）：未授權先於精確度；
+    /// 已授權但 reducedAccuracy（精確位置關閉）同樣
+    /// 不可用——粗略座標查 30m 車路無意義且不得
+    /// 送出查詢。authorized+fullAccuracy 才 nil。
+    static func authorizationIssue(
+        status: CLAuthorizationStatus,
+        accuracy: CLAccuracyAuthorization)
+        -> AuthorizationIssue? {
+        switch status {
+        case .denied: return .denied
+        case .restricted: return .restricted
+        case .notDetermined: return .notDetermined
+        case .authorizedWhenInUse, .authorizedAlways:
+            return accuracy == .reducedAccuracy
+                ? .reducedAccuracy : nil
+        @unknown default: return .restricted
+        }
+    }
+
+    /// 授權文案（與 DTO authorizationIssue 同源）：
+    /// 明示縮回 6 公尺與下一步，不假裝定位中。
+    static func authorizationText(
+        _ issue: AuthorizationIssue,
+        deferred: Bool = false) -> String {
+        switch issue {
+        case .denied:
+            return "前方車路：定位未授權，道路層已縮回 "
+                + "6 公尺，請至系統設定開啟定位授權"
+        case .restricted:
+            return "前方車路：定位受系統限制，道路層已"
+                + "縮回 6 公尺，請至系統設定檢查定位限制"
+        case .reducedAccuracy:
+            return "前方車路：精確定位已關閉，道路層已"
+                + "縮回 6 公尺，請至系統設定開啟精確位置"
+        case .notDetermined:
+            // 第28項：偵測中開啟只登記待請求，系統授權
+            // 框延至停止且回前景才跳，不暫停偵測；文案
+            // 明示時機，不假裝授權框已在等待使用者。
+            return deferred
+                ? "前方車路：定位授權待停止偵測後請求，"
+                    + "道路層維持 6 公尺"
+                : "前方車路：等待定位授權，道路層維持 "
+                    + "6 公尺"
+        }
     }
 
     /// waiting 分類：降載停查>在途查詢>精度不足（查了
@@ -751,7 +889,7 @@ enum RoadAhead {
     /// 問題，小查詢也救不了，走原退避/輪替。已是
     /// way-only 不再降級（防迴圈）。降級成功只代表
     /// way 路面可用，multipolygon 路面與父 relation
-    /// 限制缺席，queryStatus 明示 degraded=wayOnly。
+    /// 限制缺席，queryDetail 明示 degraded=wayOnly。
     static func shouldDegradeToWayOnly(
         code: Int, parseFailed: Bool,
         alreadyWayOnly: Bool,
@@ -762,6 +900,81 @@ enum RoadAhead {
         // 可能是成員清單膨脹拖爆，小查詢可能成功。
         if urlErrorCode == NSURLErrorTimedOut { return true }
         return code == 400 || code == 408 || code == 504
+    }
+
+    /// 本地取消（busy 槽位占用/cancelled 主動取消）：
+    /// 不是伺服器/網路失敗，不計 streak、不輪替、
+    /// 不 backoff、不觸發 way-only 降級、不吃節流。
+    static func isLocalCancel(note: String?,
+                              urlErrorCode: Int?) -> Bool {
+        note == "busy" || note == "cancelled"
+            || urlErrorCode == NSURLErrorCancelled
+    }
+
+    /// 429/Retry-After 持久化紀錄（per-host）：只存
+    /// endpoint 識別與時間，不存座標/查詢內容。重啟
+    /// 後 remaining=clamp(deadline-now,0,durationS)
+    /// 轉連續時鐘：往後調鐘 remaining 夾 durationS
+    /// 不延長；往前調鐘可縮短/繞過（牆鐘持久化固有
+    /// 殘留，執行中改鐘用連續時鐘不受影響）。
+    struct EndpointBlockRecord: Equatable, Sendable {
+        var host: String
+        var issuedAtEpoch: Double
+        var durationS: Double
+        var deadlineEpoch: Double
+    }
+    static func makeBlockRecord(
+        host: String, issuedAtEpoch: Double,
+        durationS: Double) -> EndpointBlockRecord? {
+        guard !host.isEmpty, issuedAtEpoch.isFinite,
+              issuedAtEpoch > 0, durationS.isFinite,
+              durationS > 0 else { return nil }
+        let d = min(durationS,
+                    Parameters.retryAfterEndpointMaxS)
+        return EndpointBlockRecord(
+            host: host, issuedAtEpoch: issuedAtEpoch,
+            durationS: d,
+            deadlineEpoch: issuedAtEpoch + d)
+    }
+    /// 載入驗證：損壞（非有限/負 duration/deadline
+    /// 不晚於 issued）回 nil 丟棄；deadline 超過
+    /// issued+duration 夾限到 issued+duration；
+    /// 過期回 nil。回傳 remaining 秒（>0）。
+    static func blockRemainingS(
+        _ r: EndpointBlockRecord,
+        nowEpoch: Double) -> Double? {
+        guard !r.host.isEmpty,
+              r.issuedAtEpoch.isFinite,
+              r.issuedAtEpoch > 0,
+              r.durationS.isFinite, r.durationS > 0,
+              r.deadlineEpoch.isFinite,
+              r.deadlineEpoch > r.issuedAtEpoch,
+              nowEpoch.isFinite else { return nil }
+        let duration = min(
+            r.durationS, Parameters.retryAfterEndpointMaxS)
+        let deadline = min(r.deadlineEpoch,
+                           r.issuedAtEpoch + duration)
+        let remaining = min(max(deadline - nowEpoch, 0),
+                            duration)
+        return remaining > 0 ? remaining : nil
+    }
+    /// 全域 backoff 持久化同法，duration 夾 300s。
+    static func globalBackoffRemainingS(
+        issuedAtEpoch: Double, durationS: Double,
+        deadlineEpoch: Double,
+        nowEpoch: Double) -> Double? {
+        guard let r = makeBlockRecord(
+            host: "-", issuedAtEpoch: issuedAtEpoch,
+            durationS: min(durationS,
+                           Parameters.backoffMaxS)),
+            deadlineEpoch.isFinite,
+            deadlineEpoch > issuedAtEpoch else { return nil }
+        let clamped = EndpointBlockRecord(
+            host: "-", issuedAtEpoch: r.issuedAtEpoch,
+            durationS: r.durationS,
+            deadlineEpoch: min(deadlineEpoch,
+                               r.deadlineEpoch))
+        return blockRemainingS(clamped, nowEpoch: nowEpoch)
     }
 
     /// 資料新鮮度（osm3s.timestamp_osm_base）：
@@ -863,6 +1076,158 @@ enum RoadAhead {
     struct Pt: Equatable, Sendable {
         var lat: Double; var fwd: Double
     }
+    /// 多邊形包圍盒（record 建構算一次共用）：depth/
+    /// sideHint/qualifying/covered/空間 cull 全以此
+    /// 預濾，不再逐次 map lat/fwd 重掃。預濾皆語意
+    /// 等價：bbox 不交相關盒者不可能貢獻該判定。
+    struct PolyBBox: Equatable, Sendable {
+        var minLat: Double; var maxLat: Double
+        var minFwd: Double; var maxFwd: Double
+        init(minLat: Double, maxLat: Double,
+             minFwd: Double, maxFwd: Double) {
+            self.minLat = minLat; self.maxLat = maxLat
+            self.minFwd = minFwd; self.maxFwd = maxFwd
+        }
+        init(_ poly: [Pt]) {
+            var loLat = Double.infinity, hiLat = -Double.infinity
+            var loFwd = Double.infinity, hiFwd = -Double.infinity
+            for p in poly {
+                loLat = min(loLat, p.lat); hiLat = max(hiLat, p.lat)
+                loFwd = min(loFwd, p.fwd); hiFwd = max(hiFwd, p.fwd)
+            }
+            self.init(minLat: loLat, maxLat: hiLat,
+                      minFwd: loFwd, maxFwd: hiFwd)
+        }
+        func intersects(latLo: Double, latHi: Double,
+                        fwdLo: Double, fwdHi: Double) -> Bool {
+            maxLat >= latLo && minLat <= latHi
+                && maxFwd >= fwdLo && minFwd <= fwdHi
+        }
+        var containsOrigin: Bool {
+            minLat <= 0 && maxLat >= 0
+                && minFwd <= 0 && maxFwd >= 0
+        }
+        /// bbox 到原點距離（原點在盒內為 0）。
+        var originDistanceM: Double {
+            hypot(max(minLat, -maxLat, 0),
+                  max(minFwd, -maxFwd, 0))
+        }
+        /// 相關盒（display lat/fwd ∪ 走廊 ∪ 原點）：
+        /// 不交且不含原點者不進 depth/side/qualifying/
+        /// display（seenKeys 照插保遲滯鏈）。
+        func intersectsRelevantBox(
+            hot: HotParameters = .defaults) -> Bool {
+            containsOrigin || intersects(
+                latLo: -Parameters.displayLatM,
+                latHi: Parameters.displayLatM,
+                fwdLo: Parameters.displayFwdMinM,
+                fwdHi: max(Parameters.displayRoadM,
+                           hot.roadExitM))
+        }
+        /// 決策區相關性（incomplete 兩級）：走廊
+        /// fwd[0, exit+acc]、lat±(0.9+acc)，或原點
+        /// acc 圓。丟棄幾何 bbox 交此區才 Relevant。
+        func intersectsDecisionZone(
+            accuracyM: Double,
+            hot: HotParameters = .defaults) -> Bool {
+            let acc = accuracyM.isFinite
+                ? max(accuracyM, 0) : 0
+            let half = Parameters.corridorHalfM + acc
+            return intersects(latLo: -half, latHi: half,
+                              fwdLo: 0,
+                              fwdHi: hot.roadExitM + acc)
+                || originDistanceM <= acc
+        }
+    }
+    /// 決策區離原點最遠距離（走廊遠角）：parse
+    /// 丟棄距離三角不等式判 Far 的門檻半徑。
+    static func decisionZoneRadiusM(
+        accuracyM: Double,
+        hot: HotParameters = .defaults) -> Double {
+        let acc = accuracyM.isFinite ? max(accuracyM, 0) : 0
+        return hypot(hot.roadExitM + acc,
+                     Parameters.corridorHalfM + acc)
+    }
+    /// 兩級 incomplete 分類（parse 側丟棄）：回傳
+    /// (far, relevant)。relevanceUnknown 或距離
+    /// 未知保守 Relevant；距離已知時以三角不等式
+    /// 下界（丟棄距中心 − 使用者距中心）> 決策區
+    /// 半徑才確定 Far。stride 偏差 ≤0.3 只 Far，
+    /// >0.3 以其位置距離同法判、未知保守 Relevant。
+    static func classifyIncomplete(
+        incomplete: Bool,
+        droppedNearestDistFromCenterM: Double?,
+        relevanceUnknown: Bool,
+        strideMaxDeviationM: Double?,
+        strideDeviationDistFromCenterM: Double?,
+        userDistFromCenterM: Double,
+        accuracyM: Double,
+        hot: HotParameters = .defaults)
+        -> (far: Bool, relevant: Bool) {
+        var far = false, relevant = false
+        let radius = decisionZoneRadiusM(
+            accuracyM: accuracyM, hot: hot)
+        func definitelyFar(_ distFromCenter: Double?) -> Bool {
+            guard let d = distFromCenter, d.isFinite,
+                  userDistFromCenterM.isFinite else {
+                return false
+            }
+            return d - userDistFromCenterM > radius
+        }
+        if incomplete {
+            if relevanceUnknown
+                || !definitelyFar(
+                    droppedNearestDistFromCenterM) {
+                relevant = true
+            } else {
+                far = true
+            }
+        }
+        if let dev = strideMaxDeviationM, dev.isFinite,
+           dev > 0 {
+            if dev <= Parameters.simplifyMaxDeviationM {
+                far = true
+            } else if definitelyFar(
+                strideDeviationDistFromCenterM) {
+                far = true
+            } else {
+                relevant = true
+            }
+        }
+        return (far, relevant)
+    }
+    /// 背景 evaluate 派工最小間隔：max(load 間隔,
+    /// min(2s, 上次耗時))。耗時未知/非有限以 load
+    /// 間隔為準，不臆測退避。
+    static func evaluateDispatchIntervalS(
+        loadIntervalS: Double,
+        lastDurationS: Double) -> Double {
+        let load = loadIntervalS.isFinite
+            ? max(loadIntervalS, 0) : 0
+        guard lastDurationS.isFinite, lastDurationS > 0
+        else { return load }
+        return max(load, min(
+            Parameters.evaluateDispatchMaxIntervalS,
+            lastDurationS))
+    }
+    /// 背景 evaluate 完成決策：失效不發布；有效但
+    /// 錨點年齡 >1s 且有更新 pending 不發布舊投影
+    /// （呼叫端仍須注入 updatedTriggerState 並先
+    /// 派 pending）；其餘發布保遲滯鏈。
+    enum EvaluationCompletionDecision: Equatable, Sendable {
+        case publish, skipStalePublish, invalid
+    }
+    static func evaluationCompletionDecision(
+        valid: Bool, anchorAgeS: Double,
+        hasNewerPending: Bool)
+        -> EvaluationCompletionDecision {
+        guard valid else { return .invalid }
+        if hasNewerPending,
+           anchorAgeS > Parameters.staleProjectionAnchorAgeS {
+            return .skipStalePublish
+        }
+        return .publish
+    }
     /// 相對查詢中心 ENU 公尺。具名 struct（非 tuple）
     /// 才能 Sendable：parse 在背景佇列產出、回 MainActor。
     struct ENU: Hashable, Sendable {
@@ -908,7 +1273,7 @@ enum RoadAhead {
         var widthM: Double
         var source: WidthSource
     }
-    struct Segment: Equatable {
+    struct Segment: Equatable, Sendable {
         var polygon: [Pt]      // lat右正、fwd前（公尺）
         var nearestM: Double
         var widthSource: WidthSource = .default
@@ -931,7 +1296,7 @@ enum RoadAhead {
     /// 夾角/路寬/來源係數與 nearest 同源回傳，不靠
     /// 顯示段反推（最近段可能被裁剪/封頂未顯示，
     /// 拿次近段的寬度來源會標錯）。
-    struct NearestInfo: Equatable {
+    struct NearestInfo: Equatable, Sendable {
         var distanceM: Double
         var angleDeg: Double = 90
         var widthM: Double? = nil
@@ -958,7 +1323,7 @@ enum RoadAhead {
         /// 平行沿路走（角度過濾不觸發）也靠本欄判定。
         var onRoad: Bool = false
         /// 側邊弱提示（路緣進走廊但中心線未合格）：與
-        /// onRoad/nearest 分離，不報距離、不延伸雷達；
+        /// onRoad/nearest 分離，不報距離、不擴大雷達顯示；
         /// statusText 區分側邊/前方，膠囊靠本欄/status
         /// 在 rangeM=6 時仍可見。
         var sideRoad: Bool = false
@@ -970,20 +1335,206 @@ enum RoadAhead {
         var widthSource: String? = nil
         var nearestWidthM: Double? = nil
         var accuracyM: Double? = nil
+        // --- 結構化顯示語意（PiP/DTO 單一判定）---
+        // nearestRoadM 保留 raw（未平滑、precise 把關）
+        // 語意不污染；顯示數字另欄：displayNearestM
+        // 為平滑值量化 0.1m，uncertaintyM 為不確定度
+        // 向上捨入 0.1m（不低報誤差）。distanceKind
+        // 由原生 distanceDisplay 單一判定：
+        // integer（precise 且 uncertainty≤1.5 才可印
+        // 單點整數）/interval（區間 lo/hi）/unknown
+        // （無法定距）/onRoad/footEdge（路緣貼腳）/
+        // sideOnly（只有側邊、不報距離）/none（無
+        // 距離宣稱）。intervalLoM/HiM 只供原生 PiP
+        // 組短句，不進 DTO（Web 用 statusText 區間）。
+        // sideDirection=left/right/center 與
+        // sideShallow 為側邊結構化方向，消費端不得
+        // 再從 statusText 猜左右；無側邊為 nil/false。
+        var displayNearestM: Double? = nil
+        var uncertaintyM: Double? = nil
+        var distanceKind: String = "none"
+        var intervalLoM: Double? = nil
+        var intervalHiM: Double? = nil
+        var sideDirection: String? = nil
+        var sideShallow: Bool = false
         var headingDeg: Double? = nil
         var headingAccuracyDeg: Double? = nil
-        var queryStatus: String = "idle"
+        // --- 第29項結構化診斷欄位（不進 DTO/JS 契約，
+        // 只供 map log 與 export 摘要；值一律無空白
+        // token，固定格式見 mapLogLine）---
+        /// evaluate 原始 nearest（精確/車路閂把關前）：
+        /// 不精確時 nearestRoadM 被吞為 nil，靠本欄
+        /// 才看得出「有路但不精確」與「真的沒路」。
+        var rawNearestRoadM: Double? = nil
+        /// 精度遲滯閂當下值（poorGPS 原因判讀）。
+        var precise: Bool = false
+        /// nearest/段未顯示的抑制原因 token：none/
+        /// imprecise/roadLatch/holdAbsent/sideOnly/
+        /// incomplete/cacheExpired/spatialExpired/
+        /// headingUnknown/locExpired/noLocation/
+        /// failure/loadShed/waiting/off。
+        var suppressionReason: String = "off"
+        /// 快取年齡整秒（連續時鐘，含睡眠）；無成功
+        /// 快取為 nil。整秒使靜止時 State 每秒一變、
+        /// export 摘要年齡不凍結（log 閘門以 10s 桶）。
+        var cacheAgeS: Int? = nil
+        var cacheWays: Int = 0
+        var cacheIncomplete: Bool = false
+        /// 兩級 incomplete（diag/DTO）：Far=丟棄幾何
+        /// 確定不交決策區，只診斷不影響 status；
+        /// Relevant=可能交決策區，擋 noRoad（無正
+        /// 證據降 waiting、有正證據文案加後綴）。
+        /// cacheIncomplete 為任一級（相容舊欄）。
+        var incompleteFar: Bool = false
+        var incompleteRelevant: Bool = false
+        /// 朝向來源 token：course/true/magnetic/none
+        /// （HeadingSource rawValue 或 none）。
+        var headingSource: String = "none"
+        /// 查詢狀態拆欄（舊 queryStatus 混雜 phase/
+        /// host/detail/load 一串）：phase 固定集合
+        /// idle/querying/ok/offline/error/circuitOpen/
+        /// endpointBlocked/locationError/degradedWayOnly；
+        /// detail 為無空白 k=v 以逗號串接，load 另欄。
+        var queryPhase: String = "idle"
+        var queryHost: String = "-"
+        var queryDetail: String = "-"
+        var loadLabel: String = "nominal"
+        /// evaluate 觸發診斷固定序 k:v 逗號串（ways/
+        /// rec/front/qual/side/inside 與 miss* 計數，
+        /// 見 evaluateDetailed）；未評估為 "-"。
+        var triggerDiag: String = "-"
         /// waiting 原因分流（WaitingReason rawValue）與
         /// 退避/間隔等待的約略重試秒數；非 waiting 為 nil。
         /// DTO 同名欄位帶出，JS 驗證後顯示/降級。
         var waitingReason: String? = nil
         var retryInS: Int? = nil
+        /// 授權問題（AuthorizationIssue rawValue）：
+        /// ContentView 據此顯示系統設定引導按鈕，
+        /// DTO 同名欄位帶出供 JS 合成文案；無問題
+        /// 或關閉為 nil。
+        var authorizationIssue: String? = nil
         // 新鮮度錨點：算出本狀態的最舊輸入時刻（定位/朝向
         // 取小者；純事件狀態如失敗/等待為事件時刻）。
         // 發布、節流補送都不得重蓋章，否則舊投影被洗成新鮮。
         var updatedUptime: TimeInterval = 0
         var statusText: String = "前方車路：關閉"
         static let off = State()
+
+        /// VoiceOver 車路文案（第23項）：原生備援/狀態條/
+        /// PiP 雷達圖 accessibilityLabel 共用，與 WebUI
+        /// 膠囊同一可見謂詞（bridge.js roadStatusVisible）：
+        /// off/未偵測/精確 noRoad 回 nil 不噪音；錨點逾
+        /// freshnessWindowS 不沿用舊 statusText 冒充即時，
+        /// 改過期降級文案（同 WebBridge DTO 全閘）。顯示
+        /// 擴大到 10m 時明示僅地圖道路層、障礙偵測上限
+        /// 仍 6m，不讓顯示擴大暗示 6–10m 已偵測。
+        func accessibilityText(isRunning: Bool,
+                               nowUptime: TimeInterval)
+            -> String? {
+            guard isRunning, status != "off" else { return nil }
+            guard nowUptime - updatedUptime
+                    <= Parameters.freshnessWindowS else {
+                return "前方車路：資料過期，雷達顯示維持 "
+                    + "6 公尺，未提示不代表無路口"
+            }
+            let degradedTag = statusText.contains("誤差")
+                || statusText.contains("磁北")
+                || statusText.contains("無法定距")
+            let visible = displayRangeM > 6 || onRoad
+                || sideRoad
+                || ["poorGPS", "onRoad", "sideRoad",
+                    "headingUnknown", "waiting", "error"]
+                    .contains(status)
+                || (status == "noRoad" && degradedTag)
+            guard visible, !statusText.isEmpty else { return nil }
+            var text = statusText
+            if displayRangeM > 6,
+               !text.contains("未偵測"),
+               !text.contains("偵測上限") {
+                text += "。雷達顯示擴大至 10 公尺僅為地圖"
+                    + "道路層，障礙偵測上限仍為 6 公尺，"
+                    + "6 到 10 公尺未偵測，不代表安全"
+            }
+            return text
+        }
+    }
+
+    /// map 診斷 log 固定格式（第29項）：欄位順序與
+    /// 精度固定、nil 一律 "-"、值無空白（token 欄
+    /// 寫入端保證，formatter 再把空白壓成 "_" 防
+    /// 偽造欄位）。v=1 為格式版號，改欄位須升版。
+    /// rawNearestM 與 nearestM 並列：不精確被吞的
+    /// 原始距離看得見；suppress 說明吞的原因。
+    static func mapLogLine(_ s: State) -> String {
+        func tok(_ v: String?) -> String {
+            guard let v, !v.isEmpty else { return "-" }
+            return v.replacingOccurrences(of: " ", with: "_")
+        }
+        func f1(_ v: Double?) -> String {
+            v.flatMap { $0.isFinite
+                ? String(format: "%.1f", $0) : nil } ?? "-"
+        }
+        func f0(_ v: Double?) -> String {
+            v.flatMap { $0.isFinite
+                ? String(format: "%.0f", $0) : nil } ?? "-"
+        }
+        func b(_ v: Bool) -> String { v ? "1" : "0" }
+        return "map v=1 status=\(tok(s.status))"
+            + " onRoad=\(b(s.onRoad))"
+            + " sideRoad=\(b(s.sideRoad))"
+            + " precise=\(b(s.precise))"
+            + " suppress=\(tok(s.suppressionReason))"
+            + " nearestM=\(f1(s.nearestRoadM))"
+            + " rawNearestM=\(f1(s.rawNearestRoadM))"
+            + " accM=\(f0(s.accuracyM))"
+            + " headingDeg=\(f0(s.headingDeg))"
+            + " headingAccDeg=\(f0(s.headingAccuracyDeg))"
+            + " headingSrc=\(tok(s.headingSource))"
+            + " widthSrc=\(tok(s.widthSource))"
+            + " widthM=\(f1(s.nearestWidthM))"
+            + " cacheAgeS=\(s.cacheAgeS.map(String.init) ?? "-")"
+            + " cacheWays=\(s.cacheWays)"
+            + " cacheIncomplete=\(b(s.cacheIncomplete))"
+            + " queryPhase=\(tok(s.queryPhase))"
+            + " queryHost=\(tok(s.queryHost))"
+            + " queryDetail=\(tok(s.queryDetail))"
+            + " load=\(tok(s.loadLabel))"
+            + " wait=\(tok(s.waitingReason))"
+            + " retryIn=\(s.retryInS.map(String.init) ?? "-")"
+            + " rangeM=\(f0(s.displayRangeM))"
+            + " segs=\(s.segments.count)"
+            + " trig=\(tok(s.triggerDiag))"
+    }
+
+    /// map log 閘門鍵（第29項）：變化才記、不刷屏。
+    /// 距離以 1m 桶、cacheAge 以 10s 桶、queryDetail
+    /// 去掉 retryIn=Ns 倒數（退避中不逐秒記），其餘
+    /// 診斷欄（suppress/headingSrc/precise/query 拆欄/
+    /// cacheIncomplete）任一變化都記——舊閘門只看
+    /// status/nearest 桶/queryStatus 整串，不精確
+    /// rawNearest 與抑制原因變化被吞。
+    static func mapLogGateKey(_ s: State) -> String {
+        func bucket(_ v: Double?) -> Int {
+            v.flatMap { $0.isFinite ? Int($0) : nil } ?? -1
+        }
+        let detail = s.queryDetail
+            .split(separator: ",")
+            .filter { !$0.hasPrefix("retryIn=") }
+            .joined(separator: ",")
+        return [s.status, String(s.onRoad),
+                String(s.sideRoad), String(s.precise),
+                s.suppressionReason,
+                String(bucket(s.nearestRoadM)),
+                String(bucket(s.rawNearestRoadM)),
+                s.widthSource ?? "-",
+                s.headingSource, s.queryPhase,
+                s.queryHost, detail, s.loadLabel,
+                s.waitingReason ?? "-",
+                String((s.cacheAgeS ?? -1) / 10),
+                String(s.cacheIncomplete),
+                String(Int(s.displayRangeM)),
+                String(s.segments.count)]
+            .joined(separator: "|")
     }
 
     struct Way: Hashable, Sendable {
@@ -1006,19 +1557,40 @@ enum RoadAhead {
         var osmBaseTimestamp: Date?
         /// 截斷/預算超支丟掉可用幾何或限制：查無路
         /// 時不得判 noRoad（假沒路），降 waiting；
-        /// 有路時照顯示（正證據），queryStatus 標示。
+        /// 有路時照顯示（正證據），queryDetail 標示。
         var incomplete: Bool = false
+        /// 被截斷/預算丟掉的可用幾何中，離查詢中心
+        /// 最近的距離（公尺，抽樣段距離近似）。供
+        /// 兩級 incomplete 判相關性：incomplete 且本值
+        /// 為 nil＝丟棄距離未知（預算在排名前耗盡/
+        /// way-only 缺 relation），必須視為相關；
+        /// 有值時由消費端以覆蓋半徑判是否相關。
+        var droppedNearestDistFromCenterM: Double? = nil
+        /// 無法判定相關性的丟棄（geometryBudget 原始
+        /// 序截斷、relation 預算、洞超限整 way 隔離、
+        /// way-only 缺 relation 等）：保守 Relevant，
+        /// 不得以 droppedNearest 距離降為 Far。
+        /// parse 未填時預設 false；但 incomplete 且
+        /// droppedNearest 為 nil 仍視為 Relevant，
+        /// way-only 只標 incomplete 亦等同 Relevant。
+        var incompleteRelevanceUnknown: Bool = false
+        /// stride 抽稀弦偏差最大值（公尺）與該偏差
+        /// 位置離查詢中心距離：偏差 ≤0.3 只 diag
+        /// （Far），>0.3 且可能交決策區才 Relevant。
+        /// parse 背景檢查未填時 nil，不臆測。
+        var strideMaxDeviationM: Double? = nil
+        var strideDeviationDistFromCenterM: Double? = nil
     }
 
     /// 角度遲滯狀態：每中心線路段一筆。鍵含 OSM id、段序與
     /// 端點指紋（相對查詢中心，量化0.1m）：使用者移動/轉向
     /// 不變鍵；重查換中心或幾何改變即新鍵、重新以進門檻判定。
-    struct SegmentKey: Hashable {
+    struct SegmentKey: Hashable, Sendable {
         var id: Int64
         var index: Int
         var ax: Int; var ay: Int; var bx: Int; var by: Int
     }
-    enum AngleMode { case shallow, diagonal, cross }
+    enum AngleMode: Sendable { case shallow, diagonal, cross }
 
     /// 側邊弱提示：路緣進走廊 ±0.9m 且在前方、但中心線
     /// 交集未合格（平行側路 lat0.2、T字出口止於側邊）。
@@ -1027,7 +1599,7 @@ enum RoadAhead {
     /// 文案降級；edgeLatM 為走廊內最靠中心線的路緣 lat
     /// （帶號），frontFwdM 為走廊內最近 fwd——兩者只供
     /// 排序/除錯，文案不報距離（不假報）。
-    struct SideHint: Equatable {
+    struct SideHint: Equatable, Sendable {
         var direction: String
         var shallow: Bool
         var edgeLatM: Double
@@ -1038,7 +1610,7 @@ enum RoadAhead {
     /// 角度模式、中心線交集已觸發路段（進0.5/退0.25）、
     /// 側邊提示已觸發路段（進9.5/退10.5）、onRoad 閂
     /// （深入>0.3進、出邊緣外退）。每輪修剪未見路段。
-    struct TriggerState {
+    struct TriggerState: Sendable {
         var angleModes: [SegmentKey: AngleMode] = [:]
         var centerlineLatched: Set<SegmentKey> = []
         var sideLatched: Set<SegmentKey> = []
@@ -1057,7 +1629,7 @@ enum RoadAhead {
     /// onRoadDepthM 為原點 signed depth（正=深入路面、
     /// 0=邊緣、負=路面外，封頂 -2）；sideHint 為側邊
     /// 弱提示（與前方 nearest 並存時供文案附加側緣迫近）。
-    struct Evaluation {
+    struct Evaluation: Sendable {
         var segments: [Segment]
         var nearest: Double?
         var nearestInfo: NearestInfo?
@@ -1065,6 +1637,15 @@ enum RoadAhead {
         var onRoad: Bool
         var onRoadDepthM: Double
         var sideHint: SideHint?
+        /// 觸發診斷（第29項）：固定序 k:v 逗號串，
+        /// 含 trigger miss 計數（missAngle/missShallow/
+        /// missCovered/missArea/missCenter），供
+        /// State.triggerDiag 與 map log。
+        var triggerDiag: String = "-"
+        /// 兩級 incomplete 本輪判定（parse 丟棄＋
+        /// evaluate 隔離/預算合併，見 State 同名字段）。
+        var incompleteFar: Bool = false
+        var incompleteRelevant: Bool = false
     }
 
     /// 遲滯轉移：回傳本輪模式，nil=不入廊。overlapM 為路面
@@ -1479,17 +2060,35 @@ enum RoadAhead {
         "discouraged", "allowed", "true", "1", "open"]
     private static let groundNo: Set<String> = [
         "no", "false", "0", "none"]
+    /// 生命週期（第32項後半核對補齊）：standalone key
+    /// 非 no 值＝該路尚未通車（construction/proposed/
+    /// planned）或已不存在（disused…erased），accept
+    /// 一律拒。日期 key 不進 enumKeys（normEnum 會把
+    /// 2027-01-01 的連字號併成底線），只進 filterKeys
+    /// 供 relation 繼承、值原樣保留供日期判定。
+    static let lifecycleKeys: Set<String> = [
+        "disused", "abandoned", "razed", "demolished",
+        "destroyed", "removed", "nonexistent", "ruined",
+        "erased", "construction", "proposed", "planned"]
+    /// 前綴形 X:highway 與現行 highway 並存時只拒
+    /// 「已不存在」組：proposed:/construction:/was:/
+    /// former:/historic:highway 是既有路的未來/過去
+    /// 分類，路本身還在，拒了會漏真路。
+    private static let lifecycleGonePrefixes: Set<String> = [
+        "disused", "abandoned", "razed", "demolished",
+        "destroyed", "removed", "nonexistent", "ruined",
+        "erased"]
     private static let enumKeys: Set<String> = [
         "highway", "area:highway", "service", "amenity", "bridge",
         "tunnel", "covered", "indoor", "location", "motorroad",
         "expressway", "type", "route", "man_made", "area",
-        "disused", "abandoned", "razed", "demolished", "destroyed",
-        "removed"]
+    ].union(lifecycleKeys)
     private static let filterKeys: Set<String> = [
         "bridge", "tunnel", "covered", "indoor", "location",
         "layer", "level", "motorroad", "expressway", "service",
-        "amenity", "man_made", "disused", "abandoned", "razed",
-        "demolished", "destroyed", "removed"]
+        "amenity", "man_made", "opening_date", "start_date",
+        "end_date",
+    ].union(lifecycleKeys)
 
     private static func isAccessKey(_ k: String) -> Bool {
         accessRanks.contains { k == $0 || k.hasPrefix($0 + ":") }
@@ -1967,7 +2566,19 @@ enum RoadAhead {
     /// 正規化後 key 是否屬 merge 併入範圍（parse 先切
     /// filter 子集逐 member 重用，不逐筆重掃全 tags）。
     static func isFilterOrAccessKey(_ k: String) -> Bool {
-        filterKeys.contains(k) || isAccessKey(k)
+        if filterKeys.contains(k) || isAccessKey(k) {
+            return true
+        }
+        // 前綴形生命週期（disused:highway 等）同屬過濾
+        // 範圍：relation 帶前綴形時成員 way 不得繞過
+        // （舊法 exact key 比對，前綴形不繼承）。
+        guard let colon = k.firstIndex(of: ":") else {
+            return false
+        }
+        let head = String(k[..<colon])
+        let rest = String(k[k.index(after: colon)...])
+        return lifecycleKeys.contains(head)
+            && (rest == "highway" || rest == "area:highway")
     }
     /// 已正規化版（parse 快取路徑）：base/extra 皆已
     /// normalizedTags，迴圈內不重跑正規化；extra 可先
@@ -1976,8 +2587,7 @@ enum RoadAhead {
         base: [String: String],
         extra: [String: String]) -> [String: String] {
         var out = base
-        for (k, v) in extra
-        where filterKeys.contains(k) || isAccessKey(k) {
+        for (k, v) in extra where isFilterOrAccessKey(k) {
             if let old = out[k], old != v {
                 out[k] = old + ";" + v
             } else {
@@ -2016,6 +2626,59 @@ enum RoadAhead {
         return r.isEmpty || r == "outer"
     }
 
+    /// OSM 日期標籤解析：YYYY / YYYY-MM / YYYY-MM-DD
+    /// （可帶時間尾巴，取日期段），回該期起點（本機
+    /// 時區午夜）。格式不合/月日越界回 nil（呼叫端
+    /// 降級不殺）。多值 ";" 合併取最早一個可解析者
+    /// 多值 ";"（正規化合併衝突）依限制優先取：
+    /// opening/start 取最晚（最晚通車）、end 取最早
+    /// （最早結束），latest 參數分流，不假裝已通車/
+    /// 尚未結束。
+    static func lifecycleDate(_ raw: String?,
+                              latest: Bool) -> Date? {
+        guard let raw else { return nil }
+        var best: Date? = nil
+        for part in raw.split(separator: ";") {
+            let s = part.trimmingCharacters(in: .whitespaces)
+            let datePart = s.split(separator: "T").first
+                .map(String.init) ?? s
+            let fields = datePart.split(
+                separator: "-", omittingEmptySubsequences: false)
+            guard fields.count >= 1, fields.count <= 3,
+                  fields[0].count == 4,
+                  let year = Int(fields[0]),
+                  (1900...2200).contains(year)
+            else { continue }
+            var month = 1, day = 1
+            if fields.count >= 2 {
+                guard fields[1].count == 2,
+                      let m = Int(fields[1]),
+                      (1...12).contains(m) else { continue }
+                month = m
+            }
+            if fields.count == 3 {
+                guard fields[2].count == 2,
+                      let d = Int(fields[2]),
+                      (1...31).contains(d) else { continue }
+                day = d
+            }
+            var comp = DateComponents()
+            comp.year = year; comp.month = month; comp.day = day
+            guard let date = Calendar.current.date(
+                from: comp) else { continue }
+            // Calendar 會把 2/31 進位成 3/3：回讀比對
+            // 不符即爛日期，丟棄不誤判。
+            let back = Calendar.current.dateComponents(
+                [.year, .month, .day], from: date)
+            guard back.year == year, back.month == month,
+                  back.day == day else { continue }
+            if best == nil || (latest ? date > best! : date < best!) {
+                best = date
+            }
+        }
+        return best
+    }
+
     /// now 供 conditional 基本時段評估（預設本機現在時間）。
     static func accept(tags: [String: String],
                        now: Date = Date()) -> Bool {
@@ -2042,20 +2705,43 @@ enum RoadAhead {
         if tags["area:highway"] != nil,
            enumTokens(tags["area"]).contains(
                where: { groundNo.contains($0) }) { return false }
-        // 生命週期：已停用/拆除的路不顯示。
-        for key in ["disused", "abandoned", "razed", "demolished",
-                    "destroyed", "removed"] {
+        // 生命週期（第32項後半）：standalone 非 no 值
+        // 一律拒——尚未通車（construction/proposed/
+        // planned，如 highway=residential+construction=
+        // yes 施工中未開放）與已不存在（disused…
+        // erased）都不畫成可走車路。highway 本身=
+        // construction/proposed/planned 已由車路 token
+        // 把關拒（不在 carHighways），此處補雙標籤形。
+        for key in lifecycleKeys {
             if enumTokens(tags[key]).contains(
                 where: { !groundNo.contains($0) }) { return false }
         }
+        // 前綴形只拒已不存在組（理由見
+        // lifecycleGonePrefixes）；值不論（disused:
+        // highway=residential 即該路已停用）。
         for k in tags.keys where k.contains(":") {
             let head = k.split(separator: ":").first.map(String.init) ?? ""
             let rest = String(k.dropFirst(head.count + 1))
-            if ["disused", "abandoned", "razed", "demolished"]
-                .contains(head),
+            if lifecycleGonePrefixes.contains(head),
                rest == "highway" || rest == "area:highway" {
                 return false
             }
+        }
+        // 日期形生命週期：opening_date/start_date 在
+        // 未來＝尚未通車不顯示；end_date 已過＝已結束
+        // 不顯示。日期不精確（只到年/月）以該期起點
+        // 判（opening_date=2027 今年內可能已開，不
+        // 誤殺整年）；無法解析不殺（降級照舊顯示，
+        // 不拿爛標籤刪真路）。
+        for key in ["opening_date", "start_date"] {
+            if let d = lifecycleDate(tags[key], latest: true),
+               d > now {
+                return false
+            }
+        }
+        if let d = lifecycleDate(tags["end_date"], latest: false),
+           d < now {
+            return false
         }
         // service 只收一般巷道/社區道路，停車場內部不顯示。
         if enumTokens(tags["service"]).contains(where: {
@@ -2168,15 +2854,55 @@ enum RoadAhead {
         return best
     }
 
-    /// 重複段鍵：座標量化 0.1m（bridge 顯示精度）後
-    /// 取旋轉/反向不變的字典序最小序列。同形段（雙
-    /// 表示殘留、重複 way、relation/way 重出）只留
-    /// 一段，不擠 maxSegments 封頂額度。
-    private static func segmentPolygonKey(_ poly: [Pt]) -> [Int] {
-        let pts = poly.map {
-            [Int(($0.lat * 10).rounded()),
-             Int(($0.fwd * 10).rounded())]
+    /// 去重正規化點列（第32項後半去重強化）：量化
+    /// 0.1m 後去連續重複（含首尾）與共線中間點——
+    /// 舊鍵逐點原樣入鍵，同形段只要多一個 clip 交點/
+    /// 共線節點、或兩頂點量化後撞在一起，鍵就不同、
+    /// 去重失敗，雙表示殘留疊畫又擠封頂額度。
+    private static func segmentNormalizedPts(
+        _ poly: [Pt]) -> [[Int]] {
+        var pts: [[Int]] = []
+        for pt in poly {
+            let q = [Int((pt.lat * 10).rounded()),
+                     Int((pt.fwd * 10).rounded())]
+            if pts.last != q { pts.append(q) }
         }
+        if pts.count > 1, pts.first == pts.last {
+            pts.removeLast()
+        }
+        // 共線中間點逐輪移除（量化整數叉積=0 且落在
+        // 鄰點之間）；剩 <3 點不動（退化段鍵照舊）。
+        var changed = true
+        while changed, pts.count > 3 {
+            changed = false
+            for i in pts.indices {
+                let prev = pts[(i + pts.count - 1) % pts.count]
+                let cur = pts[i]
+                let next = pts[(i + 1) % pts.count]
+                let cross = (cur[0] - prev[0])
+                    * (next[1] - prev[1])
+                    - (cur[1] - prev[1])
+                    * (next[0] - prev[0])
+                let between = (cur[0] - prev[0])
+                    * (cur[0] - next[0])
+                    + (cur[1] - prev[1])
+                    * (cur[1] - next[1]) <= 0
+                if cross == 0, between {
+                    pts.remove(at: i)
+                    changed = true
+                    break
+                }
+            }
+        }
+        return pts
+    }
+
+    /// 重複段鍵：正規化點列取旋轉/反向不變的字典序
+    /// 最小序列。同形段（雙表示殘留、重複 way、
+    /// relation/way 重出）只留一段，不擠
+    /// maxSegments 封頂額度。
+    private static func segmentPolygonKey(_ poly: [Pt]) -> [Int] {
+        let pts = segmentNormalizedPts(poly)
         guard !pts.isEmpty else { return [] }
         var best: [Int]? = nil
         for seq in [pts, Array(pts.reversed())] {
@@ -2193,46 +2919,219 @@ enum RoadAhead {
         return best ?? []
     }
 
-    /// 顯示段封頂：先全掃收集全部候選、重複段去重
-    /// （同形只留 nearestM 最小者，同距 area 真幾何
-    /// 優先於中心線推估），再依最近邊距離排序取最近
-    /// maxSegments 段。不可掃描途中按 Overpass 順序
-    /// 先到先截，否則最近的路面可能被擠掉不畫。
-    /// 次鍵＝段自身到原點距離、再 min fwd：同一 way
-    /// 多段共享同一 nearestM（合格區間近端）或多路
-    /// 同距時，離使用者最近的段先入選，不被同距遠段
-    /// （掃描序在前）擠出封頂；全同才保持掃描序
-    /// （sorted 穩定排序）。
-    static func nearestSegments(_ segs: [Segment]) -> [Segment] {
-        var deduped: [Segment] = []
-        var indexByKey: [[Int]: Int] = [:]
-        for seg in segs {
-            let key = segmentPolygonKey(seg.polygon)
-            if let idx = indexByKey[key] {
-                let kept = deduped[idx]
-                if seg.nearestM < kept.nearestM - 1e-9
-                    || (abs(seg.nearestM - kept.nearestM) <= 1e-9
-                        && seg.widthSource == .area
-                        && kept.widthSource != .area) {
-                    deduped[idx] = seg
+    /// 近似重複段（鍵不同但實為同段）：雙表示寬度
+    /// 微差/頂點抖動跨量化界（1.04 vs 1.06）、多一
+    /// 個近共線頂點時鍵仍不同。判準：質心距 ≤0.25m、
+    /// 面積差 ≤max(0.5, 15%)、且兩段每頂點到對方
+    /// 邊界距離 ≤0.2m（雙向）——視覺上同一塊路面
+    /// 才合併；相鄰車道/平行巷道質心差遠大於此，
+    /// 不誤併。只供顯示段去重，不影響 nearest/
+    /// onRoad 判定（那在 records 層已定）。
+    /// 質心/面積預算（nearestSegments decorate 用）：
+    /// 每段算一次，近重複比對與 bucket 分格共用，
+    /// 不在 O(候選²) 比對中逐次 map 重算。
+    private static func segmentCentroidArea(
+        _ poly: [Pt]) -> (centroid: Pt, area: Double) {
+        var sumLat = 0.0, sumFwd = 0.0, sumArea = 0.0
+        for i in poly.indices {
+            let cur = poly[i]
+            let next = poly[(i + 1) % poly.count]
+            sumLat += cur.lat; sumFwd += cur.fwd
+            sumArea += cur.lat * next.fwd
+                - next.lat * cur.fwd
+        }
+        let n = Double(max(poly.count, 1))
+        return (Pt(lat: sumLat / n, fwd: sumFwd / n),
+                abs(sumArea) / 2)
+    }
+    private static func segmentsNearDuplicate(
+        _ a: [Pt], _ b: [Pt],
+        statsA: (centroid: Pt, area: Double)? = nil,
+        statsB: (centroid: Pt, area: Double)? = nil) -> Bool {
+        guard a.count >= 3, b.count >= 3 else { return false }
+        let sa = statsA ?? segmentCentroidArea(a)
+        let sb = statsB ?? segmentCentroidArea(b)
+        let ca = sa.centroid, cb = sb.centroid
+        guard hypot(ca.lat - cb.lat, ca.fwd - cb.fwd) <= 0.25
+        else { return false }
+        let areaA = sa.area, areaB = sb.area
+        guard abs(areaA - areaB)
+            <= max(0.5, 0.15 * max(areaA, areaB))
+        else { return false }
+        func vertexToBoundary(_ pt: Pt, _ poly: [Pt]) -> Double {
+            var best = Double.infinity
+            for i in poly.indices {
+                let p0 = poly[i]
+                let p1 = poly[(i + 1) % poly.count]
+                let dx = p1.lat - p0.lat
+                let dy = p1.fwd - p0.fwd
+                let len2 = dx * dx + dy * dy
+                let t = len2 > 0
+                    ? min(max(((pt.lat - p0.lat) * dx
+                        + (pt.fwd - p0.fwd) * dy) / len2,
+                        0), 1) : 0
+                best = min(best, hypot(
+                    pt.lat - (p0.lat + t * dx),
+                    pt.fwd - (p0.fwd + t * dy)))
+            }
+            return best
+        }
+        guard a.allSatisfy({
+            vertexToBoundary($0, b) <= 0.2
+        }), b.allSatisfy({
+            vertexToBoundary($0, a) <= 0.2
+        }) else { return false }
+        // 對稱差面積比：偏移 0.1m 的對稱差比≈0.2/路寬，
+        // 只在路寬 ≲1.67m 時 >12% 不誤併（窄段相鄰
+        // 排隊保留）；路寬 2m 時重疊 95%、對稱差比
+        // 10% ≤12%，視為近似重複併掉屬預期去重
+        // （聯集仍連續、nearest 不受影響，P-B 明文
+        // 規格見 ci 回歸測試）。雙表示微偏移的對稱差
+        // ≤12%。b 凸時以 Sutherland–Hodgman 裁 a 求
+        // 交集面積；b 非凸退回更嚴頂點門檻。
+        func cross(_ o: Pt, _ p: Pt, _ q: Pt) -> Double {
+            (p.lat - o.lat) * (q.fwd - o.fwd)
+                - (p.fwd - o.fwd) * (q.lat - o.lat)
+        }
+        var sign = 0.0
+        var convex = true
+        for i in b.indices {
+            let c = cross(b[i], b[(i + 1) % b.count],
+                          b[(i + 2) % b.count])
+            if abs(c) > 1e-12 {
+                if sign == 0 { sign = c }
+                else if (c < 0) != (sign < 0) {
+                    convex = false
                 }
-            } else {
-                indexByKey[key] = deduped.count
-                deduped.append(seg)
             }
         }
-        func sortKey(_ seg: Segment)
-            -> (Double, Double, Double) {
-            (seg.nearestM,
-             segmentOriginDistanceM(seg.polygon),
-             seg.polygon.map(\.fwd).min() ?? .infinity)
+        guard convex, sign != 0 else {
+            return a.allSatisfy {
+                vertexToBoundary($0, b) <= 0.1
+            } && b.allSatisfy {
+                vertexToBoundary($0, a) <= 0.1
+            }
         }
-        return Array(deduped.sorted {
-            let a = sortKey($0), b = sortKey($1)
-            if a.0 != b.0 { return a.0 < b.0 }
-            if a.1 != b.1 { return a.1 < b.1 }
-            return a.2 < b.2
-        }.prefix(Parameters.maxSegments))
+        var clipped = a
+        for i in b.indices {
+            let e0 = b[i], e1 = b[(i + 1) % b.count]
+            func inside(_ pt: Pt) -> Bool {
+                cross(e0, e1, pt) * sign >= -1e-12
+            }
+            var out: [Pt] = []
+            for j in clipped.indices {
+                let cur = clipped[j]
+                let prev = clipped[
+                    (j + clipped.count - 1) % clipped.count]
+                if inside(cur) != inside(prev) {
+                    let dPrev = cross(e0, e1, prev)
+                    let dCur = cross(e0, e1, cur)
+                    let t = dPrev / (dPrev - dCur)
+                    out.append(Pt(
+                        lat: prev.lat
+                            + t * (cur.lat - prev.lat),
+                        fwd: prev.fwd
+                            + t * (cur.fwd - prev.fwd)))
+                }
+                if inside(cur) { out.append(cur) }
+            }
+            clipped = out
+            if clipped.isEmpty { break }
+        }
+        let inter = clipped.count >= 3
+            ? segmentCentroidArea(clipped).area : 0
+        let symDiff = areaA + areaB - 2 * inter
+        return symDiff <= 0.12 * max(areaA, areaB)
+    }
+
+    /// 顯示段封頂：先全掃收集全部候選、重複段去重
+    /// （同形/近似同形只留 nearestM 最小者，同距
+    /// area 真幾何優先於中心線推估），再依最近邊
+    /// 距離排序取最近 maxSegments 段。不可掃描途中
+    /// 按 Overpass 順序先到先截，否則最近的路面
+    /// 可能被擠掉不畫。次鍵＝段自身到原點距離、
+    /// 再 min fwd：同一 way 多段共享同一 nearestM
+    /// （合格區間近端）或多路同距時，離使用者最近
+    /// 的段先入選，不被同距遠段（掃描序在前）擠出
+    /// 封頂；全同才保持掃描序（sorted 穩定排序）。
+    /// 近似比對只比同 centroid bucket（格寬 0.25m
+    /// ＋3×3 鄰格，質心距 ≤0.25 者必在鄰格內），
+    /// 質心/面積/sortKey 每段 decorate 算一次，
+    /// 不在比對/排序比較中重算；候選已封頂
+    /// maxCandidateSegments。語意與逐段全比相同。
+    static func nearestSegments(_ segs: [Segment]) -> [Segment] {
+        var deduped: [Segment] = []
+        var stats: [(centroid: Pt, area: Double)] = []
+        var indexByKey: [[Int]: Int] = [:]
+        struct Cell: Hashable { var x: Int; var y: Int }
+        var buckets: [Cell: [Int]] = [:]
+        func cell(of centroid: Pt) -> Cell {
+            Cell(x: Int((centroid.lat / 0.25).rounded(.down)),
+                 y: Int((centroid.fwd / 0.25).rounded(.down)))
+        }
+        func preferred(_ seg: Segment,
+                       over kept: Segment) -> Bool {
+            seg.nearestM < kept.nearestM - 1e-9
+                || (abs(seg.nearestM - kept.nearestM) <= 1e-9
+                    && seg.widthSource == .area
+                    && kept.widthSource != .area)
+        }
+        for seg in segs {
+            let key = segmentPolygonKey(seg.polygon)
+            let segStats = segmentCentroidArea(seg.polygon)
+            var idx = indexByKey[key]
+            if idx == nil {
+                // 鍵不同仍可能是近似同段（量化界抖動/
+                // 多頂點）：只比 centroid 鄰格已留段，
+                // 依原掃描序取第一個命中（同全比語意）。
+                let c = cell(of: segStats.centroid)
+                var candidates: [Int] = []
+                for dx in -1...1 {
+                    for dy in -1...1 {
+                        candidates += buckets[Cell(
+                            x: c.x + dx, y: c.y + dy)] ?? []
+                    }
+                }
+                idx = candidates.sorted().first {
+                    segmentsNearDuplicate(
+                        deduped[$0].polygon, seg.polygon,
+                        statsA: stats[$0], statsB: segStats)
+                }
+            }
+            if let idx {
+                if preferred(seg, over: deduped[idx]) {
+                    let oldCell = cell(of: stats[idx].centroid)
+                    buckets[oldCell]?.removeAll { $0 == idx }
+                    deduped[idx] = seg
+                    stats[idx] = segStats
+                    buckets[cell(of: segStats.centroid),
+                            default: []].append(idx)
+                }
+                indexByKey[key] = idx
+            } else {
+                indexByKey[key] = deduped.count
+                buckets[cell(of: segStats.centroid),
+                        default: []].append(deduped.count)
+                deduped.append(seg)
+                stats.append(segStats)
+            }
+        }
+        // decorate-sort：sortKey 每段算一次（原點距離
+        // 含 containsOrigin 逐邊掃，排序比較不重算）。
+        let decorated = deduped.map { seg in
+            (seg: seg, nearestM: seg.nearestM,
+             originDist: segmentOriginDistanceM(seg.polygon),
+             minFwd: PolyBBox(seg.polygon).minFwd)
+        }
+        return Array(decorated.sorted {
+            if $0.nearestM != $1.nearestM {
+                return $0.nearestM < $1.nearestM
+            }
+            if $0.originDist != $1.originDist {
+                return $0.originDist < $1.originDist
+            }
+            return $0.minFwd < $1.minFwd
+        }.prefix(Parameters.maxSegments).map(\.seg))
     }
 
     /// 走廊中心線（lat=0）與多邊形交集區間（fwd 範圍）。
@@ -2278,12 +3177,26 @@ enum RoadAhead {
         polys: [[Pt]], maxM: Double,
         keys: [SegmentKey]? = nil,
         latched: Set<SegmentKey> = [],
-        holesList: [[[Pt]]]? = nil)
+        holesList: [[[Pt]]]? = nil,
+        bboxes: [PolyBBox]? = nil)
         -> [(near: Double, lo: Double, hi: Double,
              polyIdx: [Int])] {
+        // per-poly lat/fwd 範圍預算共用：hits/touches/
+        // lat 跨度全以 bbox 預篩，不逐次掃頂點。
+        let boxes = bboxes.flatMap {
+            $0.count == polys.count ? $0 : nil
+        } ?? polys.map { PolyBBox($0) }
         struct Hit { var lo: Double; var hi: Double; var idx: Int }
         var hits: [Hit] = []
         for (idx, poly) in polys.enumerated() {
+            // 中心線交集須有 lat<0 與 lat≥0 頂點且
+            // 區間近端可能 ≤maxM；bbox 不符者跳過。
+            // 身後區間仍保留（可與前方區間合併鏈接，
+            // 貢獻者顯示/latch 語意不變）。
+            let box = boxes[idx]
+            guard box.minLat < 0, box.maxLat >= 0,
+                  box.minFwd <= maxM
+            else { continue }
             let holes = holesList.flatMap {
                 idx < $0.count ? $0[idx] : nil
             } ?? []
@@ -2292,17 +3205,20 @@ enum RoadAhead {
             }
         }
         hits.sort { $0.lo < $1.lo }
-        var merged: [(lo: Double, hi: Double, idx: [Int])] = []
+        var merged: [(lo: Double, hi: Double,
+                      idx: [Int], idxSet: Set<Int>)] = []
         for hit in hits {
             if var last = merged.last,
                hit.lo <= last.hi + 1e-9 {
                 last.hi = max(last.hi, hit.hi)
-                if !last.idx.contains(hit.idx) {
+                if !last.idxSet.contains(hit.idx) {
+                    last.idxSet.insert(hit.idx)
                     last.idx.append(hit.idx)
                 }
                 merged[merged.count - 1] = last
             } else {
-                merged.append((hit.lo, hit.hi, [hit.idx]))
+                merged.append((hit.lo, hit.hi,
+                               [hit.idx], [hit.idx]))
             }
         }
         var out: [(near: Double, lo: Double, hi: Double,
@@ -2312,9 +3228,17 @@ enum RoadAhead {
             // 節點恰在中心線時相鄰段邊壓中心線、本身無
             // 交集，但它是同一路面跨到另一側的證據，也
             // 要畫：邊在區間 fwd 範圍內觸及 lat=0 者併入。
+            // touches 併入只供顯示/lat 跨度，不繼承
+            // latch：本身無交集者不得以舊閂降退門檻。
             var idx = m.idx
+            var idxSet = m.idxSet
             for (i, poly) in polys.enumerated()
-            where !idx.contains(i) {
+            where !idxSet.contains(i) {
+                let box = boxes[i]
+                guard box.minLat <= 0, box.maxLat >= 0,
+                      box.minFwd <= m.hi + 1e-9,
+                      box.maxFwd >= m.lo - 1e-9
+                else { continue }
                 var touches = false
                 for j in poly.indices {
                     let a = poly[j]
@@ -2332,17 +3256,21 @@ enum RoadAhead {
                            f <= m.hi + 1e-9 { touches = true }
                     }
                 }
-                if touches { idx.append(i) }
+                if touches {
+                    idx.append(i); idxSet.insert(i)
+                }
             }
-            let lats = idx.flatMap { polys[$0].map(\.lat) }
-            guard let latLo = lats.min(),
-                  let latHi = lats.max(),
-                  latLo < 0, latHi > 0 else { continue }
-            // 前方交集長只計 fwd≥0；任一貢獻路段已觸發
-            // 用退門檻，否則進門檻（遲滯綁路段）。
+            let latLo = idx.map { boxes[$0].minLat }.min()
+                ?? 0
+            let latHi = idx.map { boxes[$0].maxLat }.max()
+                ?? 0
+            guard latLo < 0, latHi > 0 else { continue }
+            // 前方交集長只計 fwd≥0；任一交集貢獻路段
+            // 已觸發用退門檻，否則進門檻（遲滯綁路段；
+            // touches 併入者不算貢獻、不繼承 latch）。
             let forwardOverlap = m.hi - max(m.lo, 0)
             let wasLatched = keys.map { ks in
-                idx.contains {
+                m.idx.contains {
                     $0 < ks.count && latched.contains(ks[$0])
                 }
             } ?? false
@@ -2409,10 +3337,9 @@ enum RoadAhead {
     static func ringHasArea(_ poly: [Pt]) -> Bool {
         guard poly.count >= 3, let p0 = poly.first
         else { return false }
-        let lats = poly.map(\.lat), fwds = poly.map(\.fwd)
-        guard let latLo = lats.min(), let latHi = lats.max(),
-              let fwdLo = fwds.min(), let fwdHi = fwds.max(),
-              (latHi - latLo) * (fwdHi - fwdLo) > 1e-6
+        let box = PolyBBox(poly)
+        guard (box.maxLat - box.minLat)
+                * (box.maxFwd - box.minFwd) > 1e-6
         else { return false }
         guard let p1 = poly.max(by: {
             hypot($0.lat - p0.lat, $0.fwd - p0.fwd)
@@ -2457,8 +3384,12 @@ enum RoadAhead {
     /// containsOrigin 定號，深入量取到 outer 與洞邊
     /// 的最小距離。
     static func signedDepthOrigin(_ poly: [Pt],
-                                  holes: [[Pt]] = []) -> Double {
+                                  holes: [[Pt]] = [],
+                                  bbox: PolyBBox? = nil) -> Double {
         guard poly.count >= 3 else { return -2 }
+        // record bbox 共用：盒離原點 >2m 直接封頂，
+        // 不逐邊掃（語意同下方盒檢查）。
+        if let bbox, bbox.originDistanceM > 2 { return -2 }
         func edgeDist(_ ring: [Pt]) -> Double {
             var dist = Double.infinity
             for i in ring.indices {
@@ -2473,14 +3404,11 @@ enum RoadAhead {
             }
             return dist
         }
-        let lats = poly.map(\.lat), fwds = poly.map(\.fwd)
-        guard let latLo = lats.min(), let latHi = lats.max(),
-              let fwdLo = fwds.min(), let fwdHi = fwds.max()
-        else { return -2 }
         // 包圍盒離原點 >2m：必在路面外且 depth 封頂，
         // 不逐邊掃（長 way/大 area 每輪重算成本有界）。
-        if hypot(max(latLo, -latHi, 0),
-                 max(fwdLo, -fwdHi, 0)) > 2 { return -2 }
+        if (bbox ?? PolyBBox(poly)).originDistanceM > 2 {
+            return -2
+        }
         var dist = edgeDist(poly)
         for hole in holes where hole.count >= 3 {
             dist = min(dist, edgeDist(hole))
@@ -2512,8 +3440,18 @@ enum RoadAhead {
     /// 身後/走廊外不提示。
     static func sideHintCandidate(poly: [Pt], angleDeg: Double,
                                   wasLatched: Bool,
-                                  holes: [[Pt]] = [])
+                                  holes: [[Pt]] = [],
+                                  hot: HotParameters = .defaults,
+                                  bbox: PolyBBox? = nil)
         -> SideHint? {
+        // bbox 與走廊矩形不交：裁剪交集必空/零面積，
+        // 不逐邊裁剪（record bbox 共用）。
+        if let bbox, !bbox.intersects(
+            latLo: -Parameters.corridorHalfM,
+            latHi: Parameters.corridorHalfM,
+            fwdLo: 0, fwdHi: hot.roadExitM) {
+            return nil
+        }
         func corridorClip(_ ring: [Pt]) -> [Pt] {
             var clipped = clipLat(
                 ring, lo: -Parameters.corridorHalfM,
@@ -2522,7 +3460,7 @@ enum RoadAhead {
                                keepLE: false, bound: 0)
             return clipAxis(clipped, fwdAxis: true,
                             keepLE: true,
-                            bound: Parameters.roadExitM)
+                            bound: hot.roadExitM)
         }
         let clipped = corridorClip(poly)
         guard clipped.count >= 3 else { return nil }
@@ -2537,9 +3475,10 @@ enum RoadAhead {
             ? Parameters.sideHintExitAreaM2
             : Parameters.sideHintMinAreaM2)
         else { return nil }
-        let lats = clipped.map(\.lat), fwds = clipped.map(\.fwd)
-        guard let latLo = lats.min(), let latHi = lats.max(),
-              let fwdLo = fwds.min() else { return nil }
+        let clippedBox = PolyBBox(clipped)
+        let latLo = clippedBox.minLat
+        let latHi = clippedBox.maxLat
+        let fwdLo = clippedBox.minFwd
         // 最靠中心線的路緣 lat（帶號）：交集跨中心線時 0。
         let edgeLat = latLo <= 0 && latHi >= 0 ? 0
             : (abs(latLo) < abs(latHi) ? latLo : latHi)
@@ -2547,8 +3486,8 @@ enum RoadAhead {
         guard penetration
                 >= Parameters.sideHintMinPenetrationM - 1e-9
         else { return nil }
-        guard fwdLo <= (wasLatched ? Parameters.roadExitM
-                                   : Parameters.roadEnterM)
+        guard fwdLo <= (wasLatched ? hot.roadExitM
+                                   : hot.roadEnterM)
         else { return nil }
         // 方向以走廊內交集重心 lat 判定，貼中心算 center。
         var cx = 0.0, crossSum = 0.0
@@ -2968,18 +3907,25 @@ enum RoadAhead {
 
     static func areaAngleAllows(_ poly: [Pt],
                                 inside: Bool) -> Bool {
+        areaAngleAllows(poly, inside: inside,
+                        principal: areaPrincipal(poly),
+                        bbox: PolyBBox(poly))
+    }
+    /// principal/bbox 已預算版（AreaSurface/record
+    /// 共用，不重算主軸與 lat 範圍）。
+    static func areaAngleAllows(
+        _ poly: [Pt], inside: Bool,
+        principal: (angleDeg: Double, aspect: Double,
+                    axis: Pt)?,
+        bbox: PolyBBox) -> Bool {
         if inside { return true }
-        guard let principal = areaPrincipal(poly)
-        else { return false }
+        guard let principal else { return false }
         if principal.aspect < 1.8 { return true }
         let angle = principal.angleDeg
         if angle < Parameters.shallowMaxDeg
             || angle >= Parameters.crossEnterDeg { return true }
-        let lats = poly.map(\.lat)
-        guard let latLo = lats.min(), let latHi = lats.max()
-        else { return false }
-        let overlap = min(latHi, Parameters.corridorHalfM)
-            - max(latLo, -Parameters.corridorHalfM)
+        let overlap = min(bbox.maxLat, Parameters.corridorHalfM)
+            - max(bbox.minLat, -Parameters.corridorHalfM)
         return overlap >= Parameters.diagonalEnterOverlapM - 1e-9
     }
 
@@ -3008,8 +3954,20 @@ enum RoadAhead {
     /// 中點判內外。共線重疊邊取其端點投影 t。
     static func segmentInsideFraction(a: Pt, b: Pt,
                                       poly: [Pt]) -> Double {
+        var budget = Int.max
+        return segmentInsideFraction(
+            a: a, b: b, poly: poly, workBudget: &budget) ?? 0
+    }
+    /// 邊測試工作預算版：逐邊掃描與逐子區間中點
+    /// pointInPolygon 各扣 poly.count；超支回 nil，
+    /// 呼叫端 fail-open 不抑制（寧重複不漏路）。
+    static func segmentInsideFraction(
+        a: Pt, b: Pt, poly: [Pt],
+        workBudget: inout Int) -> Double? {
         let dx = b.lat - a.lat, dy = b.fwd - a.fwd
         let len2 = dx * dx + dy * dy
+        workBudget -= poly.count
+        guard workBudget >= 0 else { return nil }
         guard len2 > 0, poly.count >= 3 else {
             return pointInPolygon(a, poly) ? 1 : 0
         }
@@ -3043,6 +4001,8 @@ enum RoadAhead {
         for j in 0..<(ts.count - 1) {
             let lo = ts[j], hi = ts[j + 1]
             guard hi - lo > 1e-12 else { continue }
+            workBudget -= poly.count
+            guard workBudget >= 0 else { return nil }
             let mid = (lo + hi) / 2
             if pointInPolygon(
                 Pt(lat: a.lat + mid * dx,
@@ -3062,8 +4022,14 @@ enum RoadAhead {
         var highway: String
         var axis: Pt?
         var aspect: Double
-        var minLat: Double; var maxLat: Double
-        var minFwd: Double; var maxFwd: Double
+        /// 主軸角與 bbox 建構算一次，record/angle/
+        /// covered 共用不重算 areaPrincipal。
+        var principalAngleDeg: Double?
+        var bbox: PolyBBox
+        var minLat: Double { bbox.minLat }
+        var maxLat: Double { bbox.maxLat }
+        var minFwd: Double { bbox.minFwd }
+        var maxFwd: Double { bbox.maxFwd }
         init(poly: [Pt], highway: String,
              holes: [[Pt]] = []) {
             self.poly = poly
@@ -3072,10 +4038,8 @@ enum RoadAhead {
             let principal = RoadAhead.areaPrincipal(poly)
             axis = principal?.axis
             aspect = principal?.aspect ?? 0
-            minLat = poly.map(\.lat).min() ?? 0
-            maxLat = poly.map(\.lat).max() ?? 0
-            minFwd = poly.map(\.fwd).min() ?? 0
-            maxFwd = poly.map(\.fwd).max() ?? 0
+            principalAngleDeg = principal?.angleDeg
+            bbox = PolyBBox(poly)
         }
     }
 
@@ -3092,6 +4056,22 @@ enum RoadAhead {
     static func centerlineCoveredByArea(
         a: Pt, b: Pt, highway: String,
         surfaces: [AreaSurface]) -> Bool {
+        var budget = Parameters.coveredWorkBudget
+        var exhausted = false
+        return centerlineCoveredByArea(
+            a: a, b: b, highway: highway, surfaces: surfaces,
+            workBudget: &budget, exhausted: &exhausted)
+    }
+    /// 邊測試預算版：超支 fail-open 回 false 不抑制
+    /// 中心線並標 exhausted（呼叫端標
+    /// incompleteRelevant），寧重複顯示不漏路；
+    /// 已證明 covered 者在超支前先回 true。
+    static func centerlineCoveredByArea(
+        a: Pt, b: Pt, highway: String,
+        surfaces: [AreaSurface],
+        workBudget: inout Int,
+        exhausted: inout Bool) -> Bool {
+        let highwayLower = highway.lowercased()
         for surface in surfaces {
             // bbox 預濾：段包圍盒與 area 不交不可能落入
             if max(a.lat, b.lat) < surface.minLat
@@ -3102,12 +4082,22 @@ enum RoadAhead {
             }
             // 落入比例扣洞：段穿交通島（inner 洞）那截
             // 不是路面覆蓋，不算同路雙表示重疊。
-            let fraction = segmentInsideFraction(
-                a: a, b: b, poly: surface.poly)
-                - surface.holes.reduce(0) {
-                    $0 + segmentInsideFraction(
-                        a: a, b: b, poly: $1)
+            guard var fraction = segmentInsideFraction(
+                a: a, b: b, poly: surface.poly,
+                workBudget: &workBudget) else {
+                exhausted = true
+                return false
+            }
+            for hole in surface.holes {
+                guard let holeFraction =
+                    segmentInsideFraction(
+                        a: a, b: b, poly: hole,
+                        workBudget: &workBudget) else {
+                    exhausted = true
+                    return false
                 }
+                fraction -= holeFraction
+            }
             if fraction
                 >= Parameters.areaCoverInsideFraction - 1e-9 {
                 return true
@@ -3115,8 +4105,7 @@ enum RoadAhead {
             guard fraction
                     >= Parameters.areaCoverLocalFraction - 1e-9,
                   !highway.isEmpty,
-                  highway.lowercased()
-                      == surface.highway.lowercased()
+                  highwayLower == surface.highway.lowercased()
             else { continue }
             let dx = b.lat - a.lat, dy = b.fwd - a.fwd
             let aligned: Bool
@@ -3146,6 +4135,12 @@ enum RoadAhead {
                           0), 1) : 0
             let closest = Pt(lat: a.lat + t * dx,
                              fwd: a.fwd + t * dy)
+            workBudget -= surface.poly.count
+                + surface.holes.reduce(0) { $0 + $1.count }
+            guard workBudget >= 0 else {
+                exhausted = true
+                return false
+            }
             if Self.pointInPolygon(closest, surface.poly),
                !surface.holes.contains(where: {
                    Self.pointInPolygon(closest, $0)
@@ -3388,6 +4383,116 @@ enum RoadAhead {
         return best?.angle ?? 90
     }
 
+    /// 中心線折線逐段路面多邊形（第32項前半）：舊法
+    /// 每段獨立 butt-cap 矩形，彎道外側兩矩形間留
+    /// 楔形缺口（雷達缺塊、站在缺口不算 onRoad）。
+    /// 改 miter 接頭：每頂點算共用偏移點（相鄰段
+    /// 法線角平分線方向、長 half/cos(半轉角)，
+    /// 封頂 miterLimitRatio×half），相鄰段共用
+    /// 接頭邊、聯集即折線描邊路面，無缺口無重疊；
+    /// way 兩端維持 butt（節點外不延伸假路面），
+    /// 閉合環（圓環）首尾頂點亦接頭。退化段
+    /// （長 ≤0.01m）回 nil；短段夾在兩彎之間
+    /// miter 四邊形自交/翻面時該段退回 butt 矩形
+    /// （語意安全優先，缺口只剩該病態段）。
+    static func centerlinePolygons(points: [Pt],
+                                   halfWidth: Double)
+        -> [[Pt]?] {
+        guard points.count >= 2 else { return [] }
+        let edgeCount = points.count - 1
+        var dirs: [Pt?] = []
+        for i in 0..<edgeCount {
+            let dx = points[i + 1].lat - points[i].lat
+            let dy = points[i + 1].fwd - points[i].fwd
+            let len = hypot(dx, dy)
+            dirs.append(len > 0.01
+                ? Pt(lat: dx / len, fwd: dy / len) : nil)
+        }
+        func butt(_ i: Int) -> [Pt]? {
+            guard let d = dirs[i] else { return nil }
+            let nx = -d.fwd * halfWidth
+            let ny = d.lat * halfWidth
+            let a = points[i], b = points[i + 1]
+            return [Pt(lat: a.lat + nx, fwd: a.fwd + ny),
+                    Pt(lat: b.lat + nx, fwd: b.fwd + ny),
+                    Pt(lat: b.lat - nx, fwd: b.fwd - ny),
+                    Pt(lat: a.lat - nx, fwd: a.fwd - ny)]
+        }
+        guard halfWidth.isFinite, halfWidth > 0 else {
+            return (0..<edgeCount).map { butt($0) }
+        }
+        let closed = points.count >= 4
+            && hypot(points[0].lat - points[edgeCount].lat,
+                     points[0].fwd - points[edgeCount].fwd)
+                <= 1e-9
+        // 每頂點左側偏移向量（右側取負）：相鄰段共用
+        // 同一偏移點，接頭邊完全重合。
+        var offsets: [Pt] = []
+        for v in 0...edgeCount {
+            let prev = v > 0 ? dirs[v - 1]
+                : (closed ? dirs[edgeCount - 1] : nil)
+            let next = v < edgeCount ? dirs[v]
+                : (closed ? dirs[0] : nil)
+            func normal(_ d: Pt) -> Pt {
+                Pt(lat: -d.fwd, fwd: d.lat)
+            }
+            switch (prev, next) {
+            case let (.some(p), .some(n)):
+                let n1 = normal(p), n2 = normal(n)
+                let sx = n1.lat + n2.lat
+                let sy = n1.fwd + n2.fwd
+                let sumLen = hypot(sx, sy)
+                if sumLen <= 1e-9 {
+                    // 180° 回折：miter 方向未定，取
+                    // 後段法線（共用邊仍重合無缺口）。
+                    offsets.append(Pt(
+                        lat: n2.lat * halfWidth,
+                        fwd: n2.fwd * halfWidth))
+                } else {
+                    let mx = sx / sumLen, my = sy / sumLen
+                    let cosHalf = mx * n1.lat + my * n1.fwd
+                    let scale = halfWidth / max(
+                        cosHalf,
+                        1 / Parameters.miterLimitRatio)
+                    offsets.append(Pt(lat: mx * scale,
+                                      fwd: my * scale))
+                }
+            case let (.some(p), .none):
+                let n = normal(p)
+                offsets.append(Pt(lat: n.lat * halfWidth,
+                                  fwd: n.fwd * halfWidth))
+            case let (.none, .some(n)):
+                let nn = normal(n)
+                offsets.append(Pt(lat: nn.lat * halfWidth,
+                                  fwd: nn.fwd * halfWidth))
+            case (.none, .none):
+                offsets.append(Pt(lat: 0, fwd: 0))
+            }
+        }
+        return (0..<edgeCount).map { i in
+            guard dirs[i] != nil, let fallback = butt(i)
+            else { return nil }
+            let a = points[i], b = points[i + 1]
+            let oa = offsets[i], ob = offsets[i + 1]
+            let quad = [
+                Pt(lat: a.lat + oa.lat, fwd: a.fwd + oa.fwd),
+                Pt(lat: b.lat + ob.lat, fwd: b.fwd + ob.fwd),
+                Pt(lat: b.lat - ob.lat, fwd: b.fwd - ob.fwd),
+                Pt(lat: a.lat - oa.lat, fwd: a.fwd - oa.fwd)]
+            let area2 = signedArea2(quad)
+            let buttArea2 = signedArea2(fallback)
+            if abs(area2) <= 1e-9
+                || (area2 < 0) != (buttArea2 < 0)
+                || segmentsIntersect(quad[0], quad[1],
+                                     quad[2], quad[3])
+                || segmentsIntersect(quad[1], quad[2],
+                                     quad[3], quad[0]) {
+                return fallback
+            }
+            return quad
+        }
+    }
+
     /// 依朝向即時重算：轉身只重投影快取幾何，不重查網路。
     /// nearest/segments 不在顯示上限 displayRoadM(10m) 截斷，
     /// 回報到遲滯退出門檻 roadExitM(10.5m)，否則 10–10.5m
@@ -3409,13 +4514,31 @@ enum RoadAhead {
     /// nearest 貢獻者分離；同距 area 真幾何優先。
     /// 同路 area＋中心線雙表示先關聯去重
     /// （centerlineCoveredByArea），只採 area。
+    /// 顯示段補齊鄰段（第32項前半）：合格/已在路面
+    /// 的中心線 way，其餘段只要落在顯示裁剪範圍內
+    /// 一併畫（同 nearestM、封頂排序以段到原點距離
+    /// 次序），不再只有跨走廊中心線那一截路面、
+    /// 兩側缺塊；被 area 覆蓋的鄰段仍抑制（不以
+    /// 推估寬壓真 area），側邊弱提示的 way 不擴展
+    /// （弱提示不畫多邊形語意不變）。
     static func evaluateDetailed(
         ways: [Way], userE: Double, userN: Double,
         headingDeg: Double,
-        triggerState: inout TriggerState) -> Evaluation {
+        triggerState: inout TriggerState,
+        hot: HotParameters = .defaults,
+        accuracyM: Double = 0,
+        cacheIncomplete: Bool = false,
+        droppedNearestDistFromCenterM: Double? = nil,
+        incompleteRelevanceUnknown: Bool = false,
+        strideMaxDeviationM: Double? = nil,
+        strideDeviationDistFromCenterM: Double? = nil)
+        -> Evaluation {
         struct Record {
             var poly: [Pt]
             var holes: [[Pt]]
+            /// 建構算一次共用：depth/side/qualifying/
+            /// display 預濾不逐次 map lat/fwd。
+            var bbox: PolyBBox
             var key: SegmentKey
             var widthSource: WidthSource
             var widthM: Double?
@@ -3425,6 +4548,11 @@ enum RoadAhead {
             var inside: Bool
             var wayId: Int64
             var holeInDisplay: Bool = false
+            // 中心線段端點＋等級：顯示鄰段擴展時查
+            // area 覆蓋抑制用（area 段為 nil）。
+            var centerA: Pt? = nil
+            var centerB: Pt? = nil
+            var highway: String = ""
         }
         var records: [Record] = []
         // 同路關聯用 area 路面清單（清理後、合格與否
@@ -3441,6 +4569,10 @@ enum RoadAhead {
         let boundedWays = Array(
             ways.prefix(Parameters.maxWays))
         var edgeBudget = Parameters.maxTotalPoints
+        // ways 超上限被截：相關性未知，保守 Relevant
+        // （下方 parseIncomplete 分類後併入，見
+        // noteIncomplete 定義處的旗標）。
+        let waysTruncated = ways.count > Parameters.maxWays
         // area:highway 路面多邊形（真寬度，含洞扣除）與
         // 中心線都收成 Record 後全域判定；area 命中不得
         // 全域抑制中心線：遠處 area 會藏掉近處巷道。
@@ -3450,31 +4582,131 @@ enum RoadAhead {
         // 預算先花在最近幾何。
         var cleanBudget = Parameters.areaCleanWorkBudget
         var simplifyBudget = Parameters.areaSimplifyWorkBudget
+        var coveredBudget = Parameters.coveredWorkBudget
+        var coveredExhausted = false
+        // covered 結果以 SegmentKey 本輪快取：鄰段
+        // 擴展重查同段不重掃 area 邊。
+        var coveredCache: [SegmentKey: Bool] = [:]
+        // 兩級 incomplete：parse 丟棄先分類（三角
+        // 不等式/未知保守 Relevant），evaluate 側
+        // 隔離/預算再以 bbox 交決策區併入。
+        let parseIncomplete = Self.classifyIncomplete(
+            incomplete: cacheIncomplete,
+            droppedNearestDistFromCenterM:
+                droppedNearestDistFromCenterM,
+            relevanceUnknown: incompleteRelevanceUnknown,
+            strideMaxDeviationM: strideMaxDeviationM,
+            strideDeviationDistFromCenterM:
+                strideDeviationDistFromCenterM,
+            userDistFromCenterM: hypot(userE, userN),
+            accuracyM: accuracyM, hot: hot)
+        var incompleteFar = parseIncomplete.far
+        var incompleteRelevant = parseIncomplete.relevant
+        var culledCount = 0
+        var cleanExhaustedCount = 0
+        var simplifyMissCount = 0
+        func noteIncomplete(bbox: PolyBBox?) {
+            // bbox 交決策區才 Relevant，否則 Far；
+            // bbox 未知保守 Relevant（不假 noRoad）。
+            if let bbox, !bbox.intersectsDecisionZone(
+                accuracyM: accuracyM, hot: hot) {
+                incompleteFar = true
+            } else {
+                incompleteRelevant = true
+            }
+        }
+        func coveredByArea(key: SegmentKey, a: Pt, b: Pt,
+                           highway: String) -> Bool {
+            if let cached = coveredCache[key] {
+                return cached
+            }
+            let result = Self.centerlineCoveredByArea(
+                a: a, b: b, highway: highway,
+                surfaces: areaSurfaces,
+                workBudget: &coveredBudget,
+                exhausted: &coveredExhausted)
+            if coveredExhausted {
+                // fail-open 不抑制＋Relevant；不快取
+                // 超支結果（預算已盡，後續同樣 fail-open）。
+                incompleteRelevant = true
+            } else {
+                coveredCache[key] = result
+            }
+            return result
+        }
+        if waysTruncated { incompleteRelevant = true }
+        // 觸發診斷計數（第29項）：只計數不改判定。
+        // missAngle=角度/入廊未合格、missShallow=淺角
+        // 側邊專屬抑制、missCovered=同路 area 去重、
+        // missArea=area 退化/洞無效隔離；missCenter
+        // 於回傳前算（有前方候選卻無中心線合格）。
+        var missAngle = 0, missShallow = 0
+        var missCovered = 0, missArea = 0
         for way in boundedWays where way.isArea {
-            guard edgeBudget > 0, let first = way.enu.first
-            else { break }
+            guard edgeBudget > 0 else {
+                // edge 預算耗盡：其餘 area 幾何被丟，
+                // 相關性未知保守 Relevant，不假 noRoad。
+                incompleteRelevant = true
+                break
+            }
+            // 空 area 只跳過本 way（舊 break 擋掉整輪
+            // 後續 area），並標 incomplete：空幾何
+            // 可能原是近路，相關性未知保守 Relevant。
+            guard let first = way.enu.first else {
+                missArea += 1
+                incompleteRelevant = true
+                continue
+            }
             // inner 洞超限整 way 隔離：丟洞會把交通島
-            // 誤判 onRoad/nearest=0，fail-closed 不丟洞。
-            guard way.holes.count <= Parameters.maxHolesPerWay,
-                  way.holes.reduce(0, { $0 + $1.count })
-                      <= Parameters.maxHolePointsPerWay
-            else { continue }
-            edgeBudget -= min(way.enu.count,
-                              Parameters.maxPointsPerWay)
-                + way.holes.reduce(0, { $0 + $1.count })
-            let rawPoly = way.enu
+            // 誤判 onRoad/nearest=0，fail-closed 不丟洞；
+            // 隔離須標 incomplete（bbox 交決策區判級）。
+            let rawPolyAll = way.enu
                 .prefix(Parameters.maxPointsPerWay).map {
                 toUser(e: $0.e - userE, n: $0.n - userN,
                        headingDeg: headingDeg)
+            }
+            let rawBBox = PolyBBox(rawPolyAll)
+            guard way.holes.count <= Parameters.maxHolesPerWay,
+                  way.holes.reduce(0, { $0 + $1.count })
+                      <= Parameters.maxHolePointsPerWay
+            else {
+                missArea += 1
+                noteIncomplete(bbox: rawBBox)
+                continue
+            }
+            if way.enu.count > Parameters.maxPointsPerWay {
+                // 點數截斷丟尾段幾何：以整環 bbox 判級。
+                noteIncomplete(bbox: rawBBox)
+            }
+            edgeBudget -= min(way.enu.count,
+                              Parameters.maxPointsPerWay)
+                + way.holes.reduce(0, { $0 + $1.count })
+            let rawPoly = rawPolyAll
+            // clean 單 way 子上限：本 way（含洞）最多花
+            // areaCleanWorkPerWay，巨環不吃光全輪預算；
+            // 實際花費回扣共享預算。超支隔離＋判級。
+            var wayCleanBudget = min(
+                cleanBudget, Parameters.areaCleanWorkPerWay)
+            let wayCleanStart = wayCleanBudget
+            func settleCleanBudget() {
+                cleanBudget -= wayCleanStart - wayCleanBudget
             }
             // 退化隔離（第20項）：proper 自交/共線/NaN 環
             // 只跳過該 way；自觸雙葉瓣拆葉逐葉評估，壞葉
             // 隔離、好葉照常。自交檢查全範圍（分格＋預算）。
             let lobes = Self.cleanAreaPolygons(
-                rawPoly, budget: &cleanBudget)
-            guard !lobes.isEmpty else { continue }
+                rawPoly, budget: &wayCleanBudget)
+            if wayCleanBudget < 0 {
+                cleanExhaustedCount += 1
+                noteIncomplete(bbox: rawBBox)
+            }
+            guard !lobes.isEmpty else {
+                settleCleanBudget()
+                missArea += 1; continue
+            }
             // inner 洞逐環清理（自觸洞拆成多洞）；有面積
-            // 的洞清理失敗整 way 隔離，不丟洞把島當路面。
+            // 的洞清理失敗整 way 隔離，不丟洞把島當路面；
+            // 隔離以 bbox 交決策區標 incomplete 判級。
             var holes: [[Pt]] = []
             var holeInvalid = false
             for rawHoleEnu in way.holes {
@@ -3483,7 +4715,11 @@ enum RoadAhead {
                            headingDeg: headingDeg)
                 }
                 let cleaned = Self.cleanAreaPolygons(
-                    rawHole, budget: &cleanBudget)
+                    rawHole, budget: &wayCleanBudget)
+                if wayCleanBudget < 0 {
+                    cleanExhaustedCount += 1
+                    noteIncomplete(bbox: rawBBox)
+                }
                 if cleaned.isEmpty,
                    Self.ringHasArea(rawHole) {
                     holeInvalid = true
@@ -3491,26 +4727,48 @@ enum RoadAhead {
                 }
                 holes += cleaned
             }
-            if holeInvalid { continue }
-            // 洞落在顯示範圍內時不畫該段：JS 契約單環
-            // 無法扣洞，畫 outer 會把交通島塗成路面
-            // （假覆蓋）；nearest/onRoad/膠囊照常。
-            let holeInDisplay = holes.contains {
-                let clippedHole = Self.clipDisplay($0)
-                return clippedHole.count >= 3
-                    && abs(signedArea2(clippedHole)) > 2e-9
+            settleCleanBudget()
+            if holeInvalid {
+                missArea += 1
+                noteIncomplete(bbox: rawBBox)
+                continue
+            }
+            // 洞歸屬含其 centroid（次選首點）的 lobe：
+            // 只扣所屬 lobe，不套每 lobe（他 lobe 的
+            // 中心線交集不被異地洞誤切）。無歸屬（所屬
+            // lobe 已隔離）或跨多 lobe：標 incomplete
+            // 判級；跨 lobe 者套全部歸屬 lobe。
+            var holesByLobe: [[[Pt]]] = Array(
+                repeating: [], count: lobes.count)
+            for hole in holes {
+                let stats = Self.segmentCentroidArea(hole)
+                var owners = lobes.indices.filter {
+                    Self.pointInPolygon(
+                        stats.centroid, lobes[$0])
+                }
+                if owners.isEmpty, let holeFirst = hole.first {
+                    owners = lobes.indices.filter {
+                        Self.pointInPolygon(holeFirst, lobes[$0])
+                    }
+                }
+                if owners.isEmpty {
+                    noteIncomplete(bbox: PolyBBox(hole))
+                } else {
+                    if owners.count > 1 {
+                        noteIncomplete(bbox: PolyBBox(hole))
+                    }
+                    for owner in owners {
+                        holesByLobe[owner].append(hole)
+                    }
+                }
             }
             for (lobeIdx, poly) in lobes.enumerated() {
-                areaSurfaces.append(AreaSurface(
+                let lobeHoles = holesByLobe[lobeIdx]
+                let surface = AreaSurface(
                     poly: poly, highway: way.highway,
-                    holes: holes))
-                let inside = Self.containsOrigin(
-                    poly, holes: holes)
-                // 側邊淺角判定用主軸角；非細長主軸不可信，
-                // 以 90°（非淺角）計，不降級文案。
-                let principal = Self.areaPrincipal(poly)
-                let angle = (principal?.aspect ?? 0) >= 1.8
-                    ? (principal?.angleDeg ?? 90) : 90
+                    holes: lobeHoles)
+                areaSurfaces.append(surface)
+                let bbox = surface.bbox
                 let key = SegmentKey(
                     id: way.id, index: -(lobeIdx + 1),
                     ax: Int((first.e * 10).rounded()),
@@ -3518,59 +4776,102 @@ enum RoadAhead {
                     bx: Int((way.enu.last!.e * 10).rounded()),
                     by: Int((way.enu.last!.n * 10).rounded()))
                 seenKeys.insert(key)
+                // 空間 cull：bbox 不交相關盒且不含原點
+                // 者不進 depth/side/qualifying/display
+                // （surface 仍留供 covered 抑制判定，
+                // seenKeys 照插保遲滯鏈）。
+                guard bbox.intersectsRelevantBox(hot: hot)
+                else {
+                    culledCount += 1
+                    continue
+                }
+                // bbox 不含原點必不在路面內，不逐邊掃。
+                let inside = bbox.containsOrigin
+                    && Self.containsOrigin(
+                        poly, holes: lobeHoles)
+                // 側邊淺角判定用主軸角（surface 預算共用）；
+                // 非細長主軸不可信，以 90° 計不降級文案。
+                let angle = surface.aspect >= 1.8
+                    ? (surface.principalAngleDeg ?? 90) : 90
+                // 斜交細長套主軸入廊過濾（前方資格）；
+                // 未合格仍可側邊弱提示/深度判定。
+                let areaAngleOK = Self.areaAngleAllows(
+                    poly, inside: inside,
+                    principal: surface.principalAngleDeg.map {
+                        (angleDeg: $0, aspect: surface.aspect,
+                         axis: surface.axis ?? Pt(lat: 0, fwd: 1))
+                    }, bbox: bbox)
+                let areaShallow = Self.shallowSideOnly(
+                    poly: poly, angleDeg: angle,
+                    inside: inside)
+                if !inside {
+                    if !areaAngleOK { missAngle += 1 }
+                    else if areaShallow { missShallow += 1 }
+                }
+                // 洞落在顯示範圍內時不畫該段：JS 契約單環
+                // 無法扣洞，畫 outer 會把交通島塗成路面
+                // （假覆蓋）；nearest/onRoad/膠囊照常。
+                // bbox 不交顯示盒的洞不逐邊裁剪。
+                let holeInDisplay = lobeHoles.contains { hole in
+                    guard PolyBBox(hole).intersects(
+                        latLo: -Parameters.displayLatM,
+                        latHi: Parameters.displayLatM,
+                        fwdLo: Parameters.displayFwdMinM,
+                        fwdHi: Parameters.displayRoadM)
+                    else { return false }
+                    let clippedHole = Self.clipDisplay(hole)
+                    return clippedHole.count >= 3
+                        && abs(signedArea2(clippedHole)) > 2e-9
+                }
                 records.append(Record(
-                    poly: poly, holes: holes, key: key,
+                    poly: poly, holes: lobeHoles, bbox: bbox,
+                    key: key,
                     widthSource: .area, widthM: nil,
                     angleDeg: angle, isArea: true,
-                    // 斜交細長套主軸入廊過濾（前方資格）；
-                    // 未合格仍可側邊弱提示/深度判定。
-                    frontEligible: Self.areaAngleAllows(
-                        poly, inside: inside)
-                        && !Self.shallowSideOnly(
-                            poly: poly, angleDeg: angle,
-                            inside: inside),
+                    frontEligible: areaAngleOK && !areaShallow,
                     inside: inside, wayId: way.id,
                     holeInDisplay: holeInDisplay))
             }
         }
         for way in boundedWays where !way.isArea {
-            guard edgeBudget > 0 else { break }
+            guard edgeBudget > 0 else {
+                incompleteRelevant = true
+                break
+            }
             let pointCount = min(way.enu.count,
                                  Parameters.maxPointsPerWay)
             guard pointCount >= 2 else { continue }
+            if way.enu.count > Parameters.maxPointsPerWay {
+                // 點數截斷丟尾段：相關性以尾段 ENU
+                // 距使用者粗判，無法確定保守 Relevant。
+                incompleteRelevant = true
+            }
             let edgeCount = min(pointCount - 1, edgeBudget)
+            if edgeCount < pointCount - 1 {
+                incompleteRelevant = true
+            }
             edgeBudget -= edgeCount
+            // miter 接頭逐段多邊形（彎道外側無楔形
+            // 缺口）；預算截斷處的末頂點視為端點 butt。
+            let pts = (0...edgeCount).map {
+                toUser(e: way.enu[$0].e - userE,
+                       n: way.enu[$0].n - userN,
+                       headingDeg: headingDeg)
+            }
+            let polys = Self.centerlinePolygons(
+                points: pts, halfWidth: way.widthM / 2)
             for i in 0..<edgeCount {
-                let a = toUser(e: way.enu[i].e - userE,
-                               n: way.enu[i].n - userN,
-                               headingDeg: headingDeg)
-                let b = toUser(e: way.enu[i + 1].e - userE,
-                               n: way.enu[i + 1].n - userN,
-                               headingDeg: headingDeg)
+                let a = pts[i], b = pts[i + 1]
                 let dx = b.lat - a.lat, dy = b.fwd - a.fwd
                 let len = hypot(dx, dy)
-                guard len > 0.01 else { continue }
+                guard len > 0.01, let poly = polys[i]
+                else { continue }
                 // 夾角：切線 vs 前向，0=平行、90=橫切
                 let angle = atan2(abs(dx), abs(dy)) * 180 / .pi
-                let half = way.widthM / 2
-                let nx = -dy / len * half, ny = dx / len * half
-                let poly = [Pt(lat: a.lat + nx, fwd: a.fwd + ny),
-                            Pt(lat: b.lat + nx, fwd: b.fwd + ny),
-                            Pt(lat: b.lat - nx, fwd: b.fwd - ny),
-                            Pt(lat: a.lat - nx, fwd: a.fwd - ny)]
-                // 平行/淺角（<35°）不再一律抑制：已在車道、
-                // 前方同向車道、Y 型匯入、淺角穿越都靠走廊
-                // 重疊判定；35–55° 斜交重疊≥0.9m 入廊，
-                // 只擦邊不進前方判定（但路緣進走廊前方仍
-                // 可側邊弱提示）。35°/55° 邊界帶遲滯
-                // （nextAngleMode），朝向抖動不閃爍。
-                // 已在車道判定獨立於角度/走廊過濾。
-                let inside = Self.containsOrigin(poly)
-                let lats = poly.map(\.lat)
-                guard let latLo = lats.min(), let latHi = lats.max()
-                else { continue }
-                let overlap = min(latHi, Parameters.corridorHalfM)
-                    - max(latLo, -Parameters.corridorHalfM)
+                let bbox = PolyBBox(poly)
+                let overlap = min(bbox.maxLat,
+                                  Parameters.corridorHalfM)
+                    - max(bbox.minLat, -Parameters.corridorHalfM)
                 let key = SegmentKey(
                     id: way.id, index: i,
                     ax: Int((way.enu[i].e * 10).rounded()),
@@ -3579,36 +4880,69 @@ enum RoadAhead {
                     by: Int((way.enu[i + 1].n * 10).rounded()))
                 seenKeys.insert(key)
                 seenCenterlineKeys.insert(key)
+                // 角度遲滯照常更新（含 cull 段）：遲滯鏈
+                // 不因空間預濾跳過，靠近時模式連續。
                 let mode = Self.nextAngleMode(
                     prev: triggerState.angleModes[key],
                     angleDeg: angle, overlapM: overlap)
                 triggerState.angleModes[key] = mode
+                // 空間 cull：bbox 不交相關盒且不含原點
+                // 者不進 depth/side/qualifying/display/
+                // covered（seenKeys/angle 照插保鏈）。
+                guard bbox.intersectsRelevantBox(hot: hot)
+                else {
+                    culledCount += 1
+                    continue
+                }
+                // 平行/淺角（<35°）不再一律抑制：已在車道、
+                // 前方同向車道、Y 型匯入、淺角穿越都靠走廊
+                // 重疊判定；35–55° 斜交重疊≥0.9m 入廊，
+                // 只擦邊不進前方判定（但路緣進走廊前方仍
+                // 可側邊弱提示）。35°/55° 邊界帶遲滯
+                // （nextAngleMode），朝向抖動不閃爍。
+                // 已在車道判定獨立於角度/走廊過濾；
+                // bbox 不含原點必不在內，不逐邊掃。
+                let inside = bbox.containsOrigin
+                    && Self.containsOrigin(poly)
                 // 同路雙表示去重：段落入 area 路面者只
                 // 採 area，本段不貢獻 nearest/onRoad/
                 // 側邊/顯示段（推估寬不得壓真實 area）。
+                // 結果 SegmentKey 快取、邊測試預算
+                // fail-open（coveredByArea 內處理）。
                 if (mode != nil || inside || overlap > 0)
-                    && Self.centerlineCoveredByArea(
-                        a: a, b: b, highway: way.highway,
-                        surfaces: areaSurfaces) {
+                    && coveredByArea(
+                        key: key, a: a, b: b,
+                        highway: way.highway) {
+                    missCovered += 1
                     continue
                 }
+                let shallowOnly = Self.shallowSideOnly(
+                    poly: poly, angleDeg: angle,
+                    inside: inside)
+                if !inside {
+                    if mode == nil { missAngle += 1 }
+                    else if shallowOnly { missShallow += 1 }
+                }
                 records.append(Record(
-                    poly: poly, holes: [], key: key,
+                    poly: poly, holes: [], bbox: bbox, key: key,
                     widthSource: way.widthSource,
                     widthM: way.widthM, angleDeg: angle,
                     isArea: false,
-                    frontEligible: mode != nil
-                        && !Self.shallowSideOnly(
-                            poly: poly, angleDeg: angle,
-                            inside: inside),
-                    inside: inside, wayId: way.id))
+                    frontEligible: mode != nil && !shallowOnly,
+                    inside: inside, wayId: way.id,
+                    centerA: a, centerB: b,
+                    highway: way.highway))
             }
         }
         // onRoad 遲滯：signed depth 最大者決定（任一路面
-        // 深入 >0.3 進、全部出邊緣外退）。
-        let depth = records.map {
-            Self.signedDepthOrigin($0.poly, holes: $0.holes)
-        }.max() ?? -2
+        // 深入 >0.3 進、全部出邊緣外退）。depth 逐
+        // record 算一次存表（bbox 預濾），onRoadInfo
+        // 歸屬重用不重算。
+        let depths = records.map {
+            Self.signedDepthOrigin($0.poly, holes: $0.holes,
+                                   bbox: $0.bbox)
+        }
+        let depth = depths.max() ?? -2
         triggerState.onRoadLatched = Self.updateOnRoadLatch(
             previous: triggerState.onRoadLatched, depthM: depth)
         let onRoad = triggerState.onRoadLatched
@@ -3663,23 +4997,38 @@ enum RoadAhead {
         }
         let quals = Self.centerlineQualifying(
             polys: frontIdx.map { records[$0].poly },
-            maxM: Parameters.roadExitM,
+            maxM: hot.roadExitM,
             keys: frontIdx.map { records[$0].key },
             latched: triggerState.centerlineLatched,
-            holesList: frontIdx.map { records[$0].holes })
+            holesList: frontIdx.map { records[$0].holes },
+            bboxes: frontIdx.map { records[$0].bbox })
+        // 中心線區間逐 record 快取：entryDiff/ownNear
+        // 不重掃多邊形邊。
+        var intervalsCache: [Int: [(lo: Double, hi: Double)]] = [:]
+        func intervals(of ri: Int) -> [(lo: Double, hi: Double)] {
+            if let cached = intervalsCache[ri] { return cached }
+            let record = records[ri]
+            let ivs = Self.centerlineIntervals(
+                record.poly, holes: record.holes)
+            intervalsCache[ri] = ivs
+            return ivs
+        }
         triggerState.centerlineLatched = Set(
             quals.flatMap { q in
                 q.polyIdx.map { records[frontIdx[$0]].key }
             })
         var displayed: Set<Int> = []
+        // 鄰段補齊對象：合格/已在路面的中心線 way
+        // → 該路入路距離（鄰段共用，封頂排序再以
+        // 段到原點距離分先後）。area 本身整塊畫，
+        // 不以 wayId 擴展（relation/way 同號不混）。
+        var displayWayNear: [Int64: Double] = [:]
         for q in quals {
             nearest = min(nearest ?? .infinity, q.near)
             // 入路邊夾角取貢獻交集且交點最貼近 q.lo 者；
             // 寬度來源/係數與 nearest 同源。
             func entryDiff(_ fi: Int) -> Double {
-                let record = records[frontIdx[fi]]
-                return Self.centerlineIntervals(
-                    record.poly, holes: record.holes)
+                intervals(of: frontIdx[fi])
                     .map { abs($0.lo - q.lo) }.min() ?? .infinity
             }
             if let entryFi = q.polyIdx.min(by: {
@@ -3698,9 +5047,14 @@ enum RoadAhead {
             }
             for fi in q.polyIdx {
                 let ri = frontIdx[fi]
+                let record = records[ri]
+                if !record.isArea {
+                    displayWayNear[record.wayId] = min(
+                        displayWayNear[record.wayId]
+                            ?? .infinity, q.near)
+                }
                 guard !displayed.contains(ri) else { continue }
                 displayed.insert(ri)
-                let record = records[ri]
                 let entryAngle = Self.entryAngleDeg(
                     poly: record.poly, entryFwd: q.lo,
                     fallback: record.angleDeg)
@@ -3708,15 +5062,26 @@ enum RoadAhead {
                     // 抽稀保護本 area 自己的入點（合併區間
                     // lo 可能來自相鄰 way），段 nearest 用
                     // 合併入路距離。
-                    let ownNear = Self.centerlineIntervals(
-                        record.poly, holes: record.holes)
+                    let ownNear = intervals(of: ri)
                         .filter { $0.hi > 1e-9 }
                         .map { max(0, $0.lo) }.min() ?? q.near
-                    let sampled = record.holeInDisplay ? []
+                    // simplify 預算耗盡只 diag 不標
+                    // incomplete（display-only，nearest
+                    // 已計）；bbox 不交顯示盒不裁剪。
+                    let sampled = record.holeInDisplay
+                        || !record.bbox.intersects(
+                            latLo: -Parameters.displayLatM,
+                            latHi: Parameters.displayLatM,
+                            fwdLo: Parameters.displayFwdMinM,
+                            fwdHi: Parameters.displayRoadM)
+                        ? []
                         : Self.simplifyAreaDisplay(
                             Self.clipDisplay(record.poly),
                             near: ownNear, inside: record.inside,
                             budget: &simplifyBudget)
+                    if sampled.count < 3, !record.holeInDisplay {
+                        simplifyMissCount += 1
+                    }
                     if sampled.count >= 3 {
                         appendCandidate(Segment(
                             polygon: sampled, nearestM: q.near,
@@ -3741,14 +5106,27 @@ enum RoadAhead {
         // 已在路面內但交集未達門檻（擦角入路/淺入）：仍
         // 畫該段 nearest=0，不讓路面無圖對照；onRoad
         // 文案由深度遲滯決定，淺入不宣稱在車道。
+        // 所在 way 鄰段同以 nearest=0 補齊（已由合格
+        // 區間畫出者亦然，不留 q.near 舊值）。
+        for record in records
+        where record.inside && !record.isArea {
+            displayWayNear[record.wayId] = 0
+        }
         for ri in records.indices
         where records[ri].inside && !displayed.contains(ri) {
             let record = records[ri]
+            displayed.insert(ri)
+            if !record.isArea {
+                displayWayNear[record.wayId] = 0
+            }
             if record.isArea {
                 let sampled = record.holeInDisplay ? []
                     : Self.simplifyAreaDisplay(
                         Self.clipDisplay(record.poly), near: 0,
                         inside: true, budget: &simplifyBudget)
+                if sampled.count < 3, !record.holeInDisplay {
+                    simplifyMissCount += 1
+                }
                 if sampled.count >= 3 {
                     appendCandidate(Segment(
                         polygon: sampled, nearestM: 0,
@@ -3770,10 +5148,49 @@ enum RoadAhead {
                 }
             }
         }
+        // 鄰段補齊（第32項前半）：合格/所在 way 的
+        // 其餘中心線段，只要與顯示裁剪範圍有面積
+        // 交集就畫，不再只有跨中心線那截、走廊外
+        // 路面缺塊。被 area 覆蓋者仍抑制（真 area
+        // 優先）；未合格 way（側邊弱提示/平行側路）
+        // 不在此擴展。封頂 24 由 nearestSegments
+        // 以 (nearestM, 段到原點距離) 取最近者，
+        // 鄰段不擠掉更近的另一條路合格段。
+        for ri in records.indices
+        where !displayed.contains(ri) && !records[ri].isArea {
+            let record = records[ri]
+            guard let near = displayWayNear[record.wayId]
+            else { continue }
+            // bbox 不交顯示盒者裁剪必空，先跳過
+            // covered 邊測試與裁剪。
+            guard record.bbox.intersects(
+                latLo: -Parameters.displayLatM,
+                latHi: Parameters.displayLatM,
+                fwdLo: Parameters.displayFwdMinM,
+                fwdHi: Parameters.displayRoadM)
+            else { continue }
+            if let a = record.centerA, let b = record.centerB,
+               coveredByArea(
+                   key: record.key, a: a, b: b,
+                   highway: record.highway) {
+                continue
+            }
+            let clipped = Self.clipDisplay(record.poly)
+            guard clipped.count >= 3 else { continue }
+            displayed.insert(ri)
+            appendCandidate(Segment(
+                polygon: clipped, nearestM: near,
+                widthSource: record.widthSource,
+                widthM: record.widthM,
+                angleDeg: record.angleDeg,
+                widthErrorCoeff: record.widthSource
+                    .widthErrorCoeff))
+        }
         // 側邊弱提示：中心線未合格、路緣進走廊前方者。
         // 已前方合格/已在路面內的同一條 way 不重複提示
         // （同路其他段是同一條路）；onRoad 時不提示側邊。
         var sideHint: SideHint? = nil
+        var sideCandidateCount = 0
         if onRoad || rawInside {
             triggerState.sideLatched = []
         } else {
@@ -3787,10 +5204,12 @@ enum RoadAhead {
                     poly: record.poly, angleDeg: record.angleDeg,
                     wasLatched: triggerState.sideLatched
                         .contains(record.key),
-                    holes: record.holes) {
+                    holes: record.holes, hot: hot,
+                    bbox: record.bbox) {
                     candidates.append((record.key, hint))
                 }
             }
+            sideCandidateCount = candidates.count
             triggerState.sideLatched = Set(candidates.map(\.key))
             // 非淺角（T字出口/斜交迫近）優先於淺角平行路，
             // 其次最近 fwd、路緣最靠中心線者。
@@ -3817,12 +5236,10 @@ enum RoadAhead {
             // 回傳供文案來源；onRoad 時 nearestInfo 同步
             // 採之，不拿另一條路路緣來源冒充）。
             if onRoadInfo == nil,
-               let record = records.max(by: {
-                   Self.signedDepthOrigin($0.poly,
-                                          holes: $0.holes)
-                       < Self.signedDepthOrigin(
-                           $1.poly, holes: $1.holes)
+               let ri = depths.indices.max(by: {
+                   depths[$0] < depths[$1]
                }) {
+                let record = records[ri]
                 onRoadInfo = NearestInfo(
                     distanceM: 0, angleDeg: record.angleDeg,
                     widthM: record.widthM,
@@ -3838,11 +5255,35 @@ enum RoadAhead {
                 nearestInfo = onRoadInfo
             }
         }
+        // 觸發診斷固定序（第29項）：missCenter=有
+        // 前方候選、未在路面、中心線交集全未合格
+        // （觸發 miss 本體）；其餘 miss* 為候選在
+        // 進中心線判定前被各閘門擋下的計數。
+        let missCenter = (!frontIdx.isEmpty && quals.isEmpty
+            && !rawInside) ? 1 : 0
+        let triggerDiag =
+            "ways:\(boundedWays.count),rec:\(records.count)"
+            + ",front:\(frontIdx.count),qual:\(quals.count)"
+            + ",side:\(sideCandidateCount)"
+            + ",inside:\(records.filter { $0.inside }.count)"
+            + ",missAngle:\(missAngle)"
+            + ",missShallow:\(missShallow)"
+            + ",missCovered:\(missCovered)"
+            + ",missArea:\(missArea)"
+            + ",missCenter:\(missCenter)"
+            + ",culled:\(culledCount)"
+            + ",incFar:\(incompleteFar ? 1 : 0)"
+            + ",incRel:\(incompleteRelevant ? 1 : 0)"
+            + ",cleanExh:\(cleanExhaustedCount)"
+            + ",simpMiss:\(simplifyMissCount)"
+            + ",covExh:\(coveredExhausted ? 1 : 0)"
         return Evaluation(
             segments: nearestSegments(out), nearest: nearest,
             nearestInfo: nearestInfo, onRoadInfo: onRoadInfo,
             onRoad: onRoad, onRoadDepthM: depth,
-            sideHint: sideHint)
+            sideHint: sideHint, triggerDiag: triggerDiag,
+            incompleteFar: incompleteFar,
+            incompleteRelevant: incompleteRelevant)
     }
 
     /// 舊介面相容：只保留角度遲滯跨輪，其餘觸發閂每輪
@@ -3885,15 +5326,16 @@ enum RoadAhead {
     /// 車路遲滯：最近邊 ≤9.5m 進入提示，已進入時
     /// >10.5m 或消失才退出，避免 10m 邊界抖動時提示與
     /// 雷達縮放閃爍（evaluate 回報至 10.5m 不截斷）。
-    static func updateRoadLatch(previous: Bool,
-                                nearestM: Double?) -> Bool {
+    static func updateRoadLatch(
+        previous: Bool, nearestM: Double?,
+        hot: HotParameters = .defaults) -> Bool {
         guard let nearestM, nearestM.isFinite else { return false }
-        return nearestM <= (previous ? Parameters.roadExitM
-                                     : Parameters.roadEnterM)
+        return nearestM <= (previous ? hot.roadExitM
+                                     : hot.roadEnterM)
     }
 
     /// 顯示延伸狀態：hasRoad 為提示遲滯閂，extendedSince
-    /// 非 nil 表示雷達已延伸到 10m，absentSince 為車路
+    /// 非 nil 表示雷達顯示已擴大到 10m（僅地圖層），absentSince 為車路
     /// 消失後 hold 起點（hold 期間只維持縮放，不宣稱有路），
     /// roadID 為閂所綁路段（消失 hold 期間保留，同路段
     /// 回來才可借 hold 恢復；換路段即重置，見下）。
@@ -3926,7 +5368,8 @@ enum RoadAhead {
                                 nearestM: Double?,
                                 precise: Bool,
                                 anchor: TimeInterval,
-                                roadID: RoadIdentity? = nil)
+                                roadID: RoadIdentity? = nil,
+                                hot: HotParameters = .defaults)
         -> RoadDisplayState {
         var s = previous
         if let roadID, let prevID = s.roadID, roadID != prevID {
@@ -3935,14 +5378,14 @@ enum RoadAhead {
             s.roadID = nil
         }
         if let absent = s.absentSince,
-           anchor - absent >= Parameters.roadHoldS {
+           anchor - absent >= hot.roadHoldS {
             s.hasRoad = false
             s.extendedSince = nil; s.absentSince = nil
             s.roadID = nil
         }
         s.hasRoad = updateRoadLatch(
             previous: s.hasRoad || s.absentSince != nil,
-            nearestM: nearestM)
+            nearestM: nearestM, hot: hot)
         if s.hasRoad && precise {
             if s.extendedSince == nil {
                 s.extendedSince = anchor
@@ -3952,7 +5395,7 @@ enum RoadAhead {
         } else if s.extendedSince != nil && precise && !s.hasRoad {
             if s.absentSince == nil { s.absentSince = anchor }
             if anchor - (s.absentSince ?? anchor)
-                >= Parameters.roadHoldS {
+                >= hot.roadHoldS {
                 s.extendedSince = nil; s.absentSince = nil
                 s.roadID = nil
             }
@@ -4212,41 +5655,96 @@ enum RoadAhead {
         return base / sin(angle * .pi / 180)
     }
 
+    /// 顯示距離平滑（第32項後半）：GPS/朝向抖動使
+    /// nearest 在整數界（x.5）兩側跳，數字 4↔5 閃爍
+    /// 無平滑。非對稱死區：接近（raw 變小）死區
+    /// 0.2m、跟上後顯示值至多比真值遠 0.2m，不延遲
+    /// 「路在變近」語意；遠離死區 0.5m，顯示偏近
+    /// （保守）不假裝路已退遠；跳變 ≥1.5m（換路/
+    /// 快速接近）直接採真值不拖。只平滑文案數字：
+    /// nearestRoadM 真值、hasRoad/onRoad/段顯示與
+    /// 警告判定一律用未平滑值，不受影響。
+    static func smoothedDisplayNearestM(
+        previous: Double?, rawM: Double) -> Double {
+        let raw = max(rawM, 0)
+        guard raw.isFinite, let previous,
+              previous.isFinite else { return raw }
+        let diff = raw - previous
+        if abs(diff) >= 1.5 { return raw }
+        if diff < -0.2 { return raw + 0.2 }
+        if diff > 0.5 { return raw - 0.5 }
+        return previous
+    }
+
+    /// 結構化距離顯示（單一判定）：文案與 kind/
+    /// 平滑顯示值/不確定度/區間同源算出，PiP/DTO/
+    /// 膠囊只消費本結果，不各自從 statusText 或
+    /// raw nearest 反推（反推會丟不確定度、把區間
+    /// 印成單點假精確）。kind 集合見 State.distanceKind。
+    struct DistanceDisplay: Equatable {
+        var text: String
+        var displayNearestM: Double? = nil
+        var uncertaintyM: Double? = nil
+        var kind: String = "none"
+        var intervalLoM: Double? = nil
+        var intervalHiM: Double? = nil
+    }
+
     /// 距離文案依不確定度分級，禁止假精確 0.1m：
-    /// 精確且不確定度 ≤1.5m 才報整數公尺；其餘報
-    /// 區間（hi 夾退出門檻10.5m、lo=0 明示可能在
-    /// 腳邊）；不確定度 >6m 或朝向誤差未知只說無法
-    /// 定距。降級標籤（原因分流）一律放文案最前，
-    /// 膠囊截斷先砍尾端也不丟；precise 但在精度
-    /// 遲滯帶內（誤差已超進入門檻、未超退出門檻）
-    /// 或不確定度 >1.5m 時同樣標籤，膠囊以標籤判
-    /// 降級色，不再白底假裝精確。文案區分
-    /// nearest=0 混同狀態：onRoad/路緣貼腳/接近中。
-    static func distanceText(nearestM: Double,
-                             accuracyM: Double,
-                             headingAccuracyDeg: Double?,
-                             precise: Bool,
-                             onRoad: Bool = false,
-                             angleDeg: Double = 90,
-                             widthM: Double? = nil,
-                             widthErrorCoeff: Double = 0,
-                             headingMagnetic: Bool = false)
-        -> String {
+    /// 精確且不確定度 ≤1.5m 才報整數公尺
+    /// （kind=integer）；其餘報區間（kind=interval，
+    /// hi 夾退出門檻10.5m、lo=0 明示可能在腳邊）；
+    /// 不確定度 >6m 或朝向誤差未知只說無法定距
+    /// （kind=unknown）；onRoad/footEdge 分開標記
+    /// 不混同 nearest=0。降級標籤（原因分流）一律
+    /// 放文案最前，膠囊截斷先砍尾端也不丟；precise
+    /// 但在精度遲滯帶內（誤差已超進入門檻、未超
+    /// 退出門檻）或不確定度 >1.5m 時同樣標籤。
+    /// displayNearestM 量化 0.1m、uncertaintyM
+    /// 向上捨入 0.1m（不低報誤差）；kind 非
+    /// integer 時消費端不得印單點距離。
+    static func distanceDisplay(nearestM: Double,
+                                accuracyM: Double,
+                                headingAccuracyDeg: Double?,
+                                precise: Bool,
+                                onRoad: Bool = false,
+                                angleDeg: Double = 90,
+                                widthM: Double? = nil,
+                                widthErrorCoeff: Double = 0,
+                                headingMagnetic: Bool = false,
+                                roadExitM: Double =
+                                    Parameters.roadExitM,
+                                displayNearestM: Double? = nil)
+        -> DistanceDisplay {
         let nearest = max(nearestM, 0)
+        // 文案數字用平滑顯示值（缺省=真值，見
+        // smoothedDisplayNearestM）；腳邊判定
+        // （nearest<1）與不確定度仍用真值，平滑不得
+        // 把貼腳說成還有一段、或反之。
+        let shown = displayNearestM.map { max($0, 0) }
+            ?? nearest
+        let shownQ = shown.isFinite
+            ? (shown * 10).rounded() / 10 : nil
         let tag = degradedReasonLabel(
             accuracyM: accuracyM,
             headingAccuracyDeg: headingAccuracyDeg,
             headingMagnetic: headingMagnetic) + "·"
         guard let headingAccuracyDeg else {
-            return onRoad
-                ? tag + "可能已在車道上，僅供參考"
-                : tag + "附近可能有車路，無法定距"
+            return DistanceDisplay(
+                text: onRoad
+                    ? tag + "可能已在車道上，僅供參考"
+                    : tag + "附近可能有車路，無法定距",
+                displayNearestM: onRoad ? nil : shownQ,
+                uncertaintyM: nil,
+                kind: onRoad ? "onRoad" : "unknown")
         }
         let uncertainty = distanceUncertaintyM(
             nearestM: nearest, accuracyM: accuracyM,
             headingAccuracyDeg: headingAccuracyDeg,
             angleDeg: angleDeg, widthM: widthM,
             widthErrorCoeff: widthErrorCoeff)
+        let uncertaintyQ = uncertainty.isFinite
+            ? (uncertainty * 10).rounded(.up) / 10 : nil
         // 遲滯帶內：precise 閂未退，但當下誤差已超
         // 進入門檻，降級必須可見（標籤＋膠囊降級色）。
         let inHysteresisBand = precise
@@ -4262,21 +5760,29 @@ enum RoadAhead {
             // 閂未退也明示誤差量級、只供參考，不假裝確定
             // 在車道（深入邊距遲滯只擋邊緣抖動，擋不了
             // GPS 系統性偏移）。
+            let text: String
             if accuracyM.isFinite, accuracyM > 3 {
-                return "可能已在車道上（定位誤差約"
+                text = "可能已在車道上（定位誤差約"
                     + "\(Int(accuracyM.rounded(.up)))"
                     + "公尺，僅供參考）"
+            } else if precise, uncertainty.isFinite,
+                      uncertainty
+                          <= Parameters.distanceMaxUncertaintyM {
+                text = prefix + "可能已在車道上（地圖估計）"
+            } else {
+                text = tag + "可能已在車道上，僅供參考"
             }
-            if precise, uncertainty.isFinite,
-               uncertainty <= Parameters.distanceMaxUncertaintyM {
-                return prefix + "可能已在車道上（地圖估計）"
-            }
-            return tag + "可能已在車道上，僅供參考"
+            return DistanceDisplay(
+                text: text, displayNearestM: nil,
+                uncertaintyM: uncertaintyQ, kind: "onRoad")
         }
         guard uncertainty.isFinite,
               uncertainty <= Parameters.distanceMaxUncertaintyM
         else {
-            return tag + "附近可能有車路，無法定距"
+            return DistanceDisplay(
+                text: tag + "附近可能有車路，無法定距",
+                displayNearestM: shownQ,
+                uncertaintyM: uncertaintyQ, kind: "unknown")
         }
         if precise,
            uncertainty
@@ -4284,32 +5790,80 @@ enum RoadAhead {
             if nearest < 1 {
                 // nearest≈0 但原點不在路面內：路緣貼腳/
                 // 身旁或斜交走廊重疊，不可說已在車道上。
-                return prefix
-                    + "車路邊已在腳邊或身旁（未判定在車道上）"
+                return DistanceDisplay(
+                    text: prefix
+                        + "車路邊已在腳邊或身旁（未判定在車道上）",
+                    displayNearestM: shownQ,
+                    uncertaintyM: uncertaintyQ,
+                    kind: "footEdge")
             }
             // nearest 是中心線入路距離、不是最近路緣：
             // 文案說「前方入路」，不說「最近邊」誤導。
-            return prefix
-                + "前方入路約 \(Int(nearest.rounded())) 公尺，請留意"
+            return DistanceDisplay(
+                text: prefix
+                    + "前方入路約 \(Int(shown.rounded())) 公尺，請留意",
+                displayNearestM: shownQ,
+                uncertaintyM: uncertaintyQ, kind: "integer")
         }
-        let lo = max(0, Int((nearest - uncertainty)
+        let lo = max(0, Int((shown - uncertainty)
             .rounded(.down)))
         // hi 夾退出門檻10.5m：超過提示範圍的區間上界
         // 無意義（舊法可報到18m）；10.5 本身是已知
         // 門檻值，照實顯示不假裝整數。
-        var hi = min((nearest + uncertainty).rounded(.up),
-                     Parameters.roadExitM)
+        var hi = min((shown + uncertainty).rounded(.up),
+                     roadExitM)
         hi = max(hi, lo == 0 ? 1 : Double(lo))
-        let hiText = hi == Parameters.roadExitM
-            ? "10.5" : "\(Int(hi))"
+        // hi 恰為退出門檻時照實顯示門檻值（預設10.5，
+        // 熱更新可調，去除尾零不假裝整數）。
+        let hiText = hi == roadExitM
+            ? String(format: "%.4f", hi)
+                .replacingOccurrences(
+                    of: "0+$", with: "",
+                    options: .regularExpression)
+                .replacingOccurrences(
+                    of: "\\.$", with: "",
+                    options: .regularExpression)
+            : "\(Int(hi))"
+        let text: String
         if lo == 0 {
-            return prefix
+            text = prefix
                 + "前方入路可能在腳邊至 \(hiText) 公尺"
+        } else {
+            text = precise
+                ? prefix + "前方入路約 \(lo)–\(hiText) 公尺"
+                : prefix + "附近可能有車路，前方入路約"
+                    + " \(lo)–\(hiText) 公尺"
         }
-        return precise
-            ? prefix + "前方入路約 \(lo)–\(hiText) 公尺"
-            : prefix + "附近可能有車路，前方入路約"
-                + " \(lo)–\(hiText) 公尺"
+        return DistanceDisplay(
+            text: text, displayNearestM: shownQ,
+            uncertaintyM: uncertaintyQ, kind: "interval",
+            intervalLoM: Double(lo), intervalHiM: hi)
+    }
+
+    /// 相容包裝：文案與 distanceDisplay 同源，
+    /// 新消費端應改用結構化結果，不再解析文案。
+    static func distanceText(nearestM: Double,
+                             accuracyM: Double,
+                             headingAccuracyDeg: Double?,
+                             precise: Bool,
+                             onRoad: Bool = false,
+                             angleDeg: Double = 90,
+                             widthM: Double? = nil,
+                             widthErrorCoeff: Double = 0,
+                             headingMagnetic: Bool = false,
+                             roadExitM: Double =
+                                 Parameters.roadExitM,
+                             displayNearestM: Double? = nil)
+        -> String {
+        distanceDisplay(
+            nearestM: nearestM, accuracyM: accuracyM,
+            headingAccuracyDeg: headingAccuracyDeg,
+            precise: precise, onRoad: onRoad,
+            angleDeg: angleDeg, widthM: widthM,
+            widthErrorCoeff: widthErrorCoeff,
+            headingMagnetic: headingMagnetic,
+            roadExitM: roadExitM,
+            displayNearestM: displayNearestM).text
     }
 
     /// 側邊弱提示文案：只說方向/側邊，不報距離（路緣
@@ -4379,9 +5933,15 @@ private final class RoadAheadCallbackMailbox:
     }
     struct FailurePayload {
         var callbackUptime: TimeInterval
+        // headingFailure 只清朝向（共用失敗分類，
+        // 第21項後半），定位輸入與查詢不受影響。
+        var headingOnly = false
     }
     struct AuthorizationPayload {
         var status: CLAuthorizationStatus
+        // 精確定位開關（full/reduced）：只帶 status
+        // 時關精確判不出來、靜默死亡（第21項）。
+        var accuracy: CLAccuracyAuthorization
         var callbackUptime: TimeInterval
     }
     enum Action {
@@ -4397,6 +5957,21 @@ private final class RoadAheadCallbackMailbox:
     private var heading: (Int, HeadingPayload)?
     private var failure: (Int, FailurePayload)?
     private var authorization: (Int, AuthorizationPayload)?
+    // 第29項 consumer drop 計數：同類 payload 未排空
+    // 被新筆覆蓋（coalesced）與 clear 丟棄未排空
+    // （cleared）不再沉默；drain/clear 時由 MainActor
+    // 呼叫端取走記入 WebDiagnostics（本類 nonisolated，
+    // 只計數不 log）。
+    private var dropCounts: [String: Int] = [:]
+    private func noteDropLocked(_ reason: String) {
+        dropCounts[reason, default: 0] += 1
+    }
+    /// 取走並清零 drop 計數（drain 端呼叫）。
+    func takeDropCounts() -> [String: Int] {
+        lock.lock(); defer { lock.unlock() }
+        let out = dropCounts; dropCounts = [:]
+        return out
+    }
 
     /// 回 true 表示呼叫端須排程 drain（原本未排程）。
     /// 呼叫端持鎖中呼叫，seq 與 payload 一併更新。
@@ -4408,32 +5983,59 @@ private final class RoadAheadCallbackMailbox:
     }
     func offerLocation(_ p: LocationPayload) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        let schedule = offer(); location = (seq, p)
+        let schedule = offer()
+        if location != nil {
+            noteDropLocked("coalescedLocation")
+        }
+        location = (seq, p)
         return schedule
     }
     func offerHeading(_ p: HeadingPayload) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        let schedule = offer(); heading = (seq, p)
+        let schedule = offer()
+        if heading != nil {
+            noteDropLocked("coalescedHeading")
+        }
+        heading = (seq, p)
         return schedule
     }
     func offerFailure(_ p: FailurePayload) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        let schedule = offer(); failure = (seq, p)
+        let schedule = offer()
+        if failure != nil {
+            noteDropLocked("coalescedFailure")
+        }
+        failure = (seq, p)
         return schedule
     }
     func offerAuthorization(
         _ p: AuthorizationPayload) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        let schedule = offer(); authorization = (seq, p)
+        let schedule = offer()
+        if authorization != nil {
+            noteDropLocked("coalescedAuthorization")
+        }
+        authorization = (seq, p)
         return schedule
     }
     /// stop/start 清未排空 payload（舊世代回呼不進新
     /// 世代）；已排程 drain 之後 take 到空集合直接回。
-    func clear() {
+    @discardableResult
+    func clear() -> [String: Int] {
         lock.lock(); defer { lock.unlock() }
+        for (kind, present) in [
+            ("Location", location != nil),
+            ("Heading", heading != nil),
+            ("Failure", failure != nil),
+            ("Authorization", authorization != nil)]
+        where present {
+            noteDropLocked("cleared\(kind)")
+        }
         location = nil; heading = nil
         failure = nil; authorization = nil
         scheduled = false
+        let out = dropCounts; dropCounts = [:]
+        return out
     }
     func take() -> [Action] {
         lock.lock(); defer { lock.unlock() }
@@ -4501,30 +6103,50 @@ struct OverpassResult: Sendable {
 ///   回報輪替），座標不離開原 host；
 /// - 非 200 只取狀態/Retry-After 即取消，不串流
 ///   錯誤 body。
-/// 單一在途請求（service 以 task==nil 把關，busy
-/// 防禦回報）；狀態以 lock 保護、completion 只
-/// 呼叫一次、過期 task 回呼一律忽略。
+/// 單一在途請求（busy 防禦回報）；身分以單調
+/// token＋session/task 物件身分驗證（不用
+/// taskIdentifier），completion exactly-once、
+/// 舊 session 遲到回呼一律 no-op。
 final class OverpassTransport: NSObject, URLSessionDataDelegate {
+    /// per-request context：身分是單調遞增 UInt64
+    /// token（永不重用）＋session/task 物件身分，
+    /// 不用 taskIdentifier（跨 session 可重複，舊
+    /// session 遲到回呼會誤殺新查詢）。delegate/
+    /// timer/finish/cancel 全驗 token 與物件身分，
+    /// finish 在 lock 內先移除 current 再呼叫
+    /// completion，exactly-once，舊回呼 no-op。
+    private final class RequestContext {
+        let token: UInt64
+        var session: URLSession?
+        var task: URLSessionDataTask?
+        var buffer = Data()
+        var statusCode = 0
+        var retryAfterS: Double?
+        var redirectCount = 0
+        let allowedHost: String?
+        let completion: @Sendable (OverpassResult) -> Void
+        var timer: DispatchWorkItem?
+        init(token: UInt64, allowedHost: String?,
+             completion: @escaping @Sendable
+                 (OverpassResult) -> Void) {
+            self.token = token
+            self.allowedHost = allowedHost
+            self.completion = completion
+        }
+    }
     private let lock = NSLock()
-    private var session: URLSession?
-    private var currentTaskID: Int?
-    private var currentTask: URLSessionDataTask?
-    private var buffer = Data()
-    private var statusCode = 0
-    private var retryAfterS: Double?
-    private var redirectCount = 0
-    private var allowedHost: String?
-    private var completion: (@Sendable (OverpassResult) -> Void)?
-    private var deadlineTimer: DispatchWorkItem?
+    private var nextToken: UInt64 = 0
+    private var current: RequestContext?
 
     /// 啟動請求，回傳 task 供 service 標記在途；
-    /// completion 在 delegate 背景佇列呼叫一次。
+    /// busy（已有在途）回 nil 且 completion 以
+    /// note=busy 非同步呼叫一次（本地取消語意）。
     func start(request: URLRequest,
                completion: @escaping @Sendable
                    (OverpassResult) -> Void)
         -> URLSessionDataTask? {
         lock.lock()
-        guard currentTaskID == nil else {
+        guard current == nil else {
             lock.unlock()
             DispatchQueue.global(qos: .utility).async {
                 completion(OverpassResult(
@@ -4534,6 +6156,14 @@ final class OverpassTransport: NSObject, URLSessionDataDelegate {
             }
             return nil
         }
+        nextToken &+= 1
+        if nextToken == 0 { nextToken = 1 }
+        let token = nextToken
+        let ctx = RequestContext(
+            token: token,
+            allowedHost: request.url?.host?.lowercased(
+                with: Locale(identifier: "en_US_POSIX")),
+            completion: completion)
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest =
             RoadAhead.Parameters.requestTimeoutS
@@ -4550,34 +6180,28 @@ final class OverpassTransport: NSObject, URLSessionDataDelegate {
         let session = URLSession(configuration: config,
                                  delegate: self,
                                  delegateQueue: nil)
-        self.session = session
-        buffer = Data()
-        statusCode = 0
-        retryAfterS = nil
-        redirectCount = 0
-        allowedHost = request.url?.host?.lowercased(
-            with: Locale(identifier: "en_US_POSIX"))
-        self.completion = completion
+        ctx.session = session
         let task = session.dataTask(with: request)
-        currentTaskID = task.taskIdentifier
-        currentTask = task
-        let taskID = task.taskIdentifier
+        ctx.task = task
         let timer = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.lock.lock()
-            let current = self.currentTaskID == taskID
-                ? self.currentTask : nil
-            let status = self.statusCode
-            let retry = self.retryAfterS
+            guard let cur = self.current,
+                  cur.token == token else {
+                self.lock.unlock(); return
+            }
+            let task = cur.task
+            let status = cur.statusCode
+            let retry = cur.retryAfterS
             self.lock.unlock()
-            guard current != nil else { return }
-            current?.cancel()
-            self.finish(taskID: taskID, result: OverpassResult(
+            task?.cancel()
+            self.finish(token: token, result: OverpassResult(
                 code: status, retryAfterS: retry,
                 urlErrorCode: NSURLErrorTimedOut,
                 data: nil, note: "deadline"))
         }
-        deadlineTimer = timer
+        ctx.timer = timer
+        current = ctx
         lock.unlock()
         DispatchQueue.global(qos: .utility).asyncAfter(
             deadline: .now()
@@ -4587,40 +6211,48 @@ final class OverpassTransport: NSObject, URLSessionDataDelegate {
         return task
     }
 
-    /// 取消在途請求（stop 用）；completion 仍呼叫
-    /// 一次（cancelled），service 以 generation 忽略。
+    /// 取消在途請求並同步釋放槽位（stop/hot/授權
+    /// 失效用）：finish 先移除 current，呼叫端可
+    /// 立即 start 新查詢不吃 busy；completion 仍
+    /// exactly-once（cancelled，本地取消語意）。
     func cancel() {
         lock.lock()
-        let task = currentTask
-        let taskID = currentTaskID
+        let ctx = current
         lock.unlock()
-        task?.cancel()
-        if let taskID {
-            finish(taskID: taskID, result: OverpassResult(
-                code: 0, retryAfterS: nil,
-                urlErrorCode: NSURLErrorCancelled,
-                data: nil, note: "cancelled"))
-        }
+        guard let ctx else { return }
+        ctx.task?.cancel()
+        finish(token: ctx.token, result: OverpassResult(
+            code: 0, retryAfterS: nil,
+            urlErrorCode: NSURLErrorCancelled,
+            data: nil, note: "cancelled"))
     }
 
-    private func finish(taskID: Int, result: OverpassResult) {
+    private func finish(token: UInt64,
+                        result: OverpassResult) {
         lock.lock()
-        guard currentTaskID == taskID,
-              let completion else {
-            lock.unlock()
-            return
+        guard let ctx = current, ctx.token == token else {
+            lock.unlock(); return
         }
-        currentTaskID = nil
-        currentTask = nil
-        self.completion = nil
-        buffer = Data()
-        deadlineTimer?.cancel()
-        deadlineTimer = nil
-        let session = self.session
-        self.session = nil
+        current = nil
+        ctx.timer?.cancel(); ctx.timer = nil
+        let session = ctx.session
+        ctx.session = nil; ctx.task = nil
+        ctx.buffer = Data()
         lock.unlock()
         session?.invalidateAndCancel()
-        completion(result)
+        ctx.completion(result)
+    }
+
+    /// delegate 身分驗證：session 與 task 物件身分
+    /// 皆須等於 current context（不看 taskIdentifier）。
+    private func context(session: URLSession,
+                         task: URLSessionTask)
+        -> RequestContext? {
+        lock.lock(); defer { lock.unlock() }
+        guard let ctx = current,
+              ctx.session === session,
+              ctx.task === task else { return nil }
+        return ctx
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask,
@@ -4629,17 +6261,18 @@ final class OverpassTransport: NSObject, URLSessionDataDelegate {
                     completionHandler: @escaping @Sendable
                         (URLRequest?) -> Void) {
         lock.lock()
-        let isCurrent = currentTaskID == task.taskIdentifier
-        let host = allowedHost
-        let count = redirectCount
-        if isCurrent { redirectCount += 1 }
+        let ctx = (current?.session === session
+                   && current?.task === task) ? current : nil
+        let host = ctx?.allowedHost
+        let count = ctx?.redirectCount ?? 0
+        if let ctx { ctx.redirectCount += 1 }
         lock.unlock()
         let newHost = request.url?.host?.lowercased(
             with: Locale(identifier: "en_US_POSIX"))
         // 只准同 host https 307/308（方法/body 不變）；
         // 301/302/303 會把 POST 變 GET、跨 host 會把
         // 座標 body 帶去第三方，一律拒絕。
-        let ok = isCurrent
+        let ok = ctx != nil
             && (response.statusCode == 307
                 || response.statusCode == 308)
             && count < RoadAhead.Parameters.maxRedirects
@@ -4663,28 +6296,28 @@ final class OverpassTransport: NSObject, URLSessionDataDelegate {
                     didReceive response: URLResponse,
                     completionHandler: @escaping @Sendable
                         (URLSession.ResponseDisposition) -> Void) {
-        lock.lock()
-        let isCurrent = currentTaskID == dataTask.taskIdentifier
-        let host = allowedHost
-        lock.unlock()
-        guard isCurrent else {
+        guard let ctx = context(session: session,
+                                task: dataTask) else {
             completionHandler(.cancel)
             return
         }
         let http = response as? HTTPURLResponse
         let code = http?.statusCode ?? 0
+        // Retry-After delta-seconds 優先於 HTTP-date
+        // （parseRetryAfterS 先試 delta），HTTP-date
+        // 以牆鐘換算、容忍裝置牆鐘誤差（過去回 0）。
         let retry = RoadAhead.parseRetryAfterS(
             http?.value(forHTTPHeaderField: "Retry-After"))
         lock.lock()
-        if currentTaskID == dataTask.taskIdentifier {
-            statusCode = code
-            retryAfterS = retry
+        if current === ctx {
+            ctx.statusCode = code
+            ctx.retryAfterS = retry
         }
         lock.unlock()
         let respHost = response.url?.host?.lowercased(
             with: Locale(identifier: "en_US_POSIX"))
         let hostOK = response.url?.scheme == "https"
-            && respHost != nil && respHost == host
+            && respHost != nil && respHost == ctx.allowedHost
             && (response.url?.port == nil
                 || response.url?.port == 443)
             && response.url?.user == nil
@@ -4694,7 +6327,7 @@ final class OverpassTransport: NSObject, URLSessionDataDelegate {
             || response.expectedContentLength
                 > Int64(RoadAhead.Parameters.maxResponseBytes) {
             completionHandler(.cancel)
-            finish(taskID: dataTask.taskIdentifier,
+            finish(token: ctx.token,
                    result: OverpassResult(
                     code: code, retryAfterS: retry,
                     urlErrorCode: nil, data: nil,
@@ -4709,48 +6342,52 @@ final class OverpassTransport: NSObject, URLSessionDataDelegate {
                     dataTask: URLSessionDataTask,
                     didReceive data: Data) {
         lock.lock()
-        guard currentTaskID == dataTask.taskIdentifier else {
-            lock.unlock()
-            return
+        guard let ctx = current,
+              ctx.session === session,
+              ctx.task === dataTask else {
+            lock.unlock(); return
         }
         // 超上限的 chunk 不入 buffer 即 abort：
         // 記憶體恆 ≤2MiB，不先收完才驗。
-        if buffer.count + data.count
+        if ctx.buffer.count + data.count
             > RoadAhead.Parameters.maxResponseBytes {
-            let retry = retryAfterS
+            let retry = ctx.retryAfterS
+            let token = ctx.token
             lock.unlock()
             dataTask.cancel()
-            finish(taskID: dataTask.taskIdentifier,
+            finish(token: token,
                    result: OverpassResult(
                     code: 200, retryAfterS: retry,
                     urlErrorCode: nil, data: nil,
                     note: "oversize"))
             return
         }
-        buffer.append(data)
+        ctx.buffer.append(data)
         lock.unlock()
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     didCompleteWithError error: Error?) {
         lock.lock()
-        guard currentTaskID == task.taskIdentifier else {
-            lock.unlock()
-            return
+        guard let ctx = current,
+              ctx.session === session,
+              ctx.task === task else {
+            lock.unlock(); return
         }
-        let code = statusCode
-        let retry = retryAfterS
-        let data = buffer
+        let code = ctx.statusCode
+        let retry = ctx.retryAfterS
+        let data = ctx.buffer
+        let token = ctx.token
         lock.unlock()
         if let error {
             let nsError = error as NSError
-            finish(taskID: task.taskIdentifier,
+            finish(token: token,
                    result: OverpassResult(
                     code: code, retryAfterS: retry,
                     urlErrorCode: nsError.code,
                     data: nil, note: nil))
         } else {
-            finish(taskID: task.taskIdentifier,
+            finish(token: token,
                    result: OverpassResult(
                     code: code, retryAfterS: retry,
                     urlErrorCode: nil, data: data,
@@ -4758,11 +6395,73 @@ final class OverpassTransport: NSObject, URLSessionDataDelegate {
         }
     }
 }
-
 @MainActor
 final class RoadAheadService: NSObject, CLLocationManagerDelegate {
     var onState: ((RoadAhead.State) -> Void)?
     private(set) var state = RoadAhead.State.off
+    /// 熱更新 road 參數（第30項後半）：WarningEngine
+    /// 套用參數時轉交；預設全殼值。變更即清快取幾何
+    /// 與遲滯、在途查詢作廢（generation+1），舊半徑
+    /// 查回的幾何不得冒充新半徑覆蓋。
+    private(set) var hotParameters =
+        RoadAhead.HotParameters.defaults
+    func applyHotParameters(
+        _ hot: RoadAhead.HotParameters) {
+        guard hot != hotParameters else { return }
+        // pending query 快照須在 invalidate 清輸入前
+        // 擷取：新鮮 fix 才准以新半徑立即重查，舊
+        // 回應 generation 作廢不覆寫。transport.cancel
+        // 同步釋放槽位，新查詢不吃 busy、不計失敗。
+        let pendingLoc = (running
+            && netNow - lastLocContAt
+                <= RoadAhead.Parameters.queryLocMaxAgeS)
+            ? lastLoc : nil
+        let pendingLocContAt = lastLocContAt
+        hotParameters = hot
+        invalidateRoadData()
+        appliedLoad = nil  // 降載表含查詢間隔/精度門檻
+        guard running else { return }
+        pendingHotRequery = true
+        pendingHotLoc = pendingLoc
+        pendingHotLocContAt = pendingLocContAt
+        if let pendingLoc,
+           dispatchPendingHotQuery(pendingLoc) {
+            pendingHotRequery = false
+            pendingHotLoc = nil
+        }
+        recompute(force: true)
+    }
+    override init() {
+        super.init()
+        // 429/全域 backoff 持久化載入：重啟不繞過
+        // Retry-After 承諾（見 loadPersistedRateLimit）。
+        loadPersistedRateLimit()
+        // 共用授權/降載廣播（第21項後半）：授權變化
+        // 單一路徑走中心廣播，不以 manager 是否建立
+        // 雙重阻擋（舊 manager==nil 閘門使 manager
+        // 已建立時停偵測後廣播被擋、引導消失）；自有
+        // delegate 信箱同值由 applyAuthorization 以
+        // (status, accuracy) 去重 no-op。
+        // 降載廣播只觸發重算（hot 參數為本層專屬，
+        // 不直接套中心以預設 hot 算的值）。
+        SharedLocationAuthorization.shared
+            .registerAuthorizationHandler { [weak self] state in
+                guard let self,
+                      self.wantsAuthorizationGuidance
+                        || self.running
+                else { return }
+                self.applyAuthorization(
+                    RoadAheadCallbackMailbox
+                        .AuthorizationPayload(
+                            status: state.status,
+                            accuracy: state.accuracy,
+                            callbackUptime: self.now))
+            }
+        SharedLocationAuthorization.shared
+            .registerLoadHandler { [weak self] _ in
+                self?.refreshLoadParams()
+            }
+    }
     private var manager: CLLocationManager?
     private var running = false
     private var generation = 0
@@ -4771,6 +6470,22 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
     // 快取幾何是否不完整（parse 截斷）：與 ways/
     // queryCenter 同步寫入，查無路降 waiting。
     private var cacheIncomplete = false
+    // 被丟棄可用幾何離查詢中心最近距離（parse
+    // droppedNearestDistFromCenterM 同步寫入）：
+    // 兩級 incomplete 判相關性用；nil＋incomplete
+    // ＝距離未知，視為相關（查無路只能 waiting）。
+    private var cacheDroppedNearestDistFromCenterM: Double?
+    private var cacheIncompleteRelevanceUnknown = false
+    // stride 抽稀弦偏差（parse 同步寫入）：兩級
+    // incomplete 判級用，≤0.3 只 diag。
+    private var cacheStrideMaxDeviationM: Double?
+    private var cacheStrideDeviationDistFromCenterM: Double?
+    // hot 變更 pending 重查：新半徑查詢未發出前
+    // 保留（backoff/授權/精度閘門仍把關，不繞
+    // 429）；新 fix 到達或計時器到期再試。
+    private var pendingHotRequery = false
+    private var pendingHotLoc: CLLocation?
+    private var pendingHotLocContAt: TimeInterval = -1e9
     // way-only 降級冷卻到期（連續時鐘）：完整查詢
     // 被父 relation 膨脹打死後，冷卻內直接查
     // way-only；stop 不清（同退避，開關來回切不
@@ -4800,6 +6515,15 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
     private var backoffUntil: TimeInterval = 0
     private var endpointBlockedUntil: [TimeInterval] =
         Array(repeating: 0, count: RoadAhead.endpoints.count)
+    // 持久化紀錄（per-host issued/duration/deadline，
+    // 不存座標）：與 endpointBlockedUntil/backoffUntil
+    // 同步更新，單一 UserDefaults key 原子寫入。
+    private var endpointBlockRecords:
+        [RoadAhead.EndpointBlockRecord?] =
+        Array(repeating: nil,
+              count: RoadAhead.endpoints.count)
+    private var globalBackoffRecord:
+        RoadAhead.EndpointBlockRecord?
     private var nextPrimaryProbeAt: TimeInterval = 0
     private var failStreak = 0
     private var endpointIndex = 0
@@ -4830,12 +6554,86 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
     private var expiryTimer: Timer?
     private var pendingState: RoadAhead.State?
     // 定位失敗/未授權閂：失敗後計時器 recompute 不得拿
-    // 失敗前的定位/朝向把道路層復活；失敗後的新定位
-    // （lastLocAt > failureAt）才解閂，重新授權本身不解。
+    // 失敗前的定位/朝向把道路層復活；定位失敗等失敗後
+    // 新定位（lastLocAt > failureAt）解閂，授權恢復
+    // 則先清輸入再解授權閂（第21項），皆不復活舊投影。
     private var failureAt: TimeInterval?
     private var failureStatus = "poorGPS"
     private var failureText = ""
-    private var queryStatus = "idle"
+    // 目前授權問題（第21項前半）：publish 注入 State，
+    // ContentView/DTO 據此引導設定；recompute 每秒
+    // 以共用中心現值複核，撤銷/關精確不靠回呼
+    // 有無才重繪。wantsAuthorizationGuidance：開關
+    // 開啟但未偵測時仍發布引導狀態（設定列看得到
+    // 按鈕），stop 清除不復活。
+    private var authorizationIssue:
+        RoadAhead.AuthorizationIssue?
+    // 廣播/信箱雙路徑同 (status, accuracy) 去重：
+    // 已套用同值不重複清輸入/重發。start 重置，
+    // 關開關（clearAuthorizationGuidance）重置；
+    // 停止偵測保留，idle 同值廣播 no-op 維持 off。
+    private var lastAuthorizationState:
+        SharedLocationAuthorizationState?
+    private var wantsAuthorizationGuidance = false
+    // 第28項：notDetermined 且偵測中開啟/啟動時只登記
+    // deferred，不呼叫 requestWhenInUseAuthorization；
+    // WarningEngine 在停止且前景時才正式請求。
+    private var authorizationRequestDeferred = false
+    // 查詢狀態拆欄（第29項，見 State.queryPhase）：
+    // phase/host/detail 分開存，load 另由 publish 注入
+    // loadLabel，不再混成一串 queryStatus。
+    private var queryPhase = "idle"
+    private var queryHost = "-"
+    private var queryDetail = "-"
+    private func setQuery(phase: String, host: String = "-",
+                          detail: String = "-") {
+        queryPhase = phase
+        queryHost = host.isEmpty ? "-" : host
+        queryDetail = detail.isEmpty ? "-" : detail
+    }
+    /// State 診斷欄共用填入（第29項）：快取年齡/ways/
+    /// 不完整與查詢拆欄，emit/recompute/off 同源。
+    private func fillDiag(_ s: inout RoadAhead.State) {
+        s.cacheAgeS = queryCenter == nil ? nil
+            : max(0, Int(netNow - lastSuccessAt))
+        s.cacheWays = ways.count
+        s.cacheIncomplete = cacheIncomplete
+        // emit 路徑無 evaluate 分類：保守 Relevant
+        // diag（不影響 emit status），finishEvaluation
+        // 以本輪兩級判定覆寫。
+        s.incompleteFar = false
+        s.incompleteRelevant = cacheIncomplete
+        s.queryPhase = queryPhase
+        s.queryHost = queryHost
+        s.queryDetail = queryDetail
+    }
+    /// off 狀態帶診斷（退避 circuitOpen 等查詢拆欄
+    /// 不因關閉被吞，export 摘要看得到）。
+    private func offState() -> RoadAhead.State {
+        var s = RoadAhead.State.off
+        s.suppressionReason = "off"
+        s.loadLabel = (appliedLoad
+            ?? currentLoadParams()).label
+        fillDiag(&s)
+        // 快取已清（stop）或未建：年齡/ways 不沿用舊值。
+        if queryCenter == nil {
+            s.cacheAgeS = nil; s.cacheWays = 0
+            s.cacheIncomplete = false
+            s.incompleteFar = false
+            s.incompleteRelevant = false
+        }
+        return s
+    }
+    /// mailbox drop 計數記入診斷（第29項）。
+    private func noteMailboxDrops(
+        _ counts: [String: Int]) {
+        for (reason, n) in counts.sorted(
+            by: { $0.key < $1.key }) {
+            WebDiagnostics.shared.noteMapDrop(
+                consumer: "mailbox", reason: reason,
+                count: n)
+        }
+    }
     private var extendedSince: TimeInterval?
     private var absentSince: TimeInterval?
     // 精度/車路遲滯閂（updatePreciseLatch/updateRoadLatch）
@@ -4850,6 +6648,12 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
     // hold 計時不得因此被拉長，基準只進不退。
     private var latchedRoadID: RoadAhead.RoadIdentity?
     private var displayAnchorFloor: TimeInterval = -1e9
+    // 顯示距離平滑狀態（smoothedDisplayNearestM）：
+    // 綁路段身分＋錨點，換路/逾新鮮度窗/無路即重置，
+    // 不拿舊路的平滑值套新路數字。
+    private var displayNearestM: Double?
+    private var displayNearestRoadID: RoadAhead.RoadIdentity?
+    private var displayNearestAnchor: TimeInterval = -1e9
     private var lastEmitAt: TimeInterval = 0
     // 熱/低電量降載（第18項）：appliedLoad 為已套用到
     // manager 的參數；計時器每秒與每次 recompute/maybeQuery
@@ -4859,6 +6663,75 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
     private var appliedLoad: RoadAhead.LoadParams?
     private var lastRecomputeAt: TimeInterval = -1e9
     private var trailingRecompute: Task<Void, Never>?
+    // 第28項 display-only 隔離：evaluateDetailed 是
+    // road 層最重的幾何掃描（封頂 ways/點數/area
+    // 預算下仍可達數十 ms），移至 utility serial
+    // queue 背景執行，不佔 MainActor 延遲警告
+    // publish 的聲音/震動派送。MainActor 只做輕量
+    // 閘門快照與結果套用；同時只跑一筆、在途期間
+    // 新輸入只保留最新 pending（合併計數不沉默），
+    // 完成時以 generation/epoch/錨點年齡/快取 TTL/
+    // 授權/降載複核，重置或降級後舊投影不復活。
+    private let evaluationQueue = DispatchQueue(
+        label: "pedestrian.roadahead.evaluate",
+        qos: .utility)
+    private var evaluationSeq = 0
+    private var evaluationEpoch = 0
+    private var evaluationInFlightSeq: Int?
+    private var pendingEvaluation: EvaluationContext?
+    // 派工退避：上次 evaluate 耗時與派工時刻決定
+    // 下次派工最小間隔（evaluateDispatchIntervalS）；
+    // 失效完成同輸入指紋退避至 invalidBackoffUntil，
+    // 成功/換查詢/新輸入（指紋變）重置。退避只延
+    // 派工，不洗 ctx 新鮮度錨點。
+    private var lastEvaluateDurationS = 0.0
+    private var lastEvaluationDispatchAt: TimeInterval = -1e9
+    private var invalidEvaluationFingerprint: String?
+    private var invalidEvaluationBackoffUntil: TimeInterval = 0
+    private var evaluationWakeup: Task<Void, Never>?
+    /// evaluate 快照（Sendable 值型別整包跨佇列）：
+    /// 輸入、遲滯閂前值、診斷欄同源快照，完成套用
+    /// 不讀已被新輸入改寫的 service 現值冒充本筆。
+    private struct EvaluationContext: Sendable {
+        var seq: Int
+        var generation: Int
+        var epoch: Int
+        var ways: [RoadAhead.Way]
+        var userE: Double
+        var userN: Double
+        var heading: Double
+        var headingAcc: Double?
+        var headingMagneticUsed: Bool
+        var headingSource: String
+        var acc: Double
+        var anchor: TimeInterval
+        var dispatchUpNow: TimeInterval
+        var dispatchContNow: TimeInterval
+        var cacheIncomplete: Bool
+        var droppedNearestDistFromCenterM: Double?
+        var incompleteRelevanceUnknown: Bool
+        var strideMaxDeviationM: Double?
+        var strideDeviationDistFromCenterM: Double?
+        /// 輸入指紋（錨點/朝向/精度/位置/查詢成功
+        /// 時刻）：失效退避同輸入判定，變即新輸入。
+        var inputFingerprint: String
+        var hot: RoadAhead.HotParameters
+        var triggerState: RoadAhead.TriggerState
+        var isPreciseLatched: Bool
+        var hasRoadLatched: Bool
+        var extendedSince: TimeInterval?
+        var absentSince: TimeInterval?
+        var latchedRoadID: RoadAhead.RoadIdentity?
+        var displayAnchorFloor: TimeInterval
+        var displayNearestM: Double?
+        var displayNearestRoadID: RoadAhead.RoadIdentity?
+        var displayNearestAnchor: TimeInterval
+        var cacheAgeS: Int?
+        var cacheWays: Int
+        var queryPhase: String
+        var queryHost: String
+        var queryDetail: String
+    }
     private var now: TimeInterval {
         ProcessInfo.processInfo.systemUptime
     }
@@ -4881,6 +6754,7 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         endpointIndex = 0
         nextPrimaryProbeAt = 0
         backoffUntil = min(backoffUntil, t)
+        clearGlobalBackoffRecord()
         lastFailureWasOffline = false
     }
 
@@ -4893,12 +6767,13 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
             guard path.status == .satisfied else { return }
-            Task { @MainActor [weak self] in
+            Task(priority: .utility) { @MainActor [weak self] in
                 guard let self, self.running,
                       self.lastFailureWasOffline else { return }
                 self.lastFailureWasOffline = false
                 self.backoffUntil = min(self.backoffUntil,
                                          self.netNow)
+                self.clearGlobalBackoffRecord()
                 if let loc = self.lastLoc {
                     self.maybeQuery(
                         loc, locAgeS: self.now - self.lastLocAt)
@@ -4910,11 +6785,321 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         pathMonitor = monitor
     }
 
-    func requestAuthorizationIfNeeded() {
-        let m = ensureManager()
-        if m.authorizationStatus == .notDetermined {
-            m.requestWhenInUseAuthorization()
+    /// 是否仍須跳系統授權框（只有 notDetermined 會跳；
+    /// 已拒絕/受限/精確關閉走設定引導，不算待請求）。
+    var needsAuthorizationRequest: Bool {
+        // 讀共用中心現值，不為讀狀態建立 manager。
+        SharedLocationAuthorization.shared.state.status
+            == .notDetermined
+    }
+
+    /// 協調者登記延後授權（pending 含 location）：
+    /// 不跳框、不啟動定位、不建 manager，只讓
+    /// start/recompute 文案明示待停止後請求。請求權
+    /// 集中 AuthorizationCoordinator，消費者不得
+    /// 自行 request；正式請求發出後協調者經
+    /// noteAuthorizationRequestIssued 清 deferred。
+    func deferAuthorizationRequest() {
+        wantsAuthorizationGuidance = true
+        let wasDeferred = authorizationRequestDeferred
+        authorizationRequestDeferred = true
+        authorizationIssue = currentAuthorizationIssue()
+        if running, !wasDeferred,
+           let authorizationIssue {
+            latchFailure(
+                status: "error",
+                text: RoadAhead.authorizationText(
+                    authorizationIssue, deferred: true))
         }
+    }
+
+    /// 協調者已發出定位請求（或 pending 已無
+    /// location）：清 deferred。idle 狀態維持 off
+    /// （segments 清、display 6m），guidance 由
+    /// Engine 純推導，不保留舊 error snapshot；
+    /// 偵測中才重發授權文案更新 deferred 變體。
+    func noteAuthorizationRequestIssued() {
+        wantsAuthorizationGuidance = true
+        let wasDeferred = authorizationRequestDeferred
+        authorizationRequestDeferred = false
+        authorizationIssue = currentAuthorizationIssue()
+        if running, wasDeferred,
+           let authorizationIssue {
+            latchFailure(
+                status: "error",
+                text: RoadAhead.authorizationText(
+                    authorizationIssue, deferred: false))
+        }
+    }
+
+    /// 冷啟動只登記引導意圖、不跳授權框：guidance
+    /// 由 Engine 推導，idle 狀態維持 off，不發
+    /// error snapshot 冒充即時狀態。
+    func refreshAuthorizationGuidance() {
+        wantsAuthorizationGuidance = true
+        authorizationIssue = currentAuthorizationIssue()
+        if !running, state.status != "off" {
+            state = offState(); onState?(state)
+        }
+    }
+    /// 共用中心現值授權判定（第21項後半）：回呼
+    /// 遺漏/延遲時 recompute 與 maybeQuery 以現值
+    /// 複核（撤銷重繪延遲的背靠，至多計時器 1 秒）；
+    /// 自有 manager 未建立也準確，不假報可用。
+    private func currentAuthorizationIssue()
+        -> RoadAhead.AuthorizationIssue? {
+        SharedLocationAuthorization.shared.state.issue
+    }
+    /// 授權失效/恢復時清定位與朝向輸入（水位保留）：
+    /// 舊投影不殘留、舊輸入不借重新授權復活，
+    /// 等授權後的新 fix 才重建道路層。
+    private func clearLocationInputs() {
+        lastLoc = nil; lastLocAt = -1e9
+        lastLocContAt = -1e9
+        headingDeg = nil; headingAccuracyDeg = nil
+        headingMagnetic = false
+        headingAt = -1e9; headingContAt = -1e9
+    }
+    /// 統一道路資料失效：授權撤銷/精確定位關閉/
+    /// 關閉車路開關/hot 參數變更共用。generation+1
+    /// 作廢在途 completion、transport.cancel() 同步
+    /// 釋放槽位（非只 task?.cancel()）、清快取/空間
+    /// 閂/move candidate/道路遲滯/pending evaluate/
+    /// 定位朝向輸入。保留 429 deadline/backoff/fail
+    /// streak/endpoint 選擇/way-only 冷卻/最小間隔
+    /// （開關與授權來回切不得繞過伺服器承諾）。
+    /// 只在轉換或仍有 task/cache/輸入時執行，每秒
+    /// recompute 複核不重複 bump generation。
+    @discardableResult
+    private func invalidateRoadData() -> Bool {
+        let hasWork = task != nil || queryCenter != nil
+            || !ways.isEmpty || cacheIncomplete
+            || cacheDroppedNearestDistFromCenterM != nil
+            || spatialValidLatched
+            || moveCandidateFirstFixAt != nil
+            || pendingEvaluation != nil
+            || lastLoc != nil || headingDeg != nil
+        guard hasWork else { return false }
+        generation += 1
+        transport.cancel(); task = nil
+        ways = []; queryCenter = nil
+        lastSuccessAt = -1e9
+        cacheIncomplete = false
+        cacheDroppedNearestDistFromCenterM = nil
+        cacheIncompleteRelevanceUnknown = false
+        cacheStrideMaxDeviationM = nil
+        cacheStrideDeviationDistFromCenterM = nil
+        queryCenterShiftM = 0
+        spatialValidLatched = false
+        moveCandidateFirstFixAt = nil
+        moveCandidateCoord = nil
+        resetHysteresisState()
+        pendingEvaluation = nil
+        clearLocationInputs()
+        return true
+    }
+
+    // MARK: 429/backoff 持久化（不存座標）
+    private static let rateLimitDefaultsKey =
+        "roadAhead.rateLimit.v1"
+    /// 載入持久化 deadline：remaining 夾限後轉連續
+    /// 時鐘；損壞/過期紀錄丟棄並回寫清理後狀態。
+    /// 往後調鐘 remaining 夾 duration 不延長，往前
+    /// 調鐘可繞過（牆鐘持久化殘留，見
+    /// EndpointBlockRecord 註解）。
+    private func loadPersistedRateLimit() {
+        let defaults = UserDefaults.standard
+        guard let raw = defaults.dictionary(
+            forKey: Self.rateLimitDefaultsKey) else { return }
+        let nowEpoch = Date().timeIntervalSince1970
+        let t = netNow
+        var dirty = false
+        if let list = raw["endpoints"] as? [[String: Any]] {
+            for item in list {
+                guard let host = item["host"] as? String,
+                      let issued = (item["issuedAtEpoch"]
+                          as? NSNumber)?.doubleValue,
+                      let duration = (item["durationS"]
+                          as? NSNumber)?.doubleValue,
+                      let deadline = (item["deadlineEpoch"]
+                          as? NSNumber)?.doubleValue,
+                      let idx = RoadAhead.endpoints
+                          .firstIndex(where: {
+                              URL(string: $0)?.host == host
+                          })
+                else { dirty = true; continue }
+                let record = RoadAhead.EndpointBlockRecord(
+                    host: host, issuedAtEpoch: issued,
+                    durationS: duration,
+                    deadlineEpoch: deadline)
+                guard let remaining = RoadAhead
+                    .blockRemainingS(record,
+                                     nowEpoch: nowEpoch)
+                else { dirty = true; continue }
+                endpointBlockRecords[idx] = record
+                endpointBlockedUntil[idx] = max(
+                    endpointBlockedUntil[idx], t + remaining)
+            }
+        } else if raw["endpoints"] != nil { dirty = true }
+        if let g = raw["global"] as? [String: Any],
+           let issued = (g["issuedAtEpoch"]
+               as? NSNumber)?.doubleValue,
+           let duration = (g["durationS"]
+               as? NSNumber)?.doubleValue,
+           let deadline = (g["deadlineEpoch"]
+               as? NSNumber)?.doubleValue {
+            if let remaining = RoadAhead
+                .globalBackoffRemainingS(
+                    issuedAtEpoch: issued,
+                    durationS: duration,
+                    deadlineEpoch: deadline,
+                    nowEpoch: nowEpoch) {
+                globalBackoffRecord = RoadAhead
+                    .makeBlockRecord(
+                        host: "-",
+                        issuedAtEpoch: issued,
+                        durationS: min(
+                            duration,
+                            RoadAhead.Parameters
+                                .backoffMaxS))
+                backoffUntil = max(backoffUntil,
+                                   t + remaining)
+            } else { dirty = true }
+        } else if raw["global"] != nil { dirty = true }
+        if dirty { persistRateLimitState() }
+    }
+    /// 每次 deadline 更新原子寫入：單一 key 整包
+    /// 一次 set，只含 host/issued/duration/deadline，
+    /// 不含座標/查詢內容；全空即移除 key。
+    private func persistRateLimitState() {
+        let nowEpoch = Date().timeIntervalSince1970
+        var endpoints: [[String: Any]] = []
+        for record in endpointBlockRecords {
+            guard let record,
+                  RoadAhead.blockRemainingS(
+                      record, nowEpoch: nowEpoch) != nil
+            else { continue }
+            endpoints.append([
+                "host": record.host,
+                "issuedAtEpoch": record.issuedAtEpoch,
+                "durationS": record.durationS,
+                "deadlineEpoch": record.deadlineEpoch])
+        }
+        var payload: [String: Any] = [:]
+        if !endpoints.isEmpty {
+            payload["endpoints"] = endpoints
+        }
+        if let g = globalBackoffRecord,
+           RoadAhead.globalBackoffRemainingS(
+               issuedAtEpoch: g.issuedAtEpoch,
+               durationS: g.durationS,
+               deadlineEpoch: g.deadlineEpoch,
+               nowEpoch: nowEpoch) != nil {
+            payload["global"] = [
+                "issuedAtEpoch": g.issuedAtEpoch,
+                "durationS": g.durationS,
+                "deadlineEpoch": g.deadlineEpoch]
+        }
+        if payload.isEmpty {
+            UserDefaults.standard.removeObject(
+                forKey: Self.rateLimitDefaultsKey)
+        } else {
+            UserDefaults.standard.set(
+                payload, forKey: Self.rateLimitDefaultsKey)
+        }
+    }
+    /// 記錄 per-endpoint 封鎖（Retry-After 原值或
+    /// 429 下限60s）並持久化；只延長不縮短既有
+    /// deadline（伺服器承諾不因後續短值被削）。
+    private func recordEndpointBlock(
+        index: Int, durationS: Double) {
+        let host = URL(string: RoadAhead.endpoints[index])?
+            .host ?? RoadAhead.endpoints[index]
+        guard let record = RoadAhead.makeBlockRecord(
+            host: host,
+            issuedAtEpoch: Date().timeIntervalSince1970,
+            durationS: durationS) else { return }
+        if let existing = endpointBlockRecords[index],
+           existing.deadlineEpoch >= record.deadlineEpoch {
+            return
+        }
+        endpointBlockRecords[index] = record
+        endpointBlockedUntil[index] = max(
+            endpointBlockedUntil[index],
+            netNow + record.durationS)
+        persistRateLimitState()
+    }
+    /// 記錄全域 backoff（夾300s）並持久化。
+    private func recordGlobalBackoff(waitS: Double) {
+        let duration = min(max(waitS, 0),
+                           RoadAhead.Parameters.backoffMaxS)
+        backoffUntil = netNow + duration
+        globalBackoffRecord = duration > 0
+            ? RoadAhead.makeBlockRecord(
+                host: "-",
+                issuedAtEpoch:
+                    Date().timeIntervalSince1970,
+                durationS: duration)
+            : nil
+        persistRateLimitState()
+    }
+    /// 清除全域 backoff 持久化（成功/路徑恢復/
+    /// 懲罰衰減）；per-endpoint deadline 不清。
+    private func clearGlobalBackoffRecord() {
+        guard globalBackoffRecord != nil else { return }
+        globalBackoffRecord = nil
+        persistRateLimitState()
+    }
+
+    /// hot 變更 pending 重查派工：授權/backoff/
+    /// endpoint 封鎖/精度/定位年齡/降載閘門全過才
+    /// 以新半徑發出（繞最小間隔與移動觸發，不繞
+    /// 429）；startQuery 接受後才提交節流時間。
+    private func dispatchPendingHotQuery(
+        _ loc: CLLocation) -> Bool {
+        guard running, task == nil,
+              authorizationIssue == nil,
+              currentAuthorizationIssue() == nil,
+              netNow - pendingHotLocContAt
+                  <= RoadAhead.Parameters.queryLocMaxAgeS
+        else { return false }
+        refreshLoadParams()
+        let load = appliedLoad ?? currentLoadParams()
+        let t = netNow
+        guard !load.suspended, t >= backoffUntil,
+              loc.horizontalAccuracy.isFinite,
+              loc.horizontalAccuracy >= 0,
+              loc.horizontalAccuracy
+                  <= load.queryMaxAccuracyM,
+              let usedIndex = RoadAhead.chooseEndpoint(
+                  preferred: endpointIndex,
+                  blockedUntil: endpointBlockedUntil,
+                  now: t,
+                  nextPrimaryProbeAt: nextPrimaryProbeAt)
+        else { return false }
+        let endpoint = RoadAhead.endpoints[usedIndex]
+        let host = URL(string: endpoint)?.host ?? endpoint
+        let lat = (loc.coordinate.latitude * 1e5)
+            .rounded() / 1e5
+        let lon = (loc.coordinate.longitude * 1e5)
+            .rounded() / 1e5
+        setQuery(phase: "querying", host: host,
+                 detail: "hotRequery=1")
+        let accepted = startQuery(
+            lat: lat, lon: lon,
+            userLat: loc.coordinate.latitude,
+            userLon: loc.coordinate.longitude,
+            shiftM: 0, endpoint: endpoint,
+            usedIndex: usedIndex, host: host,
+            gen: generation, wayOnly: t < wayOnlyUntil)
+        if accepted {
+            lastAttemptAt = t
+            if usedIndex == 0 {
+                nextPrimaryProbeAt = t + RoadAhead
+                    .Parameters.primaryProbeIntervalS
+            }
+        }
+        return accepted
     }
     private func ensureManager() -> CLLocationManager {
         if let manager { return manager }
@@ -4929,16 +7114,12 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         // critical 停更。
         let load = currentLoadParams()
         appliedLoad = load
-        m.desiredAccuracy = load.desiredAccuracyM
-        m.distanceFilter = kCLDistanceFilterNone
-        // 不設 headingFilter：靜止/緩轉時 3° filter 不回呼，
-        // headingAt 會假過期誤判朝向不明；無 filter 持續
-        // 回呼，過期才真代表羅盤停更。羅盤本身便宜，
-        // CPU 由 recompute 節流把關（第18項）。
-        m.headingFilter = kCLHeadingFilterNone
-        m.pausesLocationUpdatesAutomatically =
-            load.pausesAutomatically
-        m.allowsBackgroundLocationUpdates = false
+        // 精度/暫停/filter 與 SpeedFusion 同一共用
+        // 政策（第21項後半）：distance/heading filter
+        // None（filter 抑制回呼會假過期，羅盤便宜、
+        // CPU 由 recompute 節流把關）、pauses 一律
+        // false、activityType fitness、背景關閉。
+        SharedLocationPolicy.configure(m, load: load)
         manager = m
         return m
     }
@@ -4947,7 +7128,8 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         RoadAhead.loadParams(
             thermal: ProcessInfo.processInfo.thermalState,
             lowPower: ProcessInfo.processInfo
-                .isLowPowerModeEnabled)
+                .isLowPowerModeEnabled,
+            hot: hotParameters)
     }
 
     /// 熱/低電量變化時套用降載（第18項）。計時器每秒
@@ -4958,14 +7140,16 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
     /// 背景 parse 有界、不取消）；恢復：重啟定位，
     /// 等新 fix 進來才 recompute，不拿停更前舊值復活。
     private func refreshLoadParams() {
+        // 背靠刷新共用中心（通知遺漏時 SpeedFusion
+        // 也同步降載；中心去重，廣播回本層 handler
+        // 時下方 guard 擋下不重複套用）。
+        SharedLocationAuthorization.shared.refreshLoad()
         let load = currentLoadParams()
         guard load != appliedLoad else { return }
         let wasSuspended = appliedLoad?.suspended ?? false
         appliedLoad = load
         guard let manager else { return }
-        manager.desiredAccuracy = load.desiredAccuracyM
-        manager.pausesLocationUpdatesAutomatically =
-            load.pausesAutomatically
+        SharedLocationPolicy.applyLoad(manager, load: load)
         guard running else { return }
         if load.suspended {
             manager.stopUpdatingLocation()
@@ -4984,53 +7168,82 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
             headingMagnetic = false
             headingAt = -1e9; headingContAt = -1e9
             courseState = RoadAhead.CourseState()
-            if manager.authorizationStatus == .authorizedWhenInUse
-                || manager.authorizationStatus
-                    == .authorizedAlways {
+            authorizationIssue = currentAuthorizationIssue()
+            if SharedLocationPolicy
+                .shouldRunLocationUpdates(
+                    issue: authorizationIssue, load: load) {
                 manager.startUpdatingLocation()
                 if CLLocationManager.headingAvailable() {
                     manager.startUpdatingHeading()
                 }
             }
-            emit(status: "waiting",
-                 text: "前方車路：溫度恢復，定位中…",
-                 waitingReason: .locating)
+            // 授權問題優先於「定位中」：拒絕/精確關閉
+            // 時溫度恢復也不會開始定位，不得假等。
+            if let authorizationIssue {
+                emit(status: "error",
+                     text: RoadAhead.authorizationText(
+                    authorizationIssue,
+                    deferred: authorizationRequestDeferred))
+            } else {
+                emit(status: "waiting",
+                     text: "前方車路：溫度恢復，定位中…",
+                     waitingReason: .locating)
+            }
         }
     }
     func start() {
         guard !running else { return }
         running = true; generation += 1
         failureAt = nil; pendingState = nil
-        callbackMailbox.clear()
+        noteMailboxDrops(callbackMailbox.clear())
         resetHysteresisState()
         // 隔>1h 重開不背舊 streak/備援偏好（連續時鐘
         // 計，睡眠也算）；快速開關切換不衰減。
         applyPenaltyDecay()
         startPathMonitor()
         let m = ensureManager()
+        wantsAuthorizationGuidance = true
+        // 新 session 首筆授權回呼須完整套用，不被
+        // 上一 session 同值去重擋下。
+        lastAuthorizationState = nil
         refreshLoadParams()
+        authorizationIssue = currentAuthorizationIssue()
         // critical 降載中不啟動定位（第18項），計時器
         // 偵測溫度恢復後由 refreshLoadParams 重啟。
-        if appliedLoad?.suspended != true,
-           m.authorizationStatus == .authorizedWhenInUse
-            || m.authorizationStatus == .authorizedAlways {
+        // 授權拒絕/受限/精確關閉/未決定亦不啟動：
+        // 粗略座標不查不用，等授權變更回呼或計時器
+        // 複核到恢復才啟動（recompute 授權閘門）。
+        if SharedLocationPolicy.shouldRunLocationUpdates(
+            issue: authorizationIssue,
+            load: appliedLoad ?? currentLoadParams()) {
             m.startUpdatingLocation()
             if CLLocationManager.headingAvailable() {
                 m.startUpdatingHeading()
             }
         }
-        emit(status: "waiting",
-             text: appliedLoad?.suspended == true
-                ? "前方車路：裝置過熱，道路層已暫停並縮回 6 公尺"
-                : "前方車路：定位中…",
-             waitingReason: appliedLoad?.suspended == true
-                ? .loadShed : .locating)
+        // 首發文案分流：降載>授權問題>定位中。舊法
+        // 拒絕時永遠「定位中…」無設定引導（第21項）。
+        if appliedLoad?.suspended == true {
+            emit(status: "waiting",
+                 text: "前方車路：裝置過熱，道路層已暫停並縮回 6 公尺",
+                 waitingReason: .loadShed)
+        } else if let authorizationIssue {
+            latchFailure(
+                status: "error",
+                text: RoadAhead.authorizationText(
+                    authorizationIssue,
+                    deferred: authorizationRequestDeferred))
+        } else {
+            emit(status: "waiting",
+                 text: "前方車路：定位中…",
+                 waitingReason: .locating)
+        }
         // 過期計時器：靜止/GPS斷訊/羅盤停更/背景PiP時
         // 道路層過期縮回6m，不凍結冒充即時。
         expiryTimer?.invalidate()
         let t = Timer(timeInterval: 1.0, repeats: true) {
             [weak self] _ in
-            Task { @MainActor [weak self] in
+            Task(priority: .utility) { @MainActor [weak self] in
                 guard let self, self.running else { return }
                 // 熱/低電量輪詢（第18項）：critical 停
                 // 定位後無回呼，靠此偵測恢復並重啟。
@@ -5042,7 +7255,22 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
                 // 查（queryLocMaxAgeS，吃最小間隔預算擋新定位）；
                 // 查回的幾何仍受定位新鮮度與空間有效半徑把關，
                 // 不會拿舊位置的結果冒充即時。
-                if let loc = self.lastLoc {
+                if self.pendingHotRequery,
+                   let loc = self.pendingHotLoc,
+                   self.netNow - self.pendingHotLocContAt
+                       > RoadAhead.Parameters
+                           .queryLocMaxAgeS {
+                    // pending 快照過期：清快照保留重查
+                    // 意圖，等新 fix 走 maybeQuery 繞間隔，
+                    // 不擋計時器一般查詢。
+                    self.pendingHotLoc = nil
+                }
+                if self.pendingHotRequery,
+                   let loc = self.pendingHotLoc,
+                   self.dispatchPendingHotQuery(loc) {
+                    self.pendingHotRequery = false
+                    self.pendingHotLoc = nil
+                } else if let loc = self.lastLoc {
                     self.maybeQuery(
                         loc, locAgeS: self.now - self.lastLocAt)
                 }
@@ -5052,18 +7280,36 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         RunLoop.main.add(t, forMode: .common)
         expiryTimer = t
     }
-    func stop() {
-        guard running else {
-            state = .off; onState?(state); return
+    /// 停止道路層：idle 狀態維持 off（segments 清、
+    /// display 6m）。guidance 為 Engine 純推導，
+    /// 停止偵測不清（開關仍開時引導保留）；只有
+    /// 關開關（clearAuthorizationGuidance）才撤
+    /// 引導意圖與 deferred，不殘留設定按鈕。
+    func stop(clearAuthorizationGuidance: Bool = false) {
+        if clearAuthorizationGuidance {
+            wantsAuthorizationGuidance = false
+            authorizationIssue = nil
+            authorizationRequestDeferred = false
+            lastAuthorizationState = nil
+        } else {
+            authorizationIssue = currentAuthorizationIssue()
         }
-        running = false; generation += 1
+        guard running else {
+            invalidateRoadData()
+            pendingHotRequery = false; pendingHotLoc = nil
+            state = offState(); onState?(state); return
+        }
+        running = false
         expiryTimer?.invalidate(); expiryTimer = nil
         trailingRecompute?.cancel(); trailingRecompute = nil
         lastRecomputeAt = -1e9
         pendingState = nil; failureAt = nil
-        transport.cancel(); task = nil
+        pendingHotRequery = false; pendingHotLoc = nil
+        // 統一失效：取消在途、清快取/輸入/遲滯，
+        // 保留退避/deadline/streak（下方註解）。
+        invalidateRoadData()
+        generation += 1  // 無 task/cache 時亦作廢舊 completion
         pathMonitor?.cancel(); pathMonitor = nil
-        lastSuccessAt = -1e9
         // 退避/熔斷/最小間隔/當前站不因關閉而重置：
         // 開關來回切不得繞過 429 退避或熔斷冷卻。
         // 但懲罰有時間衰減：距上次嘗試>1h（連續時鐘，
@@ -5071,23 +7317,16 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         // 並回主站，不跨 session 無限懲罰；per-endpoint
         // Retry-After deadline 不衰減。這裡只保留時間
         // 與計數，不留座標/快取（下方清）。
-        queryStatus = netNow < backoffUntil
-            ? "circuitOpen retryIn=\(Int((backoffUntil - netNow).rounded(.up)))s"
-            : "idle"
+        if netNow < backoffUntil {
+            setQuery(phase: "circuitOpen", detail:
+                "retryIn=\(Int((backoffUntil - netNow).rounded(.up)))")
+        } else {
+            setQuery(phase: "idle")
+        }
         manager?.stopUpdatingLocation()
         manager?.stopUpdatingHeading()
-        ways = []; queryCenter = nil; lastLoc = nil
-        cacheIncomplete = false
-        queryCenterShiftM = 0; spatialValidLatched = false
-        moveCandidateFirstFixAt = nil; moveCandidateCoord = nil
-        lastLocAt = -1e9; lastLocContAt = -1e9
-        headingDeg = nil
-        headingAccuracyDeg = nil; headingAt = -1e9
-        headingContAt = -1e9
-        headingMagnetic = false
-        callbackMailbox.clear()
-        resetHysteresisState()
-        state = .off; onState?(state)
+        noteMailboxDrops(callbackMailbox.clear())
+        state = offState(); onState?(state)
     }
 
     nonisolated func locationManager(
@@ -5155,11 +7394,41 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
     }
     nonisolated func locationManager(
         _ m: CLLocationManager, didFailWithError error: Error) {
-        let payload = RoadAheadCallbackMailbox.FailurePayload(
-            callbackUptime:
-                ProcessInfo.processInfo.systemUptime)
-        if callbackMailbox.offerFailure(payload) {
-            scheduleCallbackDrain()
+        // 共用失敗分類（第21項後半，與 SpeedFusion
+        // 同）：locationUnknown 暫時性不 latch、靠
+        // 定位新鮮度過期降級（舊法一律清定位＋朝向
+        // 上閂，室內暫時無訊號即縮回）；denied 走
+        // 授權路徑（信箱授權 payload＋回報中心，
+        // 文案引導設定，不以 poorGPS 掩蓋）；heading
+        // 失敗只清朝向；其餘 latch 清投影（明示差異：
+        // SpeedFusion 靠估計過期回設定步速）。
+        let uptime = ProcessInfo.processInfo.systemUptime
+        switch SharedLocationPolicy.failureKind(error: error) {
+        case .transient:
+            return
+        case .denied:
+            let payload = RoadAheadCallbackMailbox
+                .AuthorizationPayload(
+                    status: m.authorizationStatus,
+                    accuracy: m.accuracyAuthorization,
+                    callbackUptime: uptime)
+            if callbackMailbox.offerAuthorization(payload) {
+                scheduleCallbackDrain()
+            }
+            Task(priority: .utility) { @MainActor in
+                SharedLocationAuthorization.shared
+                    .noteAuthorizationChange()
+            }
+        case .headingFailure, .other:
+            let payload = RoadAheadCallbackMailbox
+                .FailurePayload(
+                    callbackUptime: uptime,
+                    headingOnly: SharedLocationPolicy
+                        .failureKind(error: error)
+                        == .headingFailure)
+            if callbackMailbox.offerFailure(payload) {
+                scheduleCallbackDrain()
+            }
         }
     }
     nonisolated func locationManagerDidChangeAuthorization(
@@ -5167,23 +7436,44 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         let payload = RoadAheadCallbackMailbox
             .AuthorizationPayload(
                 status: m.authorizationStatus,
+                accuracy: m.accuracyAuthorization,
                 callbackUptime:
                     ProcessInfo.processInfo.systemUptime)
         if callbackMailbox.offerAuthorization(payload) {
             scheduleCallbackDrain()
+        }
+        // 回報共用中心去重廣播：SpeedFusion 同步
+        // 反應同一授權變化（第21項後半）。
+        Task(priority: .utility) { @MainActor in
+            SharedLocationAuthorization.shared
+                .noteAuthorizationChange()
         }
     }
     /// 合併排程：信箱已有未排空 payload 時回呼只換
     /// 最新一筆、不再 spawn Task；drain 依到達序號
     /// 跨類排空，整批只 recompute 一次。
     nonisolated private func scheduleCallbackDrain() {
-        Task { @MainActor [weak self] in
+        Task(priority: .utility) { @MainActor [weak self] in
             self?.drainCallbacks()
         }
     }
     private func drainCallbacks() {
         let actions = callbackMailbox.take()
-        guard running else { return }
+        noteMailboxDrops(callbackMailbox.takeDropCounts())
+        // 未偵測但開關開啟：只處理授權變更更新
+        // 設定引導（自系統設定返回即時消失/出現），
+        // 定位/羅盤/失敗不進未啟動的道路層。
+        guard running else {
+            if wantsAuthorizationGuidance {
+                for action in actions {
+                    if case .authorization(let payload)
+                        = action {
+                        applyAuthorization(payload)
+                    }
+                }
+            }
+            return
+        }
         var needsRecompute = false
         // 無效輸入/失敗的降級不得被 recompute 節流延遲：
         // 舊延伸投影不可多活一個節流間隔，整批 force。
@@ -5207,7 +7497,12 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
                 needsRecompute = true
                 needsForce = true
             case .authorization(let payload):
+                // 撤銷/關精確/重新授權即時重繪：整批
+                // force recompute，舊投影不靠節流或
+                // 過期計時器多活（第21項重繪延遲）。
                 applyAuthorization(payload)
+                needsRecompute = true
+                needsForce = true
             }
         }
         if needsRecompute { recompute(force: needsForce) }
@@ -5227,7 +7522,13 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
             callbackWall: payload.callbackWall,
             expiryS: RoadAhead.Parameters.locExpiryS)
         locWatermark = step.watermark
-        guard step.decision == .process else { return false }
+        guard step.decision == .process else {
+            WebDiagnostics.shared.noteMapDrop(
+                consumer: "watermarkLocation",
+                reason: step.decision == .ignoreFuture
+                    ? "ignoreFuture" : "ignoreStale")
+            return false
+        }
         guard payload.valid else {
             // 無效/過期 fix：清舊值不沿用，水位已留，
             // 更舊的有效 fix 不得復活；遲滯閂一致重置
@@ -5264,7 +7565,13 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
             callbackWall: payload.callbackWall,
             expiryS: RoadAhead.Parameters.headingExpiryS)
         headingWatermark = step.watermark
-        guard step.decision == .process else { return false }
+        guard step.decision == .process else {
+            WebDiagnostics.shared.noteMapDrop(
+                consumer: "watermarkHeading",
+                reason: step.decision == .ignoreFuture
+                    ? "ignoreFuture" : "ignoreStale")
+            return false
+        }
         guard payload.valid else {
             // 無效/過期羅盤：清舊朝向不沿用，水位已留，
             // 更舊的有效羅盤不得復活。
@@ -5287,14 +7594,22 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
     }
     private func applyFailure(
         _ payload: RoadAheadCallbackMailbox.FailurePayload) {
-        // 定位/羅盤失敗：清舊值（水位保留），過期計時器
+        if payload.headingOnly {
+            // 羅盤失敗只清朝向：定位/查詢照常，drain
+            // force recompute 以朝向不明降級顯示。
+            headingDeg = nil; headingAccuracyDeg = nil
+            headingMagnetic = false
+            headingAt = -1e9; headingContAt = -1e9
+            return
+        }
+        // 定位失敗：清舊值（水位保留），過期計時器
         // 不得把失敗前的定位/朝向復活成道路層。
         lastLoc = nil; lastLocAt = -1e9
         lastLocContAt = -1e9
         headingDeg = nil; headingAccuracyDeg = nil
         headingMagnetic = false
         headingAt = -1e9; headingContAt = -1e9
-        queryStatus = "locationError"
+        setQuery(phase: "locationError")
         latchFailure(
             status: "poorGPS",
             text: "前方車路：定位失敗，道路層已縮回 6 公尺",
@@ -5303,22 +7618,123 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
     private func applyAuthorization(
         _ payload: RoadAheadCallbackMailbox
             .AuthorizationPayload) {
-        let s = payload.status
-        if s == .authorizedWhenInUse || s == .authorizedAlways {
-            // 重新授權不直接解閂：等授權後的新定位
-            // （lastLocAt > failureAt）才解，舊輸入不復活。
-            // critical 降載中不啟動（第18項），恢復時
-            // refreshLoadParams 會重啟。
+        let issue = RoadAhead.authorizationIssue(
+            status: payload.status, accuracy: payload.accuracy)
+        // 廣播/信箱雙路徑同 (status, accuracy) 去重
+        // no-op：已套用同值不重複失效/重發（授權
+        // 已可用且偵測中只確保定位在跑）。
+        let appliedState = SharedLocationAuthorizationState(
+            status: payload.status,
+            accuracy: payload.accuracy)
+        if appliedState == lastAuthorizationState,
+           authorizationIssue == issue {
+            if issue == nil, running,
+               SharedLocationPolicy
+                .shouldRunLocationUpdates(
+                    issue: issue,
+                    load: appliedLoad
+                        ?? currentLoadParams()) {
+                manager?.startUpdatingLocation()
+                if CLLocationManager.headingAvailable() {
+                    manager?.startUpdatingHeading()
+                }
+            }
+            return
+        }
+        lastAuthorizationState = appliedState
+        let previousIssue = authorizationIssue
+        authorizationIssue = issue
+        if let issue {
+            // 撤銷/受限/關精確/未決定：立即清輸入、
+            // 上閂、縮回 6m 並明示下一步。舊法關
+            // 精確走 authorized 分支只重啟定位，粗略
+            // fix 之後只剩「精度不足」靜默死亡；
+            // 拒絕文案亦無設定引導（第21項）。統一
+            // 失效：取消在途查詢、清快取/輸入/遲滯，
+            // 保留退避/deadline；撤銷後 completion
+            // generation 作廢，不得寫快取/way-only。
+            invalidateRoadData()
+            pendingHotRequery = false; pendingHotLoc = nil
+            manager?.stopUpdatingLocation()
+            manager?.stopUpdatingHeading()
+            if running {
+                latchFailure(
+                    status: "error",
+                    text: RoadAhead.authorizationText(
+                    issue,
+                    deferred: authorizationRequestDeferred),
+                    at: payload.callbackUptime)
+            } else if state.status != "off" {
+                // idle 維持 off（segments 清、display
+                // 6m）；guidance 由 Engine 純推導，
+                // 不保留舊 error snapshot。
+                state = offState(); onState?(state)
+            }
+            return
+        }
+        // 無變化回呼（manager 建立時系統首發
+        // authorized）：不清除已進來的 fix、不重繪，
+        // 只確保定位在跑。
+        if previousIssue == nil, failureStatus != "error" {
+            guard running else { return }
             refreshLoadParams()
-            guard appliedLoad?.suspended != true else { return }
+            guard SharedLocationPolicy
+                .shouldRunLocationUpdates(
+                    issue: authorizationIssue,
+                    load: appliedLoad
+                        ?? currentLoadParams()) else {
+                return
+            }
             manager?.startUpdatingLocation()
             if CLLocationManager.headingAvailable() {
                 manager?.startUpdatingHeading()
             }
-        } else if s == .denied || s == .restricted {
-            latchFailure(status: "error",
-                         text: "前方車路：定位未授權",
-                         at: payload.callbackUptime)
+            return
+        }
+        // 授權恢復（fullAccuracy）：輸入已在失效時
+        // 清空、此處再清一次，授權失敗閂可安全解除
+        // 不復活舊投影；立即發「定位中」重繪，不讓
+        // 未授權文案殘留到新 fix 進來。定位失敗閂
+        // （poorGPS）不解除，仍等失敗後新定位。
+        // 撤銷時已失效清快取；若回呼遺漏致舊快取
+        // 殘留，此處統一失效，必須新 fix＋新查詢，
+        // 不復活舊路。backoff/最小間隔不重置。
+        invalidateRoadData()
+        clearLocationInputs()
+        if failureStatus == "error" {
+            failureAt = nil; failureText = ""
+        }
+        guard running else {
+            // 未偵測：引導狀態清除回 off，設定列
+            // 按鈕即時消失。
+            state = offState(); onState?(state)
+            return
+        }
+        // critical 降載中不啟動（第18項），恢復時
+        // refreshLoadParams 會重啟。
+        refreshLoadParams()
+        guard SharedLocationPolicy.shouldRunLocationUpdates(
+            issue: authorizationIssue,
+            load: appliedLoad ?? currentLoadParams())
+        else { return }
+        manager?.startUpdatingLocation()
+        if CLLocationManager.headingAvailable() {
+            manager?.startUpdatingHeading()
+        }
+        // 偵測中自動恢復定位顯示定位中；退避未到期
+        // 明示等待秒數（不重置 backoff/最小間隔）。
+        if netNow < backoffUntil {
+            let retryIn = Int(
+                (backoffUntil - netNow).rounded(.up))
+            emit(status: "waiting",
+                 text: "前方車路：定位中…，地圖查詢退避中，約 "
+                     + "\(retryIn) 秒後重查，維持 6 公尺",
+                 waitingReason: .backoff,
+                 retryInS: retryIn)
+        } else {
+            emit(status: "waiting",
+                 text: "前方車路：定位中…",
+                 waitingReason: .locating)
         }
     }
 
@@ -5327,6 +7743,16 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         // 失敗閂未解（無失敗後的新定位）不查：計時器拿
         // 失敗前座標重查等於把失敗狀態復活。
         if let failureAt, lastLocAt <= failureAt { return }
+        // 授權問題不查（第21項）：以共用中心現值
+        // 複核，撤銷/關精確回呼未排空前同批粗略
+        // fix 也不得送出查詢座標。
+        guard authorizationIssue == nil,
+              currentAuthorizationIssue() == nil else {
+            // 撤銷/關精確：統一失效清在途/快取，
+            // 不送出座標、不復活舊路。
+            invalidateRoadData()
+            return
+        }
         // 懲罰衰減（>1h 未嘗試重置 streak/回主站）：
         // 執行中長時間無定位後恢復也不背舊懲罰。
         applyPenaltyDecay()
@@ -5393,7 +7819,8 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
             speedMps: loc.speed,
             speedAccuracyMps: loc.speedAccuracy)
         let trigger = RoadAhead.effectiveMoveTriggerM(
-            accuracyM: acc, stationary: stationary)
+            accuracyM: acc, stationary: stationary,
+            hot: hotParameters)
         let cacheFresh = movedM != nil
             && t - lastSuccessAt
                 <= RoadAhead.Parameters.cacheTTLS
@@ -5430,8 +7857,20 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
             radialSpeedMps: radialSpeedMps,
             centerShiftM: queryCenterShiftM,
             moveCandidateAgeS: candidateAgeS,
-            moveCandidateNewFix: candidateAgeS > 0)
-        guard schedule.shouldQuery else { return }
+            moveCandidateNewFix: candidateAgeS > 0,
+            hot: hotParameters)
+        if !schedule.shouldQuery {
+            // hot pending 重查：新 fix 到達時繞最小
+            // 間隔/移動觸發以新半徑查；backoff/在途/
+            // 精度/定位年齡閘門不繞（不違反 429）。
+            let hotBypass = pendingHotRequery
+                && task == nil && t >= backoffUntil
+                && acc.isFinite && acc >= 0
+                && acc <= load.queryMaxAccuracyM
+                && max(locAgeS, t - lastLocContAt)
+                    <= RoadAhead.Parameters.queryLocMaxAgeS
+            guard hotBypass else { return }
+        }
         // prefetch：移動中查詢中心沿方向前移（course
         // 優先，羅盤次之且誤差≤30°），覆蓋提前佈到
         // 前方；靜止/慢行/方向不明不移。
@@ -5452,19 +7891,13 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
             blockedUntil: endpointBlockedUntil, now: t,
             nextPrimaryProbeAt: nextPrimaryProbeAt)
         else {
-            queryStatus = "endpointBlocked"
+            setQuery(phase: "endpointBlocked")
             return
-        }
-        // 只記 attempt 時間節流；不預寫快取錨點/時間，
-        // 失敗時快取維持上次成功狀態（或無快取）。
-        lastAttemptAt = t
-        if usedIndex == 0 {
-            nextPrimaryProbeAt = t
-                + RoadAhead.Parameters.primaryProbeIntervalS
         }
         let endpoint = RoadAhead.endpoints[usedIndex]
         let host = URL(string: endpoint)?.host ?? endpoint
-        queryStatus = "querying \(host) shift=\(Int(shiftM.rounded()))m"
+        setQuery(phase: "querying", host: host,
+                 detail: "shiftM=\(Int(shiftM.rounded()))")
         let shiftLat = shiftDirectionDeg.map {
             shiftM * cos($0 * .pi / 180) / 110540
         } ?? 0
@@ -5477,26 +7910,39 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
             * 1e5).rounded() / 1e5
         let lon = ((loc.coordinate.longitude + shiftLon)
             * 1e5).rounded() / 1e5
-        startQuery(lat: lat, lon: lon,
-                   userLat: loc.coordinate.latitude,
-                   userLon: loc.coordinate.longitude,
-                   shiftM: shiftM,
-                   endpoint: endpoint,
-                   usedIndex: usedIndex, host: host,
-                   gen: generation,
-                   wayOnly: t < wayOnlyUntil)
+        let accepted = startQuery(
+            lat: lat, lon: lon,
+            userLat: loc.coordinate.latitude,
+            userLon: loc.coordinate.longitude,
+            shiftM: shiftM,
+            endpoint: endpoint,
+            usedIndex: usedIndex, host: host,
+            gen: generation,
+            wayOnly: t < wayOnlyUntil)
+        // startQuery 接受後才提交節流時間：本地
+        // busy 不吃最小間隔/主站探測額度。
+        if accepted {
+            lastAttemptAt = t
+            if usedIndex == 0 {
+                nextPrimaryProbeAt = t + RoadAhead
+                    .Parameters.primaryProbeIntervalS
+            }
+            pendingHotRequery = false
+            pendingHotLoc = nil
+        }
     }
 
     /// 發起一次查詢（完整或 way-only 降級）：
     /// maybeQuery 過閘後呼叫；完整查詢被父
     /// relation 膨脹打死時，失敗分支同週期改呼叫
     /// 本函式 wayOnly 版（見 shouldDegradeToWayOnly）。
+    @discardableResult
     private func startQuery(
         lat: Double, lon: Double, userLat: Double,
         userLon: Double, shiftM: Double,
         endpoint: String,
         usedIndex: Int, host: String, gen: Int,
-        wayOnly: Bool) {
+        wayOnly: Bool) -> Bool {
         // 第19項＋台灣組：relation 路面（multipolygon）
         // 一併查；帶限制標籤的父 relation 以 out body 附
         // 成員清單，parse 把限制併入成員 way。regex 不分
@@ -5516,6 +7962,17 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         let designatedRe = "(^|;) *designated *(;|$)"
         let yesRe = "(^|;) *yes *(;|$)"
         let highwayKeyRe = "^(highway|area[:_-]highway)$"
+        // 查詢半徑走熱參數 queryRadiusM（舊法 QL 寫死
+        // 30、Parameters.queryRadiusM 只被降載精度門檻
+        // 借用，改常數不改查詢——死參數已接通）。
+        let radiusText = String(
+            format: "%.4f", hotParameters.queryRadiusM)
+            .replacingOccurrences(
+                of: "0+$", with: "",
+                options: .regularExpression)
+            .replacingOccurrences(
+                of: "\\.$", with: "",
+                options: .regularExpression)
         // QL 收緊（parse/relation 組）：父 relation 只查
         // type=multipolygon 且帶過濾標籤者（route/bridge
         // 等不繼承限制，見 relationInheritsRestrictions，
@@ -5529,20 +7986,20 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         // wayOnly 降級：只查 way 路面，不查任何 relation。
         let q = wayOnly ? """
         [out:json][timeout:5][maxsize:2097152];\
-        (way(around:30,\(lat),\(lon))[~"\(highwayKeyRe)"~"\(roadRe)",i];\
-        way(around:30,\(lat),\(lon))[~"\(highwayKeyRe)"~"\(slowRe)",i][~"^motor[-_ ]?cycle(:forward|:backward)?$"~"\(designatedRe)",i];\
-        way(around:30,\(lat),\(lon))[~"\(highwayKeyRe)"~"\(trackPedRe)",i][~"^motor[ _-]vehicle(:forward|:backward)?$"~"\(yesRe)",i];) out geom qt;
+        (way(around:\(radiusText),\(lat),\(lon))[~"\(highwayKeyRe)"~"\(roadRe)",i];\
+        way(around:\(radiusText),\(lat),\(lon))[~"\(highwayKeyRe)"~"\(slowRe)",i][~"^motor[-_ ]?cycle(:forward|:backward)?$"~"\(designatedRe)",i];\
+        way(around:\(radiusText),\(lat),\(lon))[~"\(highwayKeyRe)"~"\(trackPedRe)",i][~"^motor[ _-]vehicle(:forward|:backward)?$"~"\(yesRe)",i];) out geom qt;
         """ : """
         [out:json][timeout:5][maxsize:2097152];\
-        (way(around:30,\(lat),\(lon))[~"\(highwayKeyRe)"~"\(roadRe)",i];\
-        rel(around:30,\(lat),\(lon))[~"\(highwayKeyRe)"~"\(roadRe)",i];\
-        way(around:30,\(lat),\(lon))[~"\(highwayKeyRe)"~"\(slowRe)",i][~"^motor[-_ ]?cycle(:forward|:backward)?$"~"\(designatedRe)",i];\
-        rel(around:30,\(lat),\(lon))[~"\(highwayKeyRe)"~"\(slowRe)",i][~"^motor[-_ ]?cycle(:forward|:backward)?$"~"\(designatedRe)",i];\
-        way(around:30,\(lat),\(lon))[~"\(highwayKeyRe)"~"\(trackPedRe)",i][~"^motor[ _-]vehicle(:forward|:backward)?$"~"\(yesRe)",i];\
-        rel(around:30,\(lat),\(lon))[~"\(highwayKeyRe)"~"\(trackPedRe)",i][~"^motor[ _-]vehicle(:forward|:backward)?$"~"\(yesRe)",i];)->.roads;\
-        rel(bw.roads)["type"~"^ *multipolygon *$",i][~"^(access|vehicle|motor[ _-]vehicle|motor[-_ ]?cycle|bridge|tunnel|covered|indoor|location|layer|level|motorroad|expressway|service|amenity|man_made|disused|abandoned|razed|demolished|destroyed|removed)(:.*)?$"~".",i] out body qt;\
+        (way(around:\(radiusText),\(lat),\(lon))[~"\(highwayKeyRe)"~"\(roadRe)",i];\
+        rel(around:\(radiusText),\(lat),\(lon))[~"\(highwayKeyRe)"~"\(roadRe)",i];\
+        way(around:\(radiusText),\(lat),\(lon))[~"\(highwayKeyRe)"~"\(slowRe)",i][~"^motor[-_ ]?cycle(:forward|:backward)?$"~"\(designatedRe)",i];\
+        rel(around:\(radiusText),\(lat),\(lon))[~"\(highwayKeyRe)"~"\(slowRe)",i][~"^motor[-_ ]?cycle(:forward|:backward)?$"~"\(designatedRe)",i];\
+        way(around:\(radiusText),\(lat),\(lon))[~"\(highwayKeyRe)"~"\(trackPedRe)",i][~"^motor[ _-]vehicle(:forward|:backward)?$"~"\(yesRe)",i];\
+        rel(around:\(radiusText),\(lat),\(lon))[~"\(highwayKeyRe)"~"\(trackPedRe)",i][~"^motor[ _-]vehicle(:forward|:backward)?$"~"\(yesRe)",i];)->.roads;\
+        rel(bw.roads)["type"~"^ *multipolygon *$",i][~"^(access|vehicle|motor[ _-]vehicle|motor[-_ ]?cycle|bridge|tunnel|covered|indoor|location|layer|level|motorroad|expressway|service|amenity|man_made|disused|abandoned|razed|demolished|destroyed|removed|nonexistent|ruined|erased|construction|proposed|planned|opening_date|start_date|end_date)(:.*)?$"~".",i] out body qt;\
         .roads out geom qt;\
-        way(r.roads)(around:30,\(lat),\(lon)) out geom qt;
+        way(r.roads)(around:\(radiusText),\(lat),\(lon)) out geom qt;
         """
         var req = URLRequest(
             url: URL(string: endpoint)!,
@@ -5556,6 +8013,10 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
                      forHTTPHeaderField: "Content-Type")
         req.setValue("application/json",
                      forHTTPHeaderField: "Accept")
+        // 明設固定 Accept-Language: en：Overpass
+        // 不需中文，縮小請求指紋、不洩漏裝置語言。
+        req.setValue("en",
+                     forHTTPHeaderField: "Accept-Language")
         // UA 版號隨殼版（CFBundleShortVersionString），
         // 不手寫過期版號。
         req.setValue(RoadAhead.userAgent(
@@ -5581,17 +8042,56 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         // 在 delegate 背景佇列呼叫，parse 在該佇列做
         // （第18項），只把封頂後 ParsedResponse
         // （Sendable）帶回主執行緒套用。
-        task = transport.start(request: req) { [weak self] result in
+        let hot = hotParameters
+        // 第28項：幾何集合比對（Set 雜湊全 ways 點列）
+        // 與寬度摘要掃描在 completion 背景佇列做，
+        // 不佔 MainActor 延遲警告聲震；previous 快照
+        // 以 COW 捕捉，查詢期間 ways 只可能被 stop/
+        // hot 變更換掉，兩者皆 bump generation 使本
+        // completion 在套用前被丟棄。
+        let previousWays = ways
+        let previousCenter = queryCenter
+        let startedTask = transport.start(request: req) { [weak self] result in
             let parsed: RoadAhead.ParsedResponse? =
                 result.code == 200
                 ? result.data.flatMap {
-                    Self.parse($0, center: center, user: userENU)
+                    Self.parse($0, center: center, user: userENU, hot: hot)
                 }
                 : nil
-            Task { @MainActor [weak self] in
+            let geometryChanged = parsed.map {
+                previousCenter == nil
+                    || center.latitude
+                        != previousCenter!.latitude
+                    || center.longitude
+                        != previousCenter!.longitude
+                    || Set($0.ways) != Set(previousWays)
+            } ?? false
+            let widthSummary = parsed.map {
+                RoadAhead.widthSourceSummary(ways: $0.ways)
+            } ?? ""
+            Task(priority: .utility) { @MainActor [weak self] in
                 guard let self, self.running,
                       self.generation == gen else { return }
+                // busy：槽位被另一在途查詢占用，不清
+                // 其 task 標記、不計任何失敗。
+                if result.note == "busy" { return }
                 self.task = nil
+                // 本地取消（cancelled）：不計
+                // streak、不輪替、不 backoff、不觸發
+                // way-only，節流時間未提交不吃額度。
+                if RoadAhead.isLocalCancel(
+                    note: result.note,
+                    urlErrorCode: result.urlErrorCode) {
+                    return
+                }
+                // 寫快取/降級重查前複核授權仍有效：
+                // 撤銷回呼未排空時也不得寫快取或觸發
+                // way-only 重查，統一失效清舊路。
+                guard self.currentAuthorizationIssue()
+                        == nil else {
+                    self.invalidateRoadData()
+                    return
+                }
                 guard result.code == 200, let parsed
                 else {
                     // 父 relation 膨脹打死完整查詢：同站
@@ -5607,13 +8107,10 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
                         alreadyWayOnly: wayOnly,
                         urlErrorCode: result.urlErrorCode),
                        self.appliedLoad?.suspended != true {
-                        self.wayOnlyUntil = self.netNow
-                            + RoadAhead.Parameters
-                                .degradedWayOnlyCooldownS
-                        self.lastAttemptAt = self.netNow
-                        self.queryStatus =
-                            "degraded wayOnly retry \(host)"
-                        self.startQuery(
+                        self.setQuery(
+                            phase: "degradedWayOnly",
+                            host: host, detail: "retry=1")
+                        let accepted = self.startQuery(
                             lat: lat, lon: lon,
                             userLat: userLat,
                             userLon: userLon,
@@ -5621,6 +8118,14 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
                             endpoint: endpoint,
                             usedIndex: usedIndex, host: host,
                             gen: gen, wayOnly: true)
+                        // 接受後才上冷卻/提交節流：本地
+                        // busy 不吃冷卻與間隔額度。
+                        if accepted {
+                            self.wayOnlyUntil = self.netNow
+                                + RoadAhead.Parameters
+                                    .degradedWayOnlyCooldownS
+                            self.lastAttemptAt = self.netNow
+                        }
                         return
                     }
                     self.handleQueryFailure(
@@ -5648,6 +8153,7 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
                 }
                 self.failStreak = 0
                 self.lastFailureWasOffline = false
+                self.clearGlobalBackoffRecord()
                 self.endpointIndex = usedIndex
                 if freshness == .unknown, usedIndex != 0 {
                     self.nextPrimaryProbeAt = min(
@@ -5655,31 +8161,40 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
                         self.netNow
                             + RoadAhead.Parameters.cacheTTLS)
                 }
-                self.queryStatus =
-                    "ok ways=\(parsed.ways.count) \(host) widthSrc="
-                    + RoadAhead.widthSourceSummary(
-                        ways: parsed.ways)
-                    + (wayOnly ? " degraded=wayOnly" : "")
-                    + (parsed.incomplete
-                       ? " incomplete=1" : "")
-                    + (freshness == .unknown
-                       ? " dataAge=unknown" : "")
+                self.setQuery(
+                    phase: "ok", host: host,
+                    detail: "ways=\(parsed.ways.count)"
+                        + ",widthSrc:" + widthSummary
+                        + (wayOnly
+                           ? ",degraded=wayOnly" : "")
+                        + (parsed.incomplete
+                           ? ",incomplete=1" : "")
+                        + (freshness == .unknown
+                           ? ",dataAge=unknown" : ""))
                 // 換幾何重置路段遲滯：查詢中心或幾何集合
                 // 改變時，舊幾何的車路閂/hold/角度狀態不
                 // 得帶進新幾何（新幾何最近邊在退出帶內也
                 // 須重進 9.5m）；同中心同幾何重查不重置，
                 // 靜止邊界不因 TTL 重查閃爍。精度/course
                 // 為輸入側遲滯，與幾何無關，不在此清。
-                let geometryChanged =
-                    self.queryCenter == nil
-                    || center.latitude
-                        != self.queryCenter!.latitude
-                    || center.longitude
-                        != self.queryCenter!.longitude
-                    || Set(parsed.ways) != Set(self.ways)
+                // geometryChanged 已在背景 completion
+                // 算好（見 startQuery），MainActor 只套用。
                 self.lastSuccessAt = self.netNow
                 self.ways = parsed.ways
-                self.cacheIncomplete = parsed.incomplete
+                // way-only 降級缺 relation 路面/限制：
+                // cacheIncomplete 傳播不完整，找到路
+                // 可顯示標降級，查無路只能 waiting
+                // 不能 noRoad；queryDetail 保留
+                // degraded=wayOnly。
+                self.cacheIncomplete = parsed.incomplete || wayOnly
+                self.cacheDroppedNearestDistFromCenterM =
+                    parsed.droppedNearestDistFromCenterM
+                self.cacheIncompleteRelevanceUnknown =
+                    parsed.incompleteRelevanceUnknown || wayOnly
+                self.cacheStrideMaxDeviationM =
+                    parsed.strideMaxDeviationM
+                self.cacheStrideDeviationDistFromCenterM =
+                    parsed.strideDeviationDistFromCenterM
                 self.queryCenter = center
                 self.queryCenterShiftM = shiftM
                 if geometryChanged {
@@ -5693,11 +8208,16 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
                     $0.distance(from: CLLocation(
                         latitude: center.latitude,
                         longitude: center.longitude))
-                        <= RoadAhead.Parameters.cacheValidRadiusM
+                        <= self.hotParameters.cacheValidRadiusM
                 } ?? false
                 self.recompute(force: true)
             }
         }
+        // busy 時不覆寫在途 task 標記（本地取消
+        // completion 亦不清除新查詢的 task，見
+        // completion 世代/local-cancel 把關）。
+        if let startedTask { task = startedTask }
+        return startedTask != nil
     }
 
     /// 查詢失敗統一處理：離線不輪替、不累積熔斷，
@@ -5711,14 +8231,20 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         code: Int, retryAfterS: Double?,
         urlErrorCode: Int?, usedIndex: Int,
         host: String, note: String?) {
+        // 本地取消防禦：不計 streak/輪替/backoff。
+        if RoadAhead.isLocalCancel(
+            note: note, urlErrorCode: urlErrorCode) {
+            return
+        }
         let kind = RoadAhead.failureKind(
             code: code, urlErrorCode: urlErrorCode)
         let t = netNow
         if kind == .offline {
             lastFailureWasOffline = true
-            backoffUntil = t
-                + RoadAhead.Parameters.offlineRetryS
-            queryStatus = "offline retryIn=\(Int(RoadAhead.Parameters.offlineRetryS))s \(host)"
+            recordGlobalBackoff(
+                waitS: RoadAhead.Parameters.offlineRetryS)
+            setQuery(phase: "offline", host: host,
+                     detail: "retryIn=\(Int(RoadAhead.Parameters.offlineRetryS))")
             recompute(force: true)
             return
         }
@@ -5734,12 +8260,11 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         // 該站（429 沒給也至少封60s），全域退避
         // 結束後選站仍跳過被封站，不打回原站。
         if let retryAfterS {
-            endpointBlockedUntil[usedIndex] = max(
-                endpointBlockedUntil[usedIndex],
-                t + retryAfterS)
+            recordEndpointBlock(index: usedIndex,
+                                durationS: retryAfterS)
         } else if code == 429 {
-            endpointBlockedUntil[usedIndex] = max(
-                endpointBlockedUntil[usedIndex], t + 60)
+            recordEndpointBlock(index: usedIndex,
+                                durationS: 60)
         }
         if RoadAhead.shouldRotateEndpoint(kind: kind) {
             endpointIndex = (usedIndex + 1)
@@ -5749,11 +8274,15 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
             endpointIndex])?.host ?? ""
         let label = note.map { "error\(code):\($0)" }
             ?? "error\(code)"
-        queryStatus = failStreak
-            >= RoadAhead.Parameters.circuitOpenStreak
-            ? "circuitOpen \(label) retryIn=\(Int(wait.rounded(.up)))s next=\(nextHost)"
-            : "\(label) retryIn=\(Int(wait.rounded(.up)))s next=\(nextHost)"
-        backoffUntil = t + wait
+        setQuery(
+            phase: failStreak
+                >= RoadAhead.Parameters.circuitOpenStreak
+                ? "circuitOpen" : "error",
+            host: host,
+            detail: "label=\(label)"
+                + ",retryIn=\(Int(wait.rounded(.up)))"
+                + ",next=\(nextHost)")
+        recordGlobalBackoff(waitS: wait)
         recompute(force: true)
     }
 
@@ -5765,13 +8294,20 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
     /// 不穿使用者；跨越段兩端都在半徑外時自成子路徑），
     /// 超每way上限均勻抽稀；截斷前依離使用者（user，
     /// 相對查詢中心 ENU）最近距離排序，近的大 way
-    /// 截窗保留、不跳過改留遠的小 way。封頂前放大
-    /// 迴圈另有界：members 總掃描量/單 way 原始點/
-    /// 全程幾何點預算，父 relation 只併本地 way 交集，
-    /// tags 正規化走本函式內快取、同一 tags 只算一次。
+    /// 截窗保留、不跳過改留遠的小 way。兩階段＋全域
+    /// work budget：先廉價排名（tags 接受、bbox/抽樣
+    /// 距離、近處優先），配額分開（一般 way/area
+    /// relation/父 relation 不互相吃光），再做
+    /// merge/完整幾何/stitch/clip；所有迴圈先扣
+    /// work token（element/duplicate merge/member
+    /// 掃描/幾何點/tag 字元/stitch 比較與複製/clip
+    /// 點），截斷一律 incomplete 並記錄
+    /// droppedNearestDistFromCenterM。父 relation 只
+    /// 與本地 way ID 交集，tags 正規化走快取。
     nonisolated private static func parse(
         _ data: Data, center: CLLocationCoordinate2D,
-        user: RoadAhead.ENU)
+        user: RoadAhead.ENU,
+        hot: RoadAhead.HotParameters = .defaults)
         -> RoadAhead.ParsedResponse? {
         let p = RoadAhead.Parameters.self
         guard data.count <= p.maxResponseBytes,
@@ -5786,43 +8322,136 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
             (obj["osm3s"] as? [String: Any])?[
                 "timestamp_osm_base"] as? String)
         let cosLat = cos(center.latitude * .pi / 180)
-        // 幾何點預算：單 way 原始點先 stride 抽到
-        // maxRawPointsPerWay，全程再受 maxGeometryPoints
-        // 總量把關，2MiB 內的海量點列不在封頂前放大。
-        var geometryBudget = p.maxGeometryPoints
+        // 全域 work budget＋分開配額：一般 way 幾何
+        // 3/4、area relation 幾何 1/4、area 工作子
+        // 預算，父 relation members 另計（下方）。
+        var workBudget = p.parseWorkBudget
+        var areaWorkBudget = p.parseAreaWorkBudget
+        var wayGeometryBudget = p.maxGeometryPoints * 3 / 4
+        var areaGeometryBudget = p.maxGeometryPoints / 4
+        var rankSampleBudget = p.parseRankSampleBudget
         // 截斷/預算超支丟掉可用幾何或限制即標不完整：
         // 查無路降 waiting，不拿截斷結果假判 noRoad。
         var incomplete = false
-        func enuOf(_ geom: [[String: Any]]) -> [RoadAhead.ENU] {
-            guard geometryBudget > 0, !geom.isEmpty else {
-                if !geom.isEmpty { incomplete = true }
+        var incompleteRelevanceUnknown = false
+        var droppedNearestDistFromCenterM: Double?
+        func noteDropped(distFromCenterM: Double?) {
+            incomplete = true
+            if distFromCenterM == nil {
+                incompleteRelevanceUnknown = true
+            }
+            if let d = distFromCenterM, d.isFinite {
+                droppedNearestDistFromCenterM = min(
+                    droppedNearestDistFromCenterM ?? .infinity,
+                    d)
+            }
+        }
+        /// 先扣 work token 才做迴圈工作；超支標
+        /// incomplete 並回 false，呼叫端跳過/截斷。
+        func spendWork(_ n: Int, area: Bool = false) -> Bool {
+            guard n > 0 else { return true }
+            if n > workBudget
+                || (area && n > areaWorkBudget) {
+                incomplete = true
+                incompleteRelevanceUnknown = true
+                return false
+            }
+            workBudget -= n
+            if area { areaWorkBudget -= n }
+            return true
+        }
+        // 同 way id 幾何轉換快取：重複幾何（成員 way
+        // 與 way 元素重複輸出）只轉換一次、不重複
+        // 吃幾何預算；點數不符不重用。
+        var enuCache: [Int64: (count: Int,
+                               enu: [RoadAhead.ENU])] = [:]
+        func enuOf(_ geom: [[String: Any]],
+                   cacheKey: Int64? = nil,
+                   area: Bool = false) -> [RoadAhead.ENU] {
+            if let cacheKey, cacheKey != 0,
+               let hit = enuCache[cacheKey],
+               hit.count == geom.count {
+                return hit.enu
+            }
+            let quota = area ? areaGeometryBudget
+                             : wayGeometryBudget
+            guard quota > 0, !geom.isEmpty else {
+                if !geom.isEmpty {
+                    incomplete = true
+                    incompleteRelevanceUnknown = true
+                }
                 return []
             }
-            let cap = min(p.maxRawPointsPerWay, geometryBudget)
-            if cap < min(geom.count, p.maxRawPointsPerWay) {
-                incomplete = true
+            let cap = min(p.maxRawPointsPerWay, quota)
+            // 長 way 先抽樣 4 倍候選、裁保留半徑附近
+            // 再計幾何預算：遠處點列不吃近處額度，
+            // 近處點不被全程 stride 抽稀掉。
+            let sampleCount = min(geom.count, cap * 4)
+            guard spendWork(sampleCount, area: area) else {
+                return []
             }
             let sampled: [[String: Any]]
-            if geom.count > cap {
+            if geom.count > sampleCount {
                 let step = Double(geom.count - 1)
-                    / Double(max(cap - 1, 1))
-                sampled = (0..<cap).map {
+                    / Double(max(sampleCount - 1, 1))
+                sampled = (0..<sampleCount).map {
                     geom[Int((Double($0) * step).rounded())]
                 }
             } else {
                 sampled = geom
             }
-            geometryBudget -= sampled.count
-            return sampled.compactMap {
-                guard let la = $0["lat"] as? Double,
-                      let lo = $0["lon"] as? Double,
+            var converted: [RoadAhead.ENU] = []
+            converted.reserveCapacity(sampled.count)
+            for pt in sampled {
+                guard let la = pt["lat"] as? Double,
+                      let lo = pt["lon"] as? Double,
                       la.isFinite, lo.isFinite,
                       abs(la) <= 90, abs(lo) <= 180
-                else { return nil }
-                return RoadAhead.ENU(
+                else { continue }
+                converted.append(RoadAhead.ENU(
                     e: (lo - center.longitude) * 111320 * cosLat,
-                    n: (la - center.latitude) * 110540)
+                    n: (la - center.latitude) * 110540))
             }
+            // 裁到保留半徑＋邊界鄰點（進出各留一點）。
+            let cropR = hot.keepRadiusM + 50
+            let cropSq = cropR * cropR
+            var cropped: [RoadAhead.ENU] = []
+            for i in converted.indices {
+                let pt = converted[i]
+                let inside = pt.e * pt.e + pt.n * pt.n <= cropSq
+                let nearInside = inside
+                    || (i > 0 && converted[i - 1].e
+                            * converted[i - 1].e
+                        + converted[i - 1].n
+                            * converted[i - 1].n <= cropSq)
+                    || (i + 1 < converted.count
+                        && converted[i + 1].e
+                            * converted[i + 1].e
+                        + converted[i + 1].n
+                            * converted[i + 1].n <= cropSq)
+                if nearInside { cropped.append(pt) }
+            }
+            let kept0 = cropped.count >= 2 ? cropped : converted
+            let kept: [RoadAhead.ENU]
+            if kept0.count > cap {
+                // 保留半徑內仍超 cap 抽稀：幾何近似
+                // 標 incomplete（截斷不靜默）。
+                incomplete = true
+                let step = Double(kept0.count - 1)
+                    / Double(max(cap - 1, 1))
+                kept = (0..<cap).map {
+                    kept0[Int((Double($0) * step).rounded())]
+                }
+            } else {
+                kept = kept0
+            }
+            if area { areaGeometryBudget -= kept.count }
+            else { wayGeometryBudget -= kept.count }
+            if let cacheKey, cacheKey != 0,
+               enuCache.count < 2_048 {
+                enuCache[cacheKey] = (geom.count, kept)
+            }
+            return kept
         }
         // 正規化快取（本 parse 內）：relation tags 被逐
         // member merge/accept/width 重用，只正規化一次。
@@ -5830,12 +8459,32 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         func cachedNormalized(
             _ tags: [String: String]) -> [String: String] {
             if let hit = normCache[tags] { return hit }
+            // tag 正規化字元扣 work token。
+            let chars = tags.reduce(0) {
+                $0 + $1.key.count + $1.value.count
+            }
+            _ = spendWork(chars / 16 + tags.count)
             let out = RoadAhead.normalizedTags(tags)
             if normCache.count < 1_024 { normCache[tags] = out }
             return out
         }
-        func tagsOf(_ el: [String: Any]) -> [String: String] {
-            el["tags"] as? [String: String] ?? [:]
+        /// tags 有界：條目/字元超限回 nil，元素隔離
+        /// 並標 incomplete（限制標籤可能被截掉，
+        /// 不得放行當無限制；正常 OSM tags 遠低於限）。
+        func tagsOf(_ el: [String: Any]) -> [String: String]? {
+            guard let tags = el["tags"]
+                as? [String: String] else { return [:] }
+            guard tags.count <= p.maxTagEntriesPerElement
+            else { incomplete = true; return nil }
+            var chars = 0
+            for (k, v) in tags {
+                chars += k.count + v.count
+                if chars > p.maxTagCharsPerElement {
+                    incomplete = true
+                    return nil
+                }
+            }
+            return tags
         }
         func idOf(_ el: [String: Any]) -> Int64 {
             (el["id"] as? NSNumber)?.int64Value ?? 0
@@ -5856,24 +8505,47 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
             if el["geometry"] != nil { return 2 }
             if let members = el["members"]
                 as? [[String: Any]] {
-                return members.contains {
+                // 只掃封頂量找幾何版，不全掃海量 members。
+                let scan = members.prefix(p.maxRelationMembers)
+                _ = spendWork(scan.count)
+                return scan.contains {
                     $0["geometry"] != nil
                 } ? 2 : 1
             }
             return 0
         }
+        /// duplicate merge：member index 由呼叫端 per
+        /// element 只建一次並跨重複 merge 重用（不在
+        /// 每次 merge 重建 O(members)）；tags union
+        /// 條目/總長封頂、members 累積封頂，超限標
+        /// incomplete；每 member/tag 字元扣 work。
         func mergedElement(_ a: [String: Any],
-                           _ b: [String: Any])
+                           _ b: [String: Any],
+                           indexByKey: inout [String: Int])
             -> [String: Any] {
             let bWins = geometryScore(b) > geometryScore(a)
             var out = bWins ? b : a
             let other = bWins ? a : b
-            var tags = tagsOf(out)
-            for (k, v) in tagsOf(other) {
+            var tags = tagsOf(out) ?? [:]
+            for (k, v) in tagsOf(other) ?? [:] {
+                _ = spendWork((k.count + v.count) / 16 + 1)
                 if let old = tags[k], old != v {
-                    tags[k] = old + ";" + v
+                    let joined = old + ";" + v
+                    if joined.count
+                        > p.maxMergedTagValueChars {
+                        incomplete = true
+                        tags[k] = String(joined.prefix(
+                            p.maxMergedTagValueChars))
+                    } else {
+                        tags[k] = joined
+                    }
                 } else if tags[k] == nil {
-                    tags[k] = v
+                    if tags.count
+                        >= p.maxTagEntriesPerElement {
+                        incomplete = true
+                    } else {
+                        tags[k] = v
+                    }
                 }
             }
             if !tags.isEmpty { out["tags"] = tags }
@@ -5885,19 +8557,28 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
                 as? [[String: Any]] {
                 var members = out["members"]
                     as? [[String: Any]] ?? []
-                var indexByKey: [String: Int] = [:]
-                for (idx, m) in members.enumerated() {
-                    indexByKey[memberKey(m)] = idx
+                if members.count > p.maxRelationMembers {
+                    incomplete = true
+                    members = Array(
+                        members.prefix(p.maxRelationMembers))
                 }
-                var scanned = 0
-                for m in otherMembers {
-                    scanned += 1
-                    if scanned > p.maxRelationMembers {
-                        incomplete = true
-                        break
+                // index 只在首次 merge（或勝出版本換邊
+                // 致 members 來源改變）時建一次。
+                if indexByKey.isEmpty, !members.isEmpty {
+                    guard spendWork(members.count) else {
+                        out["members"] = members
+                        return out
                     }
+                    for (idx, m) in members.enumerated() {
+                        indexByKey[memberKey(m)] = idx
+                    }
+                }
+                for m in otherMembers {
+                    guard spendWork(2) else { break }
                     let key = memberKey(m)
-                    if let idx = indexByKey[key] {
+                    if let idx = indexByKey[key],
+                       idx < members.count,
+                       memberKey(members[idx]) == key {
                         if members[idx]["geometry"] == nil,
                            m["geometry"] != nil {
                             var merged = m
@@ -5910,78 +8591,142 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
                                   let t = m["tags"] {
                             members[idx]["tags"] = t
                         }
-                    } else {
+                    } else if members.count
+                        < p.maxRelationMembers {
                         indexByKey[key] = members.count
                         members.append(m)
+                    } else {
+                        incomplete = true
                     }
                 }
                 out["members"] = members
             }
             return out
         }
-        // 元素到使用者最近距離平方（截斷排序用，掃原始
-        // 幾何點不耗 geometryBudget；總點數受 2MiB
-        // 回應上限約束，背景佇列掃描有界）。
-        func geometryMinDistSq(_ geom: [[String: Any]])
-            -> Double {
-            var best = Double.infinity
-            var prev: RoadAhead.ENU?
-            for pt in geom {
+        // 廉價排名距離（第一階段）：每 element 抽樣
+        // 點數與全 parse 抽樣總量封頂，段距離同時算
+        // 到使用者（排序）與到查詢中心（dropped 記錄）。
+        // 抽樣近似只影響保留優先序，截斷一律
+        // incomplete，不影響已保留幾何正確性。
+        func sampledPoints(_ geom: [[String: Any]],
+                           cap: Int) -> [RoadAhead.ENU] {
+            let n = min(geom.count, cap)
+            guard n > 0, rankSampleBudget >= n,
+                  spendWork(n) else {
+                if !geom.isEmpty { incomplete = true }
+                return []
+            }
+            rankSampleBudget -= n
+            let indices: [Int] = geom.count > n
+                ? (0..<n).map {
+                    Int((Double($0)
+                        * Double(geom.count - 1)
+                        / Double(max(n - 1, 1))).rounded())
+                  }
+                : Array(geom.indices)
+            return indices.compactMap { i in
+                let pt = geom[i]
                 guard let la = pt["lat"] as? Double,
                       let lo = pt["lon"] as? Double,
                       la.isFinite, lo.isFinite,
                       abs(la) <= 90, abs(lo) <= 180
-                else { continue }
-                let cur = RoadAhead.ENU(
+                else { return nil }
+                return RoadAhead.ENU(
                     e: (lo - center.longitude) * 111320 * cosLat,
                     n: (la - center.latitude) * 110540)
-                if let prev {
-                    let dx = cur.e - prev.e
-                    let dy = cur.n - prev.n
-                    let lenSq = dx * dx + dy * dy
-                    let t = lenSq > 0
-                        ? min(max(((user.e - prev.e) * dx
-                                       + (user.n - prev.n) * dy)
-                                      / lenSq, 0), 1) : 0
-                    let cx = prev.e + t * dx - user.e
-                    let cy = prev.n + t * dy - user.n
-                    best = min(best, cx * cx + cy * cy)
-                } else {
-                    let dx = cur.e - user.e
-                    let dy = cur.n - user.n
-                    best = min(best, dx * dx + dy * dy)
-                }
-                prev = cur
             }
-            return best
         }
-        func elementMinDistSq(_ el: [String: Any]) -> Double {
+        func segDistSqRank(_ a: RoadAhead.ENU,
+                           _ b: RoadAhead.ENU,
+                           to u: RoadAhead.ENU) -> Double {
+            let dx = b.e - a.e, dy = b.n - a.n
+            let lenSq = dx * dx + dy * dy
+            let t = lenSq > 0
+                ? min(max(((u.e - a.e) * dx
+                               + (u.n - a.n) * dy)
+                              / lenSq, 0), 1) : 0
+            let cx = a.e + t * dx - u.e
+            let cy = a.n + t * dy - u.n
+            return cx * cx + cy * cy
+        }
+        func geometryRank(_ geom: [[String: Any]])
+            -> (userSq: Double, centerSq: Double) {
+            let pts = sampledPoints(
+                geom, cap: p.parseRankSamplesPerElement)
+            var userSq = Double.infinity
+            var centerSq = Double.infinity
+            let origin = RoadAhead.ENU(e: 0, n: 0)
+            for i in pts.indices {
+                if i > 0 {
+                    userSq = min(userSq, segDistSqRank(
+                        pts[i - 1], pts[i], to: user))
+                    centerSq = min(centerSq, segDistSqRank(
+                        pts[i - 1], pts[i], to: origin))
+                } else {
+                    userSq = min(userSq,
+                        (pts[i].e - user.e) * (pts[i].e - user.e)
+                        + (pts[i].n - user.n)
+                        * (pts[i].n - user.n))
+                    centerSq = min(centerSq,
+                        pts[i].e * pts[i].e
+                        + pts[i].n * pts[i].n)
+                }
+            }
+            return (userSq, centerSq)
+        }
+        func elementRank(_ el: [String: Any])
+            -> (userSq: Double, centerSq: Double) {
             if let geom = el["geometry"]
                 as? [[String: Any]] {
-                return geometryMinDistSq(geom)
+                return geometryRank(geom)
             }
             guard let members = el["members"]
-                as? [[String: Any]] else { return .infinity }
-            var best = Double.infinity
-            for m in members {
+                as? [[String: Any]] else {
+                return (.infinity, .infinity)
+            }
+            var userSq = Double.infinity
+            var centerSq = Double.infinity
+            // members 掃描封頂＋每 member 少量抽樣。
+            for m in members.prefix(p.maxRelationMembers) {
+                guard spendWork(1) else { break }
                 if let geom = m["geometry"]
                     as? [[String: Any]] {
-                    best = min(best, geometryMinDistSq(geom))
+                    let r = geometryRank(geom)
+                    userSq = min(userSq, r.userSq)
+                    centerSq = min(centerSq, r.centerSq)
                 }
             }
-            return best
+            return (userSq, centerSq)
         }
         var deduped: [String: [String: Any]] = [:]
         var dedupOrder: [String] = []
+        var memberIndexByElement: [String: [String: Int]] = [:]
         for el in elements {
+            guard spendWork(2) else {
+                // 排名前預算耗盡：丟棄距離未知，
+                // dropped 保持 nil 視為相關。
+                incomplete = true
+                break
+            }
             guard let type = el["type"] as? String,
                   type == "way" || type == "relation"
             else { continue }
             let key = type + ":" + String(idOf(el))
             if let existing = deduped[key] {
-                deduped[key] = mergedElement(existing, el)
+                var index = memberIndexByElement[key] ?? [:]
+                deduped[key] = mergedElement(
+                    existing, el, indexByKey: &index)
+                memberIndexByElement[key] = index
             } else {
-                deduped[key] = el
+                var stored = el
+                if let members = stored["members"]
+                    as? [[String: Any]],
+                   members.count > p.maxRelationMembers {
+                    incomplete = true
+                    stored["members"] = Array(
+                        members.prefix(p.maxRelationMembers))
+                }
+                deduped[key] = stored
                 dedupOrder.append(key)
             }
         }
@@ -5994,47 +8739,89 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         // 截斷前建好，multipolygon 成員判定不因 way
         // 元素被截而失去 tags。
         var wayTagsById: [Int64: [String: String]] = [:]
-        var wayScored: [(el: [String: Any],
-                         distSq: Double)] = []
-        var relationScored: [(el: [String: Any],
-                              distSq: Double,
-                              usable: Bool)] = []
+        var wayScored: [(el: [String: Any], distSq: Double,
+                         centerSq: Double)] = []
+        // area relation 與父 relation 配額分開
+        // （各 maxRelationElements/2），不互相吃光；
+        // 不可用 relation 不佔配額、不算 incomplete。
+        var areaRelScored: [(el: [String: Any],
+                             distSq: Double,
+                             centerSq: Double)] = []
+        var parentRelScored: [(el: [String: Any],
+                               distSq: Double,
+                               centerSq: Double)] = []
         for key in dedupOrder {
             guard let el = deduped[key] else { continue }
+            guard spendWork(2) else { break }
             if key.hasPrefix("way:") {
-                wayTagsById[idOf(el)] = tagsOf(el)
-                wayScored.append((el, elementMinDistSq(el)))
+                // tags 超限隔離：不進候選、不進查表，
+                // incomplete 已標，近路不被擠。
+                guard let tags = tagsOf(el) else {
+                    let r = elementRank(el)
+                    noteDropped(distFromCenterM:
+                        r.centerSq.isFinite
+                            ? sqrt(r.centerSq) : nil)
+                    continue
+                }
+                wayTagsById[idOf(el)] = tags
+                let r = elementRank(el)
+                wayScored.append((el, r.userSq, r.centerSq))
             } else {
-                let ntags = cachedNormalized(tagsOf(el))
-                let usable = RoadAhead
+                guard let tags = tagsOf(el) else { continue }
+                let ntags = cachedNormalized(tags)
+                let isMultipolygon = RoadAhead
                     .relationIsRoadNormalized(ntags)
-                    || RoadAhead.enumTokens(ntags["type"])
-                        == ["multipolygon"]
-                relationScored.append(
-                    (el, elementMinDistSq(el), usable))
+                // area 路面（帶 highway 分類）與父
+                // relation（只帶限制標籤）分開配額。
+                let isAreaRoad = isMultipolygon
+                    && (ntags["highway"] != nil
+                        || ntags["area:highway"] != nil)
+                guard isAreaRoad || isMultipolygon
+                else { continue }
+                let r = elementRank(el)
+                if isAreaRoad {
+                    areaRelScored.append(
+                        (el, r.userSq, r.centerSq))
+                } else {
+                    parentRelScored.append(
+                        (el, r.userSq, r.centerSq))
+                }
             }
         }
         wayScored.sort { $0.distSq < $1.distSq }
         if wayScored.count > p.maxElements {
-            if wayScored[p.maxElements...].contains(
-                where: { $0.el["geometry"] != nil }) {
-                incomplete = true
+            for dropped in wayScored[p.maxElements...]
+            where dropped.el["geometry"] != nil {
+                noteDropped(distFromCenterM:
+                    dropped.centerSq.isFinite
+                        ? sqrt(dropped.centerSq) : nil)
             }
             wayScored = Array(wayScored.prefix(p.maxElements))
         }
         let wayEls = wayScored.map { $0.el }
-        relationScored.sort {
-            ($0.usable ? 0 : 1, $0.distSq)
-                < ($1.usable ? 0 : 1, $1.distSq)
-        }
-        if relationScored.count > p.maxRelationElements {
-            if relationScored[p.maxRelationElements...]
-                .contains(where: { $0.usable }) {
-                incomplete = true
+        func trimRelations(
+            _ scored: [(el: [String: Any], distSq: Double,
+                        centerSq: Double)],
+            quota: Int)
+            -> [(el: [String: Any], distSq: Double,
+                 centerSq: Double)] {
+            var sorted = scored
+            sorted.sort { $0.distSq < $1.distSq }
+            if sorted.count > quota {
+                for dropped in sorted[quota...] {
+                    noteDropped(distFromCenterM:
+                        dropped.centerSq.isFinite
+                            ? sqrt(dropped.centerSq) : nil)
+                }
+                sorted = Array(sorted.prefix(quota))
             }
-            relationScored = Array(
-                relationScored.prefix(p.maxRelationElements))
+            return sorted
         }
+        let relationQuota = p.maxRelationElements / 2
+        let relationScored = trimRelations(
+                areaRelScored, quota: relationQuota)
+            + trimRelations(
+                parentRelScored, quota: relationQuota)
         let relations = relationScored.map { $0.el }
         // 父 relation 限制標籤併入成員 way：只認
         // multipolygon 的 outer/空 role 成員
@@ -6049,7 +8836,8 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         var memberBudget = p.maxRelationMembers
         var parentTags: [Int64: [String: String]] = [:]
         for rel in relations {
-            let rtagsN = cachedNormalized(tagsOf(rel))
+            guard let relTags = tagsOf(rel) else { continue }
+            let rtagsN = cachedNormalized(relTags)
             guard RoadAhead.enumTokens(rtagsN["type"])
                     == ["multipolygon"],
                   let members = rel["members"]
@@ -6064,6 +8852,7 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
             }
             for m in members.prefix(memberBudget)
             where m["type"] as? String == "way" {
+                guard spendWork(2) else { break }
                 guard RoadAhead
                     .relationInheritsRestrictions(
                         normalizedTags: rtagsN,
@@ -6079,7 +8868,8 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
             }
             memberBudget -= min(members.count, memberBudget)
         }
-        var candidates: [(way: RoadAhead.Way, minDistSq: Double)] = []
+        var candidates: [(way: RoadAhead.Way, minDistSq: Double,
+                          centerSq: Double)] = []
         // 段到點距離平方（排序/跨越判定共用）。
         func segDistSq(_ a: RoadAhead.ENU, _ b: RoadAhead.ENU,
                        to u: RoadAhead.ENU) -> Double {
@@ -6105,13 +8895,26 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
                           raw: [RoadAhead.ENU], isArea: Bool,
                           holes: [[RoadAhead.ENU]] = []) {
             guard raw.count >= 2 else { return }
-            // inner 洞超限整 candidate 隔離，不丟洞把
-            // 交通島當路面（evaluate 同上限再擋一次）。
+            // clip/切段工作扣 work token（area 子預算）。
+            guard spendWork(raw.count * (isArea ? 24 : 2),
+                            area: isArea) else {
+                noteDropped(distFromCenterM: raw.map {
+                    sqrt($0.e * $0.e + $0.n * $0.n)
+                }.min())
+                return
+            }
+            // inner 洞超限整 way 隔離並標 incomplete，
+            // 不丟洞把交通島當路面（evaluate 再擋）。
             guard holes.count <= p.maxHolesPerWay,
                   holes.reduce(0, { $0 + $1.count })
                       <= p.maxHolePointsPerWay
-            else { return }
-            let keepSq = p.keepRadiusM * p.keepRadiusM
+            else {
+                noteDropped(distFromCenterM: raw.map {
+                    sqrt($0.e * $0.e + $0.n * $0.n)
+                }.min())
+                return
+            }
+            let keepSq = hot.keepRadiusM * hot.keepRadiusM
             let origin = RoadAhead.ENU(e: 0, n: 0)
             var runs: [[RoadAhead.ENU]] = []
             if isArea {
@@ -6129,10 +8932,10 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
                                             % poly.count]
                         let curD = cur.e * ux + cur.n * uy
                         let prevD = prev.e * ux + prev.n * uy
-                        let curIn = curD <= p.keepRadiusM
-                        let prevIn = prevD <= p.keepRadiusM
+                        let curIn = curD <= hot.keepRadiusM
+                        let prevIn = prevD <= hot.keepRadiusM
                         if curIn != prevIn {
-                            let t = (p.keepRadiusM - prevD)
+                            let t = (hot.keepRadiusM - prevD)
                                 / (curD - prevD)
                             clipped.append(RoadAhead.ENU(
                                 e: prev.e + t * (cur.e - prev.e),
@@ -6192,9 +8995,12 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
                 // 查詢中心：快取期間使用者離中心可達
                 // 20m，近使用者幾何優先保留。
                 var minDistSq = Double.infinity
+                var centerSq = Double.infinity
                 for i in 1..<kept.count {
                     minDistSq = min(minDistSq, segDistSq(
                         kept[i - 1], kept[i], to: user))
+                    centerSq = min(centerSq, segDistSq(
+                        kept[i - 1], kept[i], to: origin))
                 }
                 candidates.append((way: .init(
                     id: id, highway: highway,
@@ -6203,16 +9009,22 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
                     widthSource: isArea ? .area
                                         : estimate.source,
                     holes: isArea ? holes : []),
-                    minDistSq: minDistSq))
+                    minDistSq: minDistSq,
+                    centerSq: centerSq))
             }
             // 子路徑可放大候選數（進出多次）：定期只留
             // 離使用者最近 maxWays*2 條，排序成本有界，
             // 被丟者已有更近候選、不影響最近幾何。
             if candidates.count > p.maxWays * 4 {
+                _ = spendWork(candidates.count)
                 candidates.sort { $0.minDistSq < $1.minDistSq }
+                for dropped in candidates[(p.maxWays * 2)...] {
+                    noteDropped(distFromCenterM:
+                        dropped.centerSq.isFinite
+                            ? sqrt(dropped.centerSq) : nil)
+                }
                 candidates = Array(
                     candidates.prefix(p.maxWays * 2))
-                incomplete = true
             }
         }
         // multipolygon 路面：outer 成員拼接成環（空 role 視
@@ -6230,7 +9042,8 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         // 拼接 O(n²) 有界。
         var collectBudget = p.maxRelationMembers
         for rel in relations {
-            let rtagsN = cachedNormalized(tagsOf(rel))
+            guard let relTags = tagsOf(rel) else { continue }
+            let rtagsN = cachedNormalized(relTags)
             guard RoadAhead.relationIsRoadNormalized(rtagsN),
                   RoadAhead.acceptNormalized(rtagsN),
                   let members = rel["members"] as? [[String: Any]]
@@ -6243,7 +9056,8 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
                 for m in members {
                     guard collectBudget > 0,
                           segments.count + innerSegments.count
-                              < p.maxWays else {
+                              < p.maxWays,
+                          spendWork(2, area: true) else {
                         incomplete = true
                         return
                     }
@@ -6263,21 +9077,27 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
                     guard m["type"] as? String == "way",
                           let geom = m["geometry"]
                             as? [[String: Any]] else { continue }
-                    let enu = enuOf(geom)
-                    guard enu.count >= 2 else { continue }
+                    let refId = (m["ref"] as? NSNumber)?
+                        .int64Value ?? 0
                     if isInner {
+                        let enu = enuOf(geom, cacheKey: refId,
+                                        area: true)
+                        guard enu.count >= 2 else { continue }
                         innerSegments.append(enu)
-                        segmentIds.append(
-                            (m["ref"] as? NSNumber)?.int64Value ?? 0)
+                        segmentIds.append(refId)
                         continue
                     }
-                    // out geom 成員無 tags：以 QL 另輸出
-                    // 的成員 way 元素 tags 查表補上，成員
-                    // 自身橋面/分類判定不再是死碼。
-                    let memberTags = tagsOf(m).isEmpty
-                        ? (wayTagsById[(m["ref"] as? NSNumber)?
-                            .int64Value ?? 0] ?? [:])
-                        : tagsOf(m)
+                    // tags 接受先於完整幾何轉換（兩階段）：
+                    // 被拒成員不吃幾何/work 預算。out geom
+                    // 成員無 tags：以 QL 另輸出的成員 way
+                    // 元素 tags 查表補上，成員自身橋面/
+                    // 分類判定不再是死碼。
+                    guard let ownTags = tagsOf(m) else {
+                        continue
+                    }
+                    let memberTags = ownTags.isEmpty
+                        ? (wayTagsById[refId] ?? [:])
+                        : ownTags
                     let nmt = cachedNormalized(memberTags)
                     let mergedMember =
                         RoadAhead.mergeNormalizedFilterTags(
@@ -6295,9 +9115,11 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
                             }) { memberOk = false }
                     }
                     guard memberOk else { continue }
+                    let enu = enuOf(geom, cacheKey: refId,
+                                    area: true)
+                    guard enu.count >= 2 else { continue }
                     segments.append(enu)
-                    segmentIds.append(
-                        (m["ref"] as? NSNumber)?.int64Value ?? 0)
+                    segmentIds.append(refId)
                 }
             }
             collect(members, depth: 0)
@@ -6306,17 +9128,52 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
             // outer/inner 同法拼接。
             func stitch(_ segs0: [[RoadAhead.ENU]])
                 -> [[RoadAhead.ENU]] {
-                var segs = segs0
+                // endpoint hash index：端點精確座標鍵
+                // 查候選段，不做 O(n²) 全掃比較；每次
+                // 拼接複製扣 work token（area 子預算），
+                // 超支停拼、未拼段自成環並標 incomplete。
+                struct EndKey: Hashable {
+                    var eBits: UInt64; var nBits: UInt64
+                }
+                func keyOf(_ pt: RoadAhead.ENU) -> EndKey {
+                    EndKey(eBits: pt.e.bitPattern,
+                           nBits: pt.n.bitPattern)
+                }
+                var byEndpoint: [EndKey: [Int]] = [:]
+                for (i, seg) in segs0.enumerated() {
+                    guard spendWork(2, area: true) else { break }
+                    if let f = seg.first {
+                        byEndpoint[keyOf(f), default: []]
+                            .append(i)
+                    }
+                    if let l = seg.last, seg.count > 1 {
+                        byEndpoint[keyOf(l), default: []]
+                            .append(i)
+                    }
+                }
+                var used = Array(repeating: false,
+                                 count: segs0.count)
                 var rings: [[RoadAhead.ENU]] = []
-                while !segs.isEmpty {
-                    var ring = segs.removeFirst()
+                for startIdx in segs0.indices where !used[startIdx] {
+                    used[startIdx] = true
+                    var ring = segs0[startIdx]
                     var changed = true
                     while changed,
                           ring.first?.e != ring.last?.e
                             || ring.first?.n != ring.last?.n {
                         changed = false
-                        for i in segs.indices {
-                            let seg = segs[i]
+                        guard let head = ring.first,
+                              let tail = ring.last
+                        else { break }
+                        var candidates: [Int] = []
+                        for k in [keyOf(head), keyOf(tail)] {
+                            candidates += byEndpoint[k] ?? []
+                        }
+                        for i in candidates where !used[i] {
+                            guard spendWork(
+                                ring.count + segs0[i].count,
+                                area: true) else { break }
+                            let seg = segs0[i]
                             if seg.first?.e == ring.last?.e,
                                seg.first?.n == ring.last?.n {
                                 ring += seg.dropFirst()
@@ -6331,7 +9188,7 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
                                 ring = Array(
                                     seg.reversed().dropLast()) + ring
                             } else { continue }
-                            segs.remove(at: i)
+                            used[i] = true
                             changed = true
                             break
                         }
@@ -6360,7 +9217,14 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
                 var holesByRing: [[[RoadAhead.ENU]]] =
                     Array(repeating: [], count: rings.count)
                 for hole in innerRings {
-                    guard let first = hole.first else { continue }
+                    guard spendWork(hole.count
+                                        + rings.reduce(0) {
+                                            $0 + $1.count
+                                        }, area: true),
+                          let first = hole.first else {
+                        incomplete = true
+                        continue
+                    }
                     var best: Int? = nil
                     var bestArea = Double.infinity
                     for (idx, ring) in rings.enumerated() {
@@ -6392,7 +9256,8 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
             guard !consumed.contains(id),
                   let geom = el["geometry"] as? [[String: Any]]
             else { continue }
-            var ntags = cachedNormalized(tagsOf(el))
+            guard let elTags = tagsOf(el) else { continue }
+            var ntags = cachedNormalized(elTags)
             if let parent = parentTags[id] {
                 ntags = RoadAhead.mergeNormalizedFilterTags(
                     base: ntags, extra: parent)
@@ -6402,7 +9267,9 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
             let isArea = ntags["area:highway"] != nil
                 || RoadAhead.enumTokens(ntags["area"]).contains(
                     where: { $0 == "yes" || $0 == "true" })
-            addCandidate(id: id, tags: ntags, raw: enuOf(geom),
+            addCandidate(id: id, tags: ntags,
+                         raw: enuOf(geom, cacheKey: id,
+                                    area: isArea),
                          isArea: isArea)
         }
         // 總點封頂依使用者距離（minDistSq 已是段到
@@ -6410,6 +9277,7 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         // 取離使用者最近點周圍連續子路徑、area 均勻
         // 抽稀保環），不再 continue 跳過它、改留遠的
         // 小 way——遠幾何不得擠掉近幾何。
+        _ = spendWork(candidates.count)
         candidates.sort { $0.minDistSq < $1.minDistSq }
         var out: [RoadAhead.Way] = []
         var totalPoints = 0
@@ -6452,11 +9320,23 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
             out.append(way)
         }
         if candidates.count > out.count {
-            incomplete = true
+            // 未保留候選（總點/ways 封頂）記錄最近
+            // 丟棄距離供兩級 incomplete 判相關。
+            for dropped in candidates[out.count...] {
+                noteDropped(distFromCenterM:
+                    dropped.centerSq.isFinite
+                        ? sqrt(dropped.centerSq) : nil)
+            }
         }
         return RoadAhead.ParsedResponse(
             ways: out, osmBaseTimestamp: osmBaseTimestamp,
-            incomplete: incomplete)
+            incomplete: incomplete,
+            droppedNearestDistFromCenterM:
+                droppedNearestDistFromCenterM,
+            incompleteRelevanceUnknown:
+                incompleteRelevanceUnknown
+                || (incomplete
+                    && droppedNearestDistFromCenterM == nil))
     }
 
     /// recompute 節流（第18項）：heading 無 filter 高頻
@@ -6487,11 +9367,25 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
             }
             return
         }
+        // 有效間隔含 evaluate 耗時退避：慢評估不以
+        // load 間隔高頻重派吃滿一核；force 降級
+        // emit 不受此擋，派工閘門另把關 evaluate。
+        let effectiveInterval = RoadAhead
+            .evaluateDispatchIntervalS(
+                loadIntervalS: load.recomputeIntervalS,
+                lastDurationS: lastEvaluateDurationS)
         let elapsed = now - lastRecomputeAt
-        if !force, elapsed < load.recomputeIntervalS {
+        if !force, elapsed < effectiveInterval {
+            if trailingRecompute != nil {
+                // 節流合併丟棄（第29項）：尾隨補跑已排，
+                // 本筆輸入被合併不另算，計數不沉默。
+                WebDiagnostics.shared.noteMapDrop(
+                    consumer: "recompute",
+                    reason: "coalesced")
+            }
             if trailingRecompute == nil {
-                let delay = load.recomputeIntervalS - elapsed
-                trailingRecompute = Task { @MainActor [weak self] in
+                let delay = effectiveInterval - elapsed
+                trailingRecompute = Task(priority: .utility) { @MainActor [weak self] in
                     try? await Task.sleep(
                         nanoseconds: UInt64(delay * 1e9))
                     guard !Task.isCancelled, let self,
@@ -6510,6 +9404,46 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
 
     private func recomputeNow() {
         guard running else { return }
+        // 授權閘門（第21項）：每秒以 manager 現值
+        // 複核，撤銷/關精確即使回呼遺漏也至多 1 秒
+        // 縮回 6m 明示，不等舊投影過期。持續問題
+        // 以當下錨點重發（狀態經現值驗證為真，
+        // 非舊投影洗新鮮度），膠囊不因錨點逾
+        // freshnessWindowS 退化成「資料過期」丟失
+        // 設定引導。恢復時清授權閂並重啟定位，
+        // 輸入已清空、等新 fix，不復活舊投影。
+        let currentIssue = currentAuthorizationIssue()
+        if let currentIssue {
+            authorizationIssue = currentIssue
+            // 統一失效（只在仍有 task/cache/輸入時
+            // bump，每秒複核不重複）：取消在途、清
+            // 快取，保留退避/deadline。
+            invalidateRoadData()
+            pendingHotRequery = false; pendingHotLoc = nil
+            latchFailure(
+                status: "error",
+                text: RoadAhead.authorizationText(
+                    currentIssue,
+                    deferred: authorizationRequestDeferred),
+                at: now)
+            return
+        }
+        if authorizationIssue != nil {
+            authorizationIssue = nil
+            // 恢復不復活舊路：殘留快取統一失效，
+            // 等新 fix＋新查詢（backoff 不重置）。
+            invalidateRoadData()
+            clearLocationInputs()
+            if failureStatus == "error" {
+                failureAt = nil; failureText = ""
+            }
+            if appliedLoad?.suspended != true {
+                manager?.startUpdatingLocation()
+                if CLLocationManager.headingAvailable() {
+                    manager?.startUpdatingHeading()
+                }
+            }
+        }
         // 失敗不復活：無失敗後的新定位時，計時器/羅盤
         // recompute 一律維持失敗狀態，不拿失敗前輸入重算
         // 道路層。新定位（fix 時刻 > 失敗時刻）才解閂。
@@ -6526,7 +9460,8 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         guard let loc = lastLoc else {
             resetHysteresisState()
             emit(status: "waiting", text: "前方車路：定位中…",
-                 waitingReason: .locating)
+                 waitingReason: .locating,
+                 suppression: "noLocation")
             return
         }
         let acc = loc.horizontalAccuracy
@@ -6549,7 +9484,8 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
             emit(status: "poorGPS",
                  text: "前方車路：定位過期，道路層已縮回 6 公尺",
                  accuracy: acc >= 0 ? acc : nil,
-                 anchor: max(lastLocAt, 0))
+                 anchor: max(lastLocAt, 0),
+                 suppression: "locExpired")
             return
         }
         // 朝向：courseStep 純函式遲滯（進速度下界
@@ -6586,6 +9522,16 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
             heading = headingDeg; headingAcc = headingAccuracyDeg
             headingMagneticUsed = headingMagnetic
         }
+        // 朝向來源診斷（第29項）：course/true/magnetic/
+        // none，log 不再只看 headingDeg 猜來源。
+        let headingSource = heading == nil ? "none"
+            : useCourse
+                ? RoadAhead.HeadingSource.course.rawValue
+                : headingMagneticUsed
+                    ? RoadAhead.HeadingSource
+                        .compassMagnetic.rawValue
+                    : RoadAhead.HeadingSource
+                        .compassTrue.rawValue
         // 本次投影的新鮮度錨點：定位與所用朝向來源取舊者
         // （course 來自同一筆 fix，錨點即定位錨點）。
         // 錨點以 uptime 基準回推連續年齡（effAnchor），
@@ -6619,7 +9565,9 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
                  accuracy: acc, heading: heading,
                  headingAcc: headingAcc, anchor: anchor,
                  waitingReason: info.reason,
-                 retryInS: info.retryInS)
+                 retryInS: info.retryInS,
+                 suppression: "cacheExpired",
+                 headingSource: headingSource)
             return
         }
         // 空間過期（帶遲滯）：已離開查詢覆蓋範圍（前方
@@ -6631,7 +9579,8 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
             latitude: center.latitude, longitude: center.longitude))
         spatialValidLatched = RoadAhead.updateSpatialLatch(
             previous: spatialValidLatched,
-            distFromCenterM: distFromCenter)
+            distFromCenterM: distFromCenter,
+            hot: hotParameters)
         guard spatialValidLatched
         else {
             resetRoadLatch()
@@ -6644,16 +9593,297 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
                  accuracy: acc, heading: heading,
                  headingAcc: headingAcc, anchor: anchor,
                  waitingReason: info.reason,
-                 retryInS: info.retryInS)
+                 retryInS: info.retryInS,
+                 suppression: "spatialExpired",
+                 headingSource: headingSource)
             return
         }
         let cosLat = cos(center.latitude * .pi / 180)
         let userE = (loc.coordinate.longitude - center.longitude)
             * 111320 * cosLat
         let userN = (loc.coordinate.latitude - center.latitude) * 110540
-        let evaluation = RoadAhead.evaluateDetailed(
-            ways: ways, userE: userE, userN: userN,
-            headingDeg: heading, triggerState: &triggerState)
+        // 第28項：閘門全過後只快照派工背景 evaluate，
+        // MainActor 立即返回處理警告 publish；結果
+        // 經 completeEvaluation 複核後才套用發布。
+        evaluationSeq += 1
+        dispatchEvaluation(EvaluationContext(
+            seq: evaluationSeq, generation: generation,
+            epoch: evaluationEpoch, ways: ways,
+            userE: userE, userN: userN, heading: heading,
+            headingAcc: headingAcc,
+            headingMagneticUsed: headingMagneticUsed,
+            headingSource: headingSource, acc: acc,
+            anchor: anchor, dispatchUpNow: upNow,
+            dispatchContNow: contNow,
+            cacheIncomplete: cacheIncomplete,
+            droppedNearestDistFromCenterM:
+                cacheDroppedNearestDistFromCenterM,
+            incompleteRelevanceUnknown:
+                cacheIncompleteRelevanceUnknown,
+            strideMaxDeviationM: cacheStrideMaxDeviationM,
+            strideDeviationDistFromCenterM:
+                cacheStrideDeviationDistFromCenterM,
+            inputFingerprint: String(
+                format: "%.3f|%.2f|%.2f|%.2f|%.2f|%.3f|%d",
+                anchor, heading, acc, userE, userN,
+                lastSuccessAt, ways.count),
+            hot: hotParameters, triggerState: triggerState,
+            isPreciseLatched: isPreciseLatched,
+            hasRoadLatched: hasRoadLatched,
+            extendedSince: extendedSince,
+            absentSince: absentSince,
+            latchedRoadID: latchedRoadID,
+            displayAnchorFloor: displayAnchorFloor,
+            displayNearestM: displayNearestM,
+            displayNearestRoadID: displayNearestRoadID,
+            displayNearestAnchor: displayNearestAnchor,
+            cacheAgeS: max(0, Int(contNow - lastSuccessAt)),
+            cacheWays: ways.count, queryPhase: queryPhase,
+            queryHost: queryHost, queryDetail: queryDetail))
+    }
+
+    /// 背景 evaluate 派工（第28項）：同時一筆在途，
+    /// 在途期間新快照只保留最新 pending（被合併的
+    /// 中間筆計數），utility queue 不與警告推論/
+    /// MainActor publish 搶優先級。派工退避閘門：
+    /// 距上次派工須達 max(load 間隔, min(2s, 上次
+    /// 耗時))，失效同輸入另退避；未到期快照留
+    /// pending 並排 wakeup，錨點不洗新鮮度。
+    private func dispatchEvaluation(
+        _ ctx: EvaluationContext) {
+        if evaluationInFlightSeq != nil {
+            if pendingEvaluation != nil {
+                WebDiagnostics.shared.noteMapDrop(
+                    consumer: "evaluate",
+                    reason: "coalesced")
+            }
+            pendingEvaluation = ctx
+            return
+        }
+        // 新輸入/換查詢（指紋變）重置失效退避；
+        // 耗時間隔退避不重置（perf 保護）。
+        if let invalid = invalidEvaluationFingerprint,
+           invalid != ctx.inputFingerprint {
+            invalidEvaluationFingerprint = nil
+            invalidEvaluationBackoffUntil = 0
+        }
+        let load = appliedLoad ?? currentLoadParams()
+        let interval = RoadAhead.evaluateDispatchIntervalS(
+            loadIntervalS: load.recomputeIntervalS,
+            lastDurationS: lastEvaluateDurationS)
+        var allowedAt = lastEvaluationDispatchAt + interval
+        if invalidEvaluationFingerprint
+            == ctx.inputFingerprint {
+            allowedAt = max(allowedAt,
+                            invalidEvaluationBackoffUntil)
+        }
+        if now < allowedAt {
+            if pendingEvaluation != nil,
+               pendingEvaluation?.seq != ctx.seq {
+                WebDiagnostics.shared.noteMapDrop(
+                    consumer: "evaluate",
+                    reason: "coalesced")
+            }
+            pendingEvaluation = ctx
+            scheduleEvaluationWakeup(at: allowedAt)
+            return
+        }
+        evaluationWakeup?.cancel()
+        evaluationWakeup = nil
+        lastEvaluationDispatchAt = now
+        evaluationInFlightSeq = ctx.seq
+        evaluationQueue.async { [weak self] in
+            var trigger = ctx.triggerState
+            let started = RoadAhead.continuousNow()
+            let evaluation = RoadAhead.evaluateDetailed(
+                ways: ctx.ways, userE: ctx.userE,
+                userN: ctx.userN, headingDeg: ctx.heading,
+                triggerState: &trigger, hot: ctx.hot,
+                accuracyM: ctx.acc,
+                cacheIncomplete: ctx.cacheIncomplete,
+                droppedNearestDistFromCenterM:
+                    ctx.droppedNearestDistFromCenterM,
+                incompleteRelevanceUnknown:
+                    ctx.incompleteRelevanceUnknown,
+                strideMaxDeviationM: ctx.strideMaxDeviationM,
+                strideDeviationDistFromCenterM:
+                    ctx.strideDeviationDistFromCenterM)
+            let duration = max(
+                RoadAhead.continuousNow() - started, 0)
+            Task(priority: .utility) { @MainActor [weak self] in
+                self?.completeEvaluation(
+                    ctx, evaluation: evaluation,
+                    updatedTriggerState: trigger,
+                    durationS: duration)
+            }
+        }
+    }
+
+    /// 退避到期喚醒 pending 派工：只派仍為最新且
+    /// 世代/epoch 相符者；閘門未開由 dispatch 再排。
+    private func scheduleEvaluationWakeup(
+        at allowedAt: TimeInterval) {
+        evaluationWakeup?.cancel()
+        let delay = max(allowedAt - now, 0)
+        evaluationWakeup = Task(priority: .utility) { @MainActor [weak self] in
+            try? await Task.sleep(
+                nanoseconds: UInt64(delay * 1e9))
+            guard !Task.isCancelled, let self,
+                  self.running,
+                  self.evaluationInFlightSeq == nil,
+                  let pending = self.pendingEvaluation
+            else { return }
+            self.evaluationWakeup = nil
+            self.pendingEvaluation = nil
+            guard pending.generation == self.generation,
+                  pending.epoch == self.evaluationEpoch,
+                  pending.seq == self.evaluationSeq else {
+                WebDiagnostics.shared.noteMapDrop(
+                    consumer: "evaluate", reason: "superseded")
+                return
+            }
+            self.dispatchEvaluation(pending)
+        }
+    }
+
+    /// 背景 evaluate 完成套用（第28項）：先取走
+    /// pending 再決定（pending 優先，不被 recompute
+    /// 插隊丟棄），複核世代/epoch/授權/降載/快取/
+    /// 錨點年齡。錨點年齡 ≤1s 照發布保遲滯鏈；更舊
+    /// 且有更新 pending 不發布舊投影，但
+    /// updatedTriggerState 注入 pending（失效分支
+    /// 亦然）遲滯鏈不斷。失效不 force 繞閘重派：
+    /// 同輸入退避，降級 emit 經 recompute 但派工
+    /// 閘門把關。
+    private func completeEvaluation(
+        _ ctx: EvaluationContext,
+        evaluation: RoadAhead.Evaluation,
+        updatedTriggerState: RoadAhead.TriggerState,
+        durationS: Double) {
+        guard evaluationInFlightSeq == ctx.seq else { return }
+        evaluationInFlightSeq = nil
+        lastEvaluateDurationS = durationS
+        // pending 優先：先取走再決定發布/重算。
+        var pending = pendingEvaluation
+        pendingEvaluation = nil
+        let pendingValid = pending.map {
+            running
+                && $0.generation == generation
+                && $0.epoch == evaluationEpoch
+                && $0.seq > ctx.seq
+                && $0.seq == evaluationSeq
+        } ?? false
+        if pending != nil, !pendingValid {
+            WebDiagnostics.shared.noteMapDrop(
+                consumer: "evaluate", reason: "superseded")
+            pending = nil
+        }
+        refreshLoadParams()
+        // 錨點有效年齡取 uptime/連續兩鐘較大者：背景
+        // 計算期間睡眠，醒來舊投影立即過期不套用。
+        let anchorAge = max(
+            now - ctx.anchor,
+            (netNow - ctx.dispatchContNow)
+                + (ctx.dispatchUpNow - ctx.anchor))
+        let valid = running
+            && generation == ctx.generation
+            && evaluationEpoch == ctx.epoch
+            && appliedLoad?.suspended != true
+            && currentAuthorizationIssue() == nil
+            && failureAt == nil
+            && queryCenter != nil
+            && netNow - lastSuccessAt
+                <= RoadAhead.Parameters.cacheTTLS
+            && anchorAge
+                <= RoadAhead.Parameters.locExpiryS
+        let decision = RoadAhead.evaluationCompletionDecision(
+            valid: valid, anchorAgeS: anchorAge,
+            hasNewerPending: pendingValid)
+        switch decision {
+        case .publish:
+            invalidEvaluationFingerprint = nil
+            invalidEvaluationBackoffUntil = 0
+            finishEvaluation(
+                ctx, evaluation: evaluation,
+                updatedTriggerState: updatedTriggerState)
+        case .skipStalePublish:
+            // 舊投影不發布覆蓋新輸入；遲滯鏈經
+            // triggerState 注入 pending 續接。
+            WebDiagnostics.shared.noteMapDrop(
+                consumer: "evaluate",
+                reason: "staleProjection")
+            triggerState = updatedTriggerState
+        case .invalid:
+            WebDiagnostics.shared.noteMapDrop(
+                consumer: "evaluate",
+                reason: !running
+                    || generation != ctx.generation
+                    ? "staleGeneration"
+                    : evaluationEpoch != ctx.epoch
+                        ? "staleEpoch" : "expired")
+            // 同 anchor/input 失效退避：間隔取耗時
+            // 退避公式，成功/換查詢/新輸入重置。
+            if running, generation == ctx.generation,
+               evaluationEpoch == ctx.epoch {
+                let load = appliedLoad
+                    ?? currentLoadParams()
+                invalidEvaluationFingerprint =
+                    ctx.inputFingerprint
+                invalidEvaluationBackoffUntil = now
+                    + RoadAhead.evaluateDispatchIntervalS(
+                        loadIntervalS:
+                            load.recomputeIntervalS,
+                        lastDurationS: durationS)
+            }
+        }
+        if var pending {
+            // 遲滯鏈續接：pending 快照的閂前值是派工
+            // 當下舊值，注入本筆 updatedTriggerState
+            // （發布/跳過舊投影/失效皆然），背景化不
+            // 跳過遲滯轉移。發布時其餘閂同鏈注入；
+            // 未發布時其餘閂維持 pending 快照值。
+            pending.triggerState = decision == .publish
+                ? triggerState : updatedTriggerState
+            if decision == .publish {
+                pending.isPreciseLatched = isPreciseLatched
+                pending.hasRoadLatched = hasRoadLatched
+                pending.extendedSince = extendedSince
+                pending.absentSince = absentSince
+                pending.latchedRoadID = latchedRoadID
+                pending.displayAnchorFloor =
+                    displayAnchorFloor
+                pending.displayNearestM = displayNearestM
+                pending.displayNearestRoadID =
+                    displayNearestRoadID
+                pending.displayNearestAnchor =
+                    displayNearestAnchor
+            }
+            dispatchEvaluation(pending)
+            return
+        }
+        // 無 pending 的同世代失效：以當下輸入重算
+        // 降級 emit；若重算達派工，閘門退避把關，
+        // 不 force 繞閘忙迴圈。
+        if decision == .invalid, running,
+           generation == ctx.generation,
+           evaluationEpoch == ctx.epoch {
+            recompute(force: true)
+        }
+    }
+
+    /// evaluate 結果套用與狀態組裝（MainActor 輕量段）：
+    /// 只讀快照 ctx 與背景結果，遲滯閂寫回 service
+    /// 供下一筆 pending 續接，發布走既有 publish
+    /// 節流/錨點不重蓋章。
+    private func finishEvaluation(
+        _ ctx: EvaluationContext,
+        evaluation: RoadAhead.Evaluation,
+        updatedTriggerState: RoadAhead.TriggerState) {
+        triggerState = updatedTriggerState
+        displayNearestM = ctx.displayNearestM
+        displayNearestRoadID = ctx.displayNearestRoadID
+        displayNearestAnchor = ctx.displayNearestAnchor
+        let p = RoadAhead.Parameters.self
         let segs = evaluation.segments
         let nearest = evaluation.nearest
         let onRoad = evaluation.onRoad
@@ -6666,8 +9896,8 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         // 不閃爍。精確才畫多邊形，不精確仍給區間距離與
         // 可見狀態（主畫面膠囊）。
         isPreciseLatched = RoadAhead.updatePreciseLatch(
-            previous: isPreciseLatched, accuracyM: acc,
-            headingAccuracyDeg: headingAcc)
+            previous: ctx.isPreciseLatched, accuracyM: ctx.acc,
+            headingAccuracyDeg: ctx.headingAcc)
         let precise = isPreciseLatched
         // hold 計時與新鮮度錨點同基準（anchor），不用
         // recompute 牆鐘 now：避免下游先因錨點過期縮回、
@@ -6675,13 +9905,13 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         // displayAnchorFloor 擋 course→羅盤切換的錨點
         // 短暫倒退拉長 hold。閂綁最近路段身分（onRoad
         // 時 nearestInfo 已採所在路面歸屬）。
-        let displayAnchor = max(anchor, displayAnchorFloor)
+        let displayAnchor = max(ctx.anchor, ctx.displayAnchorFloor)
         displayAnchorFloor = displayAnchor
         let display = RoadAhead.roadDisplayStep(
-            previous: .init(hasRoad: hasRoadLatched,
-                            extendedSince: extendedSince,
-                            absentSince: absentSince,
-                            roadID: latchedRoadID),
+            previous: .init(hasRoad: ctx.hasRoadLatched,
+                            extendedSince: ctx.extendedSince,
+                            absentSince: ctx.absentSince,
+                            roadID: ctx.latchedRoadID),
             nearestM: nearest, precise: precise,
             anchor: displayAnchor,
             roadID: nearestInfo.flatMap {
@@ -6689,7 +9919,7 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
                     ? RoadAhead.RoadIdentity(
                         id: $0.wayId, isArea: $0.isArea)
                     : nil
-            })
+            }, hot: ctx.hot)
         hasRoadLatched = display.hasRoad
         extendedSince = display.extendedSince
         absentSince = display.absentSince
@@ -6705,10 +9935,12 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         // 二次把關造成閃爍（nearest 恆0 時 hasRoad 必真）。
         s.onRoad = onRoad
         s.sideRoad = sideHint != nil && !s.onRoad
-        // 截斷不完整且無正證據（前方/在路/側邊皆無）：
-        // 查無路可能是被截掉的路，降 waiting 縮回
-        // 6m，不假判 noRoad。有正證據照顯示。
-        let incompleteNoRoad = cacheIncomplete
+        // 兩級 incomplete：只有 Relevant（丟棄幾何
+        // 可能交決策區）且無正證據（前方/在路/側邊
+        // 皆無）才擋 noRoad 降 waiting 縮回 6m；
+        // Far 只 diag 不影響 status。有正證據維持
+        // ok/onRoad/sideRoad，文案加「·地圖不完整」。
+        let incompleteNoRoad = evaluation.incompleteRelevant
             && !hasRoad && !s.onRoad && !s.sideRoad
         s.status = precise
             ? (s.onRoad ? "onRoad" : hasRoad ? "ok"
@@ -6720,50 +9952,136 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
             : RoadAhead.Parameters.visionRangeM
         s.segments = extended && hasRoad && precise ? segs : []
         s.nearestRoadM = precise && hasRoad ? nearest : nil
-        s.accuracyM = acc
-        s.headingDeg = heading
-        s.headingAccuracyDeg = headingAcc
-        s.queryStatus = queryStatus
-        s.updatedUptime = anchor
+        s.accuracyM = ctx.acc
+        s.headingDeg = ctx.heading
+        s.headingAccuracyDeg = ctx.headingAcc
+        // 結構化診斷（第29項）：rawNearest 不被精確/
+        // 車路閂吞、抑制原因明示、cache/heading 來源/
+        // trigger miss 一併帶出供 map log 與 export。
+        s.rawNearestRoadM = nearest
+        s.precise = precise
+        s.suppressionReason =
+            incompleteNoRoad ? "incomplete"
+            : (s.nearestRoadM != nil
+                || (precise && s.onRoad)) ? "none"
+            : !precise ? "imprecise"
+            : s.sideRoad ? "sideOnly"
+            : extended ? "holdAbsent" : "roadLatch"
+        s.headingSource = ctx.headingSource
+        s.triggerDiag = evaluation.triggerDiag
+        // 診斷欄用快照值（第28項）：套用當下 query
+        // 狀態可能已進下一輪，不混入本筆投影。
+        s.cacheAgeS = ctx.cacheAgeS
+        s.cacheWays = ctx.cacheWays
+        s.cacheIncomplete = ctx.cacheIncomplete
+            || evaluation.incompleteFar
+            || evaluation.incompleteRelevant
+        s.incompleteFar = evaluation.incompleteFar
+        s.incompleteRelevant = evaluation.incompleteRelevant
+        s.queryPhase = ctx.queryPhase
+        s.queryHost = ctx.queryHost
+        s.queryDetail = ctx.queryDetail
+        s.updatedUptime = ctx.anchor
         // 降級原因分流標籤：不精確（poorGPS）依定位/
         // 朝向/磁北分流；precise 但在遲滯帶內（誤差
         // 超進入門檻）同樣前置標籤，降級不可見修復。
         let reasonTag = RoadAhead.degradedReasonLabel(
-            accuracyM: acc, headingAccuracyDeg: headingAcc,
-            headingMagnetic: headingMagneticUsed) + "·"
+            accuracyM: ctx.acc, headingAccuracyDeg: ctx.headingAcc,
+            headingMagnetic: ctx.headingMagneticUsed) + "·"
         let inHysteresisBand = precise
-            && (acc > p.gpsExtendMaxAccuracyM
-                || (headingAcc ?? .infinity)
+            && (ctx.acc > p.gpsExtendMaxAccuracyM
+                || (ctx.headingAcc ?? .infinity)
                     > p.headingExtendMaxAccuracyDeg)
         if hasRoad {
-            s.statusText = RoadAhead.distanceText(
-                nearestM: nearest ?? 0, accuracyM: acc,
-                headingAccuracyDeg: headingAcc, precise: precise,
-                onRoad: s.onRoad,
-                angleDeg: nearestInfo?.angleDeg ?? 90,
-                widthM: nearestInfo?.widthM,
-                widthErrorCoeff:
-                    nearestInfo?.widthErrorCoeff ?? 0,
-                headingMagnetic: headingMagneticUsed)
+            // 文案數字平滑（只影響顯示數字，真值
+            // nearest/nearestRoadM/閂全用未平滑值）：
+            // 同路段且錨點在新鮮度窗內才沿用前值；
+            // onRoad/無 nearest 時重置，下次入路
+            // 數字從真值起算不繼承舊平滑。
+            let shownNearest: Double? = {
+                guard let nearest, !s.onRoad else {
+                    displayNearestM = nil
+                    displayNearestRoadID = nil
+                    return nil
+                }
+                let roadID = nearestInfo.flatMap {
+                    $0.wayId != 0
+                        ? RoadAhead.RoadIdentity(
+                            id: $0.wayId, isArea: $0.isArea)
+                        : nil
+                }
+                let previous = (roadID != nil
+                    && roadID == displayNearestRoadID
+                    && displayAnchor - displayNearestAnchor
+                        <= RoadAhead.Parameters
+                            .freshnessWindowS)
+                    ? displayNearestM : nil
+                let shown = RoadAhead.smoothedDisplayNearestM(
+                    previous: previous, rawM: nearest)
+                displayNearestM = shown
+                displayNearestRoadID = roadID
+                displayNearestAnchor = displayAnchor
+                return shown
+            }()
+            // 結構化顯示語意與文案同源（distanceDisplay
+            // 單一判定 kind/區間/不確定度）：PiP/DTO
+            // 消費 State 欄位，不解析 statusText。
+            // nearest 缺失（hold 無當下路）不給距離
+            // 宣稱：kind=none、顯示欄清空，文案維持
+            // 未提示語意不假報腳邊。
+            if nearest == nil, !s.onRoad {
+                s.statusText = (precise && !inHysteresisBand)
+                    ? "前方車路：未提示不代表無路口"
+                    : reasonTag
+                        + "前方車路：未提示不代表無路口"
+            } else {
+                let display = RoadAhead.distanceDisplay(
+                    nearestM: nearest ?? 0, accuracyM: ctx.acc,
+                    headingAccuracyDeg: ctx.headingAcc,
+                    precise: precise, onRoad: s.onRoad,
+                    angleDeg: nearestInfo?.angleDeg ?? 90,
+                    widthM: nearestInfo?.widthM,
+                    widthErrorCoeff:
+                        nearestInfo?.widthErrorCoeff ?? 0,
+                    headingMagnetic: ctx.headingMagneticUsed,
+                    roadExitM: ctx.hot.roadExitM,
+                    displayNearestM: shownNearest)
+                s.statusText = display.text
+                s.displayNearestM = display.displayNearestM
+                s.uncertaintyM = display.uncertaintyM
+                s.distanceKind = display.kind
+                s.intervalLoM = display.intervalLoM
+                s.intervalHiM = display.intervalHiM
+            }
+            // 側邊結構化方向（與前方距離並存，消費端
+            // 組合後綴不互斥吞距離）；onRoad 時不帶。
+            if let sideHint, !s.onRoad {
+                s.sideDirection = sideHint.direction
+                s.sideShallow = sideHint.shallow
+            }
             // 前方入路距離之外，側緣迫近另行附加（不報
             // 距離）；路緣已在腳邊（nearest<1）不重複。
             if let sideHint, !s.onRoad,
                (nearest ?? 0) >= 1 {
                 s.statusText += RoadAhead.sideRoadText(
-                    sideHint, accuracyM: acc,
-                    headingAccuracyDeg: headingAcc,
+                    sideHint, accuracyM: ctx.acc,
+                    headingAccuracyDeg: ctx.headingAcc,
                     precise: precise,
-                    headingMagnetic: headingMagneticUsed,
+                    headingMagnetic: ctx.headingMagneticUsed,
                     appendix: true)
             }
         } else if let sideHint {
             // 路只到側邊：弱提示文案區分側邊/前方，
-            // 不進 nearest、不延伸雷達、不假報距離。
+            // 不進 nearest、不擴大雷達顯示、不假報距離。
+            // 結構化 kind=sideOnly＋方向，消費端不猜字串。
+            s.distanceKind = "sideOnly"
+            s.sideDirection = sideHint.direction
+            s.sideShallow = sideHint.shallow
             s.statusText = RoadAhead.sideRoadText(
-                sideHint, accuracyM: acc,
-                headingAccuracyDeg: headingAcc,
+                sideHint, accuracyM: ctx.acc,
+                headingAccuracyDeg: ctx.headingAcc,
                 precise: precise,
-                headingMagnetic: headingMagneticUsed)
+                headingMagnetic: ctx.headingMagneticUsed)
         } else {
             s.statusText = incompleteNoRoad
                 ? ((precise && !inHysteresisBand)
@@ -6788,6 +10106,14 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
             s.widthSource = attribution.widthSource.rawValue
             s.nearestWidthM = attribution.widthM
             s.statusText += attribution.widthSource.note
+        }
+        // 有正證據＋Relevant：狀態照常，文案短後綴
+        // 明示地圖不完整（無正證據已走 incomplete
+        // waiting 文案，不重複加）。
+        if evaluation.incompleteRelevant,
+           hasRoad || s.onRoad || s.sideRoad,
+           !s.statusText.contains("地圖不完整") {
+            s.statusText += "·地圖不完整"
         }
         publish(s)
     }
@@ -6818,7 +10144,8 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
             speedAccuracyMps: loc.speedAccuracy,
             radialSpeedMps: nil,
             centerShiftM: queryCenterShiftM,
-            moveCandidateAgeS: 0, moveCandidateNewFix: false)
+            moveCandidateAgeS: 0, moveCandidateNewFix: false,
+            hot: hotParameters)
         let nextQueryInS = lastAttemptAt
             + schedule.effectiveIntervalS - netNow
         // 全站被 per-endpoint deadline 封住時，退避
@@ -6844,21 +10171,42 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
 
     /// anchor 缺省為事件時刻（等待/失敗等純事件狀態，
     /// 無道路投影）；recompute 傳入最舊輸入錨點。
+    /// suppression/headingSource 為第29項診斷欄：
+    /// 未明示時依 status/waitingReason 與羅盤磁北
+    /// 旗標推定（course 來源呼叫端須明示）。
     private func emit(status: String, text: String,
                       accuracy: Double? = nil,
                       heading: Double? = nil,
                       headingAcc: Double? = nil,
                       anchor: TimeInterval? = nil,
                       waitingReason: RoadAhead.WaitingReason? = nil,
-                      retryInS: Int? = nil) {
+                      retryInS: Int? = nil,
+                      suppression: String? = nil,
+                      headingSource: String? = nil) {
         var s = RoadAhead.State()
         s.status = status; s.statusText = text
         s.accuracyM = accuracy
         s.headingDeg = heading
         s.headingAccuracyDeg = headingAcc
-        s.queryStatus = queryStatus
         s.waitingReason = waitingReason?.rawValue
         s.retryInS = retryInS
+        s.precise = isPreciseLatched
+        s.suppressionReason = suppression ?? {
+            switch status {
+            case "off": return "off"
+            case "headingUnknown": return "headingUnknown"
+            case "waiting":
+                return waitingReason == .loadShed
+                    ? "loadShed"
+                    : waitingReason == .locating
+                        ? "noLocation" : "waiting"
+            default: return "failure"
+            }
+        }()
+        s.headingSource = headingSource
+            ?? (heading == nil ? "none"
+                : headingMagnetic ? "magnetic" : "true")
+        fillDiag(&s)
         s.updatedUptime = anchor ?? now
         publish(s, force: true)
     }
@@ -6868,9 +10216,21 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
     /// 輸入側，不在此清）。
     private func resetRoadLatch(
         clearAngleModes: Bool = false) {
+        // 第28項：任一遲滯重置（降級早退/換幾何/hot/
+        // start/stop）即作廢在途與 pending evaluate，
+        // 背景算完的舊投影不得在降級後復活延伸。
+        evaluationEpoch += 1
+        pendingEvaluation = nil
+        evaluationWakeup?.cancel()
+        evaluationWakeup = nil
+        invalidEvaluationFingerprint = nil
+        invalidEvaluationBackoffUntil = 0
         hasRoadLatched = false
         extendedSince = nil; absentSince = nil
         latchedRoadID = nil
+        displayNearestM = nil
+        displayNearestRoadID = nil
+        displayNearestAnchor = -1e9
         triggerState.resetTriggerLatches()
         if clearAngleModes { triggerState.angleModes = [:] }
         displayAnchorFloor = -1e9
@@ -6907,7 +10267,15 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         guard pendingState != state,
               now - pendingState.updatedUptime
                   <= RoadAhead.Parameters.freshnessWindowS
-        else { return }
+        else {
+            // 補送丟棄（第29項）：過期/與現值相同
+            // 分開計數，不再靜默 return。
+            WebDiagnostics.shared.noteMapDrop(
+                consumer: "publish",
+                reason: pendingState == state
+                    ? "flushDuplicate" : "flushStale")
+            return
+        }
         lastEmitAt = now
         state = pendingState; onState?(pendingState)
     }
@@ -6915,25 +10283,47 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         // 降載 label 進文案與 log：砍 GPS 精度/降頻後
         // 精確門檻過不了時，看得出是降載所致，不默默
         // 關閉道路層。note 空（nominal）不加文案，
-        // queryStatus 一律帶 load= 供 log 對照。
+        // loadLabel 欄一律帶 label 供 log 對照（第29項
+        // 拆欄，不再拼進 query 字串）。
         var s = s0
+        // 授權問題注入（第21項）：以共用中心現值
+        // 為準（單一路徑，不以 manager 是否建立
+        // 雙重阻擋），降載文案期間亦帶引導欄位；
+        // off 不帶。
+        authorizationIssue = currentAuthorizationIssue()
+        s.authorizationIssue = s.status == "off"
+            ? nil : authorizationIssue?.rawValue
         let load = appliedLoad ?? currentLoadParams()
         if !load.note.isEmpty,
            !s.statusText.hasSuffix(load.note) {
             s.statusText += load.note
         }
-        if !s.queryStatus.contains("load=") {
-            s.queryStatus += " load=\(load.label)"
-        }
+        s.loadLabel = load.label
         // 同錨點同內容重算（計時器拿舊輸入 recompute）
         // 不重發、不續命；pending 中間態已被本筆取代。
-        if s == state { pendingState = nil; return }
+        if s == state {
+            if pendingState != nil {
+                WebDiagnostics.shared.noteMapDrop(
+                    consumer: "publish",
+                    reason: "pendingSuperseded")
+            }
+            pendingState = nil
+            WebDiagnostics.shared.noteMapDrop(
+                consumer: "publish", reason: "dedup")
+            return
+        }
         // 節流發布（朝向更新頻繁），狀態變化即時
         if !force, now - lastEmitAt < 0.2,
            s.displayRangeM == state.displayRangeM,
            s.status == state.status {
             // 節流不吞最後一筆：存 pending（含原錨點），
-            // 計時器補送時保留原時間戳。
+            // 計時器補送時保留原時間戳；覆蓋舊 pending
+            // 的中間態丟棄計數（第29項）。
+            if pendingState != nil {
+                WebDiagnostics.shared.noteMapDrop(
+                    consumer: "publish",
+                    reason: "pendingOverwritten")
+            }
             pendingState = s; return
         }
         pendingState = nil

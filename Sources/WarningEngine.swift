@@ -185,9 +185,10 @@ private enum TrackingConfig {
     /// 距離移動平均窗長（幀）：框內深度前景中位數後再 MA 平滑；
     /// 接近方向繞過 MA（快速通道），只平滑遠離/靜止方向。
     static let distanceMAWindow = 5
-    // 追蹤三層幀數（消失預測 5／連續觸發 3／消失取消 5）為
+    // 追蹤三層幀數（消失預測／連續觸發／消失取消）為
     // 熱更新可調參數 predictMissFrames/warningTriggerFrames/
-    // warningCancelFrames（HotParameters，殼預設 5/3/5），
+    // warningCancelFrames（HotParameters，殼預設見
+    // HotUpdater.parameterDefaults），
     // 不在此寫死；時間上限 coastSeconds 與幀數 whichever-first。
 }
 
@@ -609,21 +610,40 @@ final class WarningEngine: ObservableObject {
                                       forKey: "autoSpeedEnabled")
             guard autoSpeedEnabled != oldValue else { return }
             if autoSpeedEnabled {
-                speedFusion.requestAuthorizationIfNeeded()
-                if isRunning { speedFusion.start() }
+                // 授權請求權集中協調者：偵測中只登記
+                // pending 不跳框（與 road 同一 defer
+                // 入口），閒置明確手勢才立即請求一框。
+                authorizationCoordinator.handle(
+                    .consumerEnabled,
+                    context: authorizationContext)
+                if isRunning {
+                    speedFusion.start()
+                } else {
+                    refreshAutoSpeedIdleStatusText()
+                }
             } else {
                 speedFusion.stop()
                 measuredSpeedMps = nil
                 measuredSpeedSource = nil
                 speedWarningMps = nil
                 speedStatusText = "自動步速：關閉（使用設定步速）"
+                if roadAheadEnabled {
+                    authorizationCoordinator.handle(
+                        .stateChanged,
+                        context: authorizationContext)
+                } else {
+                    authorizationCoordinator.cancelPending()
+                }
                 refreshSettingsSnapshot()
             }
         }
     }
     /// 前方車路（Overpass 線上查詢，預設關、持久化）：
-    /// 開啟當下才請求定位授權；偵測中查周圍30m車行道路，
-    /// 前方有車路雷達延伸10m（6-10m未偵測留空），無則6m。
+    /// 未偵測時開啟才立即請求定位授權；偵測中開啟只
+    /// 登記待請求，停止且回前景才跳系統授權框（第28
+    /// 項 display-only 隔離，授權框不暫停偵測）。
+    /// 偵測中查周圍30m車行道路，
+    /// 前方有車路時雷達顯示擴大到10m（僅地圖層，偵測上限仍6m，6-10m未偵測留空），無則顯示6m。
     /// display-only，不影響警告/綠燈。座標四捨五入送
     /// Overpass（主站 overpass-api.de 或備援站 overpass.kumi.systems），伺服器可能記錄 IP/UA，
     /// 關閉清快取。
@@ -633,15 +653,142 @@ final class WarningEngine: ObservableObject {
                                       forKey: "roadAheadEnabled")
             guard roadAheadEnabled != oldValue else { return }
             if roadAheadEnabled {
-                roadAheadService.requestAuthorizationIfNeeded()
-                if isRunning { roadAheadService.start() }
+                // 偵測中不跳授權框（系統框會使 App
+                // inactive、暫停偵測）：協調者只登記
+                // pending，停止且前景才 redeem 請求；
+                // 閒置明確手勢才立即請求一框。消費者
+                // 不得自行 request。
+                authorizationCoordinator.handle(
+                    .consumerEnabled,
+                    context: authorizationContext)
+                if isRunning {
+                    roadAheadService.start()
+                }
             } else {
-                roadAheadService.stop()
+                // 只關開關才清 guidance 相關狀態；
+                // 停止偵測不清（guidance 純推導）。
+                roadAheadService.stop(
+                    clearAuthorizationGuidance: true)
+                if autoSpeedEnabled {
+                    authorizationCoordinator.handle(
+                        .stateChanged,
+                        context: authorizationContext)
+                } else {
+                    authorizationCoordinator.cancelPending()
+                }
             }
         }
     }
     @Published private(set) var roadAheadState = RoadAhead.State.off
     private let roadAheadService = RoadAheadService()
+    /// 單一授權協調者：pending {location, motion}
+    /// 集合與請求權集中於此，消費者不得自行
+    /// request；偵測中只登記、停止尾段＋
+    /// didBecomeActive 共用 redeem 點一次一框。
+    private let authorizationCoordinator =
+        AuthorizationCoordinator()
+    /// 授權 guidance（純推導：center 狀態＋motion
+    /// ＋開關＋pending；停止偵測不清、只關開關才
+    /// 清）。ContentView 據此顯示文案/按鈕。
+    @Published private(set) var authorizationGuidanceText:
+        String?
+    @Published private(set) var authorizationNeedsSettings =
+        false
+    @Published private(set) var
+        authorizationNeedsMotionRequest = false
+    /// VoiceOver 授權文案：由 guidance 同一推導
+    /// （deferred/denied 變體；已授權回 nil 不噪音，
+    /// 授權未給絕不宣稱會查詢車路）。
+    var authorizationVoiceOverText: String? {
+        AuthorizationPlan.guidance(
+            context: authorizationContext,
+            pending: authorizationCoordinator.pending,
+            awaiting: authorizationCoordinator.awaiting)
+            .voiceOverText
+    }
+    private var authorizationContext:
+        AuthorizationPlan.Context {
+        AuthorizationPlan.Context(
+            isDetecting: isRunning,
+            appActive: UIApplication.shared
+                .applicationState == .active,
+            roadEnabled: roadAheadEnabled,
+            autoSpeedEnabled: autoSpeedEnabled,
+            locationIssue: SharedLocationAuthorization
+                .shared.state.issue,
+            motionState: speedFusion.motionAuthorizationState,
+            motionIssue: speedFusion.motionIssue)
+    }
+
+    /// 重推導 guidance 並同步 road deferred 旗標
+    /// （pending 含 location 時 road 文案明示待
+    /// 停止後請求）。協調者 onChange、授權廣播、
+    /// motion 狀態變化共用；MainActor 同步。
+    private func refreshAuthorizationGuidance() {
+        let context = authorizationContext
+        authorizationCoordinator.prune(context: context)
+        let guidance = AuthorizationPlan.guidance(
+            context: context,
+            pending: authorizationCoordinator.pending,
+            awaiting: authorizationCoordinator.awaiting)
+        if authorizationGuidanceText != guidance.text {
+            authorizationGuidanceText = guidance.text
+        }
+        if authorizationNeedsSettings
+            != guidance.needsSettings {
+            authorizationNeedsSettings =
+                guidance.needsSettings
+        }
+        if authorizationNeedsMotionRequest
+            != guidance.needsMotionRequest {
+            authorizationNeedsMotionRequest =
+                guidance.needsMotionRequest
+        }
+        if roadAheadEnabled {
+            if authorizationCoordinator.pending
+                .contains(.location) {
+                roadAheadService.deferAuthorizationRequest()
+            } else {
+                roadAheadService
+                    .noteAuthorizationRequestIssued()
+            }
+        }
+    }
+
+    /// 兌現延後授權請求：停止偵測尾段＋回前景
+    /// （didBecomeActive）共用 redeem 點，未偵測＋
+    /// 前景才跳一框；偵測中/背景保留 pending。
+    private func redeemAuthorizationIfIdle() {
+        authorizationCoordinator.handle(
+            .idleRedeem, context: authorizationContext)
+    }
+
+    /// 「授權步態」明確按鈕：冷啟動 persisted-on＋
+    /// motion notDetermined 打破跨 session 迴圈；
+    /// 偵測中按只登記 pending 不跳框。
+    func requestMotionAuthorizationFromUser() {
+        authorizationCoordinator.handle(
+            .explicitMotionRequest,
+            context: authorizationContext)
+    }
+
+    /// guidance 設定按鈕：開系統設定（定位/精確
+    /// 位置/健身與運動皆在此調整）。
+    func openAuthorizationSettings() {
+        guard let url = URL(
+            string: UIApplication.openSettingsURLString)
+        else { return }
+        UIApplication.shared.open(url)
+    }
+
+    /// auto-speed 閒置/冷啟動文案由 guidance 推導，
+    /// 不寫死「偵測啟動後量測」掩蓋授權問題。
+    private func refreshAutoSpeedIdleStatusText() {
+        guard autoSpeedEnabled, !isRunning else { return }
+        speedStatusText = authorizationGuidanceText.map {
+            "自動步速：\($0)"
+        } ?? "自動步速：偵測啟動後量測（GPS＋步態）"
+    }
     @Published private(set) var speedStatusText =
         "自動步速：關閉（使用設定步速）"
     @Published private(set) var measuredSpeedMps: Double?
@@ -874,10 +1021,193 @@ final class WarningEngine: ObservableObject {
     var pipArmedOrActive: Bool {
         pipPhase == .armed || pipPhase == .active
     }
-    /// PiP 狀態誠實文案（開關 UI 與狀態區共用）：背景續跑
-    /// 只在資格齊備時宣稱，不支援多工相機/未武裝/失敗一律
-    /// 明示切背景暫停；續跑耗電較高全分支揭露。
-    var pipStatusText: String {
+    /// map consumer drop 轉換計數鍵（DTO/PiP/段丟棄）：
+    /// noteMapDrop 每呼叫累計，組包/繪幀逐幀同狀態
+    /// 只在 key 轉換時計一次，不逐幀灌水。WebBridge
+    /// extension 同檔外存取，故 internal。
+    var lastDtoRoadDropKey: String? = nil
+    var lastDtoSegmentDropKey: String? = nil
+    var lastPipRoadDropKey: String? = nil
+
+    /// PiP 顯示單一推導（pill/chip/全文同源）：
+    /// ContentView pill、chip 與狀態全文只消費本
+    /// 結構，不各自依 phase 猜文案（舊 pill 只顯示
+    /// 開/關、與 statusText 不一致）。kind 底色
+    /// 等級：neutral=關閉、info=資格齊備可續跑
+    /// （非安全宣稱、永不綠）、degraded=降級/未
+    /// 武裝/失敗（琥珀，永不白底）、unsafe=浮窗
+    /// 在但偵測已暫停（紅）。
+    enum PipDisplayKind: Equatable {
+        case neutral, info, degraded, unsafe
+    }
+    struct PipDisplayState: Equatable {
+        var kind: PipDisplayKind
+        var pillText: String
+        var chipText: String
+        var fullText: String
+    }
+    var pipDisplayState: PipDisplayState {
+        let full = pipFullStatusText
+        guard pipEnabled else {
+            return PipDisplayState(
+                kind: .neutral, pillText: "PiP 關",
+                chipText: "PiP 關", fullText: full)
+        }
+        let eligible = pipBackgroundContinuationEligible
+        switch pipPhase {
+        case .active:
+            if !isRunning {
+                return PipDisplayState(
+                    kind: .unsafe,
+                    pillText: "PiP 浮窗中·已暫停",
+                    chipText: "PiP 已暫停", fullText: full)
+            }
+            return eligible
+                ? PipDisplayState(
+                    kind: .info,
+                    pillText: "PiP 浮窗中·背景續跑",
+                    chipText: "PiP 續跑中", fullText: full)
+                : PipDisplayState(
+                    kind: .degraded,
+                    pillText: "PiP 浮窗中·切背景暫停",
+                    chipText: "PiP 切背景暫停",
+                    fullText: full)
+        case .armed:
+            if !isRunning {
+                return PipDisplayState(
+                    kind: .degraded,
+                    pillText: "PiP 已武裝·未偵測",
+                    chipText: "PiP 已武裝", fullText: full)
+            }
+            return eligible
+                ? PipDisplayState(
+                    kind: .info,
+                    pillText: "PiP 已武裝·切背景續跑",
+                    chipText: "PiP 已武裝", fullText: full)
+                : PipDisplayState(
+                    kind: .degraded,
+                    pillText: "PiP 已武裝·切背景暫停",
+                    chipText: "PiP 切背景暫停",
+                    fullText: full)
+        case .failed:
+            return PipDisplayState(
+                kind: .degraded,
+                pillText: "PiP 浮起失敗·切背景暫停",
+                chipText: "PiP 失敗", fullText: full)
+        case .dismissed:
+            return PipDisplayState(
+                kind: .degraded,
+                pillText: "PiP 已收起·切背景暫停",
+                chipText: "PiP 已收起", fullText: full)
+        case .idle:
+            return PipDisplayState(
+                kind: .degraded,
+                pillText: isRunning
+                    ? "PiP 未武裝·切背景暫停"
+                    : "PiP 開·未偵測",
+                chipText: "PiP 未武裝", fullText: full)
+        }
+    }
+    /// PiP 狀態全文（消費 pipDisplayState 單一推導，
+    /// 與 pill/chip 不矛盾）。
+    var pipStatusText: String { pipDisplayState.fullText }
+
+    /// 車路 pill 單一推導（ContentView 接線消費）：
+    /// text 帶開/降級/在車道/側邊/等待/過期/關，
+    /// level 底色等級（neutral/info/degraded/
+    /// unsafe；降級/過期永不白底或綠，info 只代表
+    /// 精確無降級、非安全宣稱），fullText 與
+    /// ContentView roadAheadStatusText 同源語意
+    /// （開關/未偵測/授權/新鮮度/上限說明），整合
+    /// 時 ContentView 改消費本推導取代私有重算。
+    struct RoadPillDisplay: Equatable {
+        var text: String
+        var level: PipDisplayKind
+        var fullText: String
+    }
+    var roadPillText: RoadPillDisplay {
+        guard roadAheadEnabled else {
+            return RoadPillDisplay(
+                text: "車路 關 ⚙", level: .neutral,
+                fullText: "前方車路：關閉（不查詢地圖、"
+                    + "不送座標，雷達顯示維持 6 公尺）")
+        }
+        let s = roadAheadState
+        if s.authorizationIssue != nil {
+            return RoadPillDisplay(
+                text: "車路 開·授權 ⚙", level: .degraded,
+                fullText: s.statusText)
+        }
+        guard isRunning else {
+            return RoadPillDisplay(
+                text: "車路 開·等待 ⚙", level: .degraded,
+                fullText: "前方車路：已開啟，尚未偵測"
+                    + "（目前不查詢、不送座標，雷達顯示"
+                    + "維持 6 公尺；開始偵測後才定位並"
+                    + "查詢地圖）")
+        }
+        if s.status == "off" {
+            return RoadPillDisplay(
+                text: "車路 開·等待 ⚙", level: .degraded,
+                fullText: "前方車路：已開啟，啟動中…"
+                    + "（雷達顯示維持 6 公尺）")
+        }
+        let fresh = ProcessInfo.processInfo.systemUptime
+            - s.updatedUptime
+            <= RoadAhead.Parameters.freshnessWindowS
+        let full = s.accessibilityText(
+            isRunning: true,
+            nowUptime: ProcessInfo.processInfo.systemUptime)
+            ?? s.statusText
+        guard fresh else {
+            return RoadPillDisplay(
+                text: "車路 開·過期 ⚙", level: .degraded,
+                fullText: full)
+        }
+        if s.onRoad || s.status == "onRoad" {
+            return RoadPillDisplay(
+                text: "車路 開·在車道 ⚙", level: .unsafe,
+                fullText: full)
+        }
+        let degraded = !s.precise
+            || s.distanceKind == "interval"
+            || s.distanceKind == "unknown"
+            || s.distanceKind == "footEdge"
+            || (s.accuracyM ?? 0)
+                > RoadAhead.Parameters.gpsExtendMaxAccuracyM
+            || (s.headingAccuracyDeg ?? .infinity)
+                > RoadAhead.Parameters
+                    .headingExtendMaxAccuracyDeg
+            || s.sideDirection != nil
+        switch s.status {
+        case "waiting":
+            return RoadPillDisplay(
+                text: "車路 開·等待 ⚙", level: .degraded,
+                fullText: full)
+        case "sideRoad":
+            return RoadPillDisplay(
+                text: "車路 開·側邊 ⚙", level: .degraded,
+                fullText: full)
+        case "poorGPS", "headingUnknown", "error":
+            return RoadPillDisplay(
+                text: "車路 開·降級 ⚙", level: .degraded,
+                fullText: full)
+        default:  // ok / noRoad
+            return degraded
+                ? RoadPillDisplay(
+                    text: "車路 開·降級 ⚙",
+                    level: .degraded, fullText: full)
+                : RoadPillDisplay(
+                    text: "車路 開 ⚙", level: .info,
+                    fullText: full)
+        }
+    }
+
+    /// PiP 狀態誠實文案核心（pipDisplayState.fullText
+    /// 唯一來源）：背景續跑只在資格齊備時宣稱，
+    /// 不支援多工相機/未武裝/失敗一律明示切背景
+    /// 暫停；續跑耗電較高全分支揭露。
+    private var pipFullStatusText: String {
         guard pipEnabled else {
             return pipMultitaskingDisableDeferred && isRunning
                 ? "PiP 背景偵測：已關閉，浮窗已收起；多工相機旗標延至停止偵測後停用，本輪切背景偵測暫停"
@@ -964,37 +1294,70 @@ final class WarningEngine: ObservableObject {
 
     // MARK: - 熱更新參數消費（整組取代，見 HotUpdate.swift 檔頭）
     /// 已驗證熱更新包的參數快照。預設值單一來源 =
-    /// HotUpdater.parameterDefaults（vehicle 0.55／person 0.45／
-    /// dangerTTC 1.8／cautionTTC 3.0；與 hotupdate.py
-    /// PARAMETER_DEFAULTS、Detection.enterThreshold 內建值同步，
-    /// 改預設須三處同改）；表缺鍵時字面值僅作防呆。包內缺席
-    /// 參數回預設，絕不沿用上一包。processFrame 經 snap.hot 讀取。
+    /// HotUpdater.defaultParameters（parameterDefaults 表經
+    /// 同一驗證入口組裝，含幀數與 road 參數）；本 struct
+    /// 不重寫任何字面預設/fallback，改預設只改該表（與
+    /// hotupdate.py 同步由 CI 把關）。包內缺席參數回預設，
+    /// 絕不沿用上一包。processFrame 經 snap.hot 讀取。
     /// 消費落差（誠實註明，呼叫端文案同步揭露）：
-    /// - vehicleNightThreshold 無日夜訊號：車輛（bicycle 除外
-    ///   維持 0.40）進場門檻全天生效，不是只在夜間。
-    /// - personThreshold 套 person 與 static（兩者內建同為
-    ///   0.45）；unknown 超類別 Detector 不發出、未知障礙層不讀
-    ///   此值，維持內建，不假裝全覆蓋。
-    /// - Detector 標籤挑選（bicycle/motorcycle 近分挑選）仍用
-    ///   內建門檻（Detector.swift 不在本接線範圍）：調低進場
-    ///   門檻可能被標籤挑選下限吃掉部分效果，調高完全生效。
-    /// - 續命門檻固定 0.30、立即進場/寬扁放行固定「進場門檻
+    /// - vehicleNightThreshold 無日夜訊號：車輛（bicycle
+    ///   固定例外，見 Detection.bicycleEnterThreshold）進場
+    ///   門檻全天生效，不是只在夜間。
+    /// - personThreshold 套 person 與 static；unknown 超
+    ///   類別 Detector 不發出、深度未知障礙層不讀此值，
+    ///   不假裝全覆蓋。
+    /// - Detector 標籤挑選與進場判定同讀本快照門檻
+    ///   （detectBatch 傳入），調參不被內建門檻繞過。
+    /// - 續命門檻固定、立即進場/寬扁放行固定「進場門檻
     ///   +0.15」：調高進場門檻會連帶抬高立即進場線（效果被
     ///   放大），調低不改變續命線。
     struct HotParameters: Equatable {
-        var vehicleNightThreshold: Double =
-            HotUpdater.parameterDefaults["vehicleNightThreshold"] ?? 0.55
-        var personThreshold: Double =
-            HotUpdater.parameterDefaults["personThreshold"] ?? 0.45
-        var dangerTtcSeconds: Double =
-            HotUpdater.parameterDefaults["dangerTtcSeconds"] ?? 1.8
-        var cautionTtcSeconds: Double =
-            HotUpdater.parameterDefaults["cautionTtcSeconds"] ?? 3.0
-        /// 追蹤三層幀數（熱更新可調，預設 5/3/5）：
+        var vehicleNightThreshold: Double
+        var personThreshold: Double
+        var dangerTtcSeconds: Double
+        var cautionTtcSeconds: Double
+        /// 追蹤三層幀數（熱更新可調）：
         /// 消失預測撐框幀／連續觸發幀／消失取消幀。
-        var predictMissFrames: Int = 5
-        var warningTriggerFrames: Int = 3
-        var warningCancelFrames: Int = 5
+        var predictMissFrames: Int
+        var warningTriggerFrames: Int
+        var warningCancelFrames: Int
+        /// 前方車路 display-only 參數：與
+        /// RoadAhead.HotParameters 同值，套用時轉交
+        /// roadAheadService；不進警告決策。
+        var roadQueryRadiusM: Double
+        var roadEnterM: Double
+        var roadExitM: Double
+        var roadHoldS: Double
+        var roadQueryMinIntervalS: Double
+
+        init(_ params: HotUpdateParameters) {
+            vehicleNightThreshold = params.vehicleNightThreshold
+            personThreshold = params.personThreshold
+            dangerTtcSeconds = params.dangerTtcSeconds
+            cautionTtcSeconds = params.cautionTtcSeconds
+            predictMissFrames = Int(params.predictMissFrames)
+            warningTriggerFrames =
+                Int(params.warningTriggerFrames)
+            warningCancelFrames = Int(params.warningCancelFrames)
+            roadQueryRadiusM = params.roadQueryRadiusM
+            roadEnterM = params.roadEnterM
+            roadExitM = params.roadExitM
+            roadHoldS = params.roadHoldS
+            roadQueryMinIntervalS = params.roadQueryMinIntervalS
+        }
+
+        init() {
+            self.init(HotUpdater.defaultParameters)
+        }
+
+        var roadHotParameters: RoadAhead.HotParameters {
+            RoadAhead.HotParameters(
+                queryRadiusM: roadQueryRadiusM,
+                roadEnterM: roadEnterM,
+                roadExitM: roadExitM,
+                roadHoldS: roadHoldS,
+                queryMinIntervalS: roadQueryMinIntervalS)
+        }
     }
     @Published private(set) var hotParameters = HotParameters()
     /// 目前參數來源版號；nil = 殼預設（bundled／未啟用／已退回）。
@@ -1024,14 +1387,7 @@ final class WarningEngine: ObservableObject {
         let version = parameters.sourceVersion == "bundled"
             ? nil : parameters.sourceVersion
         return applyHotUpdateParameters(
-            ["vehicleNightThreshold": parameters.vehicleNightThreshold,
-             "personThreshold": parameters.personThreshold,
-             "dangerTtcSeconds": parameters.dangerTtcSeconds,
-             "cautionTtcSeconds": parameters.cautionTtcSeconds,
-             "predictMissFrames": parameters.predictMissFrames,
-             "warningTriggerFrames": parameters.warningTriggerFrames,
-             "warningCancelFrames": parameters.warningCancelFrames],
-            version: version)
+            parameters.dictionary, version: version)
     }
 
     /// 退回殼預設（discard/未啟用/舊包不套時）。偵測中回
@@ -1049,9 +1405,12 @@ final class WarningEngine: ObservableObject {
     /// activeParameters(bundledVersion:) 驗簽鏈+bundle 版號
     /// 比較；本函式不自行驗簽）。偵測中呼叫一律 no-op 回
     /// ["<running>"] 不切換（舊入口亦受把關，防呼叫端漏擋）。
-    /// 整組取代且 all-or-nothing：任一未知鍵、非有限、超
-    /// bounds、或有效值 danger>=caution，整組退殼預設、
-    /// 版號清 nil，不逐鍵半套冒充簽包意圖；被拒鍵排序回傳。
+    /// 整組取代且 all-or-nothing：驗證單一入口
+    /// HotUpdater.rejectedParameterKeys（未知鍵/非有限/超
+    /// bounds/幀數非整數/超 4 位小數/跨參數有效值違規
+    /// 含 TTC gap+ratio 與 road 遲滯帶），任一被拒整組退
+    /// 殼預設、版號清 nil，不逐鍵半套冒充簽包意圖；被拒
+    /// 鍵排序回傳。引擎不再自寫較弱的第二份檢查。
     /// 同值同版重套為 no-op（不 invalidate、不 bump）。
     /// 真的切換時 bumpGeneration 使在途舊參數幀 publish 時
     /// 失效（舊 clear 不可蓋過切換），並完整清已發布狀態。
@@ -1061,60 +1420,19 @@ final class WarningEngine: ObservableObject {
         guard !isRunning else { return ["<running>"] }
         guard UIApplication.shared.applicationState == .active
         else { return ["<notForeground>"] }
-        var next = HotParameters()
-        var rejected: [String] = []
-        for (key, value) in parameters {
-            guard let bounds = HotUpdater.parameterBounds[key],
-                  value.isFinite, bounds.contains(value) else {
-                rejected.append(key)
-                continue
-            }
-            switch key {
-            case "vehicleNightThreshold":
-                next.vehicleNightThreshold = value
-            case "personThreshold":
-                next.personThreshold = value
-            case "dangerTtcSeconds":
-                next.dangerTtcSeconds = value
-            case "cautionTtcSeconds":
-                next.cautionTtcSeconds = value
-            case "predictMissFrames", "warningTriggerFrames",
-                 "warningCancelFrames":
-                // 幀數只收整數，否則整組拒（與 HotUpdater 同語意）。
-                guard value == value.rounded() else {
-                    rejected.append(key); continue
-                }
-                if key == "predictMissFrames" {
-                    next.predictMissFrames = Int(value)
-                } else if key == "warningTriggerFrames" {
-                    next.warningTriggerFrames = Int(value)
-                } else {
-                    next.warningCancelFrames = Int(value)
-                }
-            default:
-                // parameterBounds 新增鍵但本檔未接消費端：整組拒，
-                // 不可默默存下假裝生效。
-                rejected.append(key)
-            }
-        }
-        if next.dangerTtcSeconds >= next.cautionTtcSeconds {
-            // 以有效值判定（含缺席鍵的預設）：只給 caution 低於
-            // 預設 danger 亦倒置，整組拒。
-            if parameters["dangerTtcSeconds"] != nil {
-                rejected.append("dangerTtcSeconds")
-            }
-            if parameters["cautionTtcSeconds"] != nil {
-                rejected.append("cautionTtcSeconds")
-            }
-            if rejected.isEmpty {
-                rejected = ["dangerTtcSeconds", "cautionTtcSeconds"]
-            }
-        }
-        rejected = Array(Set(rejected)).sorted()
+        let rejected = HotUpdater.rejectedParameterKeys(
+            from: parameters)
+        let next: HotParameters
         let effectiveVersion: String?
-        if rejected.isEmpty {
+        if rejected.isEmpty,
+           let effective = HotUpdater.effectiveParameters(
+               from: parameters,
+               sourceVersion: version ?? "bundled") {
+            next = HotParameters(effective)
             effectiveVersion = version
         } else {
+            // rejected 非空，或驗證與組裝不一致（殼 bug）：
+            // 整組退殼預設，絕不半套。
             next = HotParameters()
             effectiveVersion = nil
         }
@@ -1124,6 +1442,8 @@ final class WarningEngine: ObservableObject {
             return rejected   // 同值重套：不無謂 invalidate
         }
         hotParameters = next
+        roadAheadService.applyHotParameters(
+            next.roadHotParameters)
         refreshSettingsSnapshot()
         hotParameterVersion = effectiveVersion
         hotParameterIgnoredKeys = rejected
@@ -1174,20 +1494,18 @@ final class WarningEngine: ObservableObject {
         _ = resetHotUpdateParametersIfIdle()
     }
 
-    /// 進場門檻的熱更新覆寫：bicycle 維持 0.40（細車架信心
-    /// 系統性偏低，見 Detection.enterThreshold），vehicle 讀
-    /// vehicleNightThreshold（全天生效，見上），person 與
-    /// static 讀 personThreshold（內建同值 0.45，一併覆寫才
-    /// 不漏靜物），unknown 維持內建（Detector 不發出此類，
-    /// 未知障礙層另有判準）。
+    /// 進場門檻（單一來源 Detection.enterThreshold）：
+    /// bicycle 固定例外，vehicle 讀 vehicleNightThreshold
+    /// （全天生效，見上），person/static/unknown 讀
+    /// personThreshold（static 一併覆寫才不漏靜物；unknown
+    /// Detector 不發出、深度未知層另有判準）。Detector
+    /// 標籤挑選以同一函式、同一快照值判定。
     nonisolated static func effectiveEnterThreshold(
         _ det: Detection, hot: HotParameters) -> Float {
-        if det.fineLabel.lowercased() == "bicycle" { return 0.40 }
-        switch det.superClass {
-        case .vehicle: return Float(hot.vehicleNightThreshold)
-        case .person, .static: return Float(hot.personThreshold)
-        case .unknown: return det.enterThreshold
-        }
+        Detection.enterThreshold(
+            fineLabel: det.fineLabel, superClass: det.superClass,
+            vehicleThreshold: hot.vehicleNightThreshold,
+            personThreshold: hot.personThreshold)
     }
 
 
@@ -1407,16 +1725,19 @@ final class WarningEngine: ObservableObject {
     }
 
     /// 模型載入單一入口（下載式，ModelStore 接線契約）：
-    /// downloaded 雙模型一律成對載入——即使呼叫端只缺
-    /// 一顆（watchdog/heal 的 needDetector/needDepth
-    /// partial 重試）也兩顆一起載，禁止一顆 downloaded
-    /// 一顆舊版/bundled 混搭。任一顆載入失敗即
-    /// quarantineFailedVersion 隔離該版，再重新
-    /// verifiedInstalledModels() 取 previous 成對載入
-    /// （previous 亦失敗同樣隔離續退），取不到下載版
-    /// 才兩顆皆退 bundled 成對載入。成對成功必須
-    /// confirmVersionHealthy 清 pendingHealth，否則
-    /// 下次程序該版會被當未確認試用隔離。
+    /// YOLO depth 模式 downloaded 雙模型成對載入——即使
+    /// 呼叫端只缺一顆（watchdog/heal 的 needDetector/
+    /// needDepth partial 重試）也兩顆一起載，禁止混搭；
+    /// 相對深度模式只載 downloaded detector＋bundled
+    /// 相對深度。pending 以 component mask 追蹤：只
+    /// 消耗/confirm 本次真正載入元件（相對模式只
+    /// confirm detector，depth 保持 untested 無限期
+    /// pending；bundled 相對深度失敗不撤銷已證明
+    /// detector，但整體誠實 not-ready）。任一顆載入
+    /// 失敗即 quarantineFailedVersion 隔離該版，再重新
+    /// verifiedInstalledModels 取 previous 成對載入，
+    /// 取不到下載版才退 bundled。shared lease 涵蓋
+    /// verified→load→confirm/quarantine 後 release。
     /// 不混搭（硬規則）：任一版成對載入任一顆失敗，
     /// 先 unload 雙顆（成功的那顆、以及 load() 失敗
     /// 時保留的舊模型一併卸下，isReady 雙 false），
@@ -1465,25 +1786,27 @@ final class WarningEngine: ObservableObject {
         // 冒充使用者選擇（失敗不冒充）。
         if chosenBackend.isRelativeAnchored {
             // 偵測模型仍用下載版（若有），只換深度後端；
-            // 下載偵測載入失敗隔離該版退 bundled。
+            // 只消耗 detector 元件 attempt，depth 保持
+            // untested 可無限期 pending、不 quarantine。
             var detectorOK = false
-            var downloadedDetectorVersion: String?
-            if let downloaded =
-                ModelStore.verifiedInstalledModels() {
+            if let downloaded = ModelStore
+                .verifiedInstalledModels(components: [.detector]) {
                 detectorOK = detector.load(
                     modelURL: downloaded.detectorURL,
                     version: "downloaded-\(downloaded.version)")
                 if detectorOK {
-                    // 不在此 confirm：健康確認須成對成功
-                    // （偵測+相對深度皆載入）才成立，深度
-                    // 失敗時 pending 保留待下次成對成功，
-                    // 不把未成對驗證的版號洗成健康。
-                    downloadedDetectorVersion = downloaded.version
+                    // detector 已證明即 confirm 該元件：
+                    // 之後 bundled 相對深度失敗不撤銷此
+                    // 確認（整體仍誠實 not-ready），depth
+                    // 元件不 confirm、不消耗 attempt。
+                    ModelStore.confirmVersionHealthy(
+                        downloaded.version, components: [.detector])
                 } else {
                     detector.unload()
                     ModelStore.quarantineFailedVersion(
                         downloaded.version)
                 }
+                downloaded.lease?.release()
             }
             if !detectorOK {
                 detectorOK = detector.loadBundled()
@@ -1494,12 +1817,8 @@ final class WarningEngine: ObservableObject {
                 detector.unload()
                 depth.unload()
                 Self.log.error(
-                    "relative depth paired load failed (selected=\(chosenBackend.displayName, privacy: .public) detector=\(detectorOK, privacy: .public) depth=\(depthOK, privacy: .public)); unloaded both")
+                    "relative depth paired load failed (selected=\(chosenBackend.displayName, privacy: .public) detector=\(detectorOK, privacy: .public) depth=\(depthOK, privacy: .public)); unloaded both, honest not-ready")
                 return outcome(false, false)
-            }
-            // 成對成功才 confirm（見上方註解）。
-            if let version = downloadedDetectorVersion {
-                ModelStore.confirmVersionHealthy(version)
             }
             return outcome(true, true)
         }
@@ -1508,20 +1827,30 @@ final class WarningEngine: ObservableObject {
         // 任一失敗隔離後重取下一版，不混搭、不留壞版。
         var attemptedVersions = Set<String>()
         for _ in 0..<4 {
-            guard let downloaded =
-                    ModelStore.verifiedInstalledModels(),
-                  !attemptedVersions.contains(downloaded.version)
+            guard let downloaded = ModelStore
+                    .verifiedInstalledModels(
+                        components: [.detector, .depth])
             else { break }
+            guard !attemptedVersions.contains(downloaded.version)
+            else {
+                downloaded.lease?.release()
+                break
+            }
             attemptedVersions.insert(downloaded.version)
             let version = "downloaded-\(downloaded.version)"
             // 兩顆都試（不因第一顆失敗跳過第二顆的
             // 判定資訊，也不因第一顆成功就宣稱成對）。
+            // depth 首次嘗試已由 verified 記 attempted：
+            // 成功雙 confirm，失敗/crash 下一程序隔離。
             let detectorOK = detector.load(
                 modelURL: downloaded.detectorURL, version: version)
             let depthOK = depth.load(
                 modelURL: downloaded.depthURL, version: version)
             if detectorOK, depthOK {
-                ModelStore.confirmVersionHealthy(downloaded.version)
+                ModelStore.confirmVersionHealthy(
+                    downloaded.version,
+                    components: [.detector, .depth])
+                downloaded.lease?.release()
                 return outcome(true, true)
             }
             // 任一失敗整對不用：先 unload 雙顆——成功
@@ -1533,7 +1862,10 @@ final class WarningEngine: ObservableObject {
             depth.unload()
             Self.log.error(
                 "downloaded models \(downloaded.version, privacy: .public) paired load failed (detector=\(detectorOK, privacy: .public) depth=\(depthOK, privacy: .public)); unloaded both, quarantining and falling back as a pair")
+            // lease 持有中 quarantine：立即標 failed/改
+            // 指標，實體刪除延後 lease 釋放執行。
             ModelStore.quarantineFailedVersion(downloaded.version)
+            downloaded.lease?.release()
         }
         // 無可用下載版（或皆已隔離）：bundled 雙模型
         // 成對載入，兩顆都試、不短路。任一顆失敗
@@ -2010,35 +2342,56 @@ final class WarningEngine: ObservableObject {
             guard let self else { return }
             let prev = self.roadAheadState
             self.roadAheadState = s
-            // map 診斷 log：狀態/最近邊/精度/朝向/查詢結果，
-            // 不記精確座標軌跡；變化才記不刷屏。
-            let nearBucket = s.nearestRoadM.map { Int($0) } ?? -1
-            let prevBucket = prev.nearestRoadM.map { Int($0) } ?? -1
-            if s.status != prev.status || nearBucket != prevBucket
-                || s.onRoad != prev.onRoad
-                || s.widthSource != prev.widthSource
-                || s.queryStatus != prev.queryStatus {
-                WebDiagnostics.shared.log(
-                    "map status=\(s.status) onRoad=\(s.onRoad)"
-                    + " nearestEdgeM="
-                    + (s.nearestRoadM.map {
-                        String(format: "%.1f", $0) } ?? "-")
-                    + " accM=" + (s.accuracyM.map {
-                        String(format: "%.0f", $0) } ?? "-")
-                    + " headingDeg=" + (s.headingDeg.map {
-                        String(format: "%.0f", $0) } ?? "-")
-                    + " headingAccDeg=" + (s.headingAccuracyDeg.map {
-                        String(format: "%.0f", $0) } ?? "-")
-                    + " widthSrc=\(s.widthSource ?? "-")"
-                    + " wait=\(s.waitingReason ?? "-")"
-                    + " retryIn=\(s.retryInS.map(String.init) ?? "-")"
-                    + " widthM=" + (s.nearestWidthM.map {
-                        String(format: "%.1f", $0) } ?? "-")
-                    + " query=\(s.queryStatus)"
-                    + " rangeM=\(s.displayRangeM)")
+            // map 診斷 log（第29項）：固定格式結構化行
+            // （RoadAhead.mapLogLine，含 rawNearest/
+            // suppress/cacheAge/headingSrc/query 拆欄/
+            // trigger miss），不記精確座標軌跡；閘門鍵
+            // 變化才記不刷屏。export 摘要每筆更新最新行
+            // （cacheAge 不凍結），不逐筆 log。
+            let mapLine = RoadAhead.mapLogLine(s)
+            WebDiagnostics.shared.setRoadSummary(mapLine)
+            if RoadAhead.mapLogGateKey(s)
+                != RoadAhead.mapLogGateKey(prev) {
+                WebDiagnostics.shared.log(mapLine)
             }
-            self.refreshSettingsSnapshot()
+            // 第28項：road 狀態不進 EngineSettingsSnapshot
+            // （無 road 欄位、effectiveWalkSpeed 亦不受
+            // 影響），不在此 refresh——display-only 更新
+            // 不得觸發推論設定快照重建/額外 MainActor 工作。
+            // 車路狀態變化當下同步 PiP（第25項前半）：
+            // onRoad/side/waiting 原因/過期不等偵測下一
+            // 幀 publish 才進浮窗；未武裝/未開 PiP 時
+            // updatePiPWarningBanner 內部守衛直接返回。
+            self.updatePiPWarningBanner()
         }
+        // 授權協調接線：motion probe 注入、狀態變化
+        // 重推導 guidance；共用中心授權廣播與 motion
+        // 狀態變化都只刷新推導，不在此跳框。
+        authorizationCoordinator.motionProbe = { [weak self] in
+            self?.speedFusion.probeMotionAuthorization()
+                ?? false
+        }
+        authorizationCoordinator.onChange = { [weak self] in
+            self?.refreshAuthorizationGuidance()
+        }
+        SharedLocationAuthorization.shared
+            .registerAuthorizationHandler { [weak self] _ in
+                self?.refreshAuthorizationGuidance()
+            }
+        speedFusion.onMotionStateChange = { [weak self] in
+            guard let self else { return }
+            self.refreshAuthorizationGuidance()
+            self.refreshAutoSpeedIdleStatusText()
+        }
+        // 冷啟動 persisted-on：不自動跳授權框、不登記
+        // pending；guidance 純推導（拒絕/精確關閉有
+        // 設定按鈕、motion notDetermined 有「授權
+        // 步態」按鈕打破跨 session 迴圈）。
+        if roadAheadEnabled {
+            roadAheadService.refreshAuthorizationGuidance()
+        }
+        authorizationCoordinator.handle(
+            .coldLaunch, context: authorizationContext)
         speedFusion.onEstimate = { [weak self] estimate in
             guard let self else { return }
             self.measuredSpeedMps = estimate?.speedMps
@@ -2054,9 +2407,8 @@ final class WarningEngine: ObservableObject {
             guard let self, self.autoSpeedEnabled else { return }
             self.speedStatusText = text
         }
-        if autoSpeedEnabled {
-            speedStatusText = "自動步速：偵測啟動後量測（GPS＋步態）"
-        }
+        // 冷啟動文案由 guidance 推導，不寫死。
+        refreshAutoSpeedIdleStatusText()
         refreshSettingsSnapshot()
         // 生命週期 fail-closed 觀察者在 init 就裝（不依賴
         // ContentView 掛載/scenePhase）：inactive 暫停、
@@ -2209,6 +2561,9 @@ final class WarningEngine: ObservableObject {
         arWallEnabled = false
         autoSpeedEnabled = false
         roadAheadEnabled = false
+        // 兩開關皆關：取消全部授權 pending（同值
+        // didSet 未觸發時亦明示），guidance 隨推導清。
+        authorizationCoordinator.cancelPending()
         depthBackend = .yolo26Depth
         forceClearPiPState()
         // 清設定含撤銷校準宣稱：depthScale 本來就是 1.0 時
@@ -2745,8 +3100,16 @@ final class WarningEngine: ObservableObject {
                              nearestDistance: "", nearestSub: "等待偵測結果",
                              gateReady: false, modeLabel: "啟動中")
         startMotion()
+        // 偵測啟動同一 defer 入口：road 與 auto-speed
+        // 授權未決定只登記 pending，偵測中不跳框
+        // （含 pedometer，SpeedFusion start 內閘門
+        // 背靠）；停止尾段 redeem 一次一框。
+        authorizationCoordinator.handle(
+            .detectionStarted, context: authorizationContext)
         if autoSpeedEnabled { speedFusion.start() }
-        if roadAheadEnabled { roadAheadService.start() }
+        if roadAheadEnabled {
+            roadAheadService.start()
+        }
         // PiP 開啟時在 camera.start() 前先送多工相機啟用
         // （camera queue 串行，旗標在 startRunning 前套用，
         // 無運行中切換的串流重啟空窗）；completion 回報
@@ -3056,6 +3419,7 @@ final class WarningEngine: ObservableObject {
             } else {
                 disarmPiP()
             }
+            redeemAuthorizationIfIdle()
             return
         }
         bumpGeneration()   // P0 #7：在途舊幀不可在 stop/restart 後發布
@@ -3128,6 +3492,10 @@ final class WarningEngine: ObservableObject {
         if depth.loadedBackend != depthBackend {
             reloadModelsFromStoreIfIdle()
         }
+        // 偵測已完全停止才兌現延後授權（背景 suspend
+        // 時 applicationState 非 active，helper 保留
+        // pending 至回前景，不在背景跳框）。
+        redeemAuthorizationIfIdle()
     }
 
     /// 清全部追蹤/深度快取狀態（stop 與相機中斷共用）。
@@ -3624,6 +3992,223 @@ final class WarningEngine: ObservableObject {
         }
     }
 
+    /// PiP 車路膠囊顯示（組合式非互斥）：label 為
+    /// 完整短句、shortLabel 為放不下時的保守短句
+    /// （不縮字硬塞，完整區間/側邊/降級原因留
+    /// fullText 供 VO），kind 取最嚴重（onRoad=
+    /// unsafe、side/降級/過期至少 degraded、精確
+    /// integer 才 info 白底、永不綠）。expiresAtUptime
+    /// 為單調時鐘期限（State.updatedUptime＋
+    /// freshnessWindowS，同基準不進 DTO），PiP
+    /// 計時器到期自行 stale。
+    struct PipRoadDisplay: Equatable {
+        var label: String? = nil
+        var shortLabel: String? = nil
+        var fullText: String? = nil
+        var kind: PiPRoadLabelKind = .degraded
+        var expiresAtUptime: TimeInterval? = nil
+        var fresh: Bool = false
+    }
+
+    /// 組合優先序：onRoad ＞ 前方距離（kind 單一
+    /// 判定：integer 單點/interval 區間/footEdge/
+    /// unknown）＋側邊後綴（＋左緣/＋右緣/＋側緣，
+    /// 不取代前方距離）＞ sideOnly ＞ waiting/
+    /// poorGPS 無距離。方向讀 sideDirection/
+    /// sideShallow，不從 statusText 猜左右；距離
+    /// 讀 displayNearestM/intervalLo/Hi，不用 raw
+    /// nearest 印假精確單點（kind 非 integer 永不
+    /// 單點，precise 遲滯帶 uncertainty>1.5 已由
+    /// kind=interval 擋下）。error/waiting 依
+    /// authorizationIssue 分流短句。
+    private func pipRoadLabel() -> PipRoadDisplay {
+        let s = roadAheadState
+        guard isRunning, roadAheadEnabled,
+              s.status != "off" else {
+            return PipRoadDisplay()
+        }
+        let ageS = ProcessInfo.processInfo.systemUptime
+            - s.updatedUptime
+        guard ageS
+                <= RoadAhead.Parameters.freshnessWindowS
+        else {
+            return PipRoadDisplay(
+                label: PiPRadarState.roadStaleLabel,
+                shortLabel: "⚠ 車路過期·未提示≠無路",
+                fullText: "前方車路：資料過期，雷達顯示"
+                    + "維持 6 公尺，未提示不代表無路口",
+                kind: .degraded)
+        }
+        let expires = s.updatedUptime
+            + RoadAhead.Parameters.freshnessWindowS
+        func done(_ label: String?,
+                  _ kind: PiPRoadLabelKind,
+                  short: String? = nil)
+            -> PipRoadDisplay {
+            PipRoadDisplay(
+                label: label, shortLabel: short ?? label,
+                fullText: label == nil ? nil : s.statusText,
+                kind: kind, expiresAtUptime: expires,
+                fresh: true)
+        }
+        // 授權問題優先分流（waiting/error 皆然）：
+        // 不被「查詢失敗/定位中」吞掉設定引導。
+        switch s.authorizationIssue {
+        case "denied":
+            return done("車路定位未授權·去設定",
+                        .degraded, short: "車路未授權")
+        case "restricted":
+            return done("車路定位受限·去設定",
+                        .degraded, short: "車路受限")
+        case "reducedAccuracy":
+            return done("精確定位關閉·去設定",
+                        .degraded, short: "精確定位關")
+        case "notDetermined":
+            return done("車路等待·定位授權",
+                        .degraded, short: "車路待授權")
+        default:
+            break
+        }
+        if s.onRoad || s.status == "onRoad"
+            || s.distanceKind == "onRoad" {
+            let reference = !s.precise
+                || (s.accuracyM ?? .infinity) > 3
+            return done(
+                "⚠ 可能在車道上"
+                    + (reference ? "·僅供參考" : "·看車"),
+                .unsafe, short: "⚠ 在車道上")
+        }
+        // 側邊後綴（前方距離存在時附加，不互斥）。
+        let sideSuffix: String = {
+            guard let dir = s.sideDirection else { return "" }
+            let edge = dir == "left" ? "左緣"
+                : dir == "right" ? "右緣" : "側緣"
+            return "＋" + edge + (s.sideShallow ? "?" : "")
+        }()
+        let sideDegraded = s.sideDirection != nil
+        let hysteresis = s.precise
+            && ((s.accuracyM ?? 0)
+                    > RoadAhead.Parameters
+                        .gpsExtendMaxAccuracyM
+                || (s.headingAccuracyDeg ?? .infinity)
+                    > RoadAhead.Parameters
+                        .headingExtendMaxAccuracyDeg)
+        func hiText(_ hi: Double) -> String {
+            hi == hi.rounded()
+                ? "\(Int(hi))" : String(format: "%.1f", hi)
+        }
+        // 前方距離（ok/poorGPS 皆走 kind，poorGPS
+        // 不再只說定位誤差大丟區間）。
+        switch s.distanceKind {
+        case "integer":
+            if let shown = s.displayNearestM,
+               shown.isFinite, shown >= 0,
+               (s.uncertaintyM ?? .infinity) <= 1.5 {
+                let kind: PiPRoadLabelKind =
+                    hysteresis || sideDegraded
+                    ? .degraded : .info
+                return done(
+                    "入路約\(Int(shown.rounded()))m·留意"
+                        + sideSuffix,
+                    kind,
+                    short: "入路約\(Int(shown.rounded()))m")
+            }
+        case "interval":
+            if let lo = s.intervalLoM,
+               let hi = s.intervalHiM,
+               lo.isFinite, hi.isFinite, hi >= lo {
+                let label = lo <= 0
+                    ? "入路可能腳邊–\(hiText(hi))m·誤差"
+                    : "入路\(Int(lo))–\(hiText(hi))m·誤差"
+                let short = lo <= 0
+                    ? "入路可能腳邊·誤差"
+                    : "入路可能近至\(Int(lo))m·誤差"
+                return done(label + sideSuffix,
+                            .degraded, short: short)
+            }
+        case "footEdge":
+            return done("車路邊在腳邊·留意",
+                        .degraded, short: "車路在腳邊")
+        case "unknown":
+            return done("附近可能有車路·無法定距"
+                            + sideSuffix,
+                        .degraded, short: "附近可能有車路")
+        default:
+            break
+        }
+        if s.distanceKind == "sideOnly"
+            || s.sideRoad || s.status == "sideRoad" {
+            let dir = s.sideDirection
+            let side = dir == "left" ? "左側"
+                : dir == "right" ? "右側" : "側前方"
+            let maybe = s.sideShallow || !s.precise
+            return done(
+                side + (maybe ? "可能有車路·留意"
+                              : "車路邊緣·留意"),
+                .degraded, short: side + "有車路")
+        }
+        switch s.status {
+        case "waiting":
+            if s.statusText.contains("地圖資料不完整") {
+                return done("車路資料不完整·未提示≠無路",
+                            .degraded, short: "車路不完整")
+            }
+            let retry = s.retryInS.flatMap {
+                $0 > 0 ? min($0, 300) : nil
+            }
+            switch s.waitingReason {
+            case "locating":
+                return done("車路等待·定位中", .degraded)
+            case "querying":
+                return done(retry.map {
+                    "車路等待·約\($0)s後重查"
+                } ?? "車路等待·地圖查詢中", .degraded,
+                    short: "車路等待中")
+            case "backoff":
+                return done(retry.map {
+                    "車路等待·退避約\($0)s"
+                } ?? "車路等待·退避中", .degraded,
+                    short: "車路退避中")
+            case "poorAccuracy":
+                return done("車路等待·定位精度不足",
+                            .degraded, short: "定位精度不足")
+            case "loadShed":
+                return done(retry.map {
+                    "車路等待·降載約\($0)s後重查"
+                } ?? "車路等待·降載暫停", .degraded,
+                    short: "車路降載中")
+            default:
+                return done("車路等待·未提示≠無路",
+                            .degraded, short: "車路等待中")
+            }
+        case "poorGPS":
+            return done("車路定位差·未提示≠無路",
+                        .degraded, short: "車路定位差")
+        case "headingUnknown":
+            return done("車路朝向不明·未提示≠無路",
+                        .degraded, short: "車路朝向不明")
+        case "error":
+            return done("車路查詢失敗·未提示≠無路",
+                        .degraded, short: "車路查詢失敗")
+        case "ok":
+            // hold 延伸 10m 但當下無距離：同主膠囊
+            // 明示未提示不代表無路口，不沉默像沒路。
+            return done(s.displayRangeM > 6
+                        ? "未提示≠無路口" : nil,
+                        hysteresis ? .degraded : .info)
+        case "noRoad":
+            // 精確無路不顯示避噪音；遲滯帶/降級明示
+            // 不假精確。到期後 PiP 計時器改過期句
+            // （expiresAtUptime 照給）。
+            return done(hysteresis || !s.precise
+                        ? "車路定位誤差·未提示≠無路" : nil,
+                        .degraded, short: "車路定位誤差")
+        default:
+            return done("車路狀態不明·未提示≠無路",
+                        .degraded, short: "車路狀態不明")
+        }
+    }
+
     /// PiP 警告橫幅同步（publish/降級/進背景/浮起時呼叫）：
     /// 等級映射到 PiPWarningLevel（notReady/degraded 皆灰
     /// 底降級，不假綠），文案帶橫幅＋降級理由；結果過期
@@ -3700,8 +4285,34 @@ final class WarningEngine: ObservableObject {
             return ring
         }()
         // PiP 雷達圖與橫幅同源同幀；過期/未運行 stale 灰化。
-        // updatedAt 以 stateAge 回推狀態時刻，雷達自身
-        // 1.2 秒時效由 PiP 端把關，不被橫幅更新洗白。
+        // updatedAtUptime 以 stateAge 回推單調狀態時刻，
+        // 雷達自身 1.2 秒時效由 PiP 端把關，不被橫幅
+        // 更新洗白。車路文案/路段/range 同一新鮮度閘
+        // （pipRoadLabel 組合式）：過期清段縮回 6m 且
+        // 文案改過期句，不默默消失像無路；
+        // expiresAtUptime 供 PiP 計時器在引擎無新幀
+        // 時自行 stale 同步。
+        let pipRoad = pipRoadLabel()
+        // consumer drop 診斷（第29項）：PiP 新鮮度閘
+        // 清段/縮回 6m 計數＋轉換 log，恢復亦記。
+        // 只在 drop key 轉換時計（逐幀同 stale 不
+        // 灌水，noteMapDrop 每呼叫累計）。
+        let pipDropKey: String? = pipRoad.fresh ? nil
+            : roadAheadEnabled
+                && roadAheadState.status != "off"
+                && (!roadAheadState.segments.isEmpty
+                    || roadAheadState.displayRangeM > 6)
+            ? (isRunning ? "stale" : "notRunning") : nil
+        if pipDropKey != lastPipRoadDropKey {
+            lastPipRoadDropKey = pipDropKey
+            if let pipDropKey {
+                WebDiagnostics.shared.noteMapDrop(
+                    consumer: "pip", reason: pipDropKey)
+            } else if pipRoad.fresh {
+                WebDiagnostics.shared.noteMapConsumerOK(
+                    consumer: "pip")
+            }
+        }
         pip.updateRadar(PiPRadarState(
             obstacles: obstacles.map { o in
                 PiPRadarObstacle(
@@ -3723,23 +4334,29 @@ final class WarningEngine: ObservableObject {
             visiblePolygon: pipVisiblePolygon,
             tiltDeg: motionReady ? tiltDeg : nil,
             stale: !isRunning || stateAgeMs > 700,
-            updatedAt: Date().addingTimeInterval(
-                -Double(max(stateAgeMs, 0)) / 1000),
+            // 單調時鐘狀態時刻（systemUptime 基準，
+            // 與 road 錨點同基準）：以 stateAge 回推，
+            // 牆鐘跳動不續命/不誤殺。
+            updatedAtUptime:
+                ProcessInfo.processInfo.systemUptime
+                - Double(max(stateAgeMs, 0)) / 1000,
             leftWallM: sideWalls.left.hasWall
                 ? sideWalls.left.distanceM : nil,
             rightWallM: sideWalls.right.hasWall
                 ? sideWalls.right.distanceM : nil,
             sideWallAttitudeStatus: sideWalls.attitudeStatus,
-            roadRangeM: (ProcessInfo.processInfo.systemUptime
-                - roadAheadState.updatedUptime
-                <= RoadAhead.Parameters.freshnessWindowS)
+            roadRangeM: pipRoad.fresh
                 ? roadAheadState.displayRangeM : 6.0,
-            roadSegments: ((ProcessInfo.processInfo.systemUptime
-                - roadAheadState.updatedUptime
-                <= RoadAhead.Parameters.freshnessWindowS)
-                ? roadAheadState.segments : []).prefix(24).map {
-                $0.polygon.map { [$0.lat, $0.fwd] }
-            }))
+            // 先去重再封頂（與 DTO 共用 helper）：
+            // 舊 prefix(24) 先截斷，重複段吃額度。
+            roadSegments: RoadSegmentPolygons.convert(
+                pipRoad.fresh ? roadAheadState.segments : [])
+                .polygons,
+            roadLabel: pipRoad.label,
+            roadLabelShort: pipRoad.shortLabel,
+            roadFullText: pipRoad.fullText,
+            roadLabelKind: pipRoad.kind,
+            roadExpiresAtUptime: pipRoad.expiresAtUptime))
         let level: PiPController.WarningLevel
         switch state.level {
         case .danger: level = .danger
@@ -4154,6 +4771,10 @@ final class WarningEngine: ObservableObject {
         pipBackgroundContinuationActive = false
         pipArmedForBackgroundSuspend = false
         disarmPiP()
+        // 背景 suspend 期間保留的延後授權，回前景且
+        // 未偵測才跳框（willEnterForeground 尚 inactive
+        // 時 helper 不兌現，didBecomeActive 再呼叫）。
+        redeemAuthorizationIfIdle()
     }
 
     /// PiP 事件（主執行緒，PiPController 經 serial queue
@@ -4884,7 +5505,12 @@ final class WarningEngine: ObservableObject {
         // prefix/kept 上限截斷或近距候選被丟棄時
         // batch.saturated=true，下方初始化 obstacleSaturated
         // 降級＋擋方向，不把截斷清單當完整場景給閃避方向。
-        let detectedBatch = detector.detectBatch(pixelBuffer: buffer)
+        // 標籤挑選門檻與本幀進場判定同源（snap.hot）：
+        // 熱更新調低/調高門檻不被 Detector 內建值繞過。
+        let detectedBatch = detector.detectBatch(
+            pixelBuffer: buffer,
+            vehicleThreshold: snap.hot.vehicleNightThreshold,
+            personThreshold: snap.hot.personThreshold)
         // detect 是主要卡死點（ANE/模型楔死）：返回後核
         // epoch，被自癒放棄者丟棄結果、不排深度、不改
         // tracks、不 publish，新管線已接手。
@@ -5475,8 +6101,9 @@ final class WarningEngine: ObservableObject {
                 track = tracks[ti]   // 續命：信心 ≥0.30 且 IoU 關聯到即可
             } else {
                 // 新物體進場門檻單一來源在 Detection.enterThreshold
-                // （車輛 0.55、bicycle 0.40、其餘 0.45）；舊版在此重寫
-                // 一份，bicycle 被套 0.55，停放腳踏車永遠建不了 track。
+                // （車輛/行人讀熱更新快照、bicycle 固定例外）；
+                // 舊版在此重寫一份，bicycle 被套車輛門檻，
+                // 停放腳踏車永遠建不了 track。
                 // 近距低信心進場（P0）：未過門檻者舊版在此直接丟棄，
                 // 車 0.54／人 0.44 已在 1m 內仍無 provisional、無聲震，
                 // 是完全沉默的假安全。距離證據（融合距離或框底幾何
@@ -7361,7 +7988,10 @@ final class WarningEngine: ObservableObject {
         let final = result
         let sideWallsNow = depthFresh ? sideWallSmoothed
             : SideWallDetector.Pair()
-        Task { @MainActor in
+        // 警告發布（含聲震派送）以 userInitiated 排入
+        // MainActor；road 的 MainActor 工作一律 utility
+        // （第28項），display-only 不與警告同優先級排隊。
+        Task(priority: .userInitiated) { @MainActor in
             // 融合期間成對換版已開始/完成：舊世代結果不
             // publish，誠實暫停等新版第一幀。
             let swapAtPublish = self.currentModelSwapState()
@@ -7664,9 +8294,9 @@ final class WarningEngine: ObservableObject {
         return nil
     }
 
-    /// danger：dist<dangerDistM（1.2m）或實測接近 TTC<1.8s（靜止不假接近）；
+    /// danger：dist<dangerDistM（1.2m）或實測接近 TTC<dangerTtcSeconds（熱參數；靜止不假接近）；
     /// 框底裁切/貼臉的等級下限在 processFrame 另行套用（P0 #6）。
-    /// caution：dist≤2.5m 或 TTC<3s 或 4.5m 內實測接近中。
+    /// caution：dist≤2.5m 或 TTC<cautionTtcSeconds（熱參數）或 4.5m 內實測接近中。
     /// 未知障礙（深度層）與已知障礙同一套門檻、等級不壓頂：
     /// 舊版把未知 danger 壓回 caution，柱子 <1.2m 也只給黃色，
     /// 而柱子正是 COCO 認不出、只能靠深度層的那一類。

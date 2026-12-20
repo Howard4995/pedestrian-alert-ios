@@ -1410,19 +1410,26 @@ final class HotUpdateSession: ObservableObject {
             notes += "；參數整組被拒（\(rejected.joined(separator: "、"))），"
                 + "已退殼預設"
         }
-        let d = HotUpdater.parameterDefaults
+        let d = HotUpdater.defaultParameters
         if params.vehicleNightThreshold
-            != d["vehicleNightThreshold"] {
+            != d.vehicleNightThreshold {
             notes += "；車輛門檻全天生效（無日夜訊號，bicycle 除外）"
         }
-        if params.personThreshold != d["personThreshold"] {
+        if params.personThreshold != d.personThreshold {
             notes += "；行人門檻含靜物，未知障礙層不適用"
         }
         if params.vehicleNightThreshold
-                != d["vehicleNightThreshold"]
-            || params.personThreshold != d["personThreshold"] {
-            notes += "；續命門檻固定、立即進場為門檻+0.15，"
-                + "標籤挑選仍用內建門檻"
+                != d.vehicleNightThreshold
+            || params.personThreshold != d.personThreshold {
+            notes += "；續命門檻固定、立即進場為門檻+0.15"
+        }
+        if params.dangerTtcSeconds != d.dangerTtcSeconds
+            || params.cautionTtcSeconds != d.cautionTtcSeconds {
+            // 文案讀生效參數本身，不寫死預設秒數。
+            notes += String(
+                format: "；危險約%.1f秒內、注意約%.1f秒內撞上",
+                params.dangerTtcSeconds,
+                params.cautionTtcSeconds)
         }
         return notes
     }
@@ -2203,8 +2210,8 @@ private enum PedNativeTheme {
     static let well = Color(red: 0.925, green: 0.925, blue: 0.914) // #ECECE9
     static let hairline = Color(red: 0.863, green: 0.863, blue: 0.847) // #DCDCD8
     static let ink = Color(red: 0.067, green: 0.067, blue: 0.075) // #111113
-    static let ink2 = Color(red: 0.431, green: 0.431, blue: 0.451) // #6E6E73
-    static let amber = Color(red: 0.706, green: 0.475, blue: 0.122) // #B4791F
+    static let ink2 = Color(red: 0.388, green: 0.388, blue: 0.408) // #636368 對比 well 5.05:1/mist 4.68(舊 #6E6E73 對 well 4.28)
+    static let amber = Color(red: 0.541, green: 0.353, blue: 0.078) // #8A5A14 對比 白 5.91:1/canvas 5.46/well 4.99(舊 #B4791F 對白 3.69)
     static let glow = Color(red: 0.949, green: 0.788, blue: 0.478) // #F2C97A
     static let mist = Color(red: 0.863, green: 0.898, blue: 0.922) // #DCE5EB
     static let danger = Color(red: 0.761, green: 0.271, blue: 0.176) // #C2452D
@@ -2350,12 +2357,21 @@ struct ContentView: View {
     @State private var lastFallbackRunTapAt: Date = .distantPast
     @State private var lastFallbackRetryTapAt: Date = .distantPast
     @State private var lastFallbackMuteTapAt: Date = .distantPast
-    /// 偵測中 PiP 原生面板（左上 pill 開啟）：WebUI 設定 sheet
-    /// 無 PiP 開關，偵測中正常畫面靠此入口切換，不必先停止。
-    @State private var pipSheetOpen = false
-    /// 未偵測時原生狀態條的「診斷 log」sheet（介面正常時
-    /// 亦可開，不必等備援/遮罩畫面才看得到 log）。
-    @State private var diagSheetOpen = false
+    /// 原生 sheet 單一真相（語意批）：pip（偵測中左上
+    /// pill 面板，WebUI 設定 sheet 無 PiP 開關）/ road
+    /// （偵測中右上預覽下方 pill 面板，單獨開/關車路
+    /// 不必先停止偵測，第23項）/ diag（未偵測狀態條
+    /// 診斷 log，介面正常時亦可開）。三者互斥、開啟
+    /// 取代不可疊加：單一 enum + 單一 .sheet(item:)，
+    /// 消除多個 .sheet(isPresented:) 同時 true 時系統
+    /// 靜默吞棄後者、狀態與畫面不一致。Web 設定 sheet
+    /// （engine.webSettingsOpen）不在此 enum 內，UI
+    /// 階段再處理；緊急停止 pill 仍只看 webSettingsOpen。
+    private enum ActiveSheet: Identifiable {
+        case pip, road, diag
+        var id: Self { self }
+    }
+    @State private var activeSheet: ActiveSheet?
     /// 回前景宣讀用：記住最近非 idle phase（active/failed/
     /// dismissed），PedestrianApp 可能先於本檔收窗把 phase
     /// 洗回 idle，宣讀仍能講浮窗結果。
@@ -2438,6 +2454,9 @@ struct ContentView: View {
             if showPiPRunningPill {
                 pipRunningPill
             }
+            if showRoadRunningPill {
+                roadRunningPill
+            }
             // PiP anchor chip 保留在階層最上層：武裝/浮起中
             // source view 不可被移除（系統以此判定可浮起與
             // 還原目標）；sheet/遮罩/備援開啟時只降 alpha +
@@ -2469,34 +2488,12 @@ struct ContentView: View {
                         || engine.webSettingsOpen
                         || sceneCoverVisible
                         || scenePhase != .active)
-        .sheet(isPresented: $pipSheetOpen) {
-            pipControlSheet
-        }
-        .sheet(isPresented: $diagSheetOpen) {
-            // 既有診斷面板（死因/ready/ack/log/複製/分享）
-            // 原樣呈現；只在未偵測時由狀態條開啟，sheet
-            // 不會蓋住偵測中停止鈕。
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text(hot.versionIdentityText(engine: engine))
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(PedNativeTheme.ink)
-                        .fixedSize(horizontal: false, vertical: true)
-                    webDiagnosticsPanel
-                    Button {
-                        diagSheetOpen = false
-                    } label: {
-                        Text("完成")
-                            .font(.system(size: 17, weight: .semibold))
-                            .frame(maxWidth: .infinity, minHeight: 50)
-                    }
-                    .foregroundStyle(PedNativeTheme.ink)
-                    .pedNativeCapsule(fill: PedNativeTheme.well)
-                }
-                .padding(20)
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .pip: pipControlSheet
+            case .road: roadControlSheet
+            case .diag: diagControlSheet
             }
-            .background(PedNativeTheme.canvas)
-            .presentationDetents([.medium, .large])
         }
         .preferredColorScheme(.light)
         .tint(PedNativeTheme.amber)
@@ -2640,6 +2637,19 @@ struct ContentView: View {
             if off, engine.isRunning {
                 announce("警告聲音與震動皆已關閉，不會有聲震警告，只能靠畫面")
             }
+        }
+        .onChange(of: engine.roadAheadEnabled) { _, enabled in
+            // Toggle 本身已宣讀開/關值，此處只補即時後果：
+            // 偵測中切換立即生效（引擎 didSet 同步 start/
+            // stop service），不需停止偵測。背景中不宣讀。
+            guard scenePhase == .active else { return }
+            announce(enabled
+                ? (engine.isRunning
+                    ? "前方車路已開啟，偵測中立即開始定位並查詢地圖，座標將送至 Overpass 伺服器；障礙偵測繼續"
+                    : "前方車路已開啟，尚未偵測，目前不查詢、不送座標；開始偵測後才定位並查詢地圖")
+                : (engine.isRunning
+                    ? "前方車路已關閉，立即停止查詢並清除快取，雷達維持六公尺；障礙偵測繼續，不受影響"
+                    : "前方車路已關閉，不查詢地圖、不送座標，雷達維持六公尺"))
         }
         .task(id: foregroundCheckToken) {
             await dismissSceneCoverWhenFresh()
@@ -3135,6 +3145,7 @@ struct ContentView: View {
         if engine.pipEnabled, engine.pipPhase == .failed {
             label += "。" + engine.pipStatusText
         }
+        label += "。" + roadAheadStatusText
         // 版本身分常駐：VO label 亦含，不只視覺文字。
         label += "。" + hot.versionIdentityText(engine: engine)
         return label
@@ -3142,6 +3153,17 @@ struct ContentView: View {
 
     private var nativeStatusStripCard: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if !engine.isRunning {
+                // Idle 首屏先見車路開關（語意批）：road/
+                // PiP/自動步速 section 排在長
+                // nativeStatusText 之前，不調 160pt 封頂、
+                // 不刪隱私揭露（揭露緊跟各開關列內）。
+                // 偵測中維持降級清單在前（安全文案優先），
+                // 車路/PiP 切換走 pill 面板。
+                nativeToggleSection
+                Divider()
+                    .background(PedNativeTheme.hairline)
+            }
             Text(nativeStatusText)
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(PedNativeTheme.ink)
@@ -3171,25 +3193,97 @@ struct ContentView: View {
                 Divider()
                     .background(PedNativeTheme.hairline)
                 Button {
-                    diagSheetOpen = true
+                    activeSheet = .diag
                 } label: {
                     Text("診斷 log")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.callout.weight(.semibold))
                         .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .foregroundStyle(PedNativeTheme.ink)
                 .pedNativeCapsule(fill: PedNativeTheme.well)
-                .accessibilityHint("開啟診斷 log，可複製或分享回報")
-                pipToggleRow
+                .accessibilityHint("開啟診斷 log，可複製或分享回報；車路診斷僅記憶體不落盤，其他診斷本機保留 7 天並可於面板內清除")
                 depthBackendRow
                 arWallToggleRow
-                autoSpeedToggleRow
-                roadAheadToggleRow
             }
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 14)
         .pedNativeGlass(radius: 24, overWeb: true)
+    }
+
+    /// road/PiP/自動步速可重用 section（語意批抽取，
+    /// 新版設定頁直接嵌入）：三列開關/狀態/揭露/VO
+    /// hint 皆在各 row 內不遺失，授權引導緊跟車路列、
+    /// 清除設定說明在尾。三列的 engine 綁定為單一真相，
+    /// section 本身不存狀態副本。
+    private var nativeToggleSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            roadAheadToggleRow
+            authorizationGuidanceView
+            Divider()
+                .background(PedNativeTheme.hairline)
+            pipToggleRow
+            Divider()
+                .background(PedNativeTheme.hairline)
+            autoSpeedToggleRow
+            Text("清除已存設定（於設定頁操作）會一併關閉自動步速、前方車路、PiP 與 AR 牆並重置其他設定；清除設定不會清除診斷 log，診斷 log 請於診斷面板以「清除 log」清除（車路診斷僅記憶體不落盤，其他診斷本機保留 7 天）。")
+                .font(.footnote)
+                .foregroundStyle(PedNativeTheme.ink2)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// 授權引導（語意批，引擎推導單一真相）：
+    /// authorizationGuidanceText 存在才顯示引導文 +
+    /// 依旗標的系統設定/授權步態按鈕；消失條件只跟
+    /// 推導，不跟車路開關或停止偵測（停偵測後引導不
+    /// 消失、冷啟動未授權不假稱將量測）。idle 由
+    /// nativeToggleSection 呈現，偵測中由車路 sheet
+    /// 與備援/遮罩明細呈現，皆可達。
+    @ViewBuilder
+    private var authorizationGuidanceView: some View {
+        if let guidance = engine.authorizationGuidanceText {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(guidance)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(PedNativeTheme.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity,
+                           alignment: .leading)
+                    .accessibilityAddTraits(.updatesFrequently)
+                if engine.authorizationNeedsSettings {
+                    Button {
+                        engine.openAuthorizationSettings()
+                    } label: {
+                        Text("前往系統設定")
+                            .font(.callout.weight(.semibold))
+                            .frame(maxWidth: .infinity,
+                                   minHeight: 50)
+                    }
+                    .foregroundStyle(PedNativeTheme.ink)
+                    .pedNativeCapsule(fill: PedNativeTheme.well)
+                    .accessibilityHint(
+                        "開啟本 App 的系統設定頁，調整授權後返回")
+                }
+                if engine.authorizationNeedsMotionRequest {
+                    Button {
+                        engine.requestMotionAuthorizationFromUser()
+                    } label: {
+                        Text("授權步態")
+                            .font(.callout.weight(.semibold))
+                            .frame(maxWidth: .infinity,
+                                   minHeight: 50)
+                    }
+                    .foregroundStyle(PedNativeTheme.ink)
+                    .pedNativeCapsule(fill: PedNativeTheme.well)
+                    .accessibilityHint(
+                        "請求步態感測授權，供自動步速量測")
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 
     // MARK: - PiP 視訊預覽開關（原生層，不進 WebUI/熱更新包）
@@ -3278,8 +3372,9 @@ struct ContentView: View {
             }
             .pickerStyle(.segmented)
             .frame(minHeight: 44)
-            .accessibilityHint(
-                "閒置切換立即重載，偵測中切換待停止後生效；實際後端見下方標示")
+            .accessibilityHint(engine.isRunning
+                ? "偵測中切換待停止後生效（停止時重載）；\(depthBackendStatusLabel)"
+                : "閒置切換立即重載；\(depthBackendStatusLabel)")
             Text(depthBackendStatusLabel
                  + (engine.depthReady ? "" : "，尚未就緒"))
                 .font(.subheadline.weight(.semibold))
@@ -3297,7 +3392,7 @@ struct ContentView: View {
     /// 編譯失敗）：相對後端明示非公尺校準、距離僅供
     /// 參考；生效時機三路共用同一句，不各寫一份。
     private var depthBackendDescription: String {
-        let timing = "閒置切換立即重載，偵測中切換待停止後生效（停止時重載）；切換不刪舊模型，隨時切回。清除已存設定會重置為 YOLO26n-depth。"
+        let timing = "閒置切換立即重載，偵測中切換待停止後生效（停止時重載）；切換不刪舊模型，隨時切回。本選擇會保存，下次開啟 App 仍保持；清除已存設定會重置為 YOLO26n-depth。"
         switch engine.depthBackend {
         case .yolo26Depth:
             return "YOLO26n-depth：metric 公尺深度（預設），深度尺度可捲尺校準。\(timing)"
@@ -3318,9 +3413,12 @@ struct ContentView: View {
             }
             .tint(PedNativeTheme.amber)
             .frame(minHeight: 44)
+            .accessibilityHint(engine.arWallEnabled
+                ? "關閉後下次啟動偵測恢復 YOLO 與深度偵測"
+                : "開啟後下次啟動偵測改由 ARKit 接管鏡頭偵測牆面，YOLO、深度與 PiP 同時暫停")
             Text(engine.arWallEnabled
-                 ? "下次啟動偵測生效：ARKit 接管鏡頭偵測前方牆面，<1.5 公尺警告；YOLO/深度/PiP 同時暫停。素面白牆/玻璃可能找不到平面，未找到不代表無牆。"
-                 : "關閉：維持 YOLO+深度偵測，不偵測牆面。")
+                 ? "下次啟動偵測生效：ARKit 接管鏡頭偵測前方牆面，<1.5 公尺警告；YOLO/深度/PiP 同時暫停。素面白牆/玻璃可能找不到平面，未找到不代表無牆。本開關預設關、狀態會保存，下次開啟 App 仍保持開啟；清除已存設定會重置為關。"
+                 : "關閉：維持 YOLO+深度偵測，不偵測牆面。本開關狀態會保存（首次預設關）；清除已存設定會重置為關。")
                 .font(.footnote)
                 .foregroundStyle(PedNativeTheme.ink2)
                 .fixedSize(horizontal: false, vertical: true)
@@ -3332,8 +3430,40 @@ struct ContentView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    /// 自動步速開關（原生層，預設關）：GPS＋步態融合量測
-    /// 步速，警告只提前不延後；只取速度在本機算，不存軌跡。
+    /// 自動步速開關（原生層，預設關、狀態保存）：GPS＋步態
+    /// 融合量測步速，警告只提前不延後；本功能只取速度在
+    /// 本機算、不上傳座標——但前方車路開啟時座標會由該
+    /// 功能送出，文案依 roadAheadEnabled 分流明示，不讓
+    /// 「不上傳」與車路開啟狀態衝突（第22項）。
+    private var autoSpeedDescription: String {
+        switch (engine.autoSpeedEnabled,
+                engine.roadAheadEnabled) {
+        case (true, true):
+            return "偵測期間用定位速度（GPS）與步態感測估計步速調整警告時機，訊號不足退回設定步速；自動步速本身只取速度數值在本機計算、不上傳座標，但前方車路目前開啟，偵測期間座標會依下方說明反覆送至 Overpass 伺服器，關閉自動步速不會停止該送出。停止偵測即停止自動步速定位。本開關預設關、狀態會保存，下次開啟 App 仍保持開啟，啟動偵測即定位；清除已存設定會重置為關。"
+        case (true, false):
+            return "偵測期間用定位速度（GPS）與步態感測估計步速調整警告時機，訊號不足退回設定步速；只取速度數值在本機計算，不儲存、不上傳位置或軌跡（前方車路關閉時；若之後開啟前方車路，座標將依其說明送至 Overpass 伺服器）。停止偵測即停止自動步速定位。本開關預設關、狀態會保存，下次開啟 App 仍保持開啟，啟動偵測即定位；清除已存設定會重置為關。"
+        case (false, true):
+            return "關閉：使用設定步行速度，自動步速不定位；但前方車路開啟中，仍會定位並把座標送至 Overpass 伺服器（見下方說明），關閉自動步速不影響它。本開關狀態會保存（首次預設關）；清除已存設定會重置為關。"
+        case (false, false):
+            return "關閉：使用設定步行速度，不因自動步速請求定位權限（開啟前方車路時另依其說明定位並送座標）。本開關狀態會保存（首次預設關）；清除已存設定會重置為關。"
+        }
+    }
+
+    /// 自動步速狀態文案：冷啟動/未偵測且授權引導存在
+    /// 時，不沿用「偵測啟動後量測」假宣稱（授權未過
+    /// 量測不會啟動），改由 guidance 推導明示暫用
+    /// 設定步速；其餘沿用引擎 speedStatusText 單一
+    /// 真相。引導按鈕在 authorizationGuidanceView，
+    /// 自動步速不再無設定入口。
+    private var autoSpeedStatusText: String {
+        if engine.autoSpeedEnabled, !engine.isRunning,
+           engine.authorizationGuidanceText != nil {
+            return "自動步速：已開啟但授權未完成（見授權引導），"
+                + "量測未啟動，暫用設定步速"
+        }
+        return engine.speedStatusText
+    }
+
     private var autoSpeedToggleRow: some View {
         VStack(alignment: .leading, spacing: 6) {
             Toggle(isOn: Binding(get: { engine.autoSpeedEnabled },
@@ -3344,13 +3474,12 @@ struct ContentView: View {
             }
             .tint(PedNativeTheme.amber)
             .frame(minHeight: 44)
-            Text(engine.autoSpeedEnabled
-                 ? "偵測期間用定位速度（GPS）與步態感測估計步速調整警告時機，訊號不足退回設定步速；只取速度數值在本機計算，不儲存、不上傳位置或軌跡，停止偵測即停止定位。"
-                 : "關閉：使用設定步行速度，不請求定位權限。")
+            .accessibilityHint(autoSpeedDescription)
+            Text(autoSpeedDescription)
                 .font(.footnote)
                 .foregroundStyle(PedNativeTheme.ink2)
                 .fixedSize(horizontal: false, vertical: true)
-            Text(engine.speedStatusText)
+            Text(autoSpeedStatusText)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(PedNativeTheme.amber)
                 .fixedSize(horizontal: false, vertical: true)
@@ -3358,8 +3487,62 @@ struct ContentView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    /// 前方車路狀態文案（單一推導，開關列/pill/狀態條
+    /// VO 共用）：由開關 + 是否偵測中 + service 狀態推導，
+    /// 不直接顯示 roadAheadState.statusText——service 只在
+    /// 偵測中運行，idle/停止後其 status 恆為 off，舊法
+    /// 開關開著卻顯示「前方車路：關閉」自相矛盾（第23項）。
+    /// 開關關：一律關閉文案（不沿用殘留 service 狀態）；
+    /// 開關開未偵測：明示已開啟但尚未查詢/送座標；
+    /// 開關開偵測中：service 狀態為準，off 過渡期（剛開啟
+    /// 尚未 emit）稱啟動中，不稱關閉。
+    private var roadAheadStatusText: String {
+        guard engine.roadAheadEnabled else {
+            return "前方車路：關閉（不查詢地圖、不送座標，"
+                + "雷達顯示維持 6 公尺）"
+        }
+        // 授權問題優先（第21項前半）：未偵測亦明示
+        // 拒絕/受限/精確關閉與設定引導，不被
+        // 「已開啟，尚未偵測」遮住。
+        if engine.roadAheadState.authorizationIssue != nil {
+            return engine.roadAheadState.statusText
+        }
+        guard engine.isRunning else {
+            return "前方車路：已開啟，尚未偵測"
+                + "（目前不查詢、不送座標，雷達顯示維持 6 公尺；"
+                + "開始偵測後才定位並查詢地圖）"
+        }
+        if engine.roadAheadState.status == "off" {
+            return "前方車路：已開啟，啟動中…"
+                + "（雷達顯示維持 6 公尺）"
+        }
+        // 新鮮度把關（第23項後半）：錨點過期不沿用舊
+        // statusText 冒充即時，顯示擴大到 10m 附偵測
+        // 上限 6m 說明（RoadAhead.State.accessibilityText）；
+        // 精確 noRoad 等膠囊不可見狀態設定列/pill 仍顯示
+        // 原文案（未提示不代表無路口），故 nil 時退回。
+        return engine.roadAheadState.accessibilityText(
+            isRunning: true,
+            nowUptime: ProcessInfo.processInfo.systemUptime)
+            ?? engine.roadAheadState.statusText
+    }
+
+    /// 備援/遮罩橫幅 VO 後綴：WebUI 不可用時原生橫幅是
+    /// 唯一狀態來源，車路狀態一併讀出（開關關/未偵測
+    /// 不加噪音；文案同 roadAheadStatusText 單一推導）。
+    private var roadAccessibilitySuffix: String {
+        guard engine.roadAheadEnabled, engine.isRunning
+        else { return "" }
+        return "。" + roadAheadStatusText
+    }
+
     /// 前方車路開關（原生層，預設關）：Overpass 線上查
-    /// 周圍30m車行道路，前方有車路雷達延伸10m。
+    /// 周圍30m車行道路，前方有車路時雷達顯示擴大到10m（僅地圖層，偵測上限仍6m）。偵測中
+    /// 切換即時生效：引擎 didSet 同步 start/stop service
+    /// （關閉即取消查詢、清快取、快照下一幀回 off/6m），
+    /// 不需停止偵測；idle 開啟只保存+請求授權，開始偵測
+    /// 才查詢。狀態文案緊跟開關（roadAheadStatusText），
+    /// 隱私揭露在其後，不把狀態埋到長文案下方。
     private var roadAheadToggleRow: some View {
         VStack(alignment: .leading, spacing: 6) {
             Toggle(isOn: Binding(get: { engine.roadAheadEnabled },
@@ -3370,25 +3553,201 @@ struct ContentView: View {
             }
             .tint(PedNativeTheme.amber)
             .frame(minHeight: 44)
-            .accessibilityHint("開啟後偵測期間，四捨五入到小數 5 位的座標將送至 Overpass 伺服器（主站 overpass-api.de 或備援站 overpass.kumi.systems，資料來自 OpenStreetMap）查詢周圍道路，伺服器可能記錄 IP 位址與 User-Agent")
-            Text(engine.roadAheadEnabled
-                 ? "偵測期間線上查詢周圍 30 公尺機車可走的車行道路（高速公路、機車禁行路段與行人專用道不顯示），正前方有車路時雷達延伸到 10 公尺，6–10 公尺為未偵測區、留空不代表安全；沒有車路維持 6 公尺。座標四捨五入到小數 5 位（約 1.1 公尺）後送至 Overpass 伺服器（主站 overpass-api.de 或備援站 overpass.kumi.systems，資料來自 OpenStreetMap），不附帳號或裝置 ID，App 不存軌跡，關閉即停止查詢並清除快取；伺服器可能依其政策記錄你的 IP 位址、User-Agent 與查詢座標/時間，App 無法控制該記錄。未提示不代表無路口。© OpenStreetMap contributors"
-                 : "目前關閉：不查詢地圖、不送座標，雷達維持 6 公尺。開啟後會請求定位授權，偵測期間把四捨五入到小數 5 位（約 1.1 公尺）的座標送至 Overpass 伺服器（主站 overpass-api.de 或備援站 overpass.kumi.systems，資料來自 OpenStreetMap），查詢周圍 30 公尺機車可走的車行道路（高速公路、機車禁行路段與行人專用道不顯示）；不附帳號或裝置 ID，App 不存軌跡，關閉即停止查詢並清除快取；伺服器可能依其政策記錄你的 IP 位址、User-Agent 與查詢座標/時間，App 無法控制該記錄。")
-                .font(.footnote)
-                .foregroundStyle(PedNativeTheme.ink2)
-                .fixedSize(horizontal: false, vertical: true)
-            Text(engine.roadAheadState.statusText)
+            .accessibilityHint(engine.roadAheadEnabled ? "目前開啟；關閉後立即停止查詢並清除快取，不再送出座標，雷達顯示維持 6 公尺，障礙偵測上限仍為 6 公尺。" : "僅地圖提示：雷達顯示擴大至 10 公尺時障礙偵測上限仍為 6 公尺，6 到 10 公尺未偵測。開啟後偵測期間會反覆查詢（移動時約每 9–15 公尺或數秒至十餘秒一次，靜止較少）：查詢座標四捨五入到小數 5 位（約 1.1 公尺），移動中可能沿行進方向前移最多 10 公尺，送至 Overpass 伺服器（主站 overpass-api.de 或備援站 overpass.kumi.systems，資料來自 OpenStreetMap），不附帳號或裝置 ID、不送也不保存 cookie。伺服器會看到你的 IP 位址與 User-Agent（PedestrianAlert/〈App 版號〉 (personal)，只含 App 名稱與版號），並可能依其政策記錄查詢座標與時間；多次查詢的記錄可拼出約略移動軌跡，App 無法控制該記錄。座標與地圖快取僅保留於記憶體，App 不在本機儲存座標歷史，關閉本開關或停止偵測即停止查詢並清除座標與快取；車路診斷僅保留於記憶體、不落盤，其他診斷 log 本機保留 7 天，可於診斷面板清除。本開關預設關、狀態會保存，下次開啟 App 仍保持，啟動偵測即依開關定位並查詢，不會每次再問；清除已存設定會重置為關。")
+            Text(roadAheadStatusText)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(PedNativeTheme.amber)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.updatesFrequently)
+            Text(engine.roadAheadEnabled
+                 ? "偵測期間線上查詢周圍 \(Int(engine.hotParameters.roadQueryRadiusM.rounded())) 公尺機車可走的車行道路（高速公路、機車禁行路段與行人專用道不顯示），正前方有車路時雷達顯示範圍擴大到 10 公尺，僅多畫地圖車路淡化層，障礙偵測上限仍為 6 公尺，6–10 公尺未偵測、留空不代表安全；沒有車路顯示維持 6 公尺。偵測期間會反覆查詢（移動時約每 9–15 公尺或數秒至十餘秒一次，靜止較少）：查詢座標四捨五入到小數 5 位（約 1.1 公尺），移動中可能沿行進方向前移最多 10 公尺，送至 Overpass 伺服器（主站 overpass-api.de 或備援站 overpass.kumi.systems，資料來自 OpenStreetMap），不附帳號或裝置 ID、不送也不保存 cookie。伺服器會看到你的 IP 位址與 User-Agent（PedestrianAlert/〈App 版號〉 (personal)，只含 App 名稱與版號），並可能依其政策記錄查詢座標與時間；多次查詢的記錄可拼出約略移動軌跡，App 無法控制該記錄。座標與地圖快取僅保留於記憶體，App 不在本機儲存座標歷史，關閉本開關或停止偵測即停止查詢並清除座標與快取；車路診斷僅保留於記憶體、不落盤，其他診斷 log 本機保留 7 天，可於診斷面板清除。本開關預設關、狀態會保存，下次開啟 App 仍保持，啟動偵測即依開關定位並查詢，不會每次再問；清除已存設定會重置為關。未提示不代表無路口。© OpenStreetMap contributors"
+                 : "目前關閉：不查詢地圖、不送座標，雷達顯示維持 6 公尺，障礙偵測上限 6 公尺。未偵測時開啟會請求定位授權；偵測中開啟不會跳授權框打斷偵測，待停止偵測後才請求，在此之前道路層維持 6 公尺。授權後查詢周圍 \(Int(engine.hotParameters.roadQueryRadiusM.rounded())) 公尺機車可走的車行道路（高速公路、機車禁行路段與行人專用道不顯示）。偵測期間會反覆查詢（移動時約每 9–15 公尺或數秒至十餘秒一次，靜止較少）：查詢座標四捨五入到小數 5 位（約 1.1 公尺），移動中可能沿行進方向前移最多 10 公尺，送至 Overpass 伺服器（主站 overpass-api.de 或備援站 overpass.kumi.systems，資料來自 OpenStreetMap），不附帳號或裝置 ID、不送也不保存 cookie。伺服器會看到你的 IP 位址與 User-Agent（PedestrianAlert/〈App 版號〉 (personal)，只含 App 名稱與版號），並可能依其政策記錄查詢座標與時間；多次查詢的記錄可拼出約略移動軌跡，App 無法控制該記錄。座標與地圖快取僅保留於記憶體，App 不在本機儲存座標歷史，關閉本開關或停止偵測即停止查詢並清除座標與快取；車路診斷僅保留於記憶體、不落盤，其他診斷 log 本機保留 7 天，可於診斷面板清除。本開關預設關、狀態會保存，下次開啟 App 仍保持，啟動偵測即依開關定位並查詢，不會每次再問；清除已存設定會重置為關。")
+                .font(.footnote)
+                .foregroundStyle(PedNativeTheme.ink2)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    /// 偵測中前方車路入口 pill 顯示條件（同 PiP pill：
+    /// 前景偵測中、正常畫面；sheet/遮罩/備援開啟時隱藏，
+    /// 那些畫面已有開關列或緊急停止優先）。
+    private var showRoadRunningPill: Bool {
+        engine.isRunning && scenePhase == .active
+            && !webUILoadFailed && !sceneCoverVisible
+            && !engine.webSettingsOpen && activeSheet == nil
+    }
+
+    /// 車路短徽章（語意批）：由結構化欄位推導，不解析
+    /// statusText 字串。降級一律帶 ⚠ 與原因短詞（顏色
+    /// 只輔助、不只靠顏色）；正常只寫查詢中/已查詢，
+    /// 絕不寫正常/安全（未提示不代表無路口）。純函式
+    /// 供 pill 與新版設定列共用同一推導。優先序：授權
+    /// （可行動）> 錨點過期（其餘欄位皆舊值，不沿用
+    /// 冒充即時）> 狀態降級 > 資料不完整 > 查詢中/
+    /// 已查詢；未知 status fail-closed 稱等待中⚠，
+    /// 不假稱已查詢。
+    struct RoadAheadBadge: Equatable {
+        let text: String
+        let isDegraded: Bool
+    }
+
+    static func roadAheadBadge(
+        enabled: Bool, isRunning: Bool,
+        state: RoadAhead.State,
+        nowUptime: TimeInterval) -> RoadAheadBadge {
+        guard enabled else {
+            return RoadAheadBadge(text: "關", isDegraded: false)
+        }
+        if state.authorizationIssue != nil {
+            return RoadAheadBadge(text: "開·未授權⚠",
+                                  isDegraded: true)
+        }
+        guard isRunning else {
+            return RoadAheadBadge(text: "開·尚未偵測",
+                                  isDegraded: false)
+        }
+        if state.status != "off",
+           nowUptime - state.updatedUptime
+               > RoadAhead.Parameters.freshnessWindowS {
+            return RoadAheadBadge(text: "開·資料過期⚠",
+                                  isDegraded: true)
+        }
+        switch state.status {
+        case "poorGPS":
+            return RoadAheadBadge(text: "開·定位不佳⚠",
+                                  isDegraded: true)
+        case "headingUnknown":
+            return RoadAheadBadge(text: "開·朝向未知⚠",
+                                  isDegraded: true)
+        case "waiting", "off":
+            // off = 剛開啟 service 尚未 emit 的過渡期，
+            // 與 waiting 同稱等待中，不假稱查詢中。
+            return RoadAheadBadge(text: "開·等待中⚠",
+                                  isDegraded: true)
+        case "error":
+            return RoadAheadBadge(text: "開·查詢失敗⚠",
+                                  isDegraded: true)
+        case "ok", "onRoad", "sideRoad", "noRoad":
+            break
+        default:
+            return RoadAheadBadge(text: "開·等待中⚠",
+                                  isDegraded: true)
+        }
+        if state.cacheIncomplete
+            || state.queryPhase == "degradedWayOnly" {
+            return RoadAheadBadge(text: "開·資料不完整⚠",
+                                  isDegraded: true)
+        }
+        return RoadAheadBadge(
+            text: state.queryPhase == "querying"
+                ? "開·查詢中" : "開·已查詢",
+            isDegraded: false)
+    }
+
+    /// pill 當下徽章（推導輸入皆即時讀 engine，不存副本）。
+    private var roadAheadPillBadge: RoadAheadBadge {
+        Self.roadAheadBadge(
+            enabled: engine.roadAheadEnabled,
+            isRunning: engine.isRunning,
+            state: engine.roadAheadState,
+            nowUptime: ProcessInfo.processInfo.systemUptime)
+    }
+
+    /// 偵測中車路 pill：右上預覽小窗正下方同欄（預覽
+    /// topPadding compact 12/一般 64、高 139、trailing
+    /// 20、寬 104，見 PreviewOverlay），不與左上 PiP
+    /// pill/chip、WebUI 左上角度/步速/車路膠囊或底部
+    /// 停止鈕重疊；代價是遮右側一小塊 BEV 遠區，換
+    /// 偵測中可單獨關車路（隱私）不必停偵測。pill 顯示
+    /// 結構化降級徽章（roadAheadBadge），不只開/關；
+    /// 容許兩行以上換行不截斷（幾何位置不動，寫死
+    /// 預覽高併 UI 階段），VO label 維持完整
+    /// roadAheadStatusText。
+    private var roadRunningPill: some View {
+        VStack {
+            HStack {
+                Spacer()
+                Button {
+                    activeSheet = .road
+                } label: {
+                    Text("車路 \(roadAheadPillBadge.text) ⚙")
+                        .font(.footnote.weight(.semibold))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 10)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .frame(maxWidth: PreviewOverlay.width)
+                }
+                .foregroundStyle(roadAheadPillBadge.isDegraded
+                    ? PedNativeTheme.danger
+                    : PedNativeTheme.ink)
+                .pedNativeCapsule(fill: PedNativeTheme.glassOverWeb)
+                .accessibilityLabel(
+                    "前方車路設定，\(roadAheadStatusText)")
+                .accessibilityHint(engine.roadAheadEnabled
+                    ? "開啟前方車路面板，可關閉查詢；關閉立即停止查詢並清除快取，障礙偵測繼續、不需停止偵測"
+                    : "開啟前方車路面板，可開啟查詢；偵測中可單獨開關、不需停止偵測，障礙偵測上限仍為 6 公尺")
+            }
+            Spacer()
+        }
+        .padding(.trailing, 20)
+        .padding(.top, (verticalSizeClass == .compact
+                        ? CGFloat(12) : 64)
+                 + PreviewOverlay.height + 8)
+    }
+
+    /// 偵測中前方車路面板（原生 sheet，VO 模態由系統
+    /// 處理）：開關列（狀態+隱私揭露）+ 緊急停止 + 完成。
+    /// 面板開啟期間 BEV 被遮，明示先停下；切換即時生效、
+    /// 偵測續跑，停止永遠可達。
+    private var roadControlSheet: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("此面板開啟期間畫面被遮，請先停下再操作；警告聲震依聲音/震動開關、靜音與通道可用性。切換前方車路即時生效、不需停止偵測：關閉立即停止查詢並清除快取，障礙偵測繼續。")
+                        .font(.footnote)
+                        .foregroundStyle(PedNativeTheme.ink2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    roadAheadToggleRow
+                    authorizationGuidanceView
+                    if engine.isRunning {
+                        Button {
+                            lastFallbackRunTapAt = Date()
+                            engine.stop()
+                            activeSheet = nil
+                        } label: {
+                            Text("■ 緊急停止")
+                                .font(.headline)
+                                .frame(maxWidth: .infinity,
+                                       minHeight: 50)
+                        }
+                        .foregroundStyle(.white)
+                        .pedNativeCapsule(fill: PedNativeTheme.danger)
+                        .accessibilityLabel("緊急停止偵測")
+                    }
+                }
+                .padding(20)
+            }
+            .background { PedNativeAtmosphere() }
+            .navigationTitle("前方車路（地圖）")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { activeSheet = nil }
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .preferredColorScheme(.light)
+        .tint(PedNativeTheme.amber)
+    }
+
     private var showPiPRunningPill: Bool {
         engine.isRunning && scenePhase == .active
             && !webUILoadFailed && !sceneCoverVisible
-            && !engine.webSettingsOpen && !pipSheetOpen
+            && !engine.webSettingsOpen && activeSheet == nil
     }
 
     /// pill 短文案依 phase（failed 不假稱已開啟；armed
@@ -3419,11 +3778,11 @@ struct ContentView: View {
         VStack {
             HStack {
                 Button {
-                    pipSheetOpen = true
+                    activeSheet = .pip
                 } label: {
                     Text(showPiPAnchor ? "PiP ⚙" : pipPillText)
                         .font(.footnote.weight(.semibold))
-                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 10)
                         .frame(minWidth: 44, minHeight: 44)
@@ -3436,8 +3795,9 @@ struct ContentView: View {
                 .pedNativeCapsule(fill: PedNativeTheme.glassOverWeb)
                 .accessibilityLabel(
                     "PiP 視訊預覽設定，\(engine.pipStatusText)")
-                .accessibilityHint(
-                    "開啟 PiP 開關面板；偵測運行中開啟延至下次啟動偵測前啟用多工相機、本輪切背景暫停，關閉解除武裝並收窗，背景或鎖屏續跑中關閉即暫停偵測。切背景前請先關閉面板，面板開啟時浮窗可能無法浮起")
+                .accessibilityHint(engine.pipEnabled
+                    ? "開啟 PiP 面板，可關閉浮窗；關閉解除武裝並收窗，背景或鎖屏續跑中關閉即暫停偵測。切背景前請先關閉面板，面板開啟時浮窗可能無法浮起"
+                    : "開啟 PiP 面板，可開啟浮窗；偵測運行中開啟延至下次啟動偵測前啟用多工相機、本輪切背景暫停。切背景前請先關閉面板，面板開啟時浮窗可能無法浮起")
                 Spacer()
             }
             Spacer()
@@ -3470,7 +3830,7 @@ struct ContentView: View {
                         Button {
                             lastFallbackRunTapAt = Date()
                             engine.stop()
-                            pipSheetOpen = false
+                            activeSheet = nil
                         } label: {
                             Text("■ 緊急停止")
                                 .font(.headline)
@@ -3489,7 +3849,7 @@ struct ContentView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { pipSheetOpen = false }
+                    Button("完成") { activeSheet = nil }
                         .frame(minWidth: 44, minHeight: 44)
                 }
             }
@@ -3530,7 +3890,7 @@ struct ContentView: View {
     /// anchor 本體使 chip 消失）。
     private var pipChipSuppressed: Bool {
         engine.webSettingsOpen || sceneCoverVisible
-            || webUILoadFailed || pipSheetOpen
+            || webUILoadFailed || activeSheet == .pip
     }
 
     /// chip 短文案依 phase + 多工支援/確認中/不浮起分流
@@ -3698,14 +4058,14 @@ struct ContentView: View {
                     engine.stop()
                 } label: {
                     Text("■ 緊急停止")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.callout.weight(.semibold))
                         .padding(.horizontal, 18)
                         .frame(minHeight: 50)
                 }
                 .foregroundStyle(.white)
                 .pedNativeCapsule(fill: PedNativeTheme.danger)
                 .accessibilityLabel("緊急停止偵測")
-                .accessibilityHint("設定開啟中也可立即停止偵測")
+                .accessibilityHint("偵測進行中；設定開啟中也可立即停止偵測")
                 Spacer()
             }
             .padding(.leading, 12)
@@ -3722,11 +4082,11 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 6) {
             if !degradedReasons.isEmpty {
                 Text("降級理由（全部）：")
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(PedNativeTheme.ink)
                 ForEach(degradedReasons, id: \.self) { reason in
                     Text("• \(reason)")
-                        .font(.system(size: 14))
+                        .font(.subheadline)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Divider()
@@ -3736,26 +4096,29 @@ struct ContentView: View {
             // 偵測武裝，偵測中（備援）開啟立即武裝、下次
             // 切背景嘗試浮起視訊預覽窗（不保證），關閉
             // 解除武裝收窗（背景/鎖屏續跑中關閉即暫停）。
+            // 車路開關排 PiP 長文案之前（第23項）：備援/
+            // 遮罩下亦可先單獨關車路，不埋捲動區底部。
+            roadAheadToggleRow
+            authorizationGuidanceView
             pipToggleRow
             arWallToggleRow
             autoSpeedToggleRow
-            roadAheadToggleRow
             Divider()
                 .background(PedNativeTheme.hairline)
             Text(modelText)
-                .font(.system(size: 14))
+                .font(.subheadline)
                 .fixedSize(horizontal: false, vertical: true)
             Text(hot.statusText)
-                .font(.system(size: 14))
+                .font(.subheadline)
                 .fixedSize(horizontal: false, vertical: true)
             Text(hot.versionIdentityText(engine: engine))
-                .font(.system(size: 14))
+                .font(.subheadline)
                 .fixedSize(horizontal: false, vertical: true)
             Text(cameraAuthText)
-                .font(.system(size: 14))
+                .font(.subheadline)
                 .fixedSize(horizontal: false, vertical: true)
             Text(capabilityLimitText)
-                .font(.system(size: 14))
+                .font(.subheadline)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .foregroundStyle(PedNativeTheme.ink2)
@@ -3777,24 +4140,24 @@ struct ContentView: View {
                         engine.soundOn = true
                     } label: {
                         Text("開啟警告聲音")
-                            .font(.system(size: 16, weight: .semibold))
+                            .font(.callout.weight(.semibold))
                             .frame(maxWidth: .infinity, minHeight: 50)
                     }
                     .foregroundStyle(PedNativeTheme.ink)
                     .pedNativeCapsule(fill: PedNativeTheme.well)
-                    .accessibilityHint("開啟後未送達的暫停或恢復訊號會補發")
+                    .accessibilityHint("警告聲音目前關閉；開啟後未送達的暫停或恢復訊號會補發")
                 }
                 if !engine.vibrationOn {
                     Button {
                         engine.vibrationOn = true
                     } label: {
                         Text("開啟震動")
-                            .font(.system(size: 16, weight: .semibold))
+                            .font(.callout.weight(.semibold))
                             .frame(maxWidth: .infinity, minHeight: 50)
                     }
                     .foregroundStyle(PedNativeTheme.ink)
                     .pedNativeCapsule(fill: PedNativeTheme.well)
-                    .accessibilityHint("開啟後未送達的暫停或恢復訊號會補發")
+                    .accessibilityHint("震動目前關閉；開啟後未送達的暫停或恢復訊號會補發")
                 }
             }
         }
@@ -3833,7 +4196,7 @@ struct ContentView: View {
             }
         } label: {
             Text(engine.isRunning ? "■ 停止" : "▶ 啟動鏡頭")
-                .font(.system(size: 20, weight: .semibold))
+                .font(.title3.weight(.semibold))
                 .frame(maxWidth: .infinity, minHeight: 56)
         }
         .foregroundStyle(engine.isRunning
@@ -3863,12 +4226,12 @@ struct ContentView: View {
                     Text(engine.isRunning
                          ? "⚠ 無法確認前方是否安全"
                          : "⚠ 偵測已暫停")
-                        .font(.system(size: 26, weight: .bold))
+                        .font(.title.weight(.bold))
                         .foregroundStyle(PedNativeTheme.ink)
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
                     Text(engine.state.bannerText)
-                        .font(.system(size: 20, weight: .semibold))
+                        .font(.title3.weight(.semibold))
                         .foregroundStyle(PedNativeTheme.ink)
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
@@ -3885,11 +4248,11 @@ struct ContentView: View {
                                     fallbackBannerColor.opacity(0.45),
                                     lineWidth: 1)
                         }
-                        .accessibilityLabel("目前狀態：\(engine.state.bannerText)")
+                        .accessibilityLabel("目前狀態：\(engine.state.bannerText)\(roadAccessibilitySuffix)")
                     Text(engine.isRunning
                          ? "\(sceneCoverReason)期間畫面不可信；偵測尚未驗證新鮮結果前，請先停下，不要靠畫面判斷前方是否安全。"
                          : "\(sceneCoverReason)，偵測已停止且不會自動恢復，目前沒有在保護你。回到 App 後請重新啟動鏡頭，啟動後等待第一幀結果前同樣無法確認前方是否安全。")
-                        .font(.system(size: 15))
+                        .font(.subheadline)
                         .foregroundStyle(PedNativeTheme.ink2)
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
@@ -3917,7 +4280,7 @@ struct ContentView: View {
                                 ? "顯示介面"
                                 : "等待新鮮偵測結果…")
                              : "顯示介面（尚未開始偵測）")
-                            .font(.system(size: 17, weight: .semibold))
+                            .font(.headline)
                             .frame(maxWidth: .infinity, minHeight: 50)
                     }
                     .foregroundStyle(PedNativeTheme.ink)
@@ -3957,10 +4320,10 @@ struct ContentView: View {
               ScrollView {
                 VStack(spacing: 16) {
                     Text("⚠ 介面未就緒")
-                        .font(.system(size: 26, weight: .bold))
+                        .font(.title.weight(.bold))
                         .foregroundStyle(PedNativeTheme.ink)
                     Text(engine.state.bannerText)
-                        .font(.system(size: 20, weight: .semibold))
+                        .font(.title3.weight(.semibold))
                         .foregroundStyle(PedNativeTheme.ink)
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
@@ -3977,7 +4340,7 @@ struct ContentView: View {
                                     fallbackBannerColor.opacity(0.45),
                                     lineWidth: 1)
                         }
-                        .accessibilityLabel("目前狀態：\(engine.state.bannerText)")
+                        .accessibilityLabel("目前狀態：\(engine.state.bannerText)\(roadAccessibilitySuffix)")
                     // 最近障礙只在偵測中且結果新鮮時顯示：
                     // stale（>1.2 秒未更新，watchdog 旗標或
                     // 當下年齡任一判定）或未偵測時，nearest
@@ -3989,7 +4352,7 @@ struct ContentView: View {
                         Text(engine.isRunning
                              ? "最近障礙資訊已過期（超過1.2秒未更新），舊結果不顯示，無法確認前方是否安全，請先停下"
                              : "未偵測，最近障礙資訊已過期，舊結果不顯示，無法確認前方是否安全")
-                            .font(.system(size: 17, weight: .semibold))
+                            .font(.headline)
                             .foregroundStyle(PedNativeTheme.danger)
                             .multilineTextAlignment(.center)
                             .fixedSize(horizontal: false,
@@ -3997,20 +4360,20 @@ struct ContentView: View {
                     } else if !engine.state.nearestTitle.isEmpty {
                         VStack(spacing: 4) {
                             Text(engine.state.nearestTitle)
-                                .font(.system(size: 30, weight: .medium))
+                                .font(.largeTitle.weight(.medium))
                                 .foregroundStyle(PedNativeTheme.ink)
                                 .multilineTextAlignment(.center)
                                 .fixedSize(horizontal: false, vertical: true)
                             if !engine.state.nearestDistance.isEmpty {
                                 Text(engine.state.nearestDistance)
-                                    .font(.system(size: 26, weight: .medium))
+                                    .font(.title.weight(.medium))
                                     .foregroundStyle(PedNativeTheme.ink)
                                     .fixedSize(horizontal: false,
                                                vertical: true)
                             }
                             if !engine.state.nearestSub.isEmpty {
                                 Text(engine.state.nearestSub)
-                                    .font(.system(size: 15))
+                                    .font(.subheadline)
                                     .foregroundStyle(PedNativeTheme.ink2)
                                     .multilineTextAlignment(.center)
                                     .fixedSize(horizontal: false,
@@ -4020,7 +4383,7 @@ struct ContentView: View {
                         .accessibilityElement(children: .combine)
                     }
                     Text("顯示層（WebUI）未能載入或已凍結，無法靠畫面確認前方是否安全。原生偵測不靠顯示層，警告聲震依聲音/震動開關、靜音與通道可用性；請先停下，再重新載入介面或重新開啟 App。")
-                        .font(.system(size: 15))
+                        .font(.subheadline)
                         .foregroundStyle(PedNativeTheme.ink2)
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
@@ -4047,7 +4410,7 @@ struct ContentView: View {
                             }
                         } label: {
                             Text("重新載入介面")
-                                .font(.system(size: 17, weight: .semibold))
+                                .font(.headline)
                                 .frame(maxWidth: .infinity, minHeight: 50)
                         }
                         .foregroundStyle(PedNativeTheme.ink)
@@ -4063,7 +4426,7 @@ struct ContentView: View {
                             Text(engine.muted
                                  ? "靜音中 \(engine.muteRemaining)秒"
                                  : "靜音30秒")
-                                .font(.system(size: 17, weight: .semibold))
+                                .font(.headline)
                                 .frame(maxWidth: .infinity, minHeight: 50)
                         }
                         .foregroundStyle(engine.muted
@@ -4074,7 +4437,9 @@ struct ContentView: View {
                         .accessibilityLabel(engine.muted
                             ? "取消靜音，剩\(engine.muteRemaining)秒"
                             : "靜音30秒")
-                        .accessibilityHint("靜音只擋警告聲音，震動不受影響")
+                        .accessibilityHint(engine.muted
+                            ? "點按取消靜音，剩\(engine.muteRemaining)秒；震動不受靜音影響"
+                            : "靜音 30 秒，只擋警告聲音，震動不受影響")
                         .accessibilityAddTraits(engine.muted
                             ? .isSelected : [])
                     }
@@ -4088,22 +4453,50 @@ struct ContentView: View {
         .accessibilityElement(children: .contain)
     }
 
+    /// 未偵測診斷 log sheet（既有面板原樣呈現：版號身分
+    /// + 死因/ready/ack/log/複製/分享/清除）；只在未偵測
+    /// 時由狀態條開啟，不會蓋住偵測中停止鈕。
+    private var diagControlSheet: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(hot.versionIdentityText(engine: engine))
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(PedNativeTheme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                webDiagnosticsPanel
+                Button {
+                    activeSheet = nil
+                } label: {
+                    Text("完成")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity, minHeight: 50)
+                }
+                .foregroundStyle(PedNativeTheme.ink)
+                .pedNativeCapsule(fill: PedNativeTheme.well)
+            }
+            .padding(20)
+        }
+        .background(PedNativeTheme.canvas)
+        .presentationDetents([.medium, .large])
+    }
+
     /// 診斷 log 面板：死因/content rule 錯誤/document URL/
     /// ready/ack 狀態 + 最近 log 行，附複製/分享按鈕回報定位。
     private var webDiagnosticsPanel: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("診斷 log")
-                .font(.system(size: 17, weight: .semibold))
+                .font(.headline)
             Text("死因：\(webDiag.lastCause)")
             Text("content rule 錯誤：\(webDiag.contentRuleError)")
             Text("document URL：\(webDiag.documentURL)")
             Text("ready：\(webDiag.readyState)")
             Text("ack：\(webDiag.ackState)")
             Text("熱更新：\(webDiag.hotUpdateState)")
+            Text("前方車路診斷僅保留於記憶體、不落盤，App 重啟即消失，關閉前方車路或停止偵測不清當次診斷（按「清除 log」可立即清除）；其他診斷 log 本機只保留 7 天，逾期自動清除，也可按下方「清除 log」立即清除。清除已存設定不會清除診斷 log。")
             ForEach(Array(webDiag.lines.suffix(12).enumerated()),
                     id: \.offset) { _, line in
                 Text(line)
-                    .font(.system(size: 11, design: .monospaced))
+                    .font(.caption.monospaced())
             }
             HStack(spacing: 12) {
                 Button {
@@ -4111,7 +4504,7 @@ struct ContentView: View {
                     logCopied = true
                 } label: {
                     Text(logCopied ? "已複製 log" : "複製 log")
-                        .font(.system(size: 17, weight: .semibold))
+                        .font(.headline)
                         .frame(maxWidth: .infinity, minHeight: 50)
                 }
                 .foregroundStyle(PedNativeTheme.ink)
@@ -4120,7 +4513,7 @@ struct ContentView: View {
                     // 偵測中分享 sheet 會蓋停止鈕：停用並明示先停止
 
                     Text("分享 log")
-                        .font(.system(size: 17, weight: .semibold))
+                        .font(.headline)
                         .frame(maxWidth: .infinity, minHeight: 50)
                 }
                 .foregroundStyle(PedNativeTheme.ink)
@@ -4129,11 +4522,34 @@ struct ContentView: View {
                 .accessibilityHint(engine.isRunning
                     ? "偵測中請先停止再分享 log" : "分享完整診斷 log")
             }
+            Button {
+                // clearAll 回傳快照檔是否確認刪除，失敗
+                // 同步寫入 webDiag.clearError 供下方浮現：
+                // 不可假裝已清，舊 log 可能於重新啟動後
+                // 還原，須明示並可重試。
+                if webDiag.clearAll() {
+                    logCopied = false
+                }
+            } label: {
+                Text("清除 log")
+                    .font(.headline)
+                    .frame(maxWidth: .infinity, minHeight: 50)
+            }
+            .foregroundStyle(PedNativeTheme.ink)
+            .pedNativeCapsule(fill: PedNativeTheme.glassOverWeb)
+            .accessibilityHint("立即清除全部診斷 log 與保存的快照，無法復原；清除已存設定不會清除診斷 log")
+            if let clearError = webDiag.clearError {
+                Text("清除 log 失敗：\(clearError)")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(PedNativeTheme.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.updatesFrequently)
+            }
             if engine.isRunning {
                 Text("偵測中分享已停用（避免蓋住停止鈕），請先停止；複製仍可用。")
             }
         }
-        .font(.system(size: 13))
+        .font(.footnote)
         .foregroundStyle(PedNativeTheme.ink2)
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
@@ -4141,6 +4557,7 @@ struct ContentView: View {
         .clipShape(RoundedRectangle(cornerRadius: 24,
                                     style: .continuous))
         .textSelection(.enabled)
+        .onAppear { webDiag.pruneExpired() }
         .onChange(of: webDiag.lines.last) { _, _ in logCopied = false }
     }
 

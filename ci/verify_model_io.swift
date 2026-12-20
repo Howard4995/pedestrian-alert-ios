@@ -299,9 +299,24 @@ func syntheticInference(base: String, model: MLModel, expect: Expect) {
     CVPixelBufferUnlockBaseAddress(buffer, [])
     let provider: MLDictionaryFeatureProvider
     do {
-        provider = try MLDictionaryFeatureProvider(dictionary: [
+        // direct 路徑依 modelDescription 明填 NMS 契約
+        // 門檻 iou=0.5/conf=0.25（與 Detector direct
+        // 路徑一致；Vision 路徑無法明填靠打包 proto
+        // 證據，殘留明示）。
+        var dictionary: [String: MLFeatureValue] = [
             "image": MLFeatureValue(pixelBuffer: buffer),
-        ])
+        ]
+        let declaredInputs = model.modelDescription
+            .inputDescriptionsByName
+        if declaredInputs["iouThreshold"] != nil {
+            dictionary["iouThreshold"] = MLFeatureValue(double: 0.5)
+        }
+        if declaredInputs["confidenceThreshold"] != nil {
+            dictionary["confidenceThreshold"] =
+                MLFeatureValue(double: 0.25)
+        }
+        provider = try MLDictionaryFeatureProvider(
+            dictionary: dictionary)
     } catch {
         fail("\(base): feature provider failed: \(error)")
         return
@@ -622,6 +637,92 @@ for path in paths {
     where input.type != .image && !input.isOptional {
         fail("\(base): required non-image input '\(name)' "
             + "would never be filled by the app")
+    }
+    if base == "YOLO26n" {
+        // NMS 契約：輸入恰 image+iouThreshold+
+        // confidenceThreshold，兩門檻須存在、optional、
+        // .double（bundled 實檔查證 double+optional；
+        // 烘入預設值 iou=0.5/conf=0.25 由 convert/
+        // model_pack/verify_models 解析 pipeline proto
+        // 精確斷言，此處 CoreML 本體驗介面型別）。
+        if Set(inputs.keys) != ["image", "iouThreshold",
+                                "confidenceThreshold"] {
+            fail("\(base): inputs \(inputs.keys.sorted()), "
+                + "expected exactly [confidenceThreshold, "
+                + "image, iouThreshold]")
+        }
+        for name in ["iouThreshold", "confidenceThreshold"] {
+            guard let input = inputs[name] else {
+                fail("\(base): NMS input '\(name)' missing")
+                continue
+            }
+            if !input.isOptional || input.type != .double {
+                fail("\(base): NMS input '\(name)' must be "
+                    + "optional double, found type "
+                    + "\(input.type.rawValue) optional "
+                    + "\(input.isOptional)")
+            }
+        }
+    }
+    if base == "DepthAnythingV2SmallF16" {
+        // V2 介面收緊對齊 DepthEstimator：輸入恰一路名
+        // image、必填、constraint 恰 518x392、pixel
+        // format 0 或四種 32-bit 四通道；輸出恰一路名
+        // depth、image、恰 518x392、OneComponent8/
+        // 16Half/32Float。Bundled spec：in 518x392 RGB、
+        // out 518x392 GRAYSCALE_FLOAT16。
+        if Set(inputs.keys) != ["image"] {
+            fail("\(base): inputs \(inputs.keys.sorted()), "
+                + "expected exactly [image]")
+        }
+        if let image = inputs["image"] {
+            if image.isOptional {
+                fail("\(base): image input must be required")
+            }
+            if let constraint = image.imageConstraint {
+                let supported: [OSType] = [
+                    0, kCVPixelFormatType_32BGRA,
+                    kCVPixelFormatType_32ARGB,
+                    kCVPixelFormatType_32RGBA,
+                    kCVPixelFormatType_32ABGR]
+                if !supported.contains(constraint.pixelFormatType) {
+                    fail("\(base): image input pixel format "
+                        + "\(constraint.pixelFormatType), expected "
+                        + "0 or 32-bit four-channel")
+                }
+            } else {
+                fail("\(base): image input has no imageConstraint")
+            }
+        }
+        if Set(outputs.keys) != ["depth"] {
+            fail("\(base): outputs \(outputs.keys.sorted()), "
+                + "expected exactly [depth]")
+        }
+        if let depth = outputs["depth"] {
+            if depth.type != .image {
+                fail("\(base): output 'depth' is not image")
+            } else if let constraint = depth.imageConstraint {
+                if constraint.pixelsWide != 518
+                    || constraint.pixelsHigh != 392 {
+                    fail("\(base): output 'depth' is "
+                        + "\(constraint.pixelsWide)x"
+                        + "\(constraint.pixelsHigh), expected "
+                        + "exactly 518x392")
+                }
+                let supported: [OSType] = [
+                    kCVPixelFormatType_OneComponent8,
+                    kCVPixelFormatType_OneComponent16Half,
+                    kCVPixelFormatType_OneComponent32Float]
+                if !supported.contains(constraint.pixelFormatType) {
+                    fail("\(base): output 'depth' pixel format "
+                        + "\(constraint.pixelFormatType), expected "
+                        + "OneComponent8/16Half/32Float")
+                }
+            } else {
+                fail("\(base): output 'depth' has no "
+                    + "imageConstraint")
+            }
+        }
     }
     if let image = inputs["image"], image.type == .image,
        let constraint = image.imageConstraint {

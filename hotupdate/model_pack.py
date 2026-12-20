@@ -80,6 +80,19 @@ _FT_DOUBLE = 2
 _FT_IMAGE = 4
 _FT_MULTI_ARRAY = 5
 _FT_IS_OPTIONAL = 1000
+# Model oneof / NMS layer field numbers (CoreML spec proto):
+# Model.pipeline=202, Pipeline.models=1,
+# Model.nonMaximumSuppression=610; NMS params:
+# iouThreshold=110, confidenceThreshold=111 (double),
+# iouThresholdInputFeatureName=202,
+# confidenceThresholdInputFeatureName=203,
+# confidenceOutputFeatureName=210,
+# coordinatesOutputFeatureName=211.
+_MODEL_PIPELINE = 202
+_MODEL_NMS = 610
+# NMS contract: baked-in defaults fixed iou=0.5/conf=0.25.
+NMS_WANT_DEFAULTS = {"iouThreshold": 0.5,
+                     "confidenceThreshold": 0.25}
 # ArrayFeatureType.ArrayDataType float values
 # (MLMultiArrayDataType: 0x10000 | bits).
 _FLOAT_ARRAY_TYPES = {0x10000 | 16, 0x10000 | 32, 0x10000 | 64}
@@ -224,6 +237,60 @@ def _multi_array_shape(type_fields):
     return None, None
 
 
+def _nms_errors(data: bytes, label: str):
+    """Exact NMS contract by raw proto parse: spec must be
+    a pipeline with exactly one nonMaximumSuppression
+    layer, iou/confidence feature names exactly
+    iouThreshold/confidenceThreshold, baked-in defaults
+    exactly iou=0.5/conf=0.25, output names exactly
+    coordinates/confidence. Any mismatch refuses
+    pack/sign/verify (Vision path cannot fill thresholds
+    at runtime, so the packaged proto is the evidence)."""
+    import struct
+    try:
+        pipelines = [v for n, w, v in _proto_fields(data)
+                     if n == _MODEL_PIPELINE and w == 2]
+        if len(pipelines) != 1:
+            return [f"{label}: expected pipeline spec with "
+                    f"baked-in NMS, found {len(pipelines)} "
+                    "pipeline fields"]
+        layers = []
+        for n, w, sub in _proto_fields(pipelines[0]):
+            if n != 1 or w != 2:
+                continue
+            for sn, sw, sv in _proto_fields(sub):
+                if sn == _MODEL_NMS and sw == 2:
+                    layers.append(sv)
+        if len(layers) != 1:
+            return [f"{label}: expected exactly 1 "
+                    f"nonMaximumSuppression layer, found "
+                    f"{len(layers)}"]
+        doubles = {}
+        names = {}
+        for n, w, v in _proto_fields(layers[0]):
+            if w == 1 and n in (110, 111):
+                doubles[n] = struct.unpack("<d", v)[0]
+            elif w == 2 and n in (202, 203, 210, 211):
+                names[n] = v.decode("utf-8")
+    except Exception as exc:
+        return [f"{label}: cannot parse NMS pipeline: {exc}"]
+    defaults = {names.get(202): doubles.get(110),
+                names.get(203): doubles.get(111)}
+    errors = []
+    if defaults != NMS_WANT_DEFAULTS:
+        errors.append(
+            f"{label}: NMS threshold defaults {defaults}, "
+            f"expected exactly {NMS_WANT_DEFAULTS} "
+            "(iou=0.5/conf=0.25 contract)")
+    outputs = {names.get(210), names.get(211)}
+    if outputs != {"coordinates", "confidence"}:
+        errors.append(
+            f"{label}: NMS output feature names "
+            f"{sorted(map(str, outputs))}, expected exactly "
+            "['confidence', 'coordinates']")
+    return errors
+
+
 def _package_manifest_errors(manifest_path: Path, label: str):
     """.mlpackage/Manifest.json structure (root model +
     weights entries CoreML expects)."""
@@ -276,10 +343,13 @@ def _package_manifest_errors(manifest_path: Path, label: str):
 def _model_io_errors(manifest_path: Path, mlmodel_path: Path,
                      weight_size: int, kind: str, label: str):
     """Basic I/O check: Manifest structure + spec input/output
-    names, image imgsz by kind, output kinds/shapes. Returns a
-    list of errors (empty = ok). Full interface validation
-    (class labels, NMS ranges, smoke inference) remains
-    ci/verify_model_io.swift + on-device load smoke."""
+    names, image imgsz by kind, output kinds/shapes, and for
+    the detector the exact NMS contract (pipeline defaults
+    iou=0.5/conf=0.25 + feature names, threshold inputs
+    present/optional/double). Returns a list of errors
+    (empty = ok). Full interface validation (class labels,
+    smoke inference) remains ci/verify_model_io.swift +
+    on-device load smoke."""
     errors = _package_manifest_errors(manifest_path, label)
     if weight_size <= 0:
         errors.append(f"{label}: weights/weight.bin is empty")
@@ -335,6 +405,28 @@ def _model_io_errors(manifest_path: Path, mlmodel_path: Path,
             errors.append(
                 f"{label}: unexpected/required non-image input "
                 f"{name!r} (app never fills it)")
+    if kind == "detector":
+        # NMS threshold inputs must both exist, be optional
+        # and double-typed (bundled/dist verified double+
+        # optional); input set exactly image + thresholds.
+        by_name = {name: (tf, opt) for name, tf, opt in inputs}
+        if set(by_name) != {"image", "iouThreshold",
+                            "confidenceThreshold"}:
+            errors.append(
+                f"{label}: inputs {sorted(by_name)}, expected "
+                "exactly [confidenceThreshold, image, "
+                "iouThreshold]")
+        for thr in ("iouThreshold", "confidenceThreshold"):
+            if thr not in by_name:
+                errors.append(
+                    f"{label}: NMS input {thr!r} missing")
+            else:
+                tf, opt = by_name[thr]
+                if _feature_kind(tf) != _FT_DOUBLE or not opt:
+                    errors.append(
+                        f"{label}: NMS input {thr!r} must be "
+                        "optional double")
+        errors += _nms_errors(data, label)
     # Outputs.
     out_names = [name for name, _t, _o in outputs]
     if kind == "detector":

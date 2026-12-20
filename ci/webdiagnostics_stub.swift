@@ -25,4 +25,20 @@ final class WebDiagnostics {
     func log(_ message: String) {
         lines.append(message)
     }
+
+    // 第29項 road 診斷介面形狀（真實版另有計數/摘要/
+    // 轉換 log；stub 只收行供 harness 檢視）。
+    func setRoadSummary(_ line: String) {
+        lines.append(line)
+    }
+
+    func noteMapDrop(consumer: String, reason: String,
+                     count: Int = 1) {
+        lines.append(
+            "mapDrop consumer=\(consumer) reason=\(reason)")
+    }
+
+    func noteMapConsumerOK(consumer: String) {
+        lines.append("mapDropRecovered consumer=\(consumer)")
+    }
 }

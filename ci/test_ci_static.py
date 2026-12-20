@@ -920,6 +920,96 @@ class PipContractTests(unittest.TestCase):
             static_checks.critical_framework_errors(mutated))
 
 
+class NeedleBehaviorTests(unittest.TestCase):
+    """第27項後半：static needle 盲點行為檢查。
+
+    舊版尾段契約全是 raw 子字串：needle 寫進註解/字串
+    就假綠（實作刪掉照樣過），禁止式 needle 進註解又
+    誤紅。以下 mutation 證明 needle_errors/pip_landscape
+    只認真程式碼；字串內容契約（引號/CJK needle）仍認
+    字串、但不認註解。
+    """
+
+    NEEDLE = "preferredContentSize = CGSize(width: 640, height: 360)"
+
+    def test_comment_only_needle_fails(self):
+        for src in ("// %s\n" % self.NEEDLE,
+                    "/* %s */\n" % self.NEEDLE,
+                    "/* outer /* %s */ still comment */\n"
+                    % self.NEEDLE):
+            errs = static_checks.needle_errors(
+                [(src, self.NEEDLE, "x")], "t")
+            self.assertEqual(len(errs), 1, src)
+
+    def test_string_only_code_needle_fails(self):
+        src = 'let s = "%s"\n' % self.NEEDLE
+        errs = static_checks.needle_errors(
+            [(src, self.NEEDLE, "x")], "t")
+        self.assertEqual(len(errs), 1)
+        src = 'let s = """\n%s\n"""\n' % self.NEEDLE
+        errs = static_checks.needle_errors(
+            [(src, self.NEEDLE, "x")], "t")
+        self.assertEqual(len(errs), 1)
+
+    def test_real_code_needle_passes(self):
+        src = ("// 說明\ncallVC.%s // 640x360\n"
+               % self.NEEDLE)
+        self.assertEqual(static_checks.needle_errors(
+            [(src, self.NEEDLE, "x")], "t"), [])
+
+    def test_string_content_needle_recognized_not_comment(self):
+        # UI 文案/鍵名 needle 本身在字串裡：字串算數、
+        # 註解不算數（舊版兩者都算）。
+        self.assertTrue(static_checks.needle_in_code(
+            'label.text = "左牆"\n', '"左牆"'))
+        self.assertFalse(static_checks.needle_in_code(
+            '// "左牆"\n', '"左牆"'))
+        self.assertTrue(static_checks.needle_in_code(
+            'let q = "way(r.roads)(around:\\(r),"\n',
+            "way(r.roads)(around:\\(r),"))
+        self.assertFalse(static_checks.needle_in_code(
+            "// way(r.roads)(around:\\(r),\n",
+            "way(r.roads)(around:\\(r),"))
+
+    def test_js_regex_and_template_do_not_swallow_code(self):
+        # bridge.js 的 /[&<>"']/ 引號與 template ${} 不可
+        # 把後續真程式碼吞成字串/註解而誤紅。
+        src = ('var re = /[&<>"\']/g;\n'
+               'var s = `x ${a} // not comment`;\n'
+               'function thinBoxDims(o) { return 1; }\n')
+        self.assertTrue(static_checks.needle_in_code(
+            src, "function thinBoxDims(o)", js=True))
+        self.assertFalse(static_checks.needle_in_code(
+            "// function thinBoxDims(o)\n",
+            "function thinBoxDims(o)", js=True))
+        self.assertFalse(static_checks.needle_in_code(
+            'var s = "function thinBoxDims(o)";\n',
+            "function thinBoxDims(o)", js=True))
+
+    def test_pip_landscape_mutations(self):
+        good = (
+            "callVC.preferredContentSize = "
+            "CGSize(width: 640, height: 360)\n"
+            "bannerLabel.font = "
+            ".systemFont(ofSize: 24, weight: .heavy)\n"
+            "bannerLabel.numberOfLines = 1\n")
+        self.assertEqual(
+            static_checks.pip_landscape_errors(good), [])
+        # 實作刪掉、只留註解：舊版假綠，現在必紅。
+        commented = "".join(
+            "// " + line + "\n" for line in good.splitlines())
+        self.assertEqual(len(static_checks.pip_landscape_errors(
+            commented)), 3)
+        # 直式尺寸在註解提及不誤紅、在程式碼必紅。
+        self.assertEqual(static_checks.pip_landscape_errors(
+            good + "// 不得退回 CGSize(width: 360, "
+                   "height: 640)\n"), [])
+        errs = static_checks.pip_landscape_errors(
+            good + "x = CGSize(width: 360, height: 640)\n")
+        self.assertEqual(len(errs), 1)
+        self.assertIn("直式", errs[0])
+
+
 class DeviceFamilyTests(unittest.TestCase):
     """A6 mutation：iPhone only 三處（App/Info.plist 片段、
     project.yml info.properties UIDeviceFamily、TARGETED_
@@ -1804,7 +1894,13 @@ class SyncConstantTests(unittest.TestCase):
         "personThreshold": 0.35...0.60,
         "dangerTtcSeconds": 1.5...2.2,
         "cautionTtcSeconds": 2.4...3.8,
+        "roadQueryRadiusM": 24...36,
+        "roadEnterM": 8...10,
+        "roadExitM": 9...11.5,
+        "roadHoldS": 0...5,
+        "roadQueryMinIntervalS": 8...30,
     ]
+    static let minimumRoadExitEnterGapM = 0.5
     static let minimumCautionDangerGapSeconds = 0.8
     static let minimumCautionDangerRatio = 1.4
     static let parameterDefaults: [String: Double] = [
@@ -1812,19 +1908,35 @@ class SyncConstantTests(unittest.TestCase):
         "personThreshold": 0.45,
         "dangerTtcSeconds": 1.8,
         "cautionTtcSeconds": 3.0,
+        "roadQueryRadiusM": 30,
+        "roadEnterM": 9.5,
+        "roadExitM": 10.5,
+        "roadHoldS": 3,
+        "roadQueryMinIntervalS": 12,
     ]
 '''
         self.py = f'''
 PARAMETER_BOUNDS = {{"vehicleNightThreshold": (0.45, 0.70),
                     "personThreshold": (0.35, 0.60),
                     "dangerTtcSeconds": (1.5, 2.2),
-                    "cautionTtcSeconds": (2.4, 3.8)}}
+                    "cautionTtcSeconds": (2.4, 3.8),
+                    "roadQueryRadiusM": (24, 36),
+                    "roadEnterM": (8, 10),
+                    "roadExitM": (9, 11.5),
+                    "roadHoldS": (0, 5),
+                    "roadQueryMinIntervalS": (8, 30)}}
+MIN_ROAD_EXIT_ENTER_GAP_M = 0.5
 MIN_TTC_GAP_SECONDS = 0.8
 MIN_CAUTION_DANGER_RATIO = 1.4
 PARAMETER_DEFAULTS = {{"vehicleNightThreshold": 0.55,
                       "personThreshold": 0.45,
                       "dangerTtcSeconds": 1.8,
-                      "cautionTtcSeconds": 3.0}}
+                      "cautionTtcSeconds": 3.0,
+                      "roadQueryRadiusM": 30,
+                      "roadEnterM": 9.5,
+                      "roadExitM": 10.5,
+                      "roadHoldS": 3,
+                      "roadQueryMinIntervalS": 12}}
 ALLOWED_EXTENSIONS = {{".zip", ".json"}}
 UI_RESOURCE_PATHS = {{"index.html", "style.css", "bridge.js"}}
 CURRENT_SHELL_VERSION = "0.1.0"
@@ -1836,14 +1948,64 @@ TEST_PUBLIC_KEYS = {{bytes.fromhex("{self.test_pub_hex}")}}
         self.readme = f"MARKETING_VERSION 0.1.0 {self.url}"
         self.hu_readme = (f"{self.url} vehicleNightThreshold "
                           "personThreshold dangerTtcSeconds "
-                          "cautionTtcSeconds")
+                          "cautionTtcSeconds roadQueryRadiusM "
+                          "roadEnterM roadExitM roadHoldS "
+                          "roadQueryMinIntervalS")
+        # RoadAhead.swift 第三副本（Parameters 五預設 +
+        # 衍生常數 + HotParameters 接線/公式，形狀同真檔）。
+        self.road_ahead = '''
+enum RoadAhead {
+    enum Parameters {
+        static let queryRadiusM = 30.0
+        static let displayRoadM = 10.0
+        static let queryMoveTriggerM = 15.0
+        static let queryMoveTriggerMaxM = 18.0
+        static let queryMinIntervalS = 12.0
+        static let queryMinIntervalFloorS = 8.0
+        static let stationaryMoveTriggerM = 25.0
+        static let roadEnterM = 9.5
+        static let roadExitM = 10.5
+        static let roadHoldS = 3.0
+        static let freshnessWindowS = 6.0
+        static let cacheValidRadiusM = 20.0
+        static let cacheValidEnterRadiusM = 18.0
+        static let keepRadiusM = 60.0
+    }
+    struct HotParameters {
+        var queryRadiusM: Double = Parameters.queryRadiusM
+        var roadEnterM: Double = Parameters.roadEnterM
+        var roadExitM: Double = Parameters.roadExitM
+        var roadHoldS: Double = Parameters.roadHoldS
+        var queryMinIntervalS: Double =
+            Parameters.queryMinIntervalS
+        var cacheValidRadiusM: Double {
+            queryRadiusM - Parameters.displayRoadM
+        }
+        var cacheValidEnterRadiusM: Double {
+            cacheValidRadiusM - 2
+        }
+        var queryMoveTriggerM: Double {
+            min(Parameters.queryMoveTriggerM,
+                cacheValidRadiusM - 5)
+        }
+        var queryMoveTriggerMaxM: Double {
+            cacheValidRadiusM - 2
+        }
+        var stationaryMoveTriggerM: Double {
+            cacheValidRadiusM + 5
+        }
+        var keepRadiusM: Double { queryRadiusM * 2 }
+    }
+}
+'''
 
     def run_sync(self, **overrides):
         args = dict(swift_text=self.swift, py_text=self.py,
                     project_text=self.project,
                     readme_text=self.readme,
                     hotupdate_readme_text=self.hu_readme,
-                    bundled_version="2026.12.19-1")
+                    bundled_version="2026.12.19-1",
+                    road_ahead_text=self.road_ahead)
         args.update(overrides)
         errs, _ = static_checks.sync_constant_errors(**args)
         return errs
@@ -1907,6 +2069,129 @@ TEST_PUBLIC_KEYS = {{bytes.fromhex("{self.test_pub_hex}")}}
                     " = 1.4\n", ""),
                 py_text=self.py.replace(
                     "MIN_CAUTION_DANGER_RATIO = 1.4\n", ""))))
+
+    def test_road_gap_drift_and_absence_fail(self):
+        # road gap：單邊改值、刪 Swift、刪 py、雙邊刪都紅
+        # （同 TTC gap/ratio 規則，缺常數 = 該端沒在擋
+        # road 遲滯帶塌陷，不准靜默綠）。
+        self.assertTrue(any(
+            "road gap" in e for e in self.run_sync(
+                py_text=self.py.replace(
+                    "MIN_ROAD_EXIT_ENTER_GAP_M = 0.5",
+                    "MIN_ROAD_EXIT_ENTER_GAP_M = 0.2"))))
+        self.assertTrue(any(
+            "road gap" in e for e in self.run_sync(
+                swift_text=self.swift.replace(
+                    "    static let minimumRoadExitEnterGapM"
+                    " = 0.5\n", ""))))
+        self.assertTrue(any(
+            "road gap" in e for e in self.run_sync(
+                py_text=self.py.replace(
+                    "MIN_ROAD_EXIT_ENTER_GAP_M = 0.5\n", ""))))
+        self.assertTrue(any(
+            "road gap" in e for e in self.run_sync(
+                swift_text=self.swift.replace(
+                    "    static let minimumRoadExitEnterGapM"
+                    " = 0.5\n", ""),
+                py_text=self.py.replace(
+                    "MIN_ROAD_EXIT_ENTER_GAP_M = 0.5\n", ""))))
+
+    def test_road_ahead_third_copy_drift_fails(self):
+        # RoadAhead.Parameters 五預設第三副本任一漂移/缺席/
+        # 全文缺席都紅；HotParameters 改字面值繞過接線亦紅。
+        for mutated in (
+                self.road_ahead.replace(
+                    "static let queryRadiusM = 30.0",
+                    "static let queryRadiusM = 28.0"),
+                self.road_ahead.replace(
+                    "static let roadEnterM = 9.5",
+                    "static let roadEnterM = 9.0"),
+                self.road_ahead.replace(
+                    "        static let roadHoldS = 3.0\n", ""),
+                self.road_ahead.replace(
+                    "var roadExitM: Double = Parameters.roadExitM",
+                    "var roadExitM: Double = 10.5"),
+                # 註解裡的同值不算證據（真宣告刪掉只留註解）
+                self.road_ahead.replace(
+                    "        static let queryMinIntervalS"
+                    " = 12.0\n",
+                    "        // static let queryMinIntervalS"
+                    " = 12.0\n")):
+            self.assertNotEqual(mutated, self.road_ahead)
+            self.assertTrue(self.run_sync(
+                road_ahead_text=mutated), mutated)
+        self.assertTrue(any(
+            "third copy" in e for e in self.run_sync(
+                road_ahead_text=None)))
+
+    def test_road_default_band_collapse_fails(self):
+        # 兩端預設一起改到帶寬 0.2（bounds 內、第三副本
+        # 同步跟上）：只剩預設帶寬檢查能擋，必須紅。
+        swift = self.swift.replace(
+            '"roadEnterM": 9.5,', '"roadEnterM": 10,').replace(
+            '"roadExitM": 10.5,', '"roadExitM": 10.2,')
+        py = self.py.replace(
+            '"roadEnterM": 9.5,', '"roadEnterM": 10,').replace(
+            '"roadExitM": 10.5,', '"roadExitM": 10.2,')
+        road = self.road_ahead.replace(
+            "static let roadEnterM = 9.5",
+            "static let roadEnterM = 10.0").replace(
+            "static let roadExitM = 10.5",
+            "static let roadExitM = 10.2")
+        errs = self.run_sync(swift_text=swift, py_text=py,
+                             road_ahead_text=road)
+        self.assertTrue(any(
+            "default road hysteresis band" in e
+            for e in errs), errs)
+
+    def test_road_derived_relations_fail(self):
+        # 衍生關係：靜態衍生副本漂移、HotParameters 公式
+        # 改寫、bounds 兩端一起改壞覆蓋/新鮮度/防 429 前提
+        # 都紅。
+        for mutated in (
+                self.road_ahead.replace(
+                    "static let cacheValidRadiusM = 20.0",
+                    "static let cacheValidRadiusM = 19.0"),
+                self.road_ahead.replace(
+                    "static let keepRadiusM = 60.0",
+                    "static let keepRadiusM = 50.0"),
+                self.road_ahead.replace(
+                    "queryRadiusM - Parameters.displayRoadM",
+                    "queryRadiusM"),
+                self.road_ahead.replace(
+                    "static let displayRoadM = 10.0",
+                    "static let displayRoadM = 11.0")):
+            self.assertNotEqual(mutated, self.road_ahead)
+            self.assertTrue(self.run_sync(
+                road_ahead_text=mutated), mutated)
+        # 半徑下限兩端一起降到 20：20-10=10 < 14，紅。
+        errs = self.run_sync(
+            swift_text=self.swift.replace(
+                '"roadQueryRadiusM": 24...36',
+                '"roadQueryRadiusM": 20...36'),
+            py_text=self.py.replace(
+                '"roadQueryRadiusM": (24, 36)',
+                '"roadQueryRadiusM": (20, 36)'))
+        self.assertTrue(any(
+            "spatial valid radius" in e for e in errs), errs)
+        # hold 上限兩端一起升到 6：不 < freshnessWindowS 6，紅。
+        errs = self.run_sync(
+            swift_text=self.swift.replace(
+                '"roadHoldS": 0...5', '"roadHoldS": 0...6'),
+            py_text=self.py.replace(
+                '"roadHoldS": (0, 5)', '"roadHoldS": (0, 6)'))
+        self.assertTrue(any(
+            "freshnessWindowS" in e for e in errs), errs)
+        # 查詢間隔下限兩端一起降到 5：< floor 8，紅。
+        errs = self.run_sync(
+            swift_text=self.swift.replace(
+                '"roadQueryMinIntervalS": 8...30',
+                '"roadQueryMinIntervalS": 5...30'),
+            py_text=self.py.replace(
+                '"roadQueryMinIntervalS": (8, 30)',
+                '"roadQueryMinIntervalS": (5, 30)'))
+        self.assertTrue(any(
+            "queryMinIntervalFloorS" in e for e in errs), errs)
 
     def test_url_drift_fails(self):
         self.assertTrue(self.run_sync(
@@ -2194,6 +2479,185 @@ class VerifyDistRepoTests(unittest.TestCase):
                 verify_dist_repo.compare_trees(served, local))
             self.assertTrue(verify_dist_repo.compare_trees(
                 served, base / "absent-local"))
+
+
+
+class DiscoveryGateTests(unittest.TestCase):
+    """A 寄生 discovery：刪檔/空集合/平台/遞迴旗標。"""
+
+    def test_full_manifest_runs_sorted_on_linux(self):
+        run, errs = static_checks.discovery_plan(
+            list(reversed(static_checks.TEST_MANIFEST)),
+            "Linux", "")
+        self.assertEqual(errs, [])
+        self.assertEqual(
+            run, sorted(static_checks.TEST_MANIFEST))
+
+    def test_deleted_test_file_fails(self):
+        names = [n for n in static_checks.TEST_MANIFEST
+                 if n != "test_shared_location.py"]
+        _run, errs = static_checks.discovery_plan(
+            names, "Linux", "")
+        self.assertTrue(errs)
+
+    def test_empty_and_unlisted_fail(self):
+        self.assertTrue(static_checks.discovery_plan(
+            [], "Linux", "")[1])
+        names = static_checks.TEST_MANIFEST + ["test_new.py"]
+        self.assertTrue(static_checks.discovery_plan(
+            names, "Linux", "")[1])
+
+    def test_darwin_skips_and_child_flag_prevents_recursion(
+            self):
+        # 平台寫死程式：Darwin 跳過避免雙跑；遞迴旗標只
+        # 防子程序再 discovery，不是 env 繞過開關（Linux
+        # 無旗標必跑，上一案已證）。
+        self.assertEqual(static_checks.discovery_plan(
+            static_checks.TEST_MANIFEST, "Darwin", ""),
+            ([], []))
+        self.assertEqual(static_checks.discovery_plan(
+            static_checks.TEST_MANIFEST, "Linux", "1"),
+            ([], []))
+
+    def test_manifest_matches_disk(self):
+        names = sorted(
+            p.name for p in (ROOT / "ci").glob("test_*.py"))
+        self.assertEqual(
+            names, sorted(static_checks.TEST_MANIFEST))
+
+
+class WorkflowBypassShapeTests(unittest.TestCase):
+    """B targeted：! / & / trigger / shell_changed 映射。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.yml = (ROOT / ".github/workflows/ios.yml") \
+            .read_text()
+
+    def test_bang_and_background_gate_fail(self):
+        for mutated in (
+                self.yml.replace(
+                    "          python3 ci/static_checks.py\n",
+                    "          ! python3 ci/static_checks.py\n",
+                    1),
+                self.yml.replace(
+                    "          python3 ci/static_checks.py\n",
+                    "          python3 ci/static_checks.py &\n",
+                    1)):
+            self.assertNotEqual(mutated, self.yml)
+            self.assertTrue(
+                static_checks.workflow_required_errors(mutated))
+        self.assertFalse(static_checks.line_executes_needle(
+            "! python3 ci/static_checks.py",
+            "python3 ci/static_checks.py"))
+        self.assertFalse(static_checks.line_executes_needle(
+            "python3 ci/static_checks.py &",
+            "python3 ci/static_checks.py"))
+        # 2>&1 不誤傷
+        self.assertTrue(static_checks.line_executes_needle(
+            "python3 ci/static_checks.py 2>&1",
+            "python3 ci/static_checks.py"))
+
+    def test_trigger_shape_mutations_fail(self):
+        for mutated in (
+                self.yml.replace(
+                    "  push:\n    branches: [main]",
+                    "  push:\n    branches: [dev]", 1),
+                self.yml.replace(
+                    "  pull_request:\n    branches: [main]",
+                    "  pull_request:\n"
+                    "    branches-ignore: [main]", 1)):
+            self.assertNotEqual(mutated, self.yml)
+            self.assertTrue(
+                static_checks.workflow_required_errors(mutated))
+
+    def test_shell_changed_mapping_mutation_fails(self):
+        mutated = self.yml.replace(
+            "      shell_changed: ${{ steps.changes.outputs."
+            "shell_changed }}",
+            "      shell_changed: 'false'", 1)
+        self.assertNotEqual(mutated, self.yml)
+        self.assertTrue(
+            static_checks.workflow_required_errors(mutated))
+
+
+class RawStringNeedleTests(unittest.TestCase):
+    """Swift raw string 內的 needle 不算實作。"""
+
+    def test_raw_string_fakes_fail(self):
+        for text in ('let x = #"needleCode()"#',
+                     'let x = ##"a "# needleCode()"##',
+                     'let x = #"""\nneedleCode()\n"""#'):
+            self.assertFalse(static_checks.needle_in_code(
+                text, "needleCode()"), text)
+
+    def test_raw_interpolation_and_available_pass(self):
+        self.assertTrue(static_checks.needle_in_code(
+            r'let x = #"a \#(needleCode()) b"#',
+            "needleCode()"))
+        self.assertTrue(static_checks.needle_in_code(
+            "#available(iOS 18, *)\nneedleCode()",
+            "needleCode()"))
+
+
+class MirrorConstantTests(unittest.TestCase):
+    """鏡像安全常數：改值/改名/刪常數必紅。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.texts = {rel: (ROOT / rel).read_text()
+                     for rel in (
+                         "Sources/RoadAhead.swift",
+                         "Sources/HotUpdate.swift",
+                         "Sources/DepthEstimator.swift")}
+
+    def test_real_sources_pass(self):
+        self.assertEqual(
+            static_checks.mirror_constant_errors(self.texts),
+            [])
+
+    def test_changed_value_fails(self):
+        texts = dict(self.texts)
+        texts["Sources/RoadAhead.swift"] = texts[
+            "Sources/RoadAhead.swift"].replace(
+                "static let roadExitM = 10.5",
+                "static let roadExitM = 11.5", 1)
+        self.assertTrue(
+            static_checks.mirror_constant_errors(texts))
+
+    def test_renamed_or_deleted_fails(self):
+        for old, new in (
+                ("static let roadEnterM = 9.5",
+                 "static let roadEnterMeters = 9.5"),
+                ('"warningTriggerFrames": 3',
+                 '"warningTriggerFrames": 4')):
+            texts = dict(self.texts)
+            for rel in texts:
+                if old in texts[rel]:
+                    texts[rel] = texts[rel].replace(old, new, 1)
+                    break
+            else:
+                self.fail(f"anchor {old!r} not found")
+            self.assertTrue(
+                static_checks.mirror_constant_errors(texts),
+                old)
+
+
+class DisclosureContractTests(unittest.TestCase):
+    """揭露：座標例外在場、無條件不上傳宣稱必紅。"""
+
+    def test_real_index_passes(self):
+        index = (ROOT / "WebUI/index.html").read_text()
+        self.assertEqual(
+            static_checks.disclosure_errors(index), [])
+
+    def test_unconditional_claim_and_missing_exception_fail(
+            self):
+        index = (ROOT / "WebUI/index.html").read_text()
+        self.assertTrue(static_checks.disclosure_errors(
+            index + "<p>座標永不上傳</p>"))
+        self.assertTrue(static_checks.disclosure_errors(
+            index.replace("Overpass", "地圖服務")))
 
 
 if __name__ == "__main__":

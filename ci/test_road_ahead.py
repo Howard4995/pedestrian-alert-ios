@@ -72,7 +72,12 @@ widthEstimate 與 RoadAheadService 過期/重查邏輯）。
    同形重複段去重（量化 0.1m 旋轉/反向不變鍵，同距
    area 優先）後依 (最近邊距離, 段自身到原點距離,
    min fwd) 排序取最近 24 段；不可按 Overpass 順序
-   先到先截，同距最近段不被同距遠段擠掉。
+   先到先截，同距最近段不被同距遠段擠掉。中心線段
+   miter 接頭（共用頂點偏移、封頂 2.5×半寬，短段
+   自交退 butt），彎道外側無 butt-cap 楔形缺口；
+   合格/已在路面 way 的鄰段在顯示裁剪內一併畫
+   （同 nearest、area 覆蓋者抑制、弱提示 way 不
+   擴展），不再只有跨走廊段路面缺塊（第32項前半）。
 7. 平行/淺角（夾角<35°）不再一律抑制：路面多邊形切入前方
    走廊 ±0.9m 就入候選（已在車道 near=0、前方同向車道、
    Y 型匯入、淺角穿越），最近邊/觸發再由中心線交集判定
@@ -175,6 +180,10 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
 CORRIDOR_HALF = 0.9
+# 中心線接頭 miter 長度上限（×半寬，鏡像
+# RoadAhead.Parameters.miterLimitRatio）：銳角封頂
+# 切平外角，相鄰段仍共用接頭邊無缺口。
+MITER_LIMIT_RATIO = 2.5
 CENTERLINE_MIN_OVERLAP_M = 0.5
 # 中心線交集遲滯進0.5/退0.25綁路段；交集長只計
 # fwd>=0、hi>1e-9。onRoad 深入>0.3進、出邊緣外退。
@@ -286,6 +295,102 @@ def to_user(e, n, heading):
     h = math.radians(heading)
     return (e*math.cos(h)-n*math.sin(h), e*math.sin(h)+n*math.cos(h))
 
+def poly_bbox(poly):
+    """包圍盒 (min_lat, max_lat, min_fwd, max_fwd)
+    （鏡像 PolyBBox）：record 建構算一次共用。"""
+    if not poly:
+        return (math.inf, -math.inf, math.inf, -math.inf)
+    return (min(p[0] for p in poly), max(p[0] for p in poly),
+            min(p[1] for p in poly), max(p[1] for p in poly))
+
+def bbox_intersects(box, lat_lo, lat_hi, fwd_lo, fwd_hi):
+    return (box[1] >= lat_lo and box[0] <= lat_hi
+            and box[3] >= fwd_lo and box[2] <= fwd_hi)
+
+def bbox_contains_origin(box):
+    return box[0] <= 0 <= box[1] and box[2] <= 0 <= box[3]
+
+def bbox_origin_distance(box):
+    return math.hypot(max(box[0], -box[1], 0),
+                      max(box[2], -box[3], 0))
+
+def bbox_intersects_relevant(box):
+    """相關盒 display∪走廊∪原點（鏡像
+    intersectsRelevantBox）：不交者空間 cull。"""
+    return bbox_contains_origin(box) or bbox_intersects(
+        box, -DISPLAY_LAT_M, DISPLAY_LAT_M,
+        DISPLAY_FWD_MIN_M, max(DISPLAY_ROAD_M, ROAD_EXIT_M))
+
+def bbox_intersects_decision(box, accuracy_m=0.0):
+    """決策區走廊 fwd[0,exit+acc]/lat±(0.9+acc)
+    或原點 acc 圓（鏡像 intersectsDecisionZone）。"""
+    acc = max(accuracy_m, 0.0) \
+        if math.isfinite(accuracy_m) else 0.0
+    half = CORRIDOR_HALF + acc
+    return bbox_intersects(box, -half, half, 0.0,
+                           ROAD_EXIT_M + acc) \
+        or bbox_origin_distance(box) <= acc
+
+def decision_zone_radius_m(accuracy_m=0.0):
+    acc = max(accuracy_m, 0.0) \
+        if math.isfinite(accuracy_m) else 0.0
+    return math.hypot(ROAD_EXIT_M + acc, CORRIDOR_HALF + acc)
+
+def classify_incomplete(incomplete=False,
+                        dropped_nearest_dist_from_center_m=None,
+                        relevance_unknown=False,
+                        stride_max_deviation_m=None,
+                        stride_deviation_dist_from_center_m=None,
+                        user_dist_from_center_m=0.0,
+                        accuracy_m=0.0):
+    """兩級 incomplete（鏡像 classifyIncomplete）：
+    回傳 (far, relevant)；未知保守 Relevant，距離
+    已知以三角不等式下界判 Far，stride ≤0.3 只 Far。"""
+    far = relevant = False
+    radius = decision_zone_radius_m(accuracy_m)
+    def definitely_far(dist):
+        return (dist is not None and math.isfinite(dist)
+                and math.isfinite(user_dist_from_center_m)
+                and dist - user_dist_from_center_m > radius)
+    if incomplete:
+        if relevance_unknown or not definitely_far(
+                dropped_nearest_dist_from_center_m):
+            relevant = True
+        else:
+            far = True
+    dev = stride_max_deviation_m
+    if dev is not None and math.isfinite(dev) and dev > 0:
+        if dev <= SIMPLIFY_MAX_DEVIATION_M:
+            far = True
+        elif definitely_far(
+                stride_deviation_dist_from_center_m):
+            far = True
+        else:
+            relevant = True
+    return far, relevant
+
+def evaluate_dispatch_interval_s(load_interval_s,
+                                 last_duration_s):
+    """派工最小間隔（鏡像 evaluateDispatchIntervalS）。"""
+    load = max(load_interval_s, 0.0) \
+        if math.isfinite(load_interval_s) else 0.0
+    if not math.isfinite(last_duration_s) \
+            or last_duration_s <= 0:
+        return load
+    return max(load, min(EVALUATE_DISPATCH_MAX_INTERVAL_S,
+                         last_duration_s))
+
+def evaluation_completion_decision(valid, anchor_age_s,
+                                   has_newer_pending):
+    """完成決策（鏡像 evaluationCompletionDecision）：
+    publish/skip_stale_publish/invalid。"""
+    if not valid:
+        return "invalid"
+    if has_newer_pending and anchor_age_s > \
+            STALE_PROJECTION_ANCHOR_AGE_S:
+        return "skip_stale_publish"
+    return "publish"
+
 def ring_has_area(poly):
     """環是否有實質面積（鏡像 RoadAhead.ringHasArea）：
     對稱 bowtie signed area 抵銷為 0，以包圍盒＋
@@ -332,15 +437,24 @@ def centerline_intervals(poly, holes=None):
 
 def centerline_qualifying(polys, max_m=ROAD_EXIT_M,
                           keys=None, latched=None,
-                          holes_list=None):
+                          holes_list=None, bboxes=None):
     """合格交集區間（鏡像 Swift centerlineQualifying）：
     全部候選（跨 way/area）交集合併後，前方交集長
     （只計 fwd>=0）進≥0.5m/已觸發路段退0.25m
-    （keys/latched 綁路段遲滯）、多邊形嚴格跨中心線
-    兩側、hi>1e-9（身後止腳邊不誤報）且近端≤max_m。
+    （keys/latched 綁交集貢獻路段遲滯，touches 併入
+    者不繼承 latch）、多邊形嚴格跨中心線兩側、
+    hi>1e-9 且近端≤max_m。per-poly bbox 預篩
+    hits/touches/lat 跨度，idx 以 set 去重。
     回傳 (near, lo, hi, poly_idx)。"""
+    boxes = bboxes if bboxes is not None \
+        and len(bboxes) == len(polys) else \
+        [poly_bbox(poly) for poly in polys]
     hits = []
     for idx, poly in enumerate(polys):
+        box = boxes[idx]
+        if not (box[0] < 0 and box[1] >= 0
+                and box[2] <= max_m):
+            continue
         holes = holes_list[idx] if holes_list \
             and idx < len(holes_list) else None
         for lo, hi in centerline_intervals(poly, holes):
@@ -349,21 +463,28 @@ def centerline_qualifying(polys, max_m=ROAD_EXIT_M,
     merged = []
     for lo, hi, idx in hits:
         if merged and lo <= merged[-1][1] + 1e-9:
-            mlo, mhi, midx = merged[-1]
-            merged[-1] = (mlo, max(mhi, hi),
-                          midx if idx in midx else midx + [idx])
+            mlo, mhi, midx, mset = merged[-1]
+            if idx not in mset:
+                mset.add(idx)
+                midx = midx + [idx]
+            merged[-1] = (mlo, max(mhi, hi), midx, mset)
         else:
-            merged.append((lo, hi, [idx]))
+            merged.append((lo, hi, [idx], {idx}))
     out = []
-    for lo, hi, idxs in merged:
+    for lo, hi, idxs, idx_set in merged:
         if hi <= 1e-9 or lo > max_m:
             continue
-        # 節點恰在中心線時相鄰段邊壓中心線、本身無交集，
-        # 但它是同一路面跨到另一側的證據，也要畫：邊在
-        # 區間 fwd 範圍內觸及 lat=0 者併入。
+        # touches 併入只供顯示/lat 跨度，不繼承 latch。
+        contributors = list(idxs)
         idxs = list(idxs)
+        idx_set = set(idx_set)
         for i, poly in enumerate(polys):
-            if i in idxs:
+            if i in idx_set:
+                continue
+            box = boxes[i]
+            if not (box[0] <= 0 and box[1] >= 0
+                    and box[2] <= hi + 1e-9
+                    and box[3] >= lo - 1e-9):
                 continue
             touches = False
             for a, b in zip(poly, poly[1:] + poly[:1]):
@@ -379,13 +500,16 @@ def centerline_qualifying(polys, max_m=ROAD_EXIT_M,
                         touches = True
             if touches:
                 idxs.append(i)
-        lats = [pt[0] for i in idxs for pt in polys[i]]
-        if not (min(lats) < 0 and max(lats) > 0):
+                idx_set.add(i)
+        lat_lo = min(boxes[i][0] for i in idxs)
+        lat_hi = max(boxes[i][1] for i in idxs)
+        if not (lat_lo < 0 and lat_hi > 0):
             continue
         forward_overlap = hi - max(lo, 0.0)
+        # latch 只看交集貢獻者（touches 前的 idxs）。
         was_latched = bool(keys) and any(
             i < len(keys) and keys[i] in (latched or set())
-            for i in idxs)
+            for i in contributors)
         threshold = CENTERLINE_EXIT_OVERLAP_M \
             if was_latched else CENTERLINE_MIN_OVERLAP_M
         if forward_overlap < threshold - 1e-9:
@@ -444,6 +568,9 @@ def clip_road_poly(poly, range_m=DISPLAY_ROAD_M):
 
 DISPLAY_ROAD_M = 10.0
 MAX_SEGMENTS = 24
+MAX_WAYS = 256
+MAX_POINTS_PER_WAY = 256
+MAX_TOTAL_POINTS = 8192
 MAX_ELEMENTS = 512
 MAX_RELATION_ELEMENTS = 128
 MAX_RELATION_MEMBERS = 4096
@@ -453,6 +580,14 @@ DEGRADED_WAY_ONLY_COOLDOWN_S = 300.0
 # 超支只不畫段，弦偏差 >0.3m 不准填凹口，洞超限整
 # way 隔離不丟洞。
 AREA_CLEAN_WORK_BUDGET = 300_000
+# clean 單 way 子上限/covered 邊測試預算/派工退避
+# （鏡像 Parameters）：巨環不吃光全輪、covered
+# 超支 fail-open 不抑制、慢 evaluate 派工間隔
+# max(load, min(2s, 上次耗時))、舊投影 >1s 不發布。
+AREA_CLEAN_WORK_PER_WAY = 100_000
+COVERED_WORK_BUDGET = 400_000
+EVALUATE_DISPATCH_MAX_INTERVAL_S = 2.0
+STALE_PROJECTION_ANCHOR_AGE_S = 1.0
 AREA_SIMPLIFY_WORK_BUDGET = 180_000
 AREA_SIMPLIFY_WORK_PER_SEGMENT = 60_000
 SIMPLIFY_MAX_DEVIATION_M = 0.3
@@ -490,15 +625,14 @@ def contains_origin(poly, holes=None):
             inside = not inside
     return inside
 
-def signed_depth_origin(poly, holes=None):
+def signed_depth_origin(poly, holes=None, bbox=None):
     """原點 signed depth（鏡像 Swift signedDepthOrigin）：
-    正=深入、0=邊緣、負=路面外/洞內（封頂-2）。"""
+    正=深入、0=邊緣、負=路面外/洞內（封頂-2）；
+    bbox 共用預濾，盒離原點 >2 直接封頂。"""
     if len(poly) < 3:
         return -2.0
-    lats = [p[0] for p in poly]
-    fwds = [p[1] for p in poly]
-    if math.hypot(max(min(lats), -max(lats), 0),
-                  max(min(fwds), -max(fwds), 0)) > 2:
+    if bbox_origin_distance(
+            bbox if bbox is not None else poly_bbox(poly)) > 2:
         return -2.0
     def edge_dist(ring):
         dist = math.inf
@@ -531,10 +665,15 @@ def update_on_road_latch(previous, depth_m):
     return previous
 
 def side_hint_candidate(poly, angle_deg, was_latched,
-                        holes=None):
+                        holes=None, bbox=None):
     """側邊弱提示候選（鏡像 Swift sideHintCandidate）：
     與前方走廊矩形交集面積（扣洞）/侵入深度/最近
-    fwd 進9.5退10.5 達門檻回 dict，否則 None。"""
+    fwd 進9.5退10.5 達門檻回 dict，否則 None；
+    bbox 與走廊不交直接 None 不裁剪。"""
+    if bbox is not None and not bbox_intersects(
+            bbox, -CORRIDOR_HALF, CORRIDOR_HALF,
+            0.0, ROAD_EXIT_M):
+        return None
     def corridor_clip(ring):
         return clip_rect(ring, -CORRIDOR_HALF, CORRIDOR_HALF,
                          0.0, ROAD_EXIT_M)
@@ -550,9 +689,9 @@ def side_hint_candidate(poly, angle_deg, was_latched,
     if area < (SIDE_HINT_EXIT_AREA_M2 if was_latched
                else SIDE_HINT_MIN_AREA_M2):
         return None
-    lats = [p[0] for p in clipped]
-    fwds = [p[1] for p in clipped]
-    lat_lo, lat_hi, fwd_lo = min(lats), max(lats), min(fwds)
+    clipped_box = poly_bbox(clipped)
+    lat_lo, lat_hi, fwd_lo = \
+        clipped_box[0], clipped_box[1], clipped_box[2]
     edge_lat = 0.0 if lat_lo <= 0 <= lat_hi else (
         lat_lo if abs(lat_lo) < abs(lat_hi) else lat_hi)
     if CORRIDOR_HALF - abs(edge_lat) \
@@ -884,14 +1023,16 @@ def area_principal(poly):
     angle = math.degrees(math.atan2(abs(axis[0]), abs(axis[1])))
     return angle, aspect, axis
 
-def area_angle_allows(poly, inside):
+def area_angle_allows(poly, inside, principal=None,
+                      bbox=None):
     """area 平行/斜交過濾（鏡像 RoadAhead.areaAngleAllows）：
     面積二階矩主軸判走向；平行側路/身後已由中心線交集
     擋下，淺角細長放行（前方同向車道/Y 型匯入，第7項），
     斜交細長套走廊重疊 ≥0.9m 門檻，非細長放行。"""
     if inside:
         return True
-    principal = area_principal(poly)
+    if principal is None:
+        principal = area_principal(poly)
     if principal is None:
         return False
     angle, aspect, _axis = principal
@@ -899,8 +1040,9 @@ def area_angle_allows(poly, inside):
         return True
     if angle < SHALLOW_MAX_DEG or angle >= CROSS_ENTER_DEG:
         return True
-    overlap = min(max(p[0] for p in poly), CORRIDOR_HALF) \
-        - max(min(p[0] for p in poly), -CORRIDOR_HALF)
+    box = bbox if bbox is not None else poly_bbox(poly)
+    overlap = min(box[1], CORRIDOR_HALF) \
+        - max(box[0], -CORRIDOR_HALF)
     return overlap >= DIAGONAL_ENTER_OVERLAP_M - 1e-9
 
 def point_in_polygon(point, poly):
@@ -918,11 +1060,17 @@ def point_in_polygon(point, poly):
                 inside = not inside
     return inside
 
-def segment_inside_fraction(a, b, poly):
+def segment_inside_fraction(a, b, poly, work_budget=None):
     """中心線段落入 area 多邊形的長度比例（鏡像
-    RoadAhead.segmentInsideFraction）。"""
+    RoadAhead.segmentInsideFraction）；work_budget
+    為 [int] 時逐邊/逐中點扣 poly 邊數，超支回 None
+    供 covered fail-open。"""
     dx, dy = b[0] - a[0], b[1] - a[1]
     len2 = dx * dx + dy * dy
+    if work_budget is not None:
+        work_budget[0] -= len(poly)
+        if work_budget[0] < 0:
+            return None
     if len2 <= 0 or len(poly) < 3:
         return 1.0 if point_in_polygon(a, poly) else 0.0
     ts = [0.0, 1.0]
@@ -947,16 +1095,28 @@ def segment_inside_fraction(a, b, poly):
     for lo, hi in zip(ts, ts[1:]):
         if hi - lo <= 1e-12:
             continue
+        if work_budget is not None:
+            work_budget[0] -= len(poly)
+            if work_budget[0] < 0:
+                return None
         mid = (lo + hi) / 2
         if point_in_polygon((a[0] + mid * dx,
                              a[1] + mid * dy), poly):
             inside_len += hi - lo
     return min(max(inside_len, 0.0), 1.0)
 
-def centerline_covered_by_area(a, b, highway, surfaces):
+def centerline_covered_by_area(a, b, highway, surfaces,
+                               work_budget=None,
+                               exhausted=None):
     """同路雙表示判定（鏡像 RoadAhead
     .centerlineCoveredByArea）：surfaces 為
-    (poly, highway, axis, aspect, bbox) 清單。"""
+    (poly, highway, axis, aspect, bbox, holes) 清單；
+    邊測試預算超支 fail-open 回 False 並標
+    exhausted[0]=True（寧重複不漏路）。"""
+    if work_budget is None:
+        work_budget = [COVERED_WORK_BUDGET]
+    if exhausted is None:
+        exhausted = [False]
     for poly, surf_highway, axis, aspect, bbox, holes \
             in surfaces:
         if max(a[0], b[0]) < bbox[0] or \
@@ -964,9 +1124,18 @@ def centerline_covered_by_area(a, b, highway, surfaces):
                 max(a[1], b[1]) < bbox[2] or \
                 min(a[1], b[1]) > bbox[3]:
             continue
-        fraction = segment_inside_fraction(a, b, poly) - sum(
-            segment_inside_fraction(a, b, hole)
-            for hole in holes)
+        fraction = segment_inside_fraction(
+            a, b, poly, work_budget)
+        if fraction is None:
+            exhausted[0] = True
+            return False
+        for hole in holes:
+            hole_fraction = segment_inside_fraction(
+                a, b, hole, work_budget)
+            if hole_fraction is None:
+                exhausted[0] = True
+                return False
+            fraction -= hole_fraction
         if fraction >= AREA_COVER_INSIDE_FRACTION - 1e-9:
             return True
         if fraction < AREA_COVER_LOCAL_FRACTION - 1e-9 or \
@@ -994,6 +1163,11 @@ def centerline_covered_by_area(a, b, highway, surfaces):
         t = (min(max(-(a[0] * dx + a[1] * dy) / len2, 0), 1)
              if len2 > 0 else 0)
         closest = (a[0] + t * dx, a[1] + t * dy)
+        work_budget[0] -= len(poly) + sum(
+            len(hole) for hole in holes)
+        if work_budget[0] < 0:
+            exhausted[0] = True
+            return False
         if point_in_polygon(closest, poly) and not any(
                 point_in_polygon(closest, hole)
                 for hole in holes):
@@ -1018,13 +1192,41 @@ def segment_origin_distance(poly):
                                     a[1] + t * dy))
     return best
 
-def _segment_polygon_key(poly):
-    """重複段鍵：量化 0.1m、旋轉/反向不變（鏡像
-    RoadAhead.segmentPolygonKey）。"""
+def _segment_normalized_pts(poly):
+    """去重正規化點列（鏡像 segmentNormalizedPts）：
+    量化 0.1m、去連續重複（含首尾）與共線中間點。"""
     def quantize(v):
         return int(math.copysign(
             math.floor(abs(v) * 10 + 0.5), v))
-    pts = [(quantize(p[0]), quantize(p[1])) for p in poly]
+    pts = []
+    for p in poly:
+        q = (quantize(p[0]), quantize(p[1]))
+        if not pts or pts[-1] != q:
+            pts.append(q)
+    if len(pts) > 1 and pts[0] == pts[-1]:
+        pts.pop()
+    changed = True
+    while changed and len(pts) > 3:
+        changed = False
+        for i in range(len(pts)):
+            prev = pts[i - 1]
+            cur = pts[i]
+            nxt = pts[(i + 1) % len(pts)]
+            cross = ((cur[0] - prev[0]) * (nxt[1] - prev[1])
+                     - (cur[1] - prev[1]) * (nxt[0] - prev[0]))
+            between = ((cur[0] - prev[0]) * (cur[0] - nxt[0])
+                       + (cur[1] - prev[1])
+                       * (cur[1] - nxt[1]) <= 0)
+            if cross == 0 and between:
+                pts.pop(i)
+                changed = True
+                break
+    return pts
+
+def _segment_polygon_key(poly):
+    """重複段鍵：正規化點列旋轉/反向不變（鏡像
+    RoadAhead.segmentPolygonKey）。"""
+    pts = _segment_normalized_pts(poly)
     if not pts:
         return ()
     best = None
@@ -1037,30 +1239,150 @@ def _segment_polygon_key(poly):
                 best = flat
     return best
 
-def nearest_segments(entries):
+def _segment_centroid_area(poly):
+    """質心/面積預算（鏡像 segmentCentroidArea）。"""
+    if not poly:
+        return (0.0, 0.0), 0.0
+    centroid = (sum(p[0] for p in poly) / len(poly),
+                sum(p[1] for p in poly) / len(poly))
+    area = abs(sum(
+        cur[0] * nxt[1] - nxt[0] * cur[1]
+        for cur, nxt in zip(poly, poly[1:] + poly[:1]))) / 2
+    return centroid, area
+
+def _segments_near_duplicate(a, b, stats_a=None,
+                             stats_b=None):
+    """近似重複段（鏡像 segmentsNearDuplicate）：
+    質心距 ≤0.25m、面積差 ≤max(0.5,15%)、雙向
+    頂點到對方邊界 ≤0.2m。"""
+    if len(a) < 3 or len(b) < 3:
+        return False
+    def area(poly):
+        return _segment_centroid_area(poly)[1]
+    ca, area_a = stats_a or _segment_centroid_area(a)
+    cb, area_b = stats_b or _segment_centroid_area(b)
+    if math.hypot(ca[0] - cb[0], ca[1] - cb[1]) > 0.25:
+        return False
+    if abs(area_a - area_b) > max(0.5, 0.15 * max(area_a, area_b)):
+        return False
+    def vertex_to_boundary(pt, poly):
+        best = math.inf
+        for p0, p1 in zip(poly, poly[1:] + poly[:1]):
+            dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+            len2 = dx * dx + dy * dy
+            t = (min(max(((pt[0] - p0[0]) * dx
+                          + (pt[1] - p0[1]) * dy) / len2, 0), 1)
+                 if len2 > 0 else 0)
+            best = min(best, math.hypot(
+                pt[0] - (p0[0] + t * dx),
+                pt[1] - (p0[1] + t * dy)))
+        return best
+    if not (all(vertex_to_boundary(p, b) <= 0.2 for p in a)
+            and all(vertex_to_boundary(p, a) <= 0.2
+                    for p in b)):
+        return False
+    # 對稱差面積比 ≤12%（鏡像 Swift）：小段偏移
+    # 0.1m 重疊九成不誤併；b 非凸退回嚴門檻。
+    def cross(o, p, q):
+        return ((p[0] - o[0]) * (q[1] - o[1])
+                - (p[1] - o[1]) * (q[0] - o[0]))
+    sign, convex = 0.0, True
+    for i in range(len(b)):
+        c = cross(b[i], b[(i + 1) % len(b)],
+                  b[(i + 2) % len(b)])
+        if abs(c) > 1e-12:
+            if sign == 0:
+                sign = c
+            elif (c < 0) != (sign < 0):
+                convex = False
+    if not convex or sign == 0:
+        return (all(vertex_to_boundary(p, b) <= 0.1
+                    for p in a)
+                and all(vertex_to_boundary(p, a) <= 0.1
+                        for p in b))
+    clipped = list(a)
+    for i in range(len(b)):
+        e0, e1 = b[i], b[(i + 1) % len(b)]
+        def inside(pt, e0=e0, e1=e1):
+            return cross(e0, e1, pt) * sign >= -1e-12
+        out = []
+        for j in range(len(clipped)):
+            cur = clipped[j]
+            prev = clipped[j - 1]
+            if inside(cur) != inside(prev):
+                d_prev = cross(e0, e1, prev)
+                d_cur = cross(e0, e1, cur)
+                t = d_prev / (d_prev - d_cur)
+                out.append((prev[0] + t * (cur[0] - prev[0]),
+                            prev[1] + t * (cur[1] - prev[1])))
+            if inside(cur):
+                out.append(cur)
+        clipped = out
+        if not clipped:
+            break
+    inter = area(clipped) if len(clipped) >= 3 else 0
+    return (area_a + area_b - 2 * inter
+            <= 0.12 * max(area_a, area_b))
+
+def nearest_segments(entries, work=None):
     """顯示段封頂（鏡像 RoadAhead.nearestSegments）：
-    entries=(near, poly, source)；同形段去重（同距
-    area 優先），排序鍵 (near, 段到原點距離,
-    min fwd)，取最近 MAX_SEGMENTS 段的 poly。"""
-    deduped, index_by_key = [], {}
+    entries=(near, poly, source)；同形/近似同形段
+    去重（同距 area 優先，近重複只比 centroid
+    0.25m 格 3x3 鄰格），decorate-sort 鍵 (near,
+    段到原點距離, min fwd) 每段算一次，取最近
+    MAX_SEGMENTS 段。work dict 計 near_dup_checks
+    供 perf 確定性斷言。"""
+    deduped, stats, index_by_key = [], [], {}
+    buckets = {}
+    def cell(centroid):
+        return (math.floor(centroid[0] / 0.25),
+                math.floor(centroid[1] / 0.25))
     for entry in entries:
         key = _segment_polygon_key(entry[1])
-        if key in index_by_key:
-            idx = index_by_key[key]
+        entry_stats = _segment_centroid_area(entry[1])
+        idx = index_by_key.get(key)
+        if idx is None:
+            c = cell(entry_stats[0])
+            candidates = []
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    candidates += buckets.get(
+                        (c[0] + dx, c[1] + dy), [])
+            idx = None
+            for i in sorted(candidates):
+                if work is not None:
+                    work["near_dup_checks"] = \
+                        work.get("near_dup_checks", 0) + 1
+                if _segments_near_duplicate(
+                        deduped[i][1], entry[1],
+                        stats[i], entry_stats):
+                    idx = i
+                    break
+        if idx is not None:
             kept = deduped[idx]
             if entry[0] < kept[0] - 1e-9 or (
                     abs(entry[0] - kept[0]) <= 1e-9
                     and entry[2] == "area"
                     and kept[2] != "area"):
+                old_cell = cell(stats[idx][0])
+                buckets[old_cell] = [
+                    i for i in buckets.get(old_cell, [])
+                    if i != idx]
                 deduped[idx] = entry
+                stats[idx] = entry_stats
+                buckets.setdefault(
+                    cell(entry_stats[0]), []).append(idx)
+            index_by_key[key] = idx
         else:
             index_by_key[key] = len(deduped)
+            buckets.setdefault(
+                cell(entry_stats[0]), []).append(len(deduped))
             deduped.append(entry)
-    deduped.sort(key=lambda e: (
-        e[0], segment_origin_distance(e[1]),
-        min(p[1] for p in e[1])))
-    return [poly for _near, poly, _src
-            in deduped[:MAX_SEGMENTS]]
+            stats.append(entry_stats)
+    decorated = [(e[0], segment_origin_distance(e[1]),
+                  poly_bbox(e[1])[2], e) for e in deduped]
+    decorated.sort(key=lambda d: (d[0], d[1], d[2]))
+    return [d[3][1] for d in decorated[:MAX_SEGMENTS]]
 
 def simplify_area_display(ring, near, inside, budget=None):
     """area 顯示抽稀 ≤8 點保最近邊（鏡像
@@ -1239,19 +1561,114 @@ def nearest_edge_angle_deg(poly):
                 math.atan2(abs(dx), abs(dy))))
     return best[1] if best else 90.0
 
+def centerline_polygons(points, half_width):
+    """中心線折線逐段路面多邊形（鏡像 Swift
+    centerlinePolygons，第32項前半）：miter 接頭
+    共用頂點偏移點（法線角平分線、長
+    half/cos(半轉角) 封頂 MITER_LIMIT_RATIO×half），
+    相鄰段共用接頭邊、彎道外側無 butt-cap 楔形
+    缺口；way 兩端 butt、閉合環首尾接頭。退化段
+    （長≤0.01）回 None；短段 miter 四邊形自交/
+    翻面退回 butt 矩形。"""
+    if len(points) < 2:
+        return []
+    edge_count = len(points) - 1
+    dirs = []
+    for i in range(edge_count):
+        dx = points[i + 1][0] - points[i][0]
+        dy = points[i + 1][1] - points[i][1]
+        length = math.hypot(dx, dy)
+        dirs.append((dx / length, dy / length)
+                    if length > 0.01 else None)
+    def butt(i):
+        if dirs[i] is None:
+            return None
+        nx, ny = -dirs[i][1] * half_width, \
+            dirs[i][0] * half_width
+        a, b = points[i], points[i + 1]
+        return [(a[0] + nx, a[1] + ny),
+                (b[0] + nx, b[1] + ny),
+                (b[0] - nx, b[1] - ny),
+                (a[0] - nx, a[1] - ny)]
+    if not math.isfinite(half_width) or half_width <= 0:
+        return [butt(i) for i in range(edge_count)]
+    closed = len(points) >= 4 and math.hypot(
+        points[0][0] - points[edge_count][0],
+        points[0][1] - points[edge_count][1]) <= 1e-9
+    offsets = []
+    for v in range(edge_count + 1):
+        prev = dirs[v - 1] if v > 0 else \
+            (dirs[edge_count - 1] if closed else None)
+        nxt = dirs[v] if v < edge_count else \
+            (dirs[0] if closed else None)
+        def normal(d):
+            return (-d[1], d[0])
+        if prev is not None and nxt is not None:
+            n1, n2 = normal(prev), normal(nxt)
+            sx, sy = n1[0] + n2[0], n1[1] + n2[1]
+            sum_len = math.hypot(sx, sy)
+            if sum_len <= 1e-9:
+                offsets.append((n2[0] * half_width,
+                                n2[1] * half_width))
+            else:
+                mx, my = sx / sum_len, sy / sum_len
+                cos_half = mx * n1[0] + my * n1[1]
+                scale = half_width / max(
+                    cos_half, 1.0 / MITER_LIMIT_RATIO)
+                offsets.append((mx * scale, my * scale))
+        elif prev is not None:
+            n = normal(prev)
+            offsets.append((n[0] * half_width,
+                            n[1] * half_width))
+        elif nxt is not None:
+            n = normal(nxt)
+            offsets.append((n[0] * half_width,
+                            n[1] * half_width))
+        else:
+            offsets.append((0.0, 0.0))
+    out = []
+    for i in range(edge_count):
+        fallback = butt(i)
+        if fallback is None:
+            out.append(None)
+            continue
+        a, b = points[i], points[i + 1]
+        oa, ob = offsets[i], offsets[i + 1]
+        quad = [(a[0] + oa[0], a[1] + oa[1]),
+                (b[0] + ob[0], b[1] + ob[1]),
+                (b[0] - ob[0], b[1] - ob[1]),
+                (a[0] - oa[0], a[1] - oa[1])]
+        area2 = _signed_area2(quad)
+        if abs(area2) <= 1e-9 \
+                or (area2 < 0) != (_signed_area2(fallback) < 0) \
+                or _segments_intersect(
+                    quad[0], quad[1], quad[2], quad[3]) \
+                or _segments_intersect(
+                    quad[1], quad[2], quad[3], quad[0]):
+            out.append(fallback)
+        else:
+            out.append(quad)
+    return out
+
 def evaluate_detail(ways, heading=0.0, angle_state=None,
-                    trigger_state=None):
+                    trigger_state=None, accuracy_m=0.0,
+                    cache_incomplete=False,
+                    dropped_nearest_dist_from_center_m=None,
+                    incomplete_relevance_unknown=False,
+                    stride_max_deviation_m=None,
+                    stride_deviation_dist_from_center_m=None,
+                    user_dist_from_center_m=0.0):
     # ways 元素：(enu, width[, is_area[, width_source
     # [, highway[, holes]]]])；area 先掃、中心線後掃
     # （鏡像 Swift evaluateDetailed 順序，同距 area
     # 優先）；同路 area＋中心線雙表示關聯去重只採
-    # area。中心線交集全域合併（跨 way/area），前方
-    # 交集進0.5/退0.25綁路段；路只到側邊回 side_hint
-    # 弱提示（不進 nearest）；on_road 深入>0.3進、
-    # 出邊緣外退（trigger_state 跨輪持有，None=全新
-    # 進門檻判定；angle_state 角度遲滯同前）。
-    # 回傳 dict(segs, nearest, on_road, nearest_info,
-    # on_road_info, on_road_depth_m, side_hint)。
+    # area（SegmentKey 快取＋邊測試預算 fail-open）。
+    # record bbox 建構算一次共用，空間 cull 不交
+    # 相關盒者不進 depth/side/qualifying/display
+    # （seen/angle 照插保遲滯鏈）。兩級 incomplete：
+    # parse 丟棄 classify_incomplete、evaluate 隔離
+    # 以 bbox 交決策區判級。回傳 dict 另含
+    # incomplete_far/incomplete_relevant/work 計數。
     if angle_state is None:
         angle_state = {}
     if trigger_state is None:
@@ -1261,85 +1678,195 @@ def evaluate_detail(ways, heading=0.0, angle_state=None,
     trigger_state.setdefault("on_road_latched", False)
     records, surfaces = [], []
     seen, seen_keys = set(), set()
-    ordered = [(i, w) for i, w in enumerate(ways)
+    bounded = list(enumerate(ways[:MAX_WAYS]))
+    ordered = [(i, w) for i, w in bounded
                if len(w) > 2 and w[2]] + \
-        [(i, w) for i, w in enumerate(ways)
+        [(i, w) for i, w in bounded
          if not (len(w) > 2 and w[2])]
     clean_budget = [AREA_CLEAN_WORK_BUDGET]
     simplify_budget = [AREA_SIMPLIFY_WORK_BUDGET]
+    covered_budget = [COVERED_WORK_BUDGET]
+    covered_exhausted = [False]
+    covered_cache = {}
+    work = {"culled": 0, "covered_checks": 0,
+            "covered_cache_hits": 0, "clean_exhausted": 0,
+            "simplify_miss": 0, "near_dup_checks": 0,
+            "records": 0}
+    incomplete_far, incomplete_relevant = \
+        classify_incomplete(
+            incomplete=cache_incomplete,
+            dropped_nearest_dist_from_center_m=
+                dropped_nearest_dist_from_center_m,
+            relevance_unknown=incomplete_relevance_unknown,
+            stride_max_deviation_m=stride_max_deviation_m,
+            stride_deviation_dist_from_center_m=
+                stride_deviation_dist_from_center_m,
+            user_dist_from_center_m=user_dist_from_center_m,
+            accuracy_m=accuracy_m)
+    if len(ways) > MAX_WAYS:
+        incomplete_relevant = True
+    edge_budget = [MAX_TOTAL_POINTS]
+    def note_incomplete(box):
+        nonlocal incomplete_far, incomplete_relevant
+        if box is not None and not \
+                bbox_intersects_decision(box, accuracy_m):
+            incomplete_far = True
+        else:
+            incomplete_relevant = True
+    def covered_by_area(key, a, b, highway):
+        nonlocal incomplete_relevant
+        if key in covered_cache:
+            work["covered_cache_hits"] += 1
+            return covered_cache[key]
+        work["covered_checks"] += 1
+        result = centerline_covered_by_area(
+            a, b, highway, surfaces, covered_budget,
+            covered_exhausted)
+        if covered_exhausted[0]:
+            incomplete_relevant = True
+        else:
+            covered_cache[key] = result
+        return result
     for way_idx, way in ordered:
         enu, width = way[0], way[1]
         width_source = way[3] if len(way) > 3 else "default"
         highway = way[4] if len(way) > 4 else ""
         if len(way) > 2 and way[2]:
+            if edge_budget[0] <= 0:
+                incomplete_relevant = True
+                break
+            if not enu:
+                # 空 area 只跳本 way＋incomplete，
+                # 不擋後續（舊 break 整輪）。
+                incomplete_relevant = True
+                continue
             raw_holes_enu = way[5] if len(way) > 5 else []
+            raw_poly = [to_user(e, n, heading)
+                        for e, n in enu[:MAX_POINTS_PER_WAY]]
+            raw_box = poly_bbox(raw_poly)
             if len(raw_holes_enu) > MAX_HOLES_PER_WAY or \
                     sum(len(h) for h in raw_holes_enu) \
                     > MAX_HOLE_POINTS_PER_WAY:
-                continue  # 洞超限整 way 隔離，不丟洞
-            raw_poly = [to_user(e, n, heading) for e, n in enu]
-            lobes = clean_area_polygons(raw_poly, clean_budget)
+                # 洞超限整 way 隔離＋標 incomplete 判級。
+                note_incomplete(raw_box)
+                continue
+            if len(enu) > MAX_POINTS_PER_WAY:
+                note_incomplete(raw_box)
+            edge_budget[0] -= min(len(enu),
+                                  MAX_POINTS_PER_WAY) + sum(
+                len(h) for h in raw_holes_enu)
+            # clean 單 way 子上限，實際花費回扣共享。
+            way_budget = [min(clean_budget[0],
+                              AREA_CLEAN_WORK_PER_WAY)]
+            way_start = way_budget[0]
+            lobes = clean_area_polygons(raw_poly, way_budget)
+            if way_budget[0] < 0:
+                work["clean_exhausted"] += 1
+                note_incomplete(raw_box)
             if not lobes:
+                clean_budget[0] -= way_start - way_budget[0]
                 continue
             holes, hole_invalid = [], False
             for raw_hole_enu in raw_holes_enu:
                 raw_hole = [to_user(e, n, heading)
                             for e, n in raw_hole_enu]
                 cleaned = clean_area_polygons(raw_hole,
-                                              clean_budget)
+                                              way_budget)
+                if way_budget[0] < 0:
+                    work["clean_exhausted"] += 1
+                    note_incomplete(raw_box)
                 if not cleaned and ring_has_area(raw_hole):
                     hole_invalid = True
                     break
                 holes += cleaned
+            clean_budget[0] -= way_start - way_budget[0]
             if hole_invalid:
+                note_incomplete(raw_box)
                 continue
-            hole_in_display = any(
-                len(clip_display(hole)) >= 3
-                and abs(_signed_area2(clip_display(hole)))
-                > 2e-9 for hole in holes)
+            # 洞歸屬含 centroid（次選首點）的 lobe，
+            # 不套每 lobe；無歸屬/跨 lobe 標 incomplete。
+            holes_by_lobe = [[] for _ in lobes]
+            for hole in holes:
+                centroid = _segment_centroid_area(hole)[0]
+                owners = [i for i, lobe in enumerate(lobes)
+                          if point_in_polygon(centroid, lobe)]
+                if not owners and hole:
+                    owners = [i for i, lobe
+                              in enumerate(lobes)
+                              if point_in_polygon(hole[0], lobe)]
+                if not owners:
+                    note_incomplete(poly_bbox(hole))
+                else:
+                    if len(owners) > 1:
+                        note_incomplete(poly_bbox(hole))
+                    for owner in owners:
+                        holes_by_lobe[owner].append(hole)
             for lobe_idx, poly in enumerate(lobes):
+                lobe_holes = holes_by_lobe[lobe_idx]
                 principal = area_principal(poly)
+                box = poly_bbox(poly)
                 surfaces.append((
                     poly, highway,
                     principal[2] if principal else None,
                     principal[1] if principal else 0,
-                    (min(pt[0] for pt in poly),
-                     max(pt[0] for pt in poly),
-                     min(pt[1] for pt in poly),
-                     max(pt[1] for pt in poly)),
-                    holes))
-                inside = contains_origin(poly, holes)
-                angle = principal[0] if principal \
-                    and principal[1] >= 1.8 else 90.0
+                    box, lobe_holes))
                 key = (way_idx, -(lobe_idx + 1))
                 seen_keys.add(key)
+                if not bbox_intersects_relevant(box):
+                    work["culled"] += 1
+                    continue
+                inside = bbox_contains_origin(box) and \
+                    contains_origin(poly, lobe_holes)
+                angle = principal[0] if principal \
+                    and principal[1] >= 1.8 else 90.0
+                hole_in_display = any(
+                    bbox_intersects(
+                        poly_bbox(hole), -DISPLAY_LAT_M,
+                        DISPLAY_LAT_M, DISPLAY_FWD_MIN_M,
+                        DISPLAY_ROAD_M)
+                    and len(clip_display(hole)) >= 3
+                    and abs(_signed_area2(clip_display(hole)))
+                    > 2e-9 for hole in lobe_holes)
                 records.append({
-                    "poly": poly, "holes": holes, "key": key,
+                    "poly": poly, "holes": lobe_holes,
+                    "bbox": box, "key": key,
                     "width_source": "area", "width_m": None,
                     "angle_deg": angle, "is_area": True,
                     "front_eligible":
-                        area_angle_allows(poly, inside)
+                        area_angle_allows(
+                            poly, inside, principal, box)
                         and not shallow_side_only(
                             poly, angle, inside),
                     "inside": inside, "way_idx": way_idx,
                     "hole_in_display": hole_in_display})
             continue
-        for seg_idx, ((e1, n1), (e2, n2)) in \
-                enumerate(zip(enu, enu[1:])):
-            a, b = to_user(e1, n1, heading), to_user(e2, n2, heading)
+        if edge_budget[0] <= 0:
+            incomplete_relevant = True
+            break
+        point_count = min(len(enu), MAX_POINTS_PER_WAY)
+        if point_count < 2:
+            continue
+        if len(enu) > MAX_POINTS_PER_WAY:
+            incomplete_relevant = True
+        edge_count = min(point_count - 1, edge_budget[0])
+        if edge_count < point_count - 1:
+            incomplete_relevant = True
+        edge_budget[0] -= edge_count
+        # miter 接頭逐段多邊形（彎道外側無楔形缺口）
+        pts = [to_user(e, n, heading)
+               for e, n in enu[:edge_count + 1]]
+        polys = centerline_polygons(pts, width / 2)
+        for seg_idx in range(edge_count):
+            a, b = pts[seg_idx], pts[seg_idx + 1]
             dx, dy = b[0]-a[0], b[1]-a[1]
             length = math.hypot(dx, dy)
-            if length <= 0.01:
+            poly = polys[seg_idx]
+            if length <= 0.01 or poly is None:
                 continue
             angle = math.degrees(math.atan2(abs(dx), abs(dy)))
-            half = width/2
-            nx, ny = -dy/length*half, dx/length*half
-            poly = [(a[0]+nx, a[1]+ny), (b[0]+nx, b[1]+ny),
-                    (b[0]-nx, b[1]-ny), (a[0]-nx, a[1]-ny)]
-            inside = contains_origin(poly)
-            lats = [p[0] for p in poly]
-            overlap = min(max(lats), CORRIDOR_HALF) \
-                - max(min(lats), -CORRIDOR_HALF)
+            box = poly_bbox(poly)
+            overlap = min(box[1], CORRIDOR_HALF) \
+                - max(box[0], -CORRIDOR_HALF)
             key = (way_idx, seg_idx)
             seen.add(key)
             seen_keys.add(key)
@@ -1349,25 +1876,47 @@ def evaluate_detail(ways, heading=0.0, angle_state=None,
                 angle_state.pop(key, None)
             else:
                 angle_state[key] = mode
-            if (mode is not None or inside) and \
-                    centerline_covered_by_area(
-                        a, b, highway, surfaces):
+            if not bbox_intersects_relevant(box):
+                work["culled"] += 1
+                continue
+            inside = bbox_contains_origin(box) and \
+                contains_origin(poly)
+            if (mode is not None or inside
+                    or overlap > 0) and covered_by_area(
+                        key, a, b, highway):
                 continue
             records.append({
-                "poly": poly, "holes": [], "key": key,
+                "poly": poly, "holes": [], "bbox": box,
+                "key": key,
                 "width_source": width_source, "width_m": width,
                 "angle_deg": angle, "is_area": False,
                 "front_eligible": mode is not None
                 and not shallow_side_only(poly, angle, inside),
                 "inside": inside, "way_idx": way_idx,
-                "hole_in_display": False})
-    depth = max((signed_depth_origin(r["poly"], r["holes"])
-                 for r in records), default=-2.0)
+                "hole_in_display": False,
+                "center_a": a, "center_b": b,
+                "highway": highway})
+    work["records"] = len(records)
+    work["covered_exhausted"] = covered_exhausted[0]
+    work["covered_budget_left"] = covered_budget[0]
+    depths = [signed_depth_origin(r["poly"], r["holes"],
+                                  r["bbox"]) for r in records]
+    depth = max(depths, default=-2.0)
     trigger_state["on_road_latched"] = update_on_road_latch(
         trigger_state["on_road_latched"], depth)
     on_road = trigger_state["on_road_latched"]
     raw_inside = any(r["inside"] for r in records)
     out, nearest = [], None
+    def append_candidate(entry):
+        # 候選定期封頂（鏡像 Swift appendCandidate）：
+        # 達 512 只留最近 MAX_SEGMENTS 段 entry，
+        # 候選陣列與排序成本有界、最終最近段不變。
+        out.append(entry)
+        if len(out) >= 512:
+            kept_polys = nearest_segments(out, work)
+            kept_ids = {id(poly) for poly in kept_polys}
+            out[:] = [e for e in out
+                      if id(e[1]) in kept_ids]
     nearest_info = None
     on_road_info = None
     def make_info(distance_m, angle_deg, width_m, source,
@@ -1413,18 +1962,27 @@ def evaluate_detail(ways, heading=0.0, angle_state=None,
         [records[i]["poly"] for i in front_idx],
         keys=[records[i]["key"] for i in front_idx],
         latched=trigger_state["centerline_latched"],
-        holes_list=[records[i]["holes"] for i in front_idx])
+        holes_list=[records[i]["holes"] for i in front_idx],
+        bboxes=[records[i]["bbox"] for i in front_idx])
+    intervals_cache = {}
+    def intervals_of(ri):
+        if ri not in intervals_cache:
+            record = records[ri]
+            intervals_cache[ri] = centerline_intervals(
+                record["poly"], record["holes"])
+        return intervals_cache[ri]
     trigger_state["centerline_latched"] = {
         records[front_idx[fi]]["key"]
         for _near, _lo, _hi, idxs in quals for fi in idxs}
     displayed = set()
+    # 鄰段補齊對象：合格/已在路面的中心線 way →
+    # 入路距離（鏡像 Swift displayWayNear）。
+    display_way_near = {}
     for near, lo, hi, idxs in quals:
         nearest = near if nearest is None else min(nearest, near)
         def entry_diff(fi, lo=lo):
-            record = records[front_idx[fi]]
-            diffs = [abs(iv[0] - lo) for iv in
-                     centerline_intervals(
-                         record["poly"], record["holes"])]
+            diffs = [abs(iv[0] - lo)
+                     for iv in intervals_of(front_idx[fi])]
             return min(diffs) if diffs else math.inf
         if idxs:
             record = records[front_idx[min(idxs,
@@ -1435,44 +1993,82 @@ def evaluate_detail(ways, heading=0.0, angle_state=None,
                 record["way_idx"])
         for fi in idxs:
             ri = front_idx[fi]
+            record = records[ri]
+            if not record["is_area"]:
+                display_way_near[record["way_idx"]] = min(
+                    display_way_near.get(
+                        record["way_idx"], math.inf), near)
             if ri in displayed:
                 continue
             displayed.add(ri)
-            record = records[ri]
             if record["is_area"]:
                 if record["hole_in_display"]:
                     continue
                 own_near = min(
-                    (max(0.0, iv[0]) for iv in
-                     centerline_intervals(
-                         record["poly"], record["holes"])
+                    (max(0.0, iv[0]) for iv in intervals_of(ri)
                      if iv[1] > 1e-9), default=near)
                 sampled = simplify_area_display(
                     clip_display(record["poly"]), own_near,
-                    record["inside"], simplify_budget)
+                    record["inside"], simplify_budget) \
+                    if bbox_intersects(
+                        record["bbox"], -DISPLAY_LAT_M,
+                        DISPLAY_LAT_M, DISPLAY_FWD_MIN_M,
+                        DISPLAY_ROAD_M) else []
+                if len(sampled) < 3:
+                    # simplify 耗盡只 diag 不標 incomplete。
+                    work["simplify_miss"] += 1
                 if len(sampled) >= 3:
-                    out.append((near, sampled, "area"))
+                    append_candidate((near, sampled, "area"))
             else:
                 clipped_disp = clip_display(record["poly"])
                 if len(clipped_disp) >= 3:
-                    out.append((near, clipped_disp,
+                    append_candidate((near, clipped_disp,
                                 record["width_source"]))
+    for record in records:
+        if record["inside"] and not record["is_area"]:
+            display_way_near[record["way_idx"]] = 0.0
     for ri, record in enumerate(records):
         if not record["inside"] or ri in displayed:
             continue
+        displayed.add(ri)
         if record["is_area"]:
             if record["hole_in_display"]:
                 continue
             sampled = simplify_area_display(
                 clip_display(record["poly"]), 0.0, True,
                 simplify_budget)
+            if len(sampled) < 3:
+                work["simplify_miss"] += 1
             if len(sampled) >= 3:
-                out.append((0.0, sampled, "area"))
+                append_candidate((0.0, sampled, "area"))
         else:
             clipped_disp = clip_display(record["poly"])
             if len(clipped_disp) >= 3:
-                out.append((0.0, clipped_disp,
+                append_candidate((0.0, clipped_disp,
                             record["width_source"]))
+    # 鄰段補齊（第32項前半，鏡像 Swift）：合格/所在
+    # way 其餘中心線段與顯示裁剪有交集就畫，不再
+    # 只有跨中心線那截；area 覆蓋者仍抑制，未合格
+    # way 不擴展。封頂排序同 nearest_segments。
+    for ri, record in enumerate(records):
+        if ri in displayed or record["is_area"] \
+                or record["way_idx"] not in display_way_near:
+            continue
+        if not bbox_intersects(
+                record["bbox"], -DISPLAY_LAT_M,
+                DISPLAY_LAT_M, DISPLAY_FWD_MIN_M,
+                DISPLAY_ROAD_M):
+            continue
+        if covered_by_area(
+                record["key"], record["center_a"],
+                record["center_b"], record["highway"]):
+            continue
+        clipped_disp = clip_display(record["poly"])
+        if len(clipped_disp) >= 3:
+            displayed.add(ri)
+            append_candidate((display_way_near[record["way_idx"]],
+                        clipped_disp,
+                        record["width_source"]))
     side_hint = None
     if on_road or raw_inside:
         trigger_state["side_latched"] = set()
@@ -1488,7 +2084,7 @@ def evaluate_detail(ways, heading=0.0, angle_state=None,
             hint = side_hint_candidate(
                 record["poly"], record["angle_deg"],
                 record["key"] in trigger_state["side_latched"],
-                record["holes"])
+                record["holes"], record["bbox"])
             if hint is not None:
                 candidates.append((record["key"], hint))
         trigger_state["side_latched"] = {
@@ -1506,9 +2102,8 @@ def evaluate_detail(ways, heading=0.0, angle_state=None,
     if on_road or raw_inside:
         nearest = 0.0
         if on_road_info is None and records:
-            record = max(records, key=lambda r:
-                         signed_depth_origin(r["poly"],
-                                             r["holes"]))
+            record = records[max(
+                range(len(records)), key=lambda i: depths[i])]
             note_on_road(record["angle_deg"],
                          record["width_m"],
                          record["width_source"],
@@ -1519,10 +2114,16 @@ def evaluate_detail(ways, heading=0.0, angle_state=None,
             nearest_info = dict(nearest_info, distance_m=0.0)
         else:
             nearest_info = on_road_info
-    return {"segs": nearest_segments(out), "nearest": nearest,
+    work["covered_exhausted"] = covered_exhausted[0]
+    work["covered_budget_left"] = covered_budget[0]
+    return {"segs": nearest_segments(out, work),
+            "nearest": nearest,
             "on_road": on_road, "nearest_info": nearest_info,
             "on_road_info": on_road_info,
-            "on_road_depth_m": depth, "side_hint": side_hint}
+            "on_road_depth_m": depth, "side_hint": side_hint,
+            "incomplete_far": incomplete_far,
+            "incomplete_relevant": incomplete_relevant,
+            "work": work}
 
 def evaluate_full(ways, heading=0.0, angle_state=None,
                   trigger_state=None):
@@ -1766,11 +2367,17 @@ _ACCESS_RANKS = ("access", "vehicle", "motor_vehicle", "motorcycle")
 _ACCESS_ALLOW = {"yes", "permissive", "designated", "official",
                  "public", "discouraged", "allowed", "true", "1", "open"}
 _GROUND_NO = {"no", "false", "0", "none"}
+_LIFECYCLE_KEYS = {"disused", "abandoned", "razed", "demolished",
+                   "destroyed", "removed", "nonexistent",
+                   "ruined", "erased", "construction",
+                   "proposed", "planned"}
+_LIFECYCLE_GONE_PREFIXES = {"disused", "abandoned", "razed",
+                            "demolished", "destroyed", "removed",
+                            "nonexistent", "ruined", "erased"}
 _ENUM_KEYS = {"highway", "area:highway", "service", "amenity",
               "bridge", "tunnel", "covered", "indoor", "location",
               "motorroad", "expressway", "type", "route", "man_made",
-              "area", "disused", "abandoned", "razed", "demolished",
-              "destroyed", "removed"}
+              "area"} | _LIFECYCLE_KEYS
 
 def _norm_key(k):
     k = str(k).strip().lower().replace("：", ":")
@@ -2080,9 +2687,19 @@ def _highway_token_acceptable(token, tags):
 
 _FILTER_KEYS = {"bridge", "tunnel", "covered", "indoor", "location",
                 "layer", "level", "motorroad", "expressway",
-                "service", "amenity", "man_made", "disused",
-                "abandoned", "razed", "demolished", "destroyed",
-                "removed"}
+                "service", "amenity", "man_made", "opening_date",
+                "start_date", "end_date"} | _LIFECYCLE_KEYS
+
+def _is_filter_or_access_key(k):
+    """鏡像 isFilterOrAccessKey：含前綴形生命週期
+    （disused:highway 等）relation 繼承範圍。"""
+    if k in _FILTER_KEYS or _is_access_key(k):
+        return True
+    if ":" not in k:
+        return False
+    head, rest = k.split(":", 1)
+    return (head in _LIFECYCLE_KEYS
+            and rest in ("highway", "area:highway"))
 
 def merge_filter_tags(base, extra):
     """relation 限制標籤併入成員 way：只併過濾相關 key，
@@ -2090,7 +2707,7 @@ def merge_filter_tags(base, extra):
     relation_inherits_restrictions 把關（type/role）。"""
     out = normalize_tags(base)
     for k, v in normalize_tags(extra).items():
-        if k in _FILTER_KEYS or _is_access_key(k):
+        if _is_filter_or_access_key(k):
             out[k] = out[k] + ";" + v if k in out and out[k] != v else v
     return out
 
@@ -2267,6 +2884,36 @@ def should_degrade_to_way_only(code, parse_failed,
         return True
     return code in (400, 408, 504)
 
+def _lifecycle_date(raw, latest):
+    """OSM 日期解析（鏡像 lifecycleDate）：YYYY /
+    YYYY-MM / YYYY-MM-DD 回期起點；多值限制優先
+    （opening 取最晚、end 取最早）；爛日期回 None。"""
+    if not raw:
+        return None
+    best = None
+    for part in str(raw).split(";"):
+        date_part = part.strip().split("T")[0]
+        fields = date_part.split("-")
+        if not 1 <= len(fields) <= 3 or len(fields[0]) != 4:
+            continue
+        try:
+            year = int(fields[0])
+            month = int(fields[1]) if len(fields) >= 2 else 1
+            day = int(fields[2]) if len(fields) == 3 else 1
+            if len(fields) >= 2 and len(fields[1]) != 2:
+                continue
+            if len(fields) == 3 and len(fields[2]) != 2:
+                continue
+            if not 1900 <= year <= 2200:
+                continue
+            date = datetime(year, month, day)
+        except ValueError:
+            continue
+        if best is None or (date > best if latest
+                            else date < best):
+            best = date
+    return best
+
 def accept(tags, now=None):
     tags = normalize_tags(tags)
     # highway / area:highway 雙標籤任一非車路即拒；多 token
@@ -2286,15 +2933,27 @@ def accept(tags, now=None):
     if "area:highway" in tags and any(
             t in _GROUND_NO for t in _tokens(tags.get("area"))):
         return False
-    # 生命週期：已停用/拆除的路不顯示。
-    for key in ("disused", "abandoned", "razed", "demolished",
-                "destroyed", "removed"):
+    # 生命週期（第32項後半，鏡像 Swift accept）：
+    # standalone 非 no 一律拒（未通車 construction/
+    # proposed/planned＋已不存在 disused…erased）；
+    # 前綴形只拒已不存在組（proposed:/construction:/
+    # was:highway 是既有路未來/過去分類，不拒）；
+    # opening/start_date 未來、end_date 已過拒，
+    # 日期不精確以期起點判、無法解析不殺。
+    for key in _LIFECYCLE_KEYS:
         if any(t not in _GROUND_NO for t in _tokens(tags.get(key))):
             return False
-    if any(k.split(":")[0] in ("disused", "abandoned", "razed",
-                               "demolished")
+    if any(k.split(":")[0] in _LIFECYCLE_GONE_PREFIXES
            and k.split(":", 1)[1] in ("highway", "area:highway")
            for k in tags if ":" in k):
+        return False
+    now_dt = now or datetime.now()
+    for key in ("opening_date", "start_date"):
+        d = _lifecycle_date(tags.get(key), latest=True)
+        if d is not None and d > now_dt:
+            return False
+    d = _lifecycle_date(tags.get("end_date"), latest=False)
+    if d is not None and d < now_dt:
         return False
     # service 只收一般巷道/社區道路，停車場內部不顯示。
     if any(t in ("parking_aisle", "driveway", "emergency_access",
@@ -2586,6 +3245,37 @@ def waiting_text(base, reason, retry_in_s, accuracy_m):
     return (base + f"，裝置降載，查詢間隔拉長，約 {retry_in_s} 秒後重查，維持 6 公尺"
             if retry_in_s is not None
             else base + "，裝置降載，道路層已暫停，維持 6 公尺")
+
+def authorization_issue(status, accuracy):
+    """授權判定（鏡像 RoadAhead.authorizationIssue，
+    第21項前半）：未授權先於精確度；已授權但
+    reducedAccuracy（精確位置關閉）同樣不可用；
+    authorized+fullAccuracy 才 None；未知狀態
+    fail-closed 為 restricted。"""
+    if status == "denied":
+        return "denied"
+    if status == "restricted":
+        return "restricted"
+    if status == "notDetermined":
+        return "notDetermined"
+    if status in ("authorizedWhenInUse", "authorizedAlways"):
+        return ("reducedAccuracy"
+                if accuracy == "reducedAccuracy" else None)
+    return "restricted"
+
+def authorization_text(issue):
+    """授權文案（鏡像 RoadAhead.authorizationText）：
+    明示縮回 6 公尺與下一步，不假裝定位中。"""
+    return {
+        "denied": "前方車路：定位未授權，道路層已縮回 "
+                  "6 公尺，請至系統設定開啟定位授權",
+        "restricted": "前方車路：定位受系統限制，道路層已"
+                      "縮回 6 公尺，請至系統設定檢查定位限制",
+        "reducedAccuracy": "前方車路：精確定位已關閉，道路層已"
+                           "縮回 6 公尺，請至系統設定開啟精確位置",
+        "notDetermined": "前方車路：等待定位授權，道路層維持 "
+                         "6 公尺",
+    }[issue]
 
 def parse_retry_after_s(value, now=None):
     if value is None:
@@ -2917,11 +3607,32 @@ def distance_uncertainty_m(nearest_m, accuracy_m,
                     else 90.0, DISTANCE_MIN_ANGLE_DEG), 90.0)
     return base / math.sin(math.radians(angle))
 
+def smoothed_display_nearest_m(previous, raw_m):
+    """顯示距離平滑（鏡像 smoothedDisplayNearestM）：
+    接近死區 0.2、遠離死區 0.5、跳變 ≥1.5 採真值；
+    只平滑文案數字。"""
+    raw = max(raw_m, 0)
+    if not math.isfinite(raw) or previous is None \
+            or not math.isfinite(previous):
+        return raw
+    diff = raw - previous
+    if abs(diff) >= 1.5:
+        return raw
+    if diff < -0.2:
+        return raw + 0.2
+    if diff > 0.5:
+        return raw - 0.5
+    return previous
+
 def distance_text(nearest_m, accuracy_m, heading_accuracy_deg,
                   precise, on_road=False, angle_deg=90.0,
                   width_m=None, width_error_coeff=0.0,
-                  heading_magnetic=False):
+                  heading_magnetic=False,
+                  display_nearest_m=None):
     nearest = max(nearest_m, 0)
+    # 文案數字用平滑顯示值；腳邊判定/不確定度用真值
+    shown = (max(display_nearest_m, 0)
+             if display_nearest_m is not None else nearest)
     tag = degraded_reason_label(
         accuracy_m, heading_accuracy_deg,
         heading_magnetic) + "·"
@@ -2955,9 +3666,9 @@ def distance_text(nearest_m, accuracy_m, heading_accuracy_deg,
             return prefix + "車路邊已在腳邊或身旁（未判定在車道上）"
         # nearest 是中心線入路距離：說「前方入路」
         return (prefix + "前方入路約 %d 公尺，請留意"
-                % math.floor(nearest + 0.5))
-    lo = max(0, math.floor(nearest - uncertainty))
-    hi = min(math.ceil(nearest + uncertainty), ROAD_EXIT_M)
+                % math.floor(shown + 0.5))
+    lo = max(0, math.floor(shown - uncertainty))
+    hi = min(math.ceil(shown + uncertainty), ROAD_EXIT_M)
     hi = max(hi, 1 if lo == 0 else lo)
     hi_text = "10.5" if hi == ROAD_EXIT_M else str(int(hi))
     if lo == 0:
@@ -3160,7 +3871,10 @@ class RoadAheadGeometry(unittest.TestCase):
         self.assertIn("var onRoad: Bool = false", bridge_swift)
         self.assertIn("roadAheadState.onRoad", bridge_swift)
         bridge = (root / "WebUI/bridge.js").read_text()
-        self.assertIn('"onRoad" in raV', bridge)
+        # 完整型別子句：帶了 onRoad 須為 bool，畸形
+        # 型別整層降級，不得只驗欄位存在。
+        self.assertIn('("onRoad" in ra && !isBool(ra.onRoad))',
+                      bridge)
         # 膠囊不給 nearest=0 貼「前方入路約 0 公尺」重新混同；
         # onRoad 在 rangeM=6 時仍可見
         self.assertIn("nearest >= 1.5", bridge)
@@ -3245,6 +3959,122 @@ class RoadAheadGeometry(unittest.TestCase):
             [([(-2, 6), (0, 8), (2, 10)], 6)])
         self.assertEqual(len(segs), 2)
         self.assertAlmostEqual(near, 4.0, places=6)
+    def test_miter_joint_no_butt_cap_gap(self):
+        # 第32項前半：L 彎外側楔形缺口。中心線
+        # (-8,5)->(0,5)->(0,13) 寬4，butt-cap 兩矩形
+        # 在彎外側 (1.2,3.4) 留缺口；miter 接頭共用
+        # 偏移點 (-2,7)/(2,3)，相鄰段共用接頭邊。
+        polys = centerline_polygons(
+            [(-8, 5), (0, 5), (0, 13)], 2.0)
+        self.assertIn((-2.0, 7.0), polys[0])
+        self.assertIn((2.0, 3.0), polys[0])
+        self.assertIn((-2.0, 7.0), polys[1])
+        self.assertIn((2.0, 3.0), polys[1])
+        def covered(segs, pt):
+            for poly in segs:
+                inside = False
+                for a, b in zip(poly, poly[1:] + poly[:1]):
+                    if (a[1] > pt[1]) != (b[1] > pt[1]):
+                        x = a[0] + (pt[1] - a[1]) \
+                            / (b[1] - a[1]) * (b[0] - a[0])
+                        if pt[0] < x:
+                            inside = not inside
+                if inside:
+                    return True
+            return False
+        segs, _near, _on = evaluate(
+            [([(-8, 5), (0, 5), (0, 13)], 4)])
+        self.assertTrue(covered(segs, (1.2, 3.4)))
+        # 站在彎外側缺口：butt 時 nearest=1（次段交集
+        # 起點），miter 後原點在路面內 nearest=0、
+        # depth>0（淺入不宣稱 on_road 亦可）。
+        result = evaluate_detail(
+            [([(-9.2, 1.0), (-1.2, 1.0), (-1.2, 9.0)], 4)])
+        self.assertEqual(result["nearest"], 0.0)
+        self.assertGreater(result["on_road_depth_m"], 0)
+        # 銳角 miter 封頂 2.5×半寬，不伸假路面尖角；
+        # 180° 回折不爆、退化段回 None。
+        sharp = centerline_polygons(
+            [(0, 0), (10, 0), (10 - 10 * 0.966, 10 * 0.259)],
+            2.0)
+        for poly in sharp:
+            for pt in poly:
+                self.assertLessEqual(
+                    math.hypot(pt[0] - 10, pt[1]),
+                    2.5 * 2.0 + 10)  # 端點本身距彎≤10
+        joint = [pt for pt in sharp[0]
+                 if abs(pt[0] - 10) < 6 and abs(pt[1]) < 6]
+        for pt in joint:
+            self.assertLessEqual(
+                math.hypot(pt[0] - 10, pt[1]), 5.0 + 1e-9)
+        hairpin = centerline_polygons(
+            [(0, 0), (10, 0), (0, 0.001)], 2.0)
+        self.assertTrue(all(p and len(p) == 4
+                            for p in hairpin))
+        self.assertEqual(
+            centerline_polygons([(0, 0), (0, 0), (5, 5)], 2.0)[0],
+            None)
+        # 短段夾兩彎 miter 自交：退回 butt 矩形。
+        short = centerline_polygons(
+            [(0, 0), (0, 10), (1, 10), (1, 0)], 3.0)
+        self.assertEqual(short[1], [(0.0, 13.0), (1.0, 13.0),
+                                    (1.0, 7.0), (0.0, 7.0)])
+        # 閉合環（圓環）首尾亦 miter 接頭：首段與末段
+        # 共用接頭偏移點。
+        ring = centerline_polygons(
+            [(5, 5), (10, 10), (5, 15), (0, 10), (5, 5)], 2.0)
+        self.assertTrue(set(ring[0]) & set(ring[-1]))
+    def test_display_neighbor_segments_completed(self):
+        # 第32項前半：橫路節點切三段，只有中段跨中心
+        # 線合格；舊法只畫中段（lat -3..3）兩側缺塊，
+        # 鄰段在顯示範圍內一併補齊。
+        segs, near, _on = evaluate(
+            [([(-9, 6), (-3, 6), (3, 6), (9, 6)], 4)])
+        self.assertEqual(len(segs), 3)
+        self.assertAlmostEqual(near, 4.0, places=6)
+        self.assertLessEqual(
+            min(p[0] for seg in segs for p in seg), -9.0)
+        self.assertGreaterEqual(
+            max(p[0] for seg in segs for p in seg), 9.0)
+        # 已在路面段的鄰段同補齊：人在中段、末段轉北
+        # 不跨中心線，仍畫出（nearest=0）。
+        segs, near, _on = evaluate(
+            [([(-9, 0), (-3, 0), (3, 0), (3, 9)], 4)])
+        self.assertEqual(near, 0.0)
+        self.assertEqual(len(segs), 3)
+        self.assertGreaterEqual(
+            max(p[1] for seg in segs for p in seg), 9.0)
+        # 未合格 way 不擴展：平行側路仍不畫（弱提示
+        # 語意不變），合格路鄰段不帶出另一條側路。
+        segs, _near, _on = evaluate([
+            ([(-9, 6), (-3, 6), (3, 6), (9, 6)], 4),
+            ([(6, -5), (6, 20)], 4)])
+        self.assertEqual(len(segs), 3)
+        # area 覆蓋的鄰段仍抑制（推估寬不壓真 area）：
+        # 右鄰段落入 area 只採 area，area 未合格不畫，
+        # 中段＋左鄰段共 2 段。
+        segs, near, _on = evaluate([
+            ([(3, 3), (10, 3), (10, 9), (3, 9)], 4, True,
+             "area", "residential"),
+            ([(-9, 6), (-3, 6), (3, 6), (9, 6)], 4,
+             False, "default", "residential")])
+        self.assertAlmostEqual(near, 4.0, places=6)
+        self.assertEqual(len(segs), 2)
+        self.assertLess(
+            max(p[0] for seg in segs for p in seg), 3.5)
+        # 鄰段補齊仍受封頂 24（密集節點橫路）。
+        dense = [(x, 6) for x in range(-30, 31, 2)]
+        segs, _near, _on = evaluate([(dense, 4)])
+        self.assertLessEqual(len(segs), MAX_SEGMENTS)
+        self.assertTrue(segs)
+    def test_miter_neighbor_swift_wiring(self):
+        root = pathlib.Path(__file__).resolve().parent.parent
+        swift = (root / "Sources/RoadAhead.swift").read_text()
+        for needle in ("centerlinePolygons",
+                       "miterLimitRatio = 2.5",
+                       "displayWayNear",
+                       "鄰段補齊"):
+            self.assertIn(needle, swift)
     def test_area_centerline_graze_and_intervals(self):
         # area 只擦走廊側邊（lat 0.5..5）：不觸發
         segs, near, _on = evaluate(
@@ -3426,9 +4256,11 @@ class RoadAheadGeometry(unittest.TestCase):
         for got, i in zip(mins, range(24)):
             self.assertAlmostEqual(got, 1.2 + 0.3 * i, places=6)
     def test_nearest_24_across_area_and_centerline(self):
-        # 24條中心線近緣5.0–7.3m先到、最近的 area 路面
-        # （近緣1m）最後到：area 須入選，最遠中心線被擠掉。
-        ways = [([(-20, 6.0 + 0.1 * i), (20, 6.0 + 0.1 * i)], 2)
+        # 24條中心線近緣3.0–9.9m（步距0.3m，大於近似
+        # 去重門檻不互併）先到、最近的 area 路面（近緣
+        # 1m）最後到：area 須入選，最遠中心線（近緣
+        # 9.9m）被擠掉，留到近緣9.6m。
+        ways = [([(-20, 4.0 + 0.3 * i), (20, 4.0 + 0.3 * i)], 2)
                 for i in range(24)]
         ways.append(([(-5, 1), (5, 1), (5, 3), (-5, 3)], 6, True))
         segs, near, _on = evaluate(ways)
@@ -3436,7 +4268,36 @@ class RoadAheadGeometry(unittest.TestCase):
         self.assertAlmostEqual(near, 1.0, places=6)
         mins = [min(p[1] for p in seg) for seg in segs]
         self.assertAlmostEqual(mins[0], 1.0, places=6)
-        self.assertAlmostEqual(mins[-1], 7.2, places=6)
+        self.assertAlmostEqual(mins[-1], 9.6, places=6)
+    def test_dense_offset_centerlines_dedup_union_no_gap(self):
+        # 明文規格（P-B）：24條寬2m中心線間距0.1m，
+        # 相鄰段重疊95%、對稱差比0.2/2=10%≤12%，屬
+        # 近似重複去重而非誤併：加 area 共留13段，
+        # nearest 不受影響；保留的12段同 lat 範圍、
+        # fwd 區間逐段重疊連成5.0–9.2m實心帶，聯集
+        # 無內部缺塊（最遠0.1m尾條隨去重捨去）。
+        ways = [([(-20, 6.0 + 0.1 * i), (20, 6.0 + 0.1 * i)], 2)
+                for i in range(24)]
+        ways.append(([(-5, 1), (5, 1), (5, 3), (-5, 3)], 6, True))
+        segs, near, _on = evaluate(ways)
+        self.assertEqual(len(segs), 13)
+        self.assertAlmostEqual(near, 1.0, places=6)
+        center = [seg for seg in segs
+                  if min(p[1] for p in seg) > 3.0]
+        self.assertEqual(len(center), 12)
+        lat_ranges = {(round(min(p[0] for p in seg), 6),
+                       round(max(p[0] for p in seg), 6))
+                      for seg in center}
+        self.assertEqual(len(lat_ranges), 1)
+        bands = sorted((min(p[1] for p in seg),
+                        max(p[1] for p in seg))
+                       for seg in center)
+        merged_lo, merged_hi = bands[0]
+        for lo, hi in bands[1:]:
+            self.assertLessEqual(lo, merged_hi)  # 無缺口
+            merged_hi = max(merged_hi, hi)
+        self.assertAlmostEqual(merged_lo, 5.0, places=6)
+        self.assertAlmostEqual(merged_hi, 9.2, places=6)
 
 
     # --- DTO/歸屬組：同路雙表示去重/歸屬/段排序 ---
@@ -3551,6 +4412,57 @@ class RoadAheadGeometry(unittest.TestCase):
         self.assertAlmostEqual(near, 5.0, places=6)
         mins = sorted(min(p[1] for p in seg) for seg in segs)
         self.assertEqual(mins, [5.0, 8.0])
+    def test_near_duplicate_segments_dedup(self):
+        # 第32項後半去重強化：同形段多共線頂點、
+        # 量化界抖動（1.04 vs 1.06）、微偏移雙表示
+        # 皆只留一段；相鄰平行段（質心差 2m）不誤併。
+        base = [(-3, 5), (3, 5), (3, 8), (-3, 8)]
+        collinear = [(-3, 5), (0, 5), (3, 5), (3, 8),
+                     (-3, 8)]
+        shifted = [(-2.9, 5.06), (3.1, 5.06), (3.1, 8.06),
+                   (-2.9, 8.06)]
+        got = nearest_segments(
+            [(5.0, base, "default"),
+             (5.0, collinear, "default"),
+             (5.0, shifted, "area")])
+        self.assertEqual(len(got), 1)
+        # 同距 area 真幾何優先保留
+        self.assertEqual(got[0], shifted)
+        parallel = [(-3, 7), (3, 7), (3, 10), (-3, 10)]
+        got = nearest_segments(
+            [(5.0, base, "default"),
+             (7.0, parallel, "default")])
+        self.assertEqual(len(got), 2)
+    def test_display_nearest_smoothing(self):
+        # 第32項後半：整數界抖動不閃、接近不延遲、
+        # 遠離保守、跳變採真值。
+        shown = None
+        seq = []
+        for raw in (4.6, 4.4, 4.6, 4.4, 4.55, 4.45):
+            shown = smoothed_display_nearest_m(shown, raw)
+            seq.append(round(shown))
+        self.assertEqual(len(set(seq)), 1)
+        # 持續接近：顯示至多比真值遠 0.2m
+        shown = 6.0
+        for raw in (5.8, 5.5, 5.2, 4.9, 4.6, 4.3, 4.0):
+            shown = smoothed_display_nearest_m(shown, raw)
+            self.assertLessEqual(shown, raw + 0.2 + 1e-9)
+        # 遠離：顯示偏近不假裝退遠；跳變採真值
+        self.assertEqual(
+            smoothed_display_nearest_m(4.0, 4.4), 4.0)
+        self.assertAlmostEqual(
+            smoothed_display_nearest_m(4.0, 4.9), 4.4)
+        self.assertEqual(
+            smoothed_display_nearest_m(6.0, 4.0), 4.0)
+        self.assertEqual(
+            smoothed_display_nearest_m(None, 4.4), 4.4)
+        # 文案數字用平滑值、腳邊判定用真值
+        text = distance_text(4.4, 1.0, 5.0, True,
+                             display_nearest_m=4.6)
+        self.assertIn("前方入路約 5 公尺", text)
+        text = distance_text(0.8, 1.0, 5.0, True,
+                             display_nearest_m=1.4)
+        self.assertIn("腳邊", text)
     def test_segment_sort_secondary_origin_distance(self):
         # 同 nearestM 次鍵=段到原點距離、再 min fwd：
         # 正前方段先於側邊段，掃描序在前也擠不掉。
@@ -3592,6 +4504,33 @@ class RoadAheadGeometry(unittest.TestCase):
                        "segmentPolygonKey"):
             self.assertIn(needle, swift)
         self.assertNotIn("= segs.min", swift)
+    def test_road_legend_attribution_edge_grades(self):
+        # 第31項後半：OSM 歸屬跟到顯示處（3D/2D/PiP）、
+        # 圖例解釋灰=車路、近/遠邊分級色；裁剪假邊不畫。
+        root = pathlib.Path(__file__).resolve().parent.parent
+        bridge = (root / "WebUI/bridge.js").read_text()
+        pip = (root / "Sources/PiPController.swift").read_text()
+        for needle in ("© OpenStreetMap contributors",
+                       "灰=車路·深邊=近邊·淡邊=遠邊",
+                       "roadAttributionText", "drawRoadLegend",
+                       "roadEdgesOf", "ROAD_EDGE_GRADES"):
+            self.assertIn(needle, bridge)
+        # 3D 與 2D 兩處都畫圖例/歸屬，缺一處即回歸
+        self.assertEqual(bridge.count("drawRoadLegend(ctx, w, h, road"), 2)
+        self.assertEqual(bridge.count("roadEdgesOf(clipped, rangeM).forEach"), 2)
+        # 分級門檻 3m/6m、裁剪界邊排除
+        self.assertIn("{ maxM: 3,", bridge)
+        self.assertIn("{ maxM: 6,", bridge)
+        self.assertIn("onBound(a, b, 0, -3.8)", bridge)
+        # 歸屬欄位畸形退回固定文案，不上任意字串
+        self.assertIn('t.indexOf("OpenStreetMap") >= 0', bridge)
+        # PiP 同步：圖例/歸屬＋同門檻分級＋裁剪界排除
+        for needle in ("© OpenStreetMap contributors",
+                       "灰=車路", "深邊=近邊", "淡邊=遠邊",
+                       "drawnEdgeGrades",
+                       "nearM <= 3", "nearM <= 6",
+                       "onBound(0, -3.8)", "roadDrawn"):
+            self.assertIn(needle, pip)
 
 
 class GeometryTriggerRepair(unittest.TestCase):
@@ -3793,7 +4732,10 @@ class GeometryTriggerRepair(unittest.TestCase):
                       bridge_swift)
         self.assertIn("roadAheadState.sideRoad", bridge_swift)
         bridge = (root / "WebUI/bridge.js").read_text()
-        self.assertIn('"sideRoad" in raV', bridge)
+        # 完整型別子句：帶了 sideRoad 須為 bool，畸形
+        # 型別整層降級，不得只驗欄位存在。
+        self.assertIn('("sideRoad" in ra && !isBool(ra.sideRoad))',
+                      bridge)
         self.assertIn('ra.status === "sideRoad"', bridge)
         self.assertIn("前方入路約", bridge)
         self.assertNotIn("最近邊約", bridge)
@@ -4552,6 +5494,67 @@ class Accept(unittest.TestCase):
             with self.subTest(extra=extra):
                 self.assertTrue(accept({**base, **extra}))
 
+    def test_lifecycle_tags(self):
+        # 第32項後半 lifecycle 核對補齊。
+        base = {"highway": "residential"}
+        now = datetime(2026, 12, 21)
+        # standalone 未通車/已不存在全組拒；no 值放行
+        for key in ("construction", "proposed", "planned",
+                    "nonexistent", "ruined", "erased",
+                    "destroyed", "removed", "razed",
+                    "demolished"):
+            with self.subTest(key=key):
+                self.assertFalse(
+                    accept({**base, key: "yes"}, now=now))
+                self.assertTrue(
+                    accept({**base, key: "no"}, now=now))
+        # highway 本身未通車分類拒（雙 token 亦拒）
+        for hw in ("construction", "proposed",
+                   "residential;construction"):
+            with self.subTest(hw=hw):
+                self.assertFalse(
+                    accept({"highway": hw}, now=now))
+        # 前綴形已不存在組拒；未來/過去分類不拒真路
+        for key in ("disused:highway", "destroyed:highway",
+                    "removed:area:highway",
+                    "nonexistent:highway"):
+            with self.subTest(key=key):
+                self.assertFalse(accept(
+                    {**base, key: "residential"}, now=now))
+        for key in ("proposed:highway",
+                    "construction:highway", "was:highway",
+                    "former:highway", "historic:highway"):
+            with self.subTest(key=key):
+                self.assertTrue(accept(
+                    {**base, key: "primary"}, now=now))
+        # 日期形：未來通車/已結束拒；過去通車/未來
+        # 結束/爛日期不殺；只到年以年初判不誤殺整年
+        self.assertFalse(accept(
+            {**base, "opening_date": "2027-06-01"}, now=now))
+        self.assertFalse(accept(
+            {**base, "start_date": "2027"}, now=now))
+        self.assertTrue(accept(
+            {**base, "opening_date": "2026"}, now=now))
+        self.assertTrue(accept(
+            {**base, "opening_date": "2020-01-01"}, now=now))
+        self.assertFalse(accept(
+            {**base, "end_date": "2025-12-31"}, now=now))
+        self.assertTrue(accept(
+            {**base, "end_date": "2030-01-01"}, now=now))
+        self.assertTrue(accept(
+            {**base, "opening_date": "soon"}, now=now))
+        self.assertTrue(accept(
+            {**base, "opening_date": "2027-02-31"}, now=now))
+        # relation 前綴形/日期限制繼承成員 way
+        merged = merge_filter_tags(
+            base, {"disused:highway": "residential",
+                   "opening_date": "2027-06-01",
+                   "name": "x"})
+        self.assertIn("disused:highway", merged)
+        self.assertIn("opening_date", merged)
+        self.assertNotIn("name", merged)
+        self.assertFalse(accept(merged, now=now))
+
     def test_normalization(self):
         self.assertTrue(accept({" Highway ": " Residential "}))
         self.assertTrue(accept({"highway": "living street"}))
@@ -4810,7 +5813,20 @@ class Expiry(unittest.TestCase):
         self.assertNotIn("staleLimitS", swift)
         self.assertNotIn("lastQueryCoord", swift)
         self.assertEqual(swift.count("static let cacheTTLS"), 1)
-        self.assertIn("static let cacheValidRadiusM = 20.0", swift)
+        # 空間有效半徑已改 hot 衍生（Parameters 同名常數
+        # 無 runtime 引用，鎖它假綠）：鎖衍生公式本體＋
+        # queryRadius bounds（24...36 保證衍生半徑
+        # 14...26m，顯示 10m 仍在覆蓋內）。
+        self.assertIn(
+            "var cacheValidRadiusM: Double {\n"
+            "            queryRadiusM - Parameters.displayRoadM\n"
+            "        }", swift)
+        # (?<!\w) 排除 hotParameters. 的合法 hot 引用
+        self.assertIsNone(re.search(
+            r"(?<!\w)Parameters\.cacheValidRadiusM", swift))
+        hot_swift = (pathlib.Path(__file__).resolve().parent.parent
+                     / "Sources" / "HotUpdate.swift").read_text()
+        self.assertIn('"roadQueryRadiusM": 24...36,', hot_swift)
         # 顯示與重查共用同一 TTL 判定（連續時鐘：
         # t/contNow - lastSuccessAt，睡眠也到期）
         import re as _re
@@ -4818,9 +5834,13 @@ class Expiry(unittest.TestCase):
             r"- lastSuccessAt\s*\n?\s*<= "
             r"(?:RoadAhead\.)?Parameters\.cacheTTLS",
             swift)), 2)
-        # 到期計時器主動重試、空間過期判 waiting
+        # 到期計時器主動重試、空間過期判 waiting；空間閂
+        # 與新中心入閂都須吃 hot 衍生半徑，不得退回
+        # Parameters 死常數或預設值。
         self.assertIn("locAgeS: self.now - self.lastLocAt", swift)
-        self.assertIn("<= RoadAhead.Parameters.cacheValidRadiusM",
+        self.assertIn("distFromCenterM <= hot.cacheValidRadiusM",
+                      swift)
+        self.assertIn("<= self.hotParameters.cacheValidRadiusM",
                       swift)
         # 失敗分支不寫快取（handleQueryFailure 全文）
         fail = swift.split(
@@ -4960,6 +5980,293 @@ class QueryScheduleCoverage(unittest.TestCase):
         self.assertIn("地圖查詢中", waiting_text(
             "前方車路：地圖資料過期", "querying", None, 5.0))
 
+    def test_authorization_issue_and_text(self):
+        # 第21項前半：拒絕/受限/未決定/精確關閉分流，
+        # 不一律定位中、精確關閉不靜默死亡。
+        cases = [
+            (("denied", "fullAccuracy"), "denied"),
+            (("denied", "reducedAccuracy"), "denied"),
+            (("restricted", "fullAccuracy"), "restricted"),
+            (("notDetermined", "fullAccuracy"),
+             "notDetermined"),
+            (("authorizedWhenInUse", "reducedAccuracy"),
+             "reducedAccuracy"),
+            (("authorizedAlways", "reducedAccuracy"),
+             "reducedAccuracy"),
+            (("authorizedWhenInUse", "fullAccuracy"), None),
+            (("authorizedAlways", "fullAccuracy"), None),
+            (("unknownFuture", "fullAccuracy"), "restricted"),
+        ]
+        for (status, accuracy), want in cases:
+            with self.subTest(status=status,
+                              accuracy=accuracy):
+                self.assertEqual(
+                    authorization_issue(status, accuracy), want)
+        for issue in ("denied", "restricted",
+                      "reducedAccuracy", "notDetermined"):
+            text = authorization_text(issue)
+            self.assertNotIn("定位中", text)
+            self.assertIn("6 公尺", text)
+            # WebBridge trunc 100：引導尾端不可被截掉
+            self.assertLessEqual(len(text), 100)
+        self.assertIn("系統設定開啟定位授權",
+                      authorization_text("denied"))
+        self.assertIn("精確定位已關閉",
+                      authorization_text("reducedAccuracy"))
+        self.assertIn("系統設定開啟精確位置",
+                      authorization_text("reducedAccuracy"))
+        # 接線：Swift 純函式/回呼帶 accuracy/授權閘門/
+        # ContentView 設定按鈕/DTO+JS 合成同源。
+        root = pathlib.Path(__file__).resolve().parent.parent
+        swift = (root / "Sources/RoadAhead.swift").read_text()
+        for needle in (
+                "enum AuthorizationIssue",
+                "static func authorizationIssue(",
+                "static func authorizationText(",
+                "var authorizationIssue: String? = nil",
+                "accuracy: m.accuracyAuthorization",
+                "currentAuthorizationIssue()",
+                "wantsAuthorizationGuidance"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, swift)
+        # start 首發不得在授權問題時發定位中
+        start = swift.split("func start() {", 1)[1].split(
+            "func stop() {", 1)[0]
+        self.assertIn("authorizationIssue = "
+                      "currentAuthorizationIssue()", start)
+        self.assertIn("RoadAhead.authorizationText(", start)
+        # I4/I10 後 guidance 單一真相：Engine 以
+        # AuthorizationPlan.guidance 純推導文案/旗標，
+        # ContentView 只呈現推導結果＋依旗標顯示按鈕，
+        # 不再自持 roadAheadSettingsButton/逐 issue
+        # 硬編文案/直接開設定。以下綁呼叫關係與條件，
+        # 不是舊 needle 換名：推導輸入、分支旗標、
+        # 按鈕閘門、設定開啟點逐段核實。
+        engine = (root / "Sources/WarningEngine.swift") \
+            .read_text()
+        shared = (root / "Sources/SharedLocation.swift") \
+            .read_text()
+        # 推導輸入 context：偵測/前景/兩開關/共用中心
+        # location issue/motion 狀態全進同一 context，
+        # guidance 不讀保留 snapshot。
+        context = engine.split(
+            "private var authorizationContext:", 1)[1]
+        context = context.split(
+            "private func refreshAuthorizationGuidance()",
+            1)[0]
+        for needle in (
+                "isDetecting: isRunning",
+                ".applicationState == .active",
+                "roadEnabled: roadAheadEnabled",
+                "autoSpeedEnabled: autoSpeedEnabled",
+                "locationIssue: SharedLocationAuthorization",
+                ".shared.state.issue",
+                "motionState: speedFusion"
+                ".motionAuthorizationState",
+                "motionIssue: speedFusion.motionIssue"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, context)
+        # refresh：先 prune 協調者 pending/awaiting，
+        # 再以 coordinator 現值推導，三個 Published
+        # 欄位全由 guidance 結果賦值（非寫死文案/旗標）。
+        refresh = engine.split(
+            "private func refreshAuthorizationGuidance()",
+            1)[1].split(
+                "private func redeemAuthorizationIfIdle()",
+                1)[0]
+        self.assertLess(
+            refresh.index(
+                "authorizationCoordinator.prune("),
+            refresh.index("AuthorizationPlan.guidance("))
+        self.assertIn(
+            "pending: authorizationCoordinator.pending",
+            refresh)
+        self.assertIn(
+            "awaiting: authorizationCoordinator.awaiting",
+            refresh)
+        self.assertIn(
+            "authorizationGuidanceText = guidance.text",
+            refresh)
+        self.assertIn(
+            "authorizationNeedsSettings =\n"
+            "                guidance.needsSettings",
+            refresh)
+        self.assertIn(
+            "authorizationNeedsMotionRequest =\n"
+            "                guidance.needsMotionRequest",
+            refresh)
+        self.assertNotIn("請至系統設定", refresh)
+        # guidance 純推導本體：兩開關皆關回 nil/雙旗標
+        # false；scope 依開啟開關組成（road=6 公尺、
+        # auto-speed=設定步速），不無條件宣稱兩者。
+        guidance = shared.split(
+            "static func guidance(", 1)[1].split(
+                "/// 單一授權協調者", 1)[0]
+        self.assertLess(
+            guidance.index("guard context.roadEnabled"),
+            guidance.index("var parts"))
+        self.assertIn("return (nil, false, false, nil)",
+                      guidance)
+        road_scope = guidance.split(
+            "if context.roadEnabled {", 1)[1].split(
+                "if context.autoSpeedEnabled {", 1)[0]
+        self.assertIn("道路層維持 6 公尺", road_scope)
+        self.assertNotIn("步速使用設定值", road_scope)
+        # 拒絕/受限/精確關閉：各分支同段內同時立
+        # needsSettings 且文案指明去系統設定改哪一項
+        # （精確定位/定位授權文案在此推導，不在 View）。
+        denied = guidance.split("case .denied:", 1)[1] \
+            .split("case .restricted:", 1)[0]
+        self.assertIn("needsSettings = true", denied)
+        self.assertIn("定位未授權", denied)
+        self.assertIn("請至系統設定開啟定位授權", denied)
+        self.assertIn("scopeText", denied)
+        restricted = guidance.split(
+            "case .restricted:", 1)[1].split(
+                "case .reducedAccuracy:", 1)[0]
+        self.assertIn("needsSettings = true", restricted)
+        self.assertIn("請至系統設定檢查定位限制",
+                      restricted)
+        reduced = guidance.split(
+            "case .reducedAccuracy:", 1)[1].split(
+                "case .notDetermined:", 1)[0]
+        self.assertIn("needsSettings = true", reduced)
+        self.assertIn("精確定位已關閉", reduced)
+        self.assertIn("請至系統設定開啟精確位置", reduced)
+        self.assertIn("scopeText", reduced)
+        # 未決定不引導設定（系統框還沒跳）：awaiting
+        # 與 pending/偵測中、冷啟動三變體皆明示授權前
+        # 不查詢車路，絕不宣稱立即查詢/定位中。
+        not_determined = guidance.split(
+            "case .notDetermined:", 1)[1].split(
+                "case nil:", 1)[0]
+        self.assertNotIn("needsSettings = true",
+                         not_determined)
+        self.assertNotIn("needsMotionRequest = true",
+                         not_determined)
+        self.assertLess(
+            not_determined.index(
+                "awaiting.contains(.location)"),
+            not_determined.index(
+                "pending.contains(.location)"))
+        self.assertIn("定位授權待停止偵測後請求",
+                      not_determined)
+        self.assertGreaterEqual(
+            not_determined.count("不查詢車路"), 3)
+        self.assertNotIn("立即查詢", guidance)
+        self.assertNotIn("定位中", guidance)
+        # motion：拒絕/受限立 needsSettings；未決定
+        # 只有 idle（非 awaiting/pending/偵測中）才立
+        # needsMotionRequest 給「授權步態」按鈕，且
+        # 全 guidance 僅此一處立該旗標。
+        motion = guidance.split(
+            "switch context.motionState {", 1)[1]
+        motion_denied = motion.split(
+            "case .denied, .restricted:", 1)[1].split(
+                "case .unavailable:", 1)[0]
+        self.assertIn("needsSettings = true",
+                      motion_denied)
+        self.assertIn("「健身與運動」", motion_denied)
+        motion_nd = motion.split(
+            "case .notDetermined:", 1)[1].split(
+                "case .authorized:", 1)[0]
+        self.assertLess(
+            motion_nd.index("awaiting.contains(.motion)"),
+            motion_nd.index("pending.contains(.motion)"))
+        self.assertLess(
+            motion_nd.index("pending.contains(.motion)"),
+            motion_nd.index("needsMotionRequest = true"))
+        self.assertIn("請按「授權步態」", motion_nd)
+        self.assertEqual(
+            guidance.count("needsMotionRequest = true"), 1)
+        # 設定按鈕真的開系統設定：Engine 唯一開啟點，
+        # guard openSettingsURLString 成功才 open(url)。
+        open_settings = engine.split(
+            "func openAuthorizationSettings() {", 1)[1] \
+            .split("private func refreshAutoSpeedIdle"
+                   "StatusText()", 1)[0]
+        self.assertLess(
+            open_settings.index(
+                "UIApplication.openSettingsURLString"),
+            open_settings.index(
+                "UIApplication.shared.open(url)"))
+        self.assertIn("else { return }", open_settings)
+        self.assertEqual(
+            engine.count(
+                "UIApplication.openSettingsURLString"), 1)
+        # 「授權步態」入口只送 explicitMotionRequest
+        # 給協調者，不直接 probe/跳框。
+        motion_entry = engine.split(
+            "func requestMotionAuthorizationFromUser() {",
+            1)[1].split("func openAuthorizationSettings()",
+                        1)[0]
+        self.assertIn(".explicitMotionRequest", motion_entry)
+        self.assertIn("context: authorizationContext",
+                      motion_entry)
+        self.assertNotIn("probeMotionAuthorization",
+                         motion_entry)
+        # ContentView：guidance 存在才顯示推導文；
+        # 設定/步態按鈕各由對應旗標閘門包住且只呼叫
+        # Engine 入口，View 不自開設定、不自請求授權。
+        content = (root / "App/ContentView.swift").read_text()
+        self.assertNotIn("roadAheadSettingsButton", content)
+        view = content.split(
+            "private var authorizationGuidanceView"
+            ": some View {", 1)[1].split(
+                "// MARK: - PiP", 1)[0]
+        self.assertIn(
+            "if let guidance = "
+            "engine.authorizationGuidanceText {", view)
+        self.assertIn("Text(guidance)", view)
+        settings_btn = view.split(
+            "if engine.authorizationNeedsSettings {",
+            1)[1].split(
+                "if engine.authorizationNeedsMotionRequest {",
+                1)[0]
+        self.assertIn("engine.openAuthorizationSettings()",
+                      settings_btn)
+        self.assertIn('Text("前往系統設定")', settings_btn)
+        motion_btn = view.split(
+            "if engine.authorizationNeedsMotionRequest {",
+            1)[1]
+        self.assertIn(
+            "engine.requestMotionAuthorizationFromUser()",
+            motion_btn)
+        self.assertIn('Text("授權步態")', motion_btn)
+        for banned in ("openSettingsURLString",
+                       "requestWhenInUseAuthorization",
+                       "前往系統設定開啟精確位置",
+                       "前往系統設定開啟定位授權"):
+            with self.subTest(banned=banned):
+                self.assertNotIn(banned, view)
+        # 呈現點可達：idle 設定 section 與偵測中車路
+        # sheet 都在車路列後嵌入同一 guidance view。
+        toggle_section = content.split(
+            "private var nativeToggleSection: some View {",
+            1)[1].split(
+                "private var authorizationGuidanceView",
+                1)[0]
+        self.assertLess(
+            toggle_section.index("roadAheadToggleRow"),
+            toggle_section.index(
+                "authorizationGuidanceView"))
+        road_sheet = content.split(
+            "private var roadControlSheet: some View {",
+            1)[1].split("if engine.isRunning {", 1)[0]
+        self.assertLess(
+            road_sheet.index("roadAheadToggleRow"),
+            road_sheet.index("authorizationGuidanceView"))
+        bridge_swift = (root / "Sources/WebBridge.swift") \
+            .read_text()
+        self.assertIn("var authorizationIssue: String? = nil",
+                      bridge_swift)
+        self.assertIn("? roadAheadState.authorizationIssue "
+                      ": nil", bridge_swift)
+        js = (root / "WebUI/bridge.js").read_text()
+        self.assertIn("ROAD_AUTHORIZATION_ISSUES", js)
+        self.assertIn("ra.authorizationIssue", js)
+        self.assertIn("精確定位已關閉", js)
+
     def test_spatial_hysteresis_and_precise_latch_kept(self):
         # 空間閂：20.0 有效、20.1 失效、回19.9 仍失效、
         # 18.0 恢復；邊界抖動不閃爍。
@@ -5078,11 +6385,24 @@ class QueryScheduleCoverage(unittest.TestCase):
     def test_swift_schedule_wiring(self):
         root = pathlib.Path(__file__).resolve().parent.parent
         swift = (root / "Sources/RoadAhead.swift").read_text()
+        # stationaryMoveTriggerM/cacheValidEnterRadiusM
+        # 的 Parameters 常數已無 runtime 引用（鎖值假
+        # 綠）：改鎖 hot 衍生公式本體＋實際消費端。
         for needle in (
                 "static let queryMinIntervalFloorS = 8.0",
                 "static let queryLocMaxAgeS = 15.0",
-                "static let stationaryMoveTriggerM = 25.0",
-                "static let cacheValidEnterRadiusM = 18.0",
+                "var stationaryMoveTriggerM: Double {\n"
+                "            cacheValidRadiusM + 5\n"
+                "        }",
+                "var cacheValidEnterRadiusM: Double {\n"
+                "            cacheValidRadiusM - 2\n"
+                "        }",
+                "max(base, hot.stationaryMoveTriggerM)",
+                "distFromCenterM <= hot.cacheValidEnterRadiusM",
+                # 排程呼叫端完整形狀：漏傳 hot 退回
+                # .defaults，熱半徑即不進排程。
+                "moveCandidateNewFix: candidateAgeS > 0,\n"
+                "            hot: hotParameters)",
                 "queryIntervalFloorS: 12.0",
                 "static func queryScheduleDecision(",
                 "static func prefetchShiftM(",
@@ -5098,6 +6418,14 @@ class QueryScheduleCoverage(unittest.TestCase):
                 "queryCenterShiftM = shiftM"):
             with self.subTest(needle=needle):
                 self.assertIn(needle, swift)
+        # (?<!\w) 排除 hotParameters. 的合法 hot 引用
+        self.assertIsNone(re.search(
+            r"(?<!\w)Parameters\.stationaryMoveTriggerM", swift))
+        self.assertIsNone(re.search(
+            r"(?<!\w)Parameters\.cacheValidEnterRadiusM", swift))
+        # hot 衍生鏈接線下限（現行 6 處呼叫端傳 hot）。
+        self.assertGreaterEqual(
+            swift.count("hot: hotParameters"), 6)
         # waiting 分支不清 precise 閂（只清車路/延伸）
         waiting = swift.split(
             "guard let center = queryCenter,", 1)[1].split(
@@ -5112,8 +6440,22 @@ class QueryScheduleCoverage(unittest.TestCase):
                       bridge_swift)
         js = (root / "WebUI/bridge.js").read_text()
         self.assertIn("ra.waitingReason", js)
-        self.assertIn('"waitingReason" in raV', js)
-        self.assertIn('"retryInS" in raV', js)
+        # 完整子句（帶型別/範圍驗證本體）：waitingReason
+        # 白名單成員＋清單本身；retryInS 整數且 0...300。
+        # 只驗欄位存在會讓畸形值假綠進膠囊文案。
+        self.assertIn(
+            'var ROAD_WAITING_REASONS = ["locating", "querying",\n'
+            '    "backoff", "poorAccuracy", "loadShed"];', js)
+        self.assertIn(
+            '("waitingReason" in ra && '
+            'ra.waitingReason != null &&\n'
+            '         ROAD_WAITING_REASONS'
+            '.indexOf(ra.waitingReason) < 0)', js)
+        self.assertIn(
+            '("retryInS" in ra && ra.retryInS != null &&\n'
+            '         (!isNum(ra.retryInS) ||\n'
+            '          Math.floor(ra.retryInS) !== ra.retryInS ||\n'
+            '          ra.retryInS < 0 || ra.retryInS > 300))', js)
 
 class PrecisionHysteresisAndText(unittest.TestCase):
     def test_precise_enter_thresholds(self):
@@ -5612,7 +6954,7 @@ class CourseHeadingWatermarkCoalesce(unittest.TestCase):
                 "payload.callbackUptime",
                 "payload.callbackCont",
                 "headingMagneticUsed = headingMagnetic",
-                "headingMagnetic: headingMagneticUsed"):
+                "headingMagnetic: ctx.headingMagneticUsed"):
             self.assertIn(token, swift)
         # 舊門檻/舊亂序比對/執行時刻續命不得回來
         for bad in ("courseEnterSpeedMps = 1.2",
@@ -5734,6 +7076,40 @@ class DisplayPolygonClip(unittest.TestCase):
         pip = (root / "Sources/PiPController.swift").read_text()
         self.assertIn("clipRoadPoly", pip)
         self.assertNotIn("min(max(q[0], -3.8), 3.8)", pip)
+
+    def test_pip_road_label_and_stale_sync_wiring(self):
+        # 第25項前半：PiP 須有車路短文案（onRoad 不安全
+        # 標示/side/前方入路距離/waiting 原因）且 stale
+        # 同步——引擎同 WebBridge 新鮮度閘組文案、road
+        # 狀態變化當下同步 PiP、PiP 計時器含車路期限
+        # 自行打回過期句（不只橫幅/雷達 1.2 秒計時器，
+        # 不默默清段像無路）。
+        root = pathlib.Path(__file__).resolve().parent.parent
+        engine = (root / "Sources/WarningEngine.swift").read_text()
+        self.assertIn("func pipRoadLabel()", engine)
+        for needle in ("可能在車道上", "入路約",
+                       "車路等待·定位中", "車路等待·退避",
+                       "定位精度不足", "降載",
+                       "roadLabel: pipRoad.label",
+                       "roadExpiresAtUptime: pipRoad.expiresAtUptime"):
+            self.assertIn(needle, engine)
+        # onState 當下同步 PiP（不等偵測下一幀）
+        on_state = engine[engine.index(
+            "roadAheadService.onState"):]
+        self.assertIn("self.updatePiPWarningBanner()",
+                      on_state[:3000])
+        pip = (root / "Sources/PiPController.swift").read_text()
+        for needle in ("var roadLabel: String?",
+                       "var roadExpiresAtUptime: TimeInterval?",
+                       "roadStaleLabel",
+                       "func expireRoad()",
+                       "func markRoadStale()",
+                       "roadRemaining"):
+            self.assertIn(needle, pip)
+        # 過期結算清段縮回 6m 且亮過期句
+        stale = pip[pip.index("func markRoadStale()"):]
+        self.assertIn("roadSegments = []", stale[:800])
+        self.assertIn("roadRangeM = 6", stale[:800])
 
 
 class AreaPolygonItem20(unittest.TestCase):
@@ -5872,9 +7248,21 @@ class AreaPolygonItem20(unittest.TestCase):
         self.assertNotIn("[poly[0], poly[i], poly[i + 1]]",
                          bridge)
         self.assertIn("function sanitizeRoadSegments", bridge)
-        self.assertIn(
-            "raV.segments = sanitizeRoadSegments(raV.segments)",
-            bridge)
+        # 成對錨：sanitize 結果須先存區域變數供語意檢查，
+        # 再寫回 ra.segments 才 return——只呼叫不寫回
+        # （或寫回未 sanitize 的原段）都不得假綠。
+        sanitize_fn = bridge.split(
+            "function sanitizeRoadAhead", 1)[1].split(
+            "function clipRoadPoly", 1)[0]
+        pair = ("var segments = "
+                "sanitizeRoadSegments(ra.segments);",
+                "ra.segments = segments;")
+        for needle in pair:
+            self.assertIn(needle, sanitize_fn)
+        self.assertLess(sanitize_fn.index(pair[0]),
+                        sanitize_fn.index(pair[1]))
+        self.assertLess(sanitize_fn.index(pair[1]),
+                        sanitize_fn.index("return ra;"))
 
 
 class StateResetAndLatchBinding(unittest.TestCase):
@@ -6032,11 +7420,11 @@ class StateResetAndLatchBinding(unittest.TestCase):
         self.assertGreaterEqual(swift.count("needsForce = true"), 3)
         # hold 錨點基準＋閂綁路段＋換幾何重置
         for needle in ("anchor: displayAnchor",
-                       "max(anchor, displayAnchorFloor)",
-                       "roadID: latchedRoadID",
+                       "max(ctx.anchor, ctx.displayAnchorFloor)",
+                       "roadID: ctx.latchedRoadID",
                        "latchedRoadID = display.roadID",
                        "struct RoadIdentity",
-                       "Set(parsed.ways) != Set(self.ways)",
+                       "Set($0.ways) != Set(previousWays)",
                        "resetRoadLatch(clearAngleModes: true)"):
             self.assertIn(needle, swift)
         self.assertNotIn("precise: precise, now: now", swift)
@@ -6218,6 +7606,72 @@ class AreaPolygonRepair(unittest.TestCase):
         self.assertEqual(segs[0][0], [-10, 2])  # snap 回界上
         self.assertEqual(len(segs[1]), 4)  # 重複點去重
 
+    def test_pip_layout_beyond_cap_and_segment_validation(self):
+        # 第25項後半：PiP 佈局利用空間、>6m 邊緣標記、
+        # segments 逐段驗證（鏡像 sanitizeRoadSegments）。
+        # Swift 無法在此執行，以靜態接線鎖常數/呼叫，
+        # 佈局比例以同式鏡像驗利用率。
+        root = pathlib.Path(__file__).resolve().parent.parent
+        pip = (root / "Sources/PiPController.swift").read_text()
+        # segments 驗證：點數/座標界/面積/上限與實際呼叫，
+        # 舊 prefix(24) 先截斷不得回來
+        for needle in ("func sanitizedRoadSegments",
+                       "poly.count >= 3, poly.count <= 8",
+                       "q[0] >= -10 - eps, q[0] <= 10 + eps",
+                       "q[1] >= -0.5 - eps, q[1] <= 10 + eps",
+                       "abs(area2) > 1e-9",
+                       "segments.prefix(256)",
+                       "Self.sanitizedRoadSegments("):
+            self.assertIn(needle, pip)
+        self.assertNotIn("state.roadSegments.prefix(24)", pip)
+        # >6m 邊緣標記：虛線圈＋pill 文案＋6m 投影，
+        # 釘住無標記不得回來
+        for needle in ("drawBeyondCapMarker",
+                       'let text = ">6m ↑"',
+                       "dist > detectedRangeM",
+                       "min(dist, detectedRangeM)"):
+            self.assertIn(needle, pip)
+        # 佈局：0.75m 盒頭取代固定 82pt headroom、
+        # 寬度上限 8.4m 取代 10.5m
+        self.assertIn("let headroomM = 0.75", pip)
+        self.assertIn("w / 8.4", pip)
+        self.assertNotIn("h * 0.23", pip)
+        self.assertNotIn("w / 10.5", pip)
+
+        def scale_new(w, h, range_m):
+            banner = min(40, max(22, h * 0.16))
+            ego_y = h - min(20, max(8, h * 0.055))
+            top_pad = min(10, max(4, h * 0.025))
+            return min(w / 8.4,
+                       (ego_y - banner - top_pad)
+                       / (range_m + 0.75))
+
+        def scale_old(w, h, range_m):
+            banner = min(40, max(22, h * 0.16))
+            ego_y = h - min(28, max(10, h * 0.12))
+            top_y = banner + min(82, max(6, h * 0.23))
+            return min(w / 10.5, (ego_y - top_y) / range_m)
+
+        # 640x360 range6：地面佔高 58% -> >70%，scale +20%+
+        s_new, s_old = scale_new(640, 360, 6), scale_old(640, 360, 6)
+        self.assertGreater(6 * s_old / 360, 0.55)
+        self.assertLess(6 * s_old / 360, 0.62)
+        self.assertGreater(6 * s_new / 360, 0.70)
+        self.assertGreater(s_new / s_old, 1.20)
+        # range10 與縮小窗（256x144）同樣放大
+        self.assertGreater(scale_new(640, 360, 10)
+                           / scale_old(640, 360, 10), 1.20)
+        self.assertGreater(scale_new(256, 144, 6)
+                           / scale_old(256, 144, 6), 1.30)
+        # 遠端地面線不侵入橫幅：topY >= banner+topPad
+        for w, h, range_m in ((640, 360, 6), (640, 360, 10),
+                              (256, 144, 6), (178, 100, 6)):
+            banner = min(40, max(22, h * 0.16))
+            ego_y = h - min(20, max(8, h * 0.055))
+            top_y = ego_y - range_m * scale_new(w, h, range_m)
+            self.assertGreaterEqual(
+                top_y, banner + min(10, max(4, h * 0.025)) - 1e-9)
+
     def test_swift_js_wiring_repair(self):
         root = pathlib.Path(__file__).resolve().parent.parent
         swift = (root / "Sources/RoadAhead.swift").read_text()
@@ -6226,16 +7680,23 @@ class AreaPolygonRepair(unittest.TestCase):
                      "simplifyMaxDeviationM", "maxHolesPerWay",
                      "holes: [[ENU]]",
                      "containsOrigin(poly,",
-                     "centerlineIntervals(poly, holes: holes)"):
+                     "holes: lobeHoles"):
             self.assertIn(name, swift)
         # n>160 跳過自交檢查不得回來
         self.assertNotIn("if n <= 160", swift)
         self.assertNotIn("inner 洞不畫", swift)
-        # WebBridge 座標 3 位小數（0.1m 壓耳少畫已除）
+        # WebBridge 座標 3 位小數（0.1m 壓耳少畫已除）：
+        # I3 抽 RoadSegmentPolygons 共用 helper 後，量化
+        # 在 helper 內 fin(_:) 以 *1000/1000 做（1mm），
+        # lat/fwd 兩軸同走該 fin；不得退回 1 位小數。
         web_bridge = (root / "Sources/WebBridge.swift").read_text()
-        self.assertIn("fin(pt.lat, 3)", web_bridge)
-        self.assertIn("fin(pt.fwd, 3)", web_bridge)
+        self.assertIn("enum RoadSegmentPolygons", web_bridge)
+        self.assertIn("(x * 1000).rounded() / 1000", web_bridge)
+        self.assertIn("let q = [fin(pt.lat), fin(pt.fwd)]",
+                      web_bridge)
         self.assertNotIn("fin($0.lat, 1)", web_bridge)
+        self.assertNotIn("fin(pt.lat, 1)", web_bridge)
+        self.assertNotIn("fin(pt.fwd, 1)", web_bridge)
 
 
 class FreshnessAnchor(unittest.TestCase):
@@ -6374,14 +7835,34 @@ class OverpassRateLimit(unittest.TestCase):
     def test_swift_wiring(self):
         swift = (pathlib.Path(__file__).resolve().parent.parent
                  / "Sources" / "RoadAhead.swift").read_text()
+        # queryMoveTriggerM 的 Parameters 常數只剩 hot
+        # 衍生的 cap（鎖常數值假綠）：鎖 cap 公式本體＋
+        # 呼叫端完整形狀（須傳 hot: hotParameters，
+        # 漏傳退回 .defaults 即熱參數失效）。
         for needle in ("static let queryMinIntervalS = 12.0",
-                       "static let queryMoveTriggerM = 15.0",
+                       "var queryMoveTriggerM: Double {\n"
+                       "            min(Parameters.queryMoveTriggerM,\n"
+                       "                cacheValidRadiusM - 5)\n"
+                       "        }",
                        "overpass.kumi.systems",
                        "parseRetryAfterS", "failureWaitS",
                        "shouldRotateEndpoint",
-                       "effectiveMoveTriggerM(\n            accuracyM: acc, stationary: stationary)",
+                       "RoadAhead.effectiveMoveTriggerM(\n"
+                       "            accuracyM: acc, "
+                       "stationary: stationary,\n"
+                       "            hot: hotParameters)",
                        "circuitOpen"):
             self.assertIn(needle, swift)
+        # hot 衍生鏈接線下限：任一呼叫端漏傳 hot 退回
+        # 預設，次數即跌破現行 6 處。
+        self.assertGreaterEqual(
+            swift.count("hot: hotParameters"), 6)
+        # 熱更新查詢間隔 bounds 下限 8s 防 429，
+        # 不得被熱包調到突破 rate limit。
+        hot_swift = (pathlib.Path(__file__).resolve().parent.parent
+                     / "Sources" / "HotUpdate.swift").read_text()
+        self.assertIn('"roadQueryMinIntervalS": 8...30,',
+                      hot_swift)
         self.assertNotIn("max(retry ?? 60, 60)", swift)
         self.assertNotIn("[5.0, 15, 30]", swift)
         self.assertNotIn("backoffUntil = 0", swift)
@@ -6516,7 +7997,7 @@ class OverpassNetworkGroup(unittest.TestCase):
                 "buffer.count + data.count",
                 "RoadAhead.Parameters.maxResponseBytes",
                 "NSURLErrorTimedOut",
-                "endpointBlockedUntil[usedIndex]",
+                "recordEndpointBlock(index: usedIndex",
                 "timestamp_osm_base",
                 "dataFreshness(",
                 "chooseEndpoint(",
@@ -6705,16 +8186,25 @@ class ParseRelationGroup(unittest.TestCase):
                  / "Sources" / "RoadAhead.swift").read_text()
         for needle in (
                 'rel(bw.roads)["type"~"^ *multipolygon *$",i]',
-                "way(r.roads)(around:30,",
+                "way(r.roads)(around:\(radiusText),",
                 "private func startQuery(",
                 "wayOnly: t < wayOnlyUntil",
-                "degraded wayOnly retry",
+                'phase: "degradedWayOnly"',
                 "var incomplete: Bool = false",
                 "cacheIncomplete = parsed.incomplete",
                 "地圖資料不完整，未提示不代表無路口",
                 "relationInheritsRestrictions(",
-                "wayTagsById["):
+                "wayTagsById[",
+                # 第30項後半：road 熱參數接線（QL 半徑/
+                # 遲滯/hold/間隔走 HotParameters，
+                # queryRadiusM 不再是死參數）
+                "struct HotParameters",
+                "around:\\(radiusText)",
+                "hotParameters.queryRadiusM",
+                "func applyHotParameters(",
+                "hot: hotParameters"):
             self.assertIn(needle, swift)
+        self.assertNotIn("around:30", swift)
         # prefix 截斷當查無路的舊路徑不得回歸
         self.assertNotIn("elements.prefix(p.maxElements)", swift)
         # way-only QL 不查 relation（降級段在完整段之前）
@@ -6835,11 +8325,11 @@ class LoadSheddingAndCaps(unittest.TestCase):
                 "data.count <= p.maxResponseBytes",
                 "static let maxRelationElements = 128",
                 "static let degradedWayOnlyCooldownS = 300.0",
-                "mergedElement(existing, el)",
+                "mergedElement(\n                    existing, el, indexByKey: &index)",
                 "wayScored.sort { $0.distSq < $1.distSq }",
                 "relationInheritsRestrictions(", 
                 "shouldDegradeToWayOnly(", 
-                "way(r.roads)(around:30,",
+                "way(r.roads)(around:\(radiusText),",
                 "degraded=wayOnly",
                 "incompleteNoRoad",
                 "candidates.sort { $0.minDistSq < $1.minDistSq }",
@@ -6854,7 +8344,8 @@ class LoadSheddingAndCaps(unittest.TestCase):
                 "members.prefix(memberBudget)",
                 "var collectBudget = p.maxRelationMembers",
                 "segments.count + innerSegments.count",
-                "var geometryBudget = p.maxGeometryPoints",
+                "var wayGeometryBudget = p.maxGeometryPoints * 3 / 4",
+                "var areaGeometryBudget = p.maxGeometryPoints / 4",
                 "func cachedNormalized(",
                 "mergeNormalizedFilterTags(",
                 "acceptNormalized(",
@@ -6887,10 +8378,14 @@ class LoadSheddingAndCaps(unittest.TestCase):
         # 不是回主執行緒才 parse：Self.parse 出現在其後
         # 第一個 MainActor 套用之前。
         parse_call = swift.index(
-            "Self.parse($0, center: center, user: userENU)")
+            "Self.parse($0, center: center, user: userENU, hot: hot)")
+        # 第28項：套用任務降 utility，不與警告 publish
+        # 搶 MainActor 優先級；parse 仍在其之前背景完成
         self.assertLess(
             parse_call,
-            swift.index("Task { @MainActor", parse_call))
+            swift.index(
+                "Task(priority: .utility) { @MainActor",
+                parse_call))
 
     def test_swift_thermal_lowpower_shedding(self):
         swift = (pathlib.Path(__file__).resolve().parent.parent
@@ -6901,10 +8396,11 @@ class LoadSheddingAndCaps(unittest.TestCase):
                 "thermalState",
                 "kCLLocationAccuracyNearestTenMeters",
                 "suspended: true",
-                "m.desiredAccuracy = load.desiredAccuracyM",
-                "manager.desiredAccuracy = load.desiredAccuracyM",
-                "pausesLocationUpdatesAutomatically",
-                "load.pausesAutomatically",
+                # 第21項後半：精度/暫停賦值移共用政策
+                # SharedLocationPolicy（兩消費者同源，
+                # 細節見 ci/test_shared_location.py）
+                "SharedLocationPolicy.configure(m, load: load)",
+                "SharedLocationPolicy.applyLoad(manager, load: load)",
                 "private func refreshLoadParams()",
                 "manager.stopUpdatingLocation()",
                 "manager.startUpdatingLocation()",
@@ -6914,7 +8410,7 @@ class LoadSheddingAndCaps(unittest.TestCase):
                 "var queryMaxAccuracyM: Double",
                 "queryMaxAccuracyM: load.queryMaxAccuracyM",
                 "s.statusText += load.note",
-                "load=\\(load.label)"):
+                "load=\\(tok(s.loadLabel))"):
             self.assertIn(needle, swift)
         # GPS 不再恆 Best；desired 下限 NearestTen，
         # 不用 Hundred（查詢/精確門檻永遠過不了）
@@ -7119,11 +8615,2046 @@ class LoadSheddingAndCaps(unittest.TestCase):
                  / "Sources" / "RoadAhead.swift").read_text()
         for needle in (
                 "private func recompute(force: Bool = false)",
-                "elapsed < load.recomputeIntervalS",
+                "elapsed < effectiveInterval",
                 "trailingRecompute",
                 "private func recomputeNow()",
                 "self.recompute(force: true)"):
             self.assertIn(needle, swift)
+
+
+class RangeCrossValidationItem24(unittest.TestCase):
+    """第24項前半：bev.rangeM × roadAhead.displayRangeM
+    交叉驗證。舊法兩欄各驗各的（rangeM 只驗 1–20、
+    displayRangeM 只驗 6/10），不一致照單全收比例尺與
+    膠囊矛盾；道路層畸形降級拿掉後 rangeM=10 殘留縮放
+    無標籤；rangeM 超界整包 stale 蓋掉警告。修法：
+    一致（6/6、10/10）保留，任一畸形/不一致只降道路層
+    並縮回 6（宣稱 10m 者整層拿掉、本就 6m 者保留降級
+    膠囊），整包與警告/障礙照常；
+    bev 核心欄位畸形仍整包打回。node 抽 validatePayload
+    實跑（比照 sanitize JS 行為測試）。"""
+
+    def test_validate_payload_range_cross(self):
+        import json, shutil, subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node unavailable")
+        root = pathlib.Path(__file__).resolve().parent.parent
+        bridge = (root / "WebUI/bridge.js").read_text()
+
+        def extract(name):
+            start = bridge.index("function " + name)
+            depth, end = 0, start
+            for i in range(bridge.index("{", start),
+                           len(bridge)):
+                if bridge[i] == "{":
+                    depth += 1
+                elif bridge[i] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end = i + 1
+                        break
+            return bridge[start:end]
+
+        # validatePayload 依賴第24項後半的語意驗證
+        # （sanitizeRoadAhead/degradedRoadAhead＋白名單
+        # 常數），一併抽出實跑合併後行為。I1 語意混合式
+        # 驗證後 sanitizeRoadAhead 另依賴
+        # roadIncompleteSuffix/roadTextDistanceM/
+        # roadSegmentMinDistM（文案後綴/文案距離/段幾何
+        # 粗驗），漏抽會 ReferenceError——與
+        # test_bridge_contract harness 同清單。
+        consts = "".join(re.findall(
+            r"var ROAD_\w+ = \[.*?\];", bridge, re.S))
+        # harness 常數抽 bridge.js var 宣告原文注入，
+        # 不手刻假常數（BEV_RANGE 改值時 harness 須跟著
+        # 變，抽不到即紅不假綠）。
+        bev_decl = re.search(
+            r"var BEV_RANGE = [0-9.]+;", bridge)
+        self.assertIsNotNone(
+            bev_decl, "bridge.js var BEV_RANGE 宣告抽不到")
+        script = (
+            "var lastSeq=0; " + bev_decl.group(0) + consts
+            + "".join(extract(n) for n in (
+                "clamp", "isNum", "isBool", "isStr",
+                "sanitizeRoadSegments", "degradedRoadAhead",
+                "roadIncompleteSuffix", "roadTextDistanceM",
+                "roadSegmentMinDistM",
+                "sanitizeRoadAhead", "validatePayload"))
+            + """
+var seq=0;
+function payload(rangeM, disp, extra){
+  var p={v:1,seq:++seq,tsMs:0,stateAgeMs:0,level:'danger',
+    levelRaw:4,bannerText:'前方有障礙',nearestArrow:'',
+    nearestTitle:'柱子',nearestDistance:'',nearestSub:'',
+    settingsOpen:false,gateReady:true,isRunning:true,
+    cameraReady:true,tiltValid:true,detectorReady:true,
+    depthReady:true,muted:false,gyroReady:true,
+    soundReady:true,vibrationReady:true,tiltDeg:70,
+    rollDeg:0,blindZoneM:0.5,hfovDeg:50,fps:30,
+    muteRemaining:0,
+    bev:{rangeM:rangeM,corridorHalfM:0.3,hfovDeg:50,
+         blindZoneM:0.5,gateReady:true},
+    settings:{phoneHeightM:1.2,longEdgeFovDeg:60,
+      depthScale:1,walkSpeed:1.4,soundOn:true,
+      vibrationOn:true,depthOn:true,previewOn:true},
+    obstacles:[{id:'o1',label:'柱子',superClass:'static',
+      distText:'',distRangeText:'',ttcText:'',srcText:'',
+      color:'#ff4545',dist:2,lat:0,bearing:0,widthM:0.5,
+      heightM:null,level:'danger',levelRaw:4,
+      inCorridor:true,tooClose:false,depthUnknown:false}],
+    roadAhead:{status:'ok',displayRangeM:disp,
+      statusText:'前方車路',nearestRoadM:8,onRoad:false,
+      sideRoad:false,
+      segments:[[[-2,7],[2,7],[2,9],[-2,9]]]}};
+  if(extra)extra(p);
+  return p;
+}
+function run(p){
+  lastSeq=0;
+  var ok=validatePayload(p);
+  return [ok, p.roadAhead==null?null:'kept',
+          p.bev?p.bev.rangeM:null, p.level,
+          p.obstacles.length];
+}
+var out={};
+out.ok1010=run(payload(10,10));
+out.ok66=run(payload(6,6));
+out.bev6disp10=run(payload(6,10));
+out.bev10disp6=run(payload(10,6));
+out.rangeStr=run(payload('10',10));
+out.range7=run(payload(7,10));
+out.range100=run(payload(100,10));
+out.rangeMissing=run(payload(10,10,
+  function(p){delete p.bev.rangeM;}));
+out.rangeBadDisp6=run(payload('x',6));
+out.disp7bev10=run(payload(10,7));
+out.segBadBev10=run(payload(10,10,
+  function(p){p.roadAhead.segments='x';}));
+out.noRoadBev10=run(payload(10,10,
+  function(p){delete p.roadAhead;}));
+out.noRoadBev6=run(payload(6,10,
+  function(p){delete p.roadAhead;}));
+var dbl=payload(6,10); lastSeq=0;
+out.double=[validatePayload(dbl),validatePayload(dbl),
+            dbl.roadAhead&&dbl.roadAhead.status,
+            dbl.bev.rangeM];
+out.bevMissing=run(payload(10,10,
+  function(p){delete p.bev;}));
+out.corridorBad=run(payload(99,10,
+  function(p){p.bev.corridorHalfM=99;}));
+console.log(JSON.stringify(out));
+""")
+        proc = subprocess.run([node, "-e", script],
+                              capture_output=True, text=True,
+                              timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = json.loads(proc.stdout)
+        # 一致保留；不一致/畸形只降道路層縮回 6、不殺包，
+        # danger 與障礙原樣
+        self.assertEqual(out["ok1010"],
+                         [True, "kept", 10, "danger", 1])
+        self.assertEqual(out["ok66"],
+                         [True, "kept", 6, "danger", 1])
+        # 不一致/畸形一律只降道路層縮回 6：降級 waiting
+        # 膠囊保留揭露（不無聲消失）、rangeM 不殘留 10；
+        # 舊殼無道路層且 bev=6 才維持無層
+        for key in ("bev6disp10", "bev10disp6", "rangeStr",
+                    "range7", "range100", "rangeMissing",
+                    "rangeBadDisp6", "disp7bev10",
+                    "segBadBev10", "noRoadBev10"):
+            self.assertEqual(out[key],
+                             [True, "kept", 6, "danger", 1], key)
+        self.assertEqual(out["noRoadBev6"],
+                         [True, None, 6, "danger", 1])
+        # 雙重驗證冪等（render＋processRender）
+        self.assertEqual(out["double"],
+                         [True, True, "waiting", 6])
+        # bev 核心畸形仍整包打回，不因 range 降級放寬
+        self.assertEqual(out["bevMissing"][0], False)
+        self.assertEqual(out["corridorBad"][0], False)
+
+
+class OverpassFixtureAreaRecompute(unittest.TestCase):
+    """第27項前半：area/recompute/Overpass 真形狀 fixture。
+
+    ci/fixtures/overpass_area_recompute.json 為合成的
+    Overpass `out geom` 回應形狀（osm3s/elements/tags/
+    members/geometry lat-lon，非真實地點資料）：multipolygon
+    area:highway=residential（outer e[-10,10] n[5,9]、
+    inner 交通島 e[-2,2] n[6,8]）＋同路中心線 width=13
+    雙表示＋成員 way 重複輸出＋way 重複 body 版＋
+    pedestrian/motorcycle=no/motorway 近路排除＋東側
+    service 巷。loader 鏡像 Swift parse：lat/lon->ENU
+    （111320*cosLat/110540）、select_elements 去重、
+    relation_road_rings 拼環扣洞、成員 consumed、
+    accept/width_estimate_with_source。recompute 鏡像
+    recomputeNow：同一快取幾何只換 user ENU/heading
+    重投影、trigger/angle state 跨輪保留，不重查/重parse。
+    """
+
+    CENTER = (25.0, 121.5)  # fixture 查詢中心 lat/lon
+
+    def _load(self, data=None):
+        import json
+        if data is None:
+            path = (pathlib.Path(__file__).resolve().parent
+                    / "fixtures"
+                    / "overpass_area_recompute.json")
+            data = json.loads(path.read_text())
+        # Swift parse guard：remark（maxsize/逾時）整筆不可用
+        if data.get("remark") is not None:
+            return None
+        clat, clon = self.CENTER
+        cos_lat = math.cos(math.radians(clat))
+
+        def enu(geom):
+            return [((pt["lon"] - clon) * 111320 * cos_lat,
+                     (pt["lat"] - clat) * 110540)
+                    for pt in geom or []]
+
+        elements = []
+        for el in data["elements"]:
+            el = dict(el)
+            if el.get("geometry") is not None:
+                el["geometry"] = enu(el["geometry"])
+            if el.get("members") is not None:
+                el["members"] = [
+                    {**m, "geometry": enu(m.get("geometry"))}
+                    for m in el["members"]]
+            elements.append(el)
+        way_els, relations, incomplete, tags_by_id = \
+            select_elements(elements)
+        ways, consumed = [], set()
+        for rel in relations:
+            members = [(m.get("role", ""),
+                        resolve_member_tags(m, tags_by_id),
+                        m.get("geometry") or [])
+                       for m in rel.get("members") or []]
+            rings = relation_road_rings(
+                rel.get("tags") or {}, members)
+            if rings:
+                consumed.update(
+                    m.get("ref") for m in rel.get("members")
+                    or [])
+            highway = (_tokens(normalize_tags(
+                rel.get("tags") or {}).get("area:highway"))
+                or [""])[0]
+            for outer, holes in rings:
+                ways.append((outer, 0, True, "area",
+                             highway, holes))
+        for el in way_els:
+            if el.get("id") in consumed:
+                continue
+            tags = el.get("tags") or {}
+            if not accept(tags):
+                continue
+            width, source = width_estimate_with_source(tags)
+            ntags = normalize_tags(tags)
+            highway = (_tokens(ntags.get("highway"))
+                       or _tokens(ntags.get("area:highway"))
+                       or [""])[0]
+            is_area = "area:highway" in ntags
+            ways.append((el["geometry"], width, is_area,
+                         "area" if is_area else source,
+                         highway))
+        return {"ways": ways, "incomplete": incomplete,
+                "osm_base": (data.get("osm3s") or {}).get(
+                    "timestamp_osm_base")}
+
+    def _recompute(self, cache, user, heading, state):
+        # 同快取重投影：幾何平移到 user 相對座標後 evaluate
+        shifted = []
+        for way in cache["ways"]:
+            enu = [(e - user[0], n - user[1])
+                   for e, n in way[0]]
+            if len(way) > 5:
+                holes = [[(e - user[0], n - user[1])
+                          for e, n in hole]
+                         for hole in way[5]]
+                shifted.append((enu,) + way[1:5] + (holes,))
+            else:
+                shifted.append((enu,) + way[1:])
+        return evaluate_detail(
+            shifted, heading=heading,
+            angle_state=state.setdefault("angle", {}),
+            trigger_state=state.setdefault("trigger", {}))
+
+    def test_fixture_parse_area_exclusions_dedup(self):
+        cache = self._load()
+        self.assertFalse(cache["incomplete"])
+        # area 環 + 同路中心線 + service 巷；成員 way 不重複、
+        # pedestrian/motorcycle=no/motorway 全排除、
+        # 重複 body 版不吃掉幾何版
+        self.assertEqual(len(cache["ways"]), 3)
+        self.assertEqual(
+            sum(1 for w in cache["ways"] if w[2]), 1)
+        area = next(w for w in cache["ways"] if w[2])
+        self.assertEqual(len(area[5]), 1)  # inner 洞保留
+        # osm3s 時間戳新鮮度：fixture 時刻 fresh、+25h stale
+        base = datetime.fromisoformat(
+            cache["osm_base"].replace("Z", "+00:00"))
+        self.assertEqual(data_freshness(base, base), "fresh")
+        from datetime import timedelta
+        self.assertEqual(
+            data_freshness(base, base + timedelta(hours=25)),
+            "stale")
+        # remark 回應整筆拒絕（不拿半截幾何判 noRoad）
+        self.assertIsNone(self._load(
+            {"remark": "runtime error: Query timed out",
+             "elements": []}))
+
+    def test_fixture_recompute_same_cache(self):
+        cache = self._load()
+        state = {}
+        # 北向原點：area 近緣 5m 勝中心線推估（雙表示只採
+        # area）、排除路 1-3m 不藏；洞在顯示內不畫段
+        r = self._recompute(cache, (0, 0), 0, state)
+        self.assertAlmostEqual(r["nearest"], 5.0, delta=0.03)
+        self.assertEqual(
+            r["nearest_info"]["width_source"], "area")
+        self.assertFalse(r["on_road"])
+        self.assertEqual(r["segs"], [])
+        # 移動重算（不重查）：北移 4m 近緣剩 1m
+        r = self._recompute(cache, (0, 4), 0, state)
+        self.assertAlmostEqual(r["nearest"], 1.0, delta=0.03)
+        self.assertFalse(r["on_road"])
+        # 站交通島（inner 洞）上：不宣稱 on_road，
+        # 入路取島北緣外路面 1m
+        r = self._recompute(cache, (0, 7), 0, state)
+        self.assertFalse(r["on_road"])
+        self.assertAlmostEqual(r["nearest"], 1.0, delta=0.03)
+        # 深入 area 南帶 0.5m（>0.3 進門檻）：on_road
+        r = self._recompute(cache, (0, 5.5), 0, state)
+        self.assertTrue(r["on_road"])
+        self.assertEqual(r["nearest"], 0.0)
+        # 只轉向重算：東向 service 巷 e=8、寬 5.6，
+        # 近緣 5.2m；area 在左側不進中心線判定
+        r = self._recompute(cache, (0, 0), 90, {})
+        self.assertAlmostEqual(r["nearest"], 5.2, delta=0.03)
+        self.assertEqual(
+            r["nearest_info"]["width_source"], "default")
+        self.assertFalse(r["on_road"])
+
+
+
+class MapDiagnosticsItem29(unittest.TestCase):
+    """第29項：結構化 map log 欄位＋export 摘要契約。
+
+    Swift 無法在此環境執行，以原始碼契約斷言欄位齊全、
+    固定格式順序、query 拆欄與 consumer drop 接線，
+    防後續改版把診斷欄位吞回去。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        root = pathlib.Path(__file__).resolve().parent.parent
+        cls.road = (root / "Sources/RoadAhead.swift").read_text()
+        cls.engine = (root / "Sources/WarningEngine.swift").read_text()
+        cls.bridge = (root / "Sources/WebBridge.swift").read_text()
+        cls.diag = (root / "Sources/WebDiagnostics.swift").read_text()
+
+    def test_state_diag_fields(self):
+        for needle in (
+                "var rawNearestRoadM: Double?",
+                "var precise: Bool",
+                "var suppressionReason: String",
+                "var cacheAgeS: Int?",
+                "var cacheWays: Int",
+                "var cacheIncomplete: Bool",
+                "var headingSource: String",
+                "var queryPhase: String",
+                "var queryHost: String",
+                "var queryDetail: String",
+                "var loadLabel: String",
+                "var triggerDiag: String"):
+            self.assertIn(needle, self.road)
+        # 舊混雜欄位不得復活（註解提及除外）
+        self.assertNotIn("var queryStatus", self.road)
+        self.assertNotIn("s.queryStatus", self.road)
+        self.assertNotIn("queryStatus =", self.road)
+
+    def test_map_log_fixed_format_order(self):
+        start = self.road.index("static func mapLogLine")
+        end = self.road.index("static func mapLogGateKey")
+        body = self.road[start:end]
+        fields = ["map v=1", "status=", "onRoad=", "sideRoad=",
+                  "precise=", "suppress=", "nearestM=",
+                  "rawNearestM=", "accM=", "headingDeg=",
+                  "headingAccDeg=", "headingSrc=", "widthSrc=",
+                  "widthM=", "cacheAgeS=", "cacheWays=",
+                  "cacheIncomplete=", "queryPhase=", "queryHost=",
+                  "queryDetail=", "load=", "wait=", "retryIn=",
+                  "rangeM=", "segs=", "trig="]
+        positions = [body.index(f) for f in fields]
+        self.assertEqual(positions, sorted(positions))
+
+    def test_gate_key_buckets(self):
+        start = self.road.index("static func mapLogGateKey")
+        body = self.road[start:start + 2000]
+        self.assertIn("bucket(s.rawNearestRoadM)", body)
+        self.assertIn("(s.cacheAgeS ?? -1) / 10", body)
+        self.assertIn('hasPrefix("retryIn=")', body)
+        self.assertIn("s.suppressionReason", body)
+        self.assertIn("s.headingSource", body)
+
+    def test_suppression_and_heading_source_wiring(self):
+        for token in ('"imprecise"', '"roadLatch"',
+                      '"holdAbsent"', '"sideOnly"',
+                      '"incomplete"', '"cacheExpired"',
+                      '"spatialExpired"', '"locExpired"',
+                      '"noLocation"'):
+            self.assertIn(token, self.road)
+        self.assertIn("s.rawNearestRoadM = nearest", self.road)
+        self.assertIn("HeadingSource.course.rawValue", self.road)
+        self.assertIn("compassMagnetic.rawValue", self.road)
+        self.assertIn("compassTrue.rawValue", self.road)
+
+    def test_trigger_miss_diag(self):
+        for needle in ("missAngle", "missShallow",
+                       "missCovered", "missArea", "missCenter",
+                       "var triggerDiag: String",
+                       "s.triggerDiag = evaluation.triggerDiag"):
+            self.assertIn(needle, self.road)
+
+    def test_query_split_phases(self):
+        for phase in ('phase: "idle"', 'phase: "querying"',
+                      'phase: "ok"', 'phase: "offline"',
+                      'phase: "circuitOpen"',
+                      'phase: "endpointBlocked"',
+                      'phase: "locationError"',
+                      'phase: "degradedWayOnly"'):
+            self.assertIn(phase, self.road)
+        self.assertIn("s.loadLabel = load.label", self.road)
+
+    def test_consumer_drops_logged(self):
+        for needle in ('consumer: "mailbox"',
+                       'consumer: "watermarkLocation"',
+                       'consumer: "watermarkHeading"',
+                       'consumer: "recompute"',
+                       'consumer: "publish"',
+                       '"flushStale"', '"pendingOverwritten"',
+                       '"coalescedLocation"',
+                       '"cleared\\(kind)"'):
+            self.assertIn(needle, self.road)
+        self.assertIn('consumer: "dto"', self.bridge)
+        self.assertIn('consumer: "dtoSegments"', self.bridge)
+        self.assertIn('"degenerate"', self.bridge)
+        self.assertIn('"truncated24"', self.bridge)
+        self.assertIn('consumer: "pip"', self.engine)
+        self.assertIn("noteMapConsumerOK", self.bridge)
+        self.assertIn("noteMapConsumerOK", self.engine)
+
+    def test_export_road_summary(self):
+        for needle in ("func setRoadSummary",
+                       "func noteMapDrop",
+                       "func noteMapConsumerOK",
+                       "前方車路摘要:",
+                       "map consumer drops:",
+                       "var roadSummary: String?",
+                       "var mapDropCounts: [String: Int]?"):
+            self.assertIn(needle, self.diag)
+        self.assertIn("setRoadSummary(mapLine)", self.engine)
+        self.assertIn("RoadAhead.mapLogLine(s)", self.engine)
+        self.assertIn("RoadAhead.mapLogGateKey(s)", self.engine)
+
+
+
+class WarningIsolationItem28(unittest.TestCase):
+    """第28項 display-only 間接通道隔離契約：
+    (1) 授權彈窗：單一 AuthorizationCoordinator
+        持有 pending/awaiting，偵測中開啟車路/自動
+        步速、啟動偵測只登記 pending 不跳框，停止
+        尾段＋回前景共用 idleRedeem 一次一框，冷
+        啟動不跳框，不暫停偵測。
+    (2) MainActor 卡頓：evaluateDetailed 在 utility
+        背景 queue 執行（單一在途＋最新 pending 合併、
+        epoch/generation/錨點複核），road 的 MainActor
+        任務全 utility、警告 publish userInitiated，
+        road onState 不觸發 settings snapshot 重建。
+    (3) green/rangeM：green 前提與可見地面驗證固定
+        6m 偵測封頂，完全不讀 road 的 bev.rangeM；
+        同一多邊形在 rangeM 6/10/畸形下 green 結果
+        不變，延伸 >6m 的多邊形在 rangeM=10 也不
+        得通過（舊法會通過）。JS 以 node 抽函式實跑，
+        Swift 以靜態契約鎖接線。"""
+
+    @staticmethod
+    def _extract_js(bridge, name):
+        start = bridge.index("function " + name)
+        depth, end = 0, start
+        for i in range(bridge.index("{", start), len(bridge)):
+            if bridge[i] == "{":
+                depth += 1
+            elif bridge[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    end = i + 1
+                    break
+        return bridge[start:end]
+
+    def test_green_independent_of_road_range(self):
+        import json, shutil, subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node unavailable")
+        root = pathlib.Path(__file__).resolve().parent.parent
+        bridge = (root / "WebUI/bridge.js").read_text()
+        funcs = ("isNum", "corridorHalfOf", "depthAgeLiveMs",
+                 "depthFreshEffective", "depthBackendName",
+                 "depthBackendKind", "calibrationOk",
+                 "nativeVisiblePolygon", "greenPrerequisites")
+        # 同上：DETECT_CAP_M/CORRIDOR_HALF 抽 bridge.js
+        # var 宣告原文，抽不到即紅（手刻假常數會讓封頂/
+        # 走廊改值時 harness 仍測舊值假綠）。
+        import re as _re
+        decls = []
+        for name in ("DETECT_CAP_M", "CORRIDOR_HALF"):
+            m = _re.search(
+                r"var " + name + r" = [0-9.]+;", bridge)
+            self.assertIsNotNone(
+                m, f"bridge.js var {name} 宣告抽不到")
+            decls.append(m.group(0))
+        script = (
+            " ".join(decls)
+            + "var depthAnchorSeq=7, depthAgeAtReceiptMs=0,"
+            " depthReceivedMono=0;"
+            "function monoNow(){return 0;}"
+            + "".join(self._extract_js(bridge, n)
+                      for n in funcs)
+            + """
+function poly(maxD){
+  var left=[], right=[];
+  for(var d=0.4; d<=maxD+0.001; d+=0.2){
+    var dist=Math.round(d*10)/10;
+    var half=0.57+0.2*dist;
+    left.push([-half,dist]); right.push([half,dist]);
+  }
+  return left.concat(right.reverse());
+}
+function payload(rangeM, maxD){
+  return {level:'clear',gateReady:true,isRunning:true,
+    modeLabel:'偵測中',gen:1,seq:7,detectorReady:true,
+    cameraReady:true,gyroReady:true,fps:30,
+    blindZoneM:0.5,tiltDeg:70,tiltValid:true,rollDeg:0,
+    hfovDeg:50,depthReady:true,depthFresh:true,
+    depthAgeMs:0,geometryCalibrated:true,
+    depthScaleCalibrated:true,
+    depthBackend:'YOLO26n-depth',soundReady:true,
+    vibrationReady:true,muted:false,muteRemaining:0,
+    wakeLockHeld:true,warnTargetId:null,obstacles:[],
+    settings:{phoneHeightM:1.2,depthOn:true,
+      soundOn:true,vibrationOn:true},
+    bev:{rangeM:rangeM,corridorHalfM:0.3,
+      visiblePolygon:poly(maxD)},
+    roadAhead:{status:'ok',displayRangeM:rangeM,
+      segments:[]}};
+}
+var out={};
+out.range6=greenPrerequisites(payload(6,6));
+out.range10=greenPrerequisites(payload(10,6));
+out.range100=greenPrerequisites(payload(100,6));
+out.rangeStr=greenPrerequisites(payload('10',6));
+var noRange=payload(6,6); delete noRange.bev.rangeM;
+out.rangeMissing=greenPrerequisites(noRange);
+var noRoad=payload(10,6); delete noRoad.roadAhead;
+out.noRoad=greenPrerequisites(noRoad);
+// 多邊形延伸到 8m：rangeM=10 舊法驗證通過給綠，
+// 固定封頂後兩種 range 都不得通過
+out.extended6=greenPrerequisites(payload(6,8));
+out.extended10=greenPrerequisites(payload(10,8));
+out.nativeVisArity=nativeVisiblePolygon.length;
+console.log(JSON.stringify(out));
+""")
+        proc = subprocess.run([node, "-e", script],
+                              capture_output=True, text=True,
+                              timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = json.loads(proc.stdout)
+        for key in ("range6", "range10", "range100",
+                    "rangeStr", "rangeMissing", "noRoad"):
+            self.assertTrue(out[key], key)
+        self.assertFalse(out["extended6"])
+        self.assertFalse(out["extended10"])
+        self.assertEqual(out["nativeVisArity"], 1)
+        # 靜態：green 與可見地面驗證不讀 rangeM
+        # （剝除註解後檢查程式碼本身）
+        import re
+        strip = lambda code: re.sub(
+            r"/\*.*?\*/", "", code, flags=re.S)
+        green = strip(self._extract_js(
+            bridge, "greenPrerequisites"))
+        self.assertNotIn("rangeM", green)
+        vis = strip(self._extract_js(
+            bridge, "nativeVisiblePolygon"))
+        self.assertIn("DETECT_CAP_M + 0.01", vis)
+        self.assertNotIn("rangeM", vis)
+
+    def test_swift_authorization_timing(self):
+        # I4 後時機真相在 AuthorizationPlan.decide 純
+        # 函式＋AuthorizationCoordinator 執行，Engine
+        # 只送 trigger、消費者不自行 request。以下綁
+        # 條件形狀與呼叫關係：偵測中/背景只登記
+        # pending、redeem 點、一次一框、request 實際
+        # 發出才清 pending。不是舊錨點
+        # roadAuthorizationPending/requestAuthorization
+        # IfNeeded 換名。
+        root = pathlib.Path(__file__).resolve().parent.parent
+        engine = (root / "Sources/WarningEngine.swift") \
+            .read_text()
+        road = (root / "Sources/RoadAhead.swift").read_text()
+        shared = (root / "Sources/SharedLocation.swift") \
+            .read_text()
+        content = (root / "App/ContentView.swift").read_text()
+        speed = (root / "Sources/SpeedFusion.swift") \
+            .read_text()
+        self.assertNotIn("roadAuthorizationPending", engine)
+        self.assertNotIn("requestAuthorizationIfNeeded",
+                         engine + road + content)
+        # --- decide 純函式分流 ---
+        decide = shared.split(
+            "static func decide(", 1)[1].split(
+                "static func neededKinds(", 1)[0]
+        # 入口先以 needed 修剪 pending/awaiting：授權
+        # 已決定/兩開關皆關的殘留不留待 redeem。
+        self.assertIn("pending.intersection(needed)",
+                      decide)
+        self.assertIn("awaiting.intersection(needed)",
+                      decide)
+        # 冷啟動 persisted-on：清 pending、不請求，
+        # didBecomeActive redeem 無從在 launch 跳框。
+        cold = decide.split("case .coldLaunch:", 1)[1] \
+            .split("case .consumerEnabled:", 1)[0]
+        self.assertIn("pendingAfter = []", cold)
+        self.assertNotIn("requestNow =", cold)
+        # 開關關→開：偵測中或非前景只登記全部 needed
+        # 不跳框；閒置前景明確手勢才請求一項，其餘
+        # needed 留 pending（一次一框）。
+        consumer = decide.split(
+            "case .consumerEnabled:", 1)[1].split(
+                "case .detectionStarted:", 1)[0]
+        self.assertLess(
+            consumer.index(
+                "if context.isDetecting "
+                "|| !context.appActive {"),
+            consumer.index(
+                "pendingAfter.formUnion(needed)"))
+        self.assertLess(
+            consumer.index(
+                "pendingAfter.formUnion(needed)"),
+            consumer.index(
+                "} else if let kind = "
+                "firstNeeded(needed) {"))
+        self.assertIn("requestNow = kind", consumer)
+        self.assertIn(
+            "needed.subtracting([kind])", consumer)
+        # 偵測啟動一律 defer：只登記、永不請求（不看
+        # isDetecting 當下值，start 內 isRunning 尚未
+        # 立起也不得跳框暫停偵測）。
+        detection = decide.split(
+            "case .detectionStarted:", 1)[1].split(
+                "case .idleRedeem:", 1)[0]
+        self.assertIn("pendingAfter.formUnion(needed)",
+                      detection)
+        self.assertNotIn("requestNow", detection)
+        # redeem：未偵測＋前景＋pending 非空才兌現
+        # 一項並自 pending 移除；偵測中/背景保留。
+        redeem = decide.split("case .idleRedeem:", 1)[1] \
+            .split("case .explicitMotionRequest:", 1)[0]
+        self.assertIn(
+            "if !context.isDetecting, context.appActive,",
+            redeem)
+        self.assertIn("firstNeeded(pendingAfter)", redeem)
+        self.assertLess(
+            redeem.index("requestNow = kind"),
+            redeem.index("pendingAfter.remove(kind)"))
+        # 「授權步態」明確按鈕：motion 仍 needed 才
+        # 動作，偵測中/背景只登記 pending 不跳框。
+        explicit = decide.split(
+            "case .explicitMotionRequest:", 1)[1].split(
+                "case .stateChanged:", 1)[0]
+        self.assertIn("needed.contains(.motion)", explicit)
+        self.assertLess(
+            explicit.index(
+                "if context.isDetecting "
+                "|| !context.appActive {"),
+            explicit.index(
+                "pendingAfter.insert(.motion)"))
+        self.assertLess(
+            explicit.index(
+                "pendingAfter.insert(.motion)"),
+            explicit.index("requestNow = .motion"))
+        # 狀態變化只修剪（入口 intersection），不請求。
+        state_changed = decide.split(
+            "case .stateChanged:", 1)[1]
+        self.assertNotIn("requestNow =", state_changed)
+        # 已發出請求者進 awaiting，guidance 據此顯示
+        # 等待回應而非待停止後請求。
+        self.assertIn("awaitingAfter.insert(requestNow)",
+                      decide)
+        # needed 形狀：location 供 road/auto-speed 共用
+        # 且僅 notDetermined；motion 僅 auto-speed 且
+        # notDetermined（拒絕/精確關閉走設定引導，
+        # 不登記待跳框）。
+        needed = shared.split(
+            "static func neededKinds(", 1)[1].split(
+                "private static func firstNeeded(", 1)[0]
+        self.assertIn(
+            "if (context.roadEnabled "
+            "|| context.autoSpeedEnabled),", needed)
+        self.assertIn(
+            "context.locationIssue == .notDetermined",
+            needed)
+        self.assertIn("needed.insert(.location)", needed)
+        self.assertIn("if context.autoSpeedEnabled,",
+                      needed)
+        self.assertIn(
+            "context.motionState == .notDetermined",
+            needed)
+        self.assertIn("needed.insert(.motion)", needed)
+        # 一次一框優先序 location 先於 motion。
+        first = shared.split(
+            "private static func firstNeeded(", 1)[1] \
+            .split("static func guidance(", 1)[0]
+        self.assertLess(first.index("contains(.location)"),
+                        first.index("contains(.motion)"))
+        # --- coordinator 執行：issued 才清 pending ---
+        coordinator = shared.split(
+            "final class AuthorizationCoordinator", 1)[1]
+        handle = coordinator.split(
+            "func handle(", 1)[1].split(
+                "func cancelPending()", 1)[0]
+        # 請求權集中：location 經共用中心、motion 經
+        # 注入 probe，兩路都以 issued Bool 回報。
+        self.assertIn(
+            "SharedLocationAuthorization.shared", handle)
+        self.assertIn(".requestAuthorization()", handle)
+        self.assertIn("motionProbe?() ?? false", handle)
+        issued = handle.split("if issued {", 1)[1].split(
+            "} else {", 1)[0]
+        self.assertIn("pending = decision.pendingAfter",
+                      issued)
+        self.assertIn("awaiting = decision.awaitingAfter",
+                      issued)
+        # 未實際發出：該項保留 pending 待 redeem、
+        # 不進 awaiting 假裝已請求。
+        not_issued = handle.split("} else {", 1)[1]
+        self.assertIn(".union([kind])", not_issued)
+        self.assertIn(".subtracting([kind])", not_issued)
+        self.assertIn("onChange?()", handle)
+        # 兩開關皆關取消全部；prune 只修剪不回呼。
+        cancel = coordinator.split(
+            "func cancelPending()", 1)[1].split(
+                "func prune(", 1)[0]
+        self.assertIn("pending = []", cancel)
+        self.assertIn("awaiting = []", cancel)
+        prune = coordinator.split("func prune(", 1)[1]
+        self.assertIn("pending.formIntersection(needed)",
+                      prune)
+        self.assertIn("awaiting.formIntersection(needed)",
+                      prune)
+        self.assertNotIn("onChange", prune)
+        # 全 App 唯一 location 跳框點在共用中心且只限
+        # notDetermined，guard 先於 request、發出回
+        # true 協調者才清 pending；消費者/View 不得
+        # 直接 request。
+        request = shared.split(
+            "func requestAuthorization() -> Bool {",
+            1)[1].split(
+                "func registerAuthorizationHandler(", 1)[0]
+        self.assertLess(
+            request.index(
+                "guard manager.authorizationStatus "
+                "== .notDetermined"),
+            request.index(
+                "manager.requestWhenInUseAuthorization()"))
+        self.assertIn("else { return false }", request)
+        self.assertLess(
+            request.index(
+                "manager.requestWhenInUseAuthorization()"),
+            request.index("return true"))
+        self.assertEqual(
+            shared.count(
+                "requestWhenInUseAuthorization()"), 1)
+        self.assertEqual(
+            shared.count(".requestAuthorization()"), 1)
+        for src in (engine, road, content, speed):
+            self.assertNotIn(
+                "requestWhenInUseAuthorization()", src)
+            self.assertNotIn(".requestAuthorization()", src)
+        # motion probe 唯一觸發點在 SpeedFusion 且只限
+        # notDetermined；Engine 只注入 closure 給
+        # coordinator（全 Engine 一處），不自行 probe。
+        probe = speed.split(
+            "func probeMotionAuthorization() -> Bool {",
+            1)[1].split("func refreshStatus()", 1)[0]
+        self.assertLess(
+            probe.index(
+                "guard motionAuthorizationState "
+                "== .notDetermined"),
+            probe.index("pedometer.queryPedometerData("))
+        self.assertIn("else { return false }", probe)
+        self.assertEqual(
+            speed.count("queryPedometerData("), 1)
+        self.assertEqual(
+            engine.count("probeMotionAuthorization()"), 1)
+        self.assertNotIn("probeMotionAuthorization",
+                         content)
+        # --- Engine trigger 接線 ---
+        # road 開關開啟：先送 consumerEnabled 給協調者
+        # （偵測中由 decide 登記 pending），才在偵測中
+        # 啟動 road service；didSet 不直接 defer/request。
+        # 關閉：清 guidance 後，auto-speed 仍開只修剪、
+        # 皆關才 cancelPending。
+        road_did_set = engine.split(
+            "@Published var roadAheadEnabled", 1)[1].split(
+                "@Published private(set) var roadAheadState",
+                1)[0]
+        self.assertLess(
+            road_did_set.index(".consumerEnabled"),
+            road_did_set.index("roadAheadService.start()"))
+        self.assertIn("context: authorizationContext",
+                      road_did_set)
+        self.assertNotIn("deferAuthorizationRequest()",
+                         road_did_set)
+        self.assertLess(
+            road_did_set.index(
+                "clearAuthorizationGuidance: true"),
+            road_did_set.index("if autoSpeedEnabled {"))
+        self.assertLess(
+            road_did_set.index(".stateChanged"),
+            road_did_set.index(
+                "authorizationCoordinator.cancelPending()"))
+        # auto-speed 開關同入口：consumerEnabled 先於
+        # 偵測中 speedFusion.start；關閉分流同上。
+        auto_did_set = engine.split(
+            "@Published var autoSpeedEnabled", 1)[1].split(
+                "/// 前方車路", 1)[0]
+        self.assertLess(
+            auto_did_set.index(".consumerEnabled"),
+            auto_did_set.index("speedFusion.start()"))
+        self.assertLess(
+            auto_did_set.index("if roadAheadEnabled {"),
+            auto_did_set.index(".stateChanged"))
+        self.assertLess(
+            auto_did_set.index(".stateChanged"),
+            auto_did_set.index(
+                "authorizationCoordinator.cancelPending()"))
+        # 啟動偵測：detectionStarted 先於兩消費者
+        # start，偵測中不跳框（含 pedometer）。
+        start = engine.split(
+            "startMotion()\n        // 偵測啟動同一 defer",
+            1)[1].split("if pipEnabled {", 1)[0]
+        self.assertLess(
+            start.index(".detectionStarted"),
+            start.index("speedFusion.start()"))
+        self.assertLess(
+            start.index(".detectionStarted"),
+            start.index("roadAheadService.start()"))
+        self.assertNotIn("requestAuthorization", start)
+        # 冷啟動接線：probe/onChange 注入先行，road
+        # 只 refresh guidance、coordinator 收
+        # coldLaunch（不登記 pending 不跳框）。
+        wiring = engine.split(
+            "authorizationCoordinator.motionProbe", 1)[1] \
+            .split("speedFusion.onEstimate", 1)[0]
+        self.assertIn(
+            "self?.speedFusion.probeMotionAuthorization()",
+            wiring)
+        self.assertLess(
+            wiring.index(
+                "authorizationCoordinator.onChange"),
+            wiring.index(".coldLaunch"))
+        self.assertIn(
+            "roadAheadService"
+            ".refreshAuthorizationGuidance()", wiring)
+        self.assertNotIn("requestAuthorization()", wiring)
+        # redeem helper 只送 idleRedeem；兌現條件在
+        # decide（未偵測＋前景），helper 本身不跳框。
+        helper = engine.split(
+            "private func redeemAuthorizationIfIdle() {",
+            1)[1].split(
+                "func requestMotionAuthorizationFromUser()",
+                1)[0]
+        self.assertIn(".idleRedeem", helper)
+        self.assertIn("context: authorizationContext",
+                      helper)
+        self.assertNotIn("requestAuthorization", helper)
+        # redeem 呼叫點恰三處：idle 重複 stop、正常
+        # stop 尾段（isRunning 已立 false 之後）、回
+        # 前景未偵測路徑（isRunning 路徑先 return）。
+        self.assertEqual(
+            engine.count("redeemAuthorizationIfIdle()"), 4)
+        stop = engine.split(
+            "func stop(preservePiPForBackground:"
+            " Bool = false) {", 1)[1].split(
+                "private func clearTrackingState(", 1)[0]
+        idle_stop = stop.split(
+            "guard isRunning else {", 1)[1].split(
+                "bumpGeneration()", 1)[0]
+        self.assertIn("redeemAuthorizationIfIdle()",
+                      idle_stop)
+        self.assertLess(
+            stop.index("isRunning = false"),
+            stop.rindex("redeemAuthorizationIfIdle()"))
+        foreground = engine.split(
+            "func handleReturnToForeground() {", 1)[1] \
+            .split("private func handlePiPEvent(", 1)[0]
+        self.assertEqual(
+            foreground.count(
+                "redeemAuthorizationIfIdle()"), 1)
+        self.assertLess(
+            foreground.index("if isRunning {"),
+            foreground.index(
+                "redeemAuthorizationIfIdle()"))
+        self.assertLess(
+            foreground.index("cancelPiPNoStartWatchdog()"),
+            foreground.index(
+                "redeemAuthorizationIfIdle()"))
+        # guidance refresh 同步 road deferred 旗標：
+        # pending 含 location 才 defer（文案待停止後
+        # 請求），否則 note 已發出清 deferred。
+        refresh = engine.split(
+            "private func refreshAuthorizationGuidance()",
+            1)[1].split(
+                "private func redeemAuthorizationIfIdle()",
+                1)[0]
+        self.assertLess(
+            refresh.index(".contains(.location) {"),
+            refresh.index(
+                "roadAheadService"
+                ".deferAuthorizationRequest()"))
+        self.assertLess(
+            refresh.index(
+                "roadAheadService"
+                ".deferAuthorizationRequest()"),
+            refresh.index(".noteAuthorizationRequestIssued()"))
+        # --- RoadAhead deferred 文案形狀 ---
+        # defer 只立旗標＋偵測中首發 deferred 文案，
+        # 不跳框不啟動定位；note 清旗標＋偵測中曾
+        # deferred 才重發非 deferred 文案。
+        defer = road.split(
+            "func deferAuthorizationRequest() {", 1)[1] \
+            .split("func noteAuthorizationRequestIssued()",
+                   1)[0]
+        self.assertIn("authorizationRequestDeferred = true",
+                      defer)
+        self.assertIn("if running, !wasDeferred,", defer)
+        self.assertIn("deferred: true", defer)
+        self.assertNotIn("requestAuthorization", defer)
+        self.assertNotIn("startUpdatingLocation", defer)
+        note = road.split(
+            "func noteAuthorizationRequestIssued() {",
+            1)[1].split(
+                "func refreshAuthorizationGuidance()",
+                1)[0]
+        self.assertIn(
+            "authorizationRequestDeferred = false", note)
+        self.assertIn("if running, wasDeferred,", note)
+        self.assertIn("deferred: false", note)
+        self.assertNotIn("requestAuthorization", note)
+        # 冷啟動 refresh：只登記引導意圖，idle 非 off
+        # 收回 off，不發 error snapshot、不跳框。
+        road_refresh = road.split(
+            "func refreshAuthorizationGuidance() {",
+            1)[1].split(
+                "private func currentAuthorizationIssue()",
+                1)[0]
+        self.assertIn("wantsAuthorizationGuidance = true",
+                      road_refresh)
+        self.assertIn(
+            'if !running, state.status != "off" {',
+            road_refresh)
+        self.assertNotIn("latchFailure", road_refresh)
+        self.assertNotIn("requestAuthorization",
+                         road_refresh)
+        # 延後文案明示時機且維持 6 公尺，不宣稱查詢。
+        auth_text = road.split(
+            "static func authorizationText(", 1)[1].split(
+                "static func waitingClassification(",
+                1)[0]
+        nd_text = auth_text.split(
+            "case .notDetermined:", 1)[1]
+        self.assertLess(
+            nd_text.index("定位授權待停止偵測後請求"),
+            nd_text.index("等待定位授權"))
+        self.assertIn("道路層維持 6 公尺", nd_text)
+        self.assertNotIn("立即查詢", nd_text)
+        self.assertNotIn("查詢中", nd_text)
+
+    def test_swift_mainactor_isolation(self):
+        root = pathlib.Path(__file__).resolve().parent.parent
+        engine = (root / "Sources/WarningEngine.swift").read_text()
+        road = (root / "Sources/RoadAhead.swift").read_text()
+        service = road.split(
+            "final class RoadAheadService", 1)[1]
+        # evaluate 在 utility 背景 queue，不在 MainActor
+        self.assertIn('label: "pedestrian.roadahead.evaluate"',
+                      service)
+        self.assertIn("qos: .utility", service)
+        dispatch = service.split(
+            "private func dispatchEvaluation(", 1)[1]
+        dispatch = dispatch.split(
+            "private func completeEvaluation(", 1)[0]
+        self.assertIn("evaluationQueue.async", dispatch)
+        self.assertIn("RoadAhead.evaluateDetailed(", dispatch)
+        self.assertIn("pendingEvaluation = ctx", dispatch)
+        self.assertIn('reason: "coalesced"', dispatch)
+        # recomputeNow 只快照派工，不直接 evaluate
+        recompute_now = service.split(
+            "private func recomputeNow()", 1)[1]
+        recompute_now = recompute_now.split(
+            "private func dispatchEvaluation(", 1)[0]
+        self.assertIn("dispatchEvaluation(EvaluationContext(",
+                      recompute_now)
+        self.assertNotIn("evaluateDetailed(", recompute_now)
+        # 完成複核：世代/epoch/授權/降載/快取/錨點
+        complete = service.split(
+            "private func completeEvaluation(", 1)[1]
+        complete = complete.split(
+            "private func finishEvaluation(", 1)[0]
+        for needle in ("generation == ctx.generation",
+                       "evaluationEpoch == ctx.epoch",
+                       "currentAuthorizationIssue() == nil",
+                       "appliedLoad?.suspended != true",
+                       "cacheTTLS", "anchorAge",
+                       "$0.seq == evaluationSeq",
+                       "pending.triggerState = decision == .publish"):
+            self.assertIn(needle, complete)
+        # 任一遲滯重置作廢在途/pending evaluate
+        reset = service.split(
+            "private func resetRoadLatch(", 1)[1]
+        reset = reset.split(
+            "private func resetHysteresisState()", 1)[0]
+        self.assertIn("evaluationEpoch += 1", reset)
+        self.assertIn("pendingEvaluation = nil", reset)
+        # road 的 MainActor 任務全 utility，無預設優先級
+        self.assertNotIn("Task { @MainActor", service)
+        self.assertGreaterEqual(
+            service.count("Task(priority: .utility)"), 6)
+        # 警告 publish（含聲震）userInitiated
+        self.assertIn("Task(priority: .userInitiated)",
+                      engine)
+        # road onState 不觸發 settings snapshot 重建
+        on_state = engine.split(
+            "roadAheadService.onState", 1)[1]
+        on_state = on_state.split(
+            "speedFusion.onEstimate", 1)[0]
+        self.assertNotIn("refreshSettingsSnapshot()", on_state)
+        # query 幾何比對在背景 completion，MainActor 不
+        # 再 Set 雜湊全 ways
+        self.assertIn("Set($0.ways) != Set(previousWays)",
+                      service)
+        self.assertNotIn("Set(parsed.ways) != Set(self.ways)",
+                         service)
+
+class OverpassTransportParseAuthRepair(unittest.TestCase):
+    """I6: transport token 身分、parse 兩階段 work
+    budget、授權統一失效、429 持久化、way-only
+    incomplete、hot busy 本地取消、Accept-Language。
+    鏡像純邏輯＋Swift 靜態契約（常數同步鎖定）。"""
+
+    @staticmethod
+    def swift():
+        root = pathlib.Path(__file__).resolve().parent.parent
+        return (root / "Sources/RoadAhead.swift").read_text()
+
+    def test_old_session_same_task_identifier_late_callback(self):
+        # 鏡像 OverpassTransport: token 單調＋session/
+        # task 物件身分，taskIdentifier 跨 session 重複
+        # 的舊回呼不得誤殺新查詢，completion 恰一次。
+        class Transport:
+            def __init__(self):
+                self.next_token = 0
+                self.current = None
+                self.calls = []
+            def start(self, session, task_id):
+                if self.current is not None:
+                    self.calls.append("busy")
+                    return None
+                self.next_token += 1
+                ctx = {"token": self.next_token,
+                       "session": session, "task_id": task_id}
+                self.current = ctx
+                return ctx
+            def finish(self, token, note):
+                if self.current is None \
+                        or self.current["token"] != token:
+                    return False
+                self.current = None
+                self.calls.append(note)
+                return True
+            def delegate(self, session, task_id, note):
+                cur = self.current
+                if cur is None or cur["session"] is not session:
+                    return False
+                return self.finish(cur["token"], note)
+            def cancel(self):
+                if self.current is not None:
+                    self.finish(self.current["token"],
+                                "cancelled")
+        t = Transport()
+        s1, s2 = object(), object()
+        old = t.start(s1, task_id=7)
+        t.cancel()  # 同步釋放槽位
+        new = t.start(s2, task_id=7)  # 同 taskIdentifier
+        self.assertIsNotNone(new)
+        self.assertGreater(new["token"], old["token"])
+        # 舊 session 遲到回呼 no-op，新查詢仍在途
+        self.assertFalse(t.delegate(s1, 7, "old-late"))
+        self.assertIsNotNone(t.current)
+        self.assertFalse(t.finish(old["token"], "old-timer"))
+        self.assertIsNotNone(t.current)
+        # 新查詢完成恰一次，重複 finish no-op
+        self.assertTrue(t.delegate(s2, 7, "ok"))
+        self.assertFalse(t.finish(new["token"], "again"))
+        self.assertEqual(t.calls, ["cancelled", "ok"])
+
+    def test_adversarial_parse_work_bounded_near_kept(self):
+        # 鏡像兩階段: 先廉價排名(抽樣封頂/配額分開)，
+        # 再完整幾何; 所有迴圈扣 work token。
+        WORK = 1_200_000
+        def parse(elements):
+            work = WORK
+            incomplete = False
+            dropped_nearest = None
+            def spend(n):
+                nonlocal work, incomplete
+                if n > work:
+                    incomplete = True
+                    return False
+                work -= n
+                return True
+            def note_dropped(d):
+                nonlocal incomplete, dropped_nearest
+                incomplete = True
+                if d is not None:
+                    dropped_nearest = d if \
+                        dropped_nearest is None else \
+                        min(dropped_nearest, d)
+            # 階段1: dedup merge 有界(tags/members 封頂)
+            deduped = {}
+            for el in elements:
+                if not spend(2):
+                    break
+                key = (el["type"], el["id"])
+                if key in deduped:
+                    cur = deduped[key]
+                    for _ in range(min(el.get("members", 0),
+                                       4096)):
+                        if not spend(2):
+                            break
+                        if cur["members"] < 4096:
+                            cur["members"] += 1
+                        else:
+                            incomplete = True
+                    if el.get("tag_chars", 0) > 512:
+                        incomplete = True
+                else:
+                    deduped[key] = dict(el)
+                    deduped[key]["members"] = min(
+                        el.get("members", 0), 4096)
+            # 排名: tags 超限隔離、抽樣距離、配額分開
+            ways, area, parent = [], [], []
+            for el in deduped.values():
+                if el.get("tag_entries", 0) > 64 or \
+                        el.get("tag_chars", 0) > 4096:
+                    note_dropped(el["dist"])
+                    continue
+                if not spend(min(el.get("points", 2), 16)):
+                    continue
+                if el["type"] == "way":
+                    ways.append(el)
+                elif el.get("area"):
+                    area.append(el)
+                else:
+                    parent.append(el)
+            def trim(items, quota):
+                items = sorted(items, key=lambda e: e["dist"])
+                for d in items[quota:]:
+                    note_dropped(d["dist"])
+                return items[:quota]
+            ways = trim(ways, 512)
+            area = trim(area, 64)
+            parent = trim(parent, 64)
+            # 階段2: 幾何配額分開(way 3/4、area 1/4)
+            kept = []
+            way_geo, area_geo = 49152, 16384
+            geo_cache = {}
+            for el in sorted(ways, key=lambda e: e["dist"]):
+                pts = min(el.get("points", 2), 1024)
+                if el["id"] in geo_cache:
+                    kept.append(el["id"])
+                    continue
+                if pts > way_geo or not spend(pts):
+                    note_dropped(el["dist"])
+                    continue
+                way_geo -= pts
+                geo_cache[el["id"]] = pts
+                kept.append(el["id"])
+            for el in area:
+                pts = min(el.get("points", 2), 1024)
+                if pts > area_geo or not spend(pts):
+                    note_dropped(el["dist"])
+                    continue
+                area_geo -= pts
+                kept.append(el["id"])
+            return kept, incomplete, dropped_nearest, WORK - work
+
+        near = {"type": "way", "id": 1, "dist": 3.0,
+                "points": 10}
+        # 大量重複 relation + 巨大 members(2MiB 回應
+        # 內 members 總量物理上限約 6 萬)
+        dup_rels = [{"type": "relation", "id": 9,
+                     "dist": 25.0, "members": 4000,
+                     "tag_chars": 9000, "points": 100}
+                    for _ in range(15)]
+        kept, inc, dropped, used = parse(dup_rels + [near])
+        self.assertIn(1, kept)
+        self.assertTrue(inc)
+        self.assertLessEqual(used, WORK)
+        # 巨大 tags 近 way 隔離，正常近路保留
+        huge_tags = {"type": "way", "id": 2, "dist": 2.0,
+                     "points": 10, "tag_entries": 500,
+                     "tag_chars": 100000}
+        kept, inc, dropped, used = parse([huge_tags, near])
+        self.assertEqual(kept, [1])
+        self.assertTrue(inc)
+        self.assertEqual(dropped, 2.0)
+        # 海量微小遠 way 不擠掉近路
+        micro = [{"type": "way", "id": 1000 + i,
+                  "dist": 28.0, "points": 2}
+                 for i in range(20000)]
+        kept, inc, dropped, used = parse(micro + [near])
+        self.assertIn(1, kept)
+        self.assertTrue(inc)
+        self.assertLessEqual(used, WORK)
+        # area relation 不吃光 way 幾何配額
+        areas = [{"type": "relation", "id": 500 + i,
+                  "dist": 5.0, "area": True, "points": 1024}
+                 for i in range(64)]
+        kept, inc, dropped, used = parse(areas + [near])
+        self.assertIn(1, kept)
+        # 重複幾何只計一次預算
+        dup_geo = [dict(near) for _ in range(5)]
+        kept, inc, dropped, used = parse(dup_geo)
+        self.assertEqual(kept, [1])
+
+    def test_429_persistence_clamp_and_clock(self):
+        # 鏡像 blockRemainingS/globalBackoffRemainingS
+        def remaining(issued, duration, deadline, now,
+                      cap=30 * 86400):
+            if not (issued > 0 and duration > 0
+                    and deadline > issued):
+                return None
+            duration = min(duration, cap)
+            deadline = min(deadline, issued + duration)
+            r = min(max(deadline - now, 0), duration)
+            return r if r > 0 else None
+        t0 = 1_700_000_000.0
+        # 重啟仍封: issued+3600，600s 後重啟剩 3000
+        self.assertEqual(
+            remaining(t0, 3600, t0 + 3600, t0 + 600), 3000)
+        # 往後調鐘不延長: now 回到 issued 前夾 duration
+        self.assertEqual(
+            remaining(t0, 3600, t0 + 3600, t0 - 99999), 3600)
+        # 往前調鐘可繞過(殘留): 過 deadline 即解封
+        self.assertIsNone(
+            remaining(t0, 3600, t0 + 3600, t0 + 3601))
+        # deadline > issued+duration 夾限
+        self.assertEqual(
+            remaining(t0, 60, t0 + 999999, t0 + 30), 30)
+        # 損壞丟棄
+        for bad in [(0, 60, 60), (t0, -1, t0 + 60),
+                    (t0, 60, t0), (t0, 0, t0 + 60)]:
+            self.assertIsNone(remaining(*bad, t0))
+        # 全域 backoff 夾 300
+        self.assertEqual(
+            remaining(t0, 9999, t0 + 9999, t0, cap=300), 300)
+
+    def test_way_only_no_road_waiting_and_hot_local_cancel(self):
+        # way-only: cacheIncomplete 傳播，查無路 waiting
+        def status(has_road, incomplete, way_only):
+            cache_incomplete = incomplete or way_only
+            if has_road:
+                return "ok-degraded" if cache_incomplete \
+                    else "ok"
+            return "waiting" if cache_incomplete else "noRoad"
+        self.assertEqual(status(False, False, True), "waiting")
+        self.assertEqual(status(True, False, True),
+                         "ok-degraded")
+        self.assertEqual(status(False, False, False), "noRoad")
+        # hot 在途變更: 本地取消不計 streak/backoff，
+        # 新查詢立即發出，節流只在接受後提交
+        state = {"streak": 2, "backoff_until": 100.0,
+                 "last_attempt": 50.0, "in_flight": True}
+        def local_cancel(note):
+            return note in ("busy", "cancelled")
+        def on_completion(note, accepted_new):
+            if local_cancel(note):
+                if accepted_new:
+                    state["last_attempt"] = 60.0
+                    state["in_flight"] = True
+                return
+            state["streak"] += 1
+        on_completion("cancelled", accepted_new=True)
+        self.assertEqual(state["streak"], 2)
+        self.assertEqual(state["backoff_until"], 100.0)
+        self.assertTrue(state["in_flight"])
+        # busy 不吃節流額度
+        state["last_attempt"] = 50.0
+        on_completion("busy", accepted_new=False)
+        self.assertEqual(state["last_attempt"], 50.0)
+
+    def test_auth_revoke_and_reauthorize_no_revive(self):
+        # 鏡像 invalidateRoadData 統一失效
+        svc = {"generation": 1, "task": True,
+               "ways": [1], "cache": True,
+               "backoff_until": 999.0, "streak": 2,
+               "way_only_until": 888.0, "loc": True}
+        def invalidate():
+            if not (svc["task"] or svc["cache"]
+                    or svc["ways"] or svc["loc"]):
+                return False
+            svc["generation"] += 1
+            svc["task"] = False
+            svc["ways"] = []
+            svc["cache"] = False
+            svc["loc"] = False
+            return True
+        self.assertTrue(invalidate())  # 撤銷當下取消在途
+        self.assertFalse(svc["task"])
+        self.assertEqual(svc["ways"], [])
+        # 保留退避/streak/way-only 冷卻
+        self.assertEqual(svc["backoff_until"], 999.0)
+        self.assertEqual(svc["streak"], 2)
+        self.assertEqual(svc["way_only_until"], 888.0)
+        # 每秒複核不重複 bump
+        gen = svc["generation"]
+        self.assertFalse(invalidate())
+        self.assertEqual(svc["generation"], gen)
+        # 重新授權不復活舊路: 無新 fix/新查詢前無路
+        self.assertEqual(svc["ways"], [])
+        self.assertFalse(svc["cache"])
+
+    def test_swift_wiring(self):
+        swift = self.swift()
+        for needle in (
+                "static let parseWorkBudget = 1_200_000",
+                "static let parseAreaWorkBudget = 300_000",
+                "static let parseRankSamplesPerElement = 16",
+                "static let maxTagEntriesPerElement = 64",
+                "var droppedNearestDistFromCenterM: Double?",
+                "private final class RequestContext",
+                "nextToken &+= 1",
+                "ctx.session === session",
+                "ctx.task === task",
+                "func invalidateRoadData() -> Bool",
+                "transport.cancel(); task = nil",
+                "roadAhead.rateLimit.v1",
+                "func loadPersistedRateLimit()",
+                "func persistRateLimitState()",
+                "func recordEndpointBlock(",
+                "func recordGlobalBackoff(",
+                "cacheIncomplete = parsed.incomplete || wayOnly",
+                "degraded=wayOnly",
+                "isLocalCancel(",
+                "dispatchPendingHotQuery(",
+                "pendingHotRequery",
+                "spendWork(",
+                "noteDropped(distFromCenterM:",
+                "byEndpoint[keyOf(f), default: []]",
+                "enuCache[cacheKey]"):
+            self.assertIn(needle, swift)
+        # 不用 taskIdentifier 作身分(只准註解提及)
+        self.assertNotIn(".taskIdentifier", swift)
+        self.assertNotIn("currentTaskID", swift)
+        # hot 用 transport.cancel 同步釋放，非只 task?.cancel
+        hot = swift.split("func applyHotParameters(", 1)[1]
+        hot = hot.split("override init()", 1)[0]
+        self.assertIn("invalidateRoadData()", hot)
+        self.assertNotIn("task?.cancel()", hot)
+        # Accept-Language 明設 en(請求建構斷言)
+        start_q = swift.split("private func startQuery(", 1)[1]
+        start_q = start_q.split("private func handleQueryFailure",
+                                1)[0]
+        self.assertIn('req.setValue("en",', start_q)
+        self.assertIn('forHTTPHeaderField: "Accept-Language")',
+                      start_q)
+        # completion 寫快取前複核授權 + 本地取消先行
+        self.assertIn("currentAuthorizationIssue()\n"
+                      "                        == nil", swift)
+        # 節流提交在 startQuery 接受之後(maybeQuery 段)
+        maybe = swift.split("private func maybeQuery(", 1)[1]
+        maybe = maybe.split("@discardableResult", 1)[0]
+        self.assertLess(maybe.index("let accepted = startQuery("),
+                        maybe.index("lastAttemptAt = t"))
+        # 持久化不存座標: persist 函式內無 lat/lon/coord
+        persist = swift.split(
+            "private func persistRateLimitState()", 1)[1]
+        persist = persist.split(
+            "private func recordEndpointBlock(", 1)[0]
+        for bad in ("latitude", "longitude", "coordinate",
+                    "queryCenter"):
+            self.assertNotIn(bad, persist)
+        for field in ("issuedAtEpoch", "durationS",
+                      "deadlineEpoch", '"host"'):
+            self.assertIn(field, persist)
+        # invalidate 保留退避: 函式內不重置 backoff/streak
+        inv = swift.split(
+            "private func invalidateRoadData()", 1)[1]
+        inv = inv.split("private static let rateLimitDefaultsKey",
+                        1)[0]
+        self.assertNotIn("backoffUntil =", inv)
+        self.assertNotIn("failStreak =", inv)
+        self.assertNotIn("wayOnlyUntil =", inv)
+        self.assertIn("generation += 1", inv)
+        self.assertIn("transport.cancel()", inv)
+
+
+
+
+def distance_display(nearest_m, accuracy_m, heading_accuracy_deg,
+                     precise, on_road=False, angle_deg=90.0,
+                     width_m=None, width_error_coeff=0.0,
+                     heading_magnetic=False,
+                     display_nearest_m=None):
+    """鏡像 RoadAhead.distanceDisplay：文案與 kind/
+    平滑顯示/不確定度（向上捨入 0.1）/區間同源。
+    kind 非 integer 不得印單點。"""
+    nearest = max(nearest_m, 0)
+    shown = (max(display_nearest_m, 0)
+             if display_nearest_m is not None else nearest)
+    shown_q = (math.floor(shown * 10 + 0.5) / 10
+               if math.isfinite(shown) else None)
+    text = distance_text(
+        nearest_m, accuracy_m, heading_accuracy_deg, precise,
+        on_road=on_road, angle_deg=angle_deg, width_m=width_m,
+        width_error_coeff=width_error_coeff,
+        heading_magnetic=heading_magnetic,
+        display_nearest_m=display_nearest_m)
+    if heading_accuracy_deg is None:
+        return {"text": text,
+                "display": None if on_road else shown_q,
+                "uncertainty": None,
+                "kind": "onRoad" if on_road else "unknown",
+                "lo": None, "hi": None}
+    unc = distance_uncertainty_m(
+        nearest, accuracy_m, heading_accuracy_deg, angle_deg,
+        width_m, width_error_coeff)
+    unc_q = (math.ceil(unc * 10) / 10
+             if math.isfinite(unc) else None)
+    if on_road:
+        return {"text": text, "display": None,
+                "uncertainty": unc_q, "kind": "onRoad",
+                "lo": None, "hi": None}
+    if not math.isfinite(unc) or \
+            unc > DISTANCE_MAX_UNCERTAINTY_M:
+        return {"text": text, "display": shown_q,
+                "uncertainty": unc_q, "kind": "unknown",
+                "lo": None, "hi": None}
+    if precise and unc <= DISTANCE_INTEGER_MAX_UNCERTAINTY_M:
+        kind = "footEdge" if nearest < 1 else "integer"
+        return {"text": text, "display": shown_q,
+                "uncertainty": unc_q, "kind": kind,
+                "lo": None, "hi": None}
+    lo = max(0, math.floor(shown - unc))
+    hi = min(math.ceil(shown + unc), ROAD_EXIT_M)
+    hi = max(hi, 1 if lo == 0 else lo)
+    return {"text": text, "display": shown_q,
+            "uncertainty": unc_q, "kind": "interval",
+            "lo": float(lo), "hi": float(hi)}
+
+
+def pip_road_label(state):
+    """鏡像 WarningEngine.pipRoadLabel 組合式：
+    onRoad > 前方距離+側邊後綴 > sideOnly >
+    waiting/poorGPS 無距離；kind 最嚴重。"""
+    if not state.get("running", True) or \
+            not state.get("enabled", True) or \
+            state.get("status") == "off":
+        return (None, None, "degraded", False)
+    if not state.get("fresh", True):
+        return ("⚠ 車路資料過期·未提示≠無路",
+                "⚠ 車路過期·未提示≠無路", "degraded", False)
+    auth = {"denied": ("車路定位未授權·去設定", "車路未授權"),
+            "restricted": ("車路定位受限·去設定", "車路受限"),
+            "reducedAccuracy": ("精確定位關閉·去設定",
+                                "精確定位關"),
+            "notDetermined": ("車路等待·定位授權",
+                              "車路待授權")}
+    if state.get("authorizationIssue") in auth:
+        label, short = auth[state["authorizationIssue"]]
+        return (label, short, "degraded", True)
+    if state.get("onRoad") or state.get("status") == "onRoad" \
+            or state.get("distanceKind") == "onRoad":
+        ref = not state.get("precise") or \
+            (state.get("accuracyM") or 99) > 3
+        return ("⚠ 可能在車道上" +
+                ("·僅供參考" if ref else "·看車"),
+                "⚠ 在車道上", "unsafe", True)
+    side = state.get("sideDirection")
+    suffix = ""
+    if side:
+        edge = {"left": "左緣", "right": "右緣"}.get(
+            side, "側緣")
+        suffix = "＋" + edge + \
+            ("?" if state.get("sideShallow") else "")
+    hysteresis = state.get("precise") and (
+        (state.get("accuracyM") or 0) > GPS_ENTER_ACCURACY_M
+        or (state.get("headingAccuracyDeg") or 99)
+        > HEADING_ENTER_ACCURACY_DEG)
+    kind = state.get("distanceKind")
+    if kind == "integer" and \
+            state.get("displayNearestM") is not None and \
+            (state.get("uncertaintyM") or 99) <= 1.5:
+        shown = state["displayNearestM"]
+        return ("入路約%dm·留意" % math.floor(shown + 0.5)
+                + suffix,
+                "入路約%dm" % math.floor(shown + 0.5),
+                "degraded" if hysteresis or side else "info",
+                True)
+    if kind == "interval" and \
+            state.get("intervalLoM") is not None:
+        lo, hi = state["intervalLoM"], state["intervalHiM"]
+        hi_t = str(int(hi)) if hi == int(hi) else "%.1f" % hi
+        label = ("入路可能腳邊–%sm·誤差" % hi_t if lo <= 0
+                 else "入路%d–%sm·誤差" % (int(lo), hi_t))
+        short = ("入路可能腳邊·誤差" if lo <= 0
+                 else "入路可能近至%dm·誤差" % int(lo))
+        return (label + suffix, short, "degraded", True)
+    if kind == "footEdge":
+        return ("車路邊在腳邊·留意", "車路在腳邊",
+                "degraded", True)
+    if kind == "unknown":
+        return ("附近可能有車路·無法定距" + suffix,
+                "附近可能有車路", "degraded", True)
+    if kind == "sideOnly" or state.get("sideRoad") or \
+            state.get("status") == "sideRoad":
+        label_side = {"left": "左側", "right": "右側"}.get(
+            side, "側前方")
+        maybe = state.get("sideShallow") or \
+            not state.get("precise")
+        return (label_side + ("可能有車路·留意" if maybe
+                              else "車路邊緣·留意"),
+                label_side + "有車路", "degraded", True)
+    status = state.get("status")
+    if status == "poorGPS":
+        return ("車路定位差·未提示≠無路", "車路定位差",
+                "degraded", True)
+    if status == "headingUnknown":
+        return ("車路朝向不明·未提示≠無路", "車路朝向不明",
+                "degraded", True)
+    if status == "error":
+        return ("車路查詢失敗·未提示≠無路", "車路查詢失敗",
+                "degraded", True)
+    if status == "waiting":
+        return ("車路等待·未提示≠無路", "車路等待中",
+                "degraded", True)
+    if status == "ok":
+        return (("未提示≠無路口"
+                 if (state.get("displayRangeM") or 6) > 6
+                 else None),
+                None,
+                "degraded" if hysteresis else "info", True)
+    if status == "noRoad":
+        if hysteresis or not state.get("precise"):
+            return ("車路定位誤差·未提示≠無路",
+                    "車路定位誤差", "degraded", True)
+        return (None, None, "degraded", True)
+    return ("車路狀態不明·未提示≠無路", "車路狀態不明",
+            "degraded", True)
+
+
+def pip_layout(w, h, banner, ui, tilt, corridor, capsule,
+               pad_x, pad_y, legend, cap, cap_top):
+    """鏡像 PiPRadarLayout.compute 矩形數學。"""
+    def clamp_rect(x, y, rw, rh):
+        cw = min(rw, max(1, w - 16))
+        ch = min(rh, max(1, h - banner - 8))
+        return (min(max(x, 8), max(8, w - 8 - cw)),
+                min(max(y, banner + 4),
+                    max(banner + 4, h - 4 - ch)), cw, ch)
+
+    def intersects(a, b):
+        return a[0] < b[0] + b[2] and b[0] < a[0] + a[2] \
+            and a[1] < b[1] + b[3] and b[1] < a[1] + a[3]
+
+    tilt_r = clamp_rect(10, banner + 8, tilt[0], tilt[1])
+    capsule_r = None
+    if capsule:
+        cw = capsule[0] + pad_x * 2
+        ch = capsule[1] + pad_y * 2 + 2
+        capsule_r = clamp_rect(w - 8 - cw, banner + 8, cw, ch)
+        if intersects(capsule_r, tilt_r):
+            capsule_r = clamp_rect(
+                w - 8 - cw, tilt_r[1] + tilt_r[3] + 4 * ui,
+                cw, ch)
+    corridor_r = None
+    if corridor:
+        y = banner + 8
+        corridor_r = clamp_rect(w / 2 - corridor[0] / 2, y,
+                                corridor[0], corridor[1])
+        for _ in range(3):
+            blockers = [r for r in (tilt_r, capsule_r)
+                        if r and intersects(corridor_r, r)]
+            if not blockers:
+                break
+            y = max(r[1] + r[3] for r in blockers) + 4 * ui
+            corridor_r = clamp_rect(
+                w / 2 - corridor[0] / 2, y,
+                corridor[0], corridor[1])
+    cap_r = None
+    if cap:
+        y = cap_top
+        cap_r = clamp_rect(w / 2 - cap[0] / 2, y,
+                           cap[0], cap[1])
+        for _ in range(3):
+            blockers = [r for r in
+                        (tilt_r, capsule_r, corridor_r)
+                        if r and intersects(cap_r, r)]
+            if not blockers:
+                break
+            y = max(r[1] + r[3] for r in blockers) + 4 * ui
+            cap_r = clamp_rect(w / 2 - cap[0] / 2, y,
+                               cap[0], cap[1])
+    legend_r = None
+    if legend:
+        lw, lh = legend[0] + 8, legend[1] + 7
+        legend_r = clamp_rect(w - 8 - lw, h - 4 - lh, lw, lh)
+    return {"tilt": tilt_r, "corridor": corridor_r,
+            "capsule": capsule_r, "legend": legend_r,
+            "cap": cap_r}
+
+
+class PipDtoStructuredDisplay(unittest.TestCase):
+    """PiP/DTO 結構化顯示：kind 邊界、組合式短句、
+    layout 矩陣、Swift 接線靜態斷言。"""
+
+    def test_distance_display_kind_boundaries(self):
+        # precise 且 uncertainty<=1.5 才 integer
+        d = distance_display(5.0, 1.0, 5.0, True)
+        self.assertEqual(d["kind"], "integer")
+        self.assertLessEqual(d["uncertainty"], 1.5)
+        self.assertEqual(d["display"], 5.0)
+        # 遲滯帶：precise 閂未退但誤差大 -> interval
+        d = distance_display(5.0, 5.5, 5.0, True)
+        self.assertEqual(d["kind"], "interval")
+        self.assertGreater(d["uncertainty"], 1.5)
+        # poorGPS 保留區間，不丟成單點/只說誤差大
+        d = distance_display(5.0, 4.0, 10.0, False)
+        self.assertEqual(d["kind"], "interval")
+        self.assertIsNotNone(d["lo"])
+        # lo=0 明示可能腳邊
+        d = distance_display(2.0, 4.0, 10.0, False)
+        self.assertEqual(d["lo"], 0.0)
+        self.assertIn("腳邊", d["text"])
+        # uncertainty>6 / 朝向未知 -> unknown
+        self.assertEqual(
+            distance_display(5.0, 20.0, 30.0, False)["kind"],
+            "unknown")
+        self.assertEqual(
+            distance_display(5.0, 1.0, None, False)["kind"],
+            "unknown")
+        # onRoad / footEdge 分離
+        self.assertEqual(
+            distance_display(0, 1.0, 5.0, True,
+                             on_road=True)["kind"], "onRoad")
+        self.assertEqual(
+            distance_display(0.5, 1.0, 5.0, True)["kind"],
+            "footEdge")
+        # 平滑顯示量化 0.1、與 raw 差 <=0.51
+        d = distance_display(5.0, 1.0, 5.0, True,
+                             display_nearest_m=4.54)
+        self.assertEqual(d["display"], 4.5)
+        self.assertLessEqual(abs(d["display"] - 5.0), 0.51)
+        # uncertainty 向上捨入 0.1 不低報
+        d = distance_display(5.0, 1.01, 0.0, True)
+        self.assertGreaterEqual(d["uncertainty"], 1.01)
+        self.assertAlmostEqual(
+            d["uncertainty"] * 10,
+            round(d["uncertainty"] * 10), places=6)
+
+    def test_pip_label_composition_matrix(self):
+        base = {"running": True, "enabled": True,
+                "fresh": True, "precise": True,
+                "accuracyM": 1.0, "headingAccuracyDeg": 5.0}
+        # ok integer + side 後綴不取代前方、kind 降級
+        label, short, kind, fresh = pip_road_label(dict(
+            base, status="ok", distanceKind="integer",
+            displayNearestM=5.0, uncertaintyM=1.0,
+            sideDirection="right"))
+        self.assertEqual(label, "入路約5m·留意＋右緣")
+        self.assertEqual(kind, "degraded")
+        # ok integer 無 side/遲滯 -> info（永不綠）
+        self.assertEqual(pip_road_label(dict(
+            base, status="ok", distanceKind="integer",
+            displayNearestM=5.0, uncertaintyM=1.0))[2],
+            "info")
+        # 遲滯帶 integer 不白底
+        self.assertEqual(pip_road_label(dict(
+            base, status="ok", distanceKind="integer",
+            displayNearestM=5.0, uncertaintyM=1.4,
+            accuracyM=6.0))[2], "degraded")
+        # poorGPS interval 保留區間+側邊，短句保守
+        label, short, kind, _ = pip_road_label(dict(
+            base, status="poorGPS", precise=False,
+            distanceKind="interval", intervalLoM=2.0,
+            intervalHiM=7.0, sideDirection="left"))
+        self.assertEqual(label, "入路2–7m·誤差＋左緣")
+        self.assertEqual(short, "入路可能近至2m·誤差")
+        self.assertEqual(kind, "degraded")
+        # lo=0
+        label, short, _, _ = pip_road_label(dict(
+            base, status="poorGPS", precise=False,
+            distanceKind="interval", intervalLoM=0.0,
+            intervalHiM=7.0))
+        self.assertEqual(label, "入路可能腳邊–7m·誤差")
+        self.assertEqual(short, "入路可能腳邊·誤差")
+        # onRoad x side：onRoad 優先 unsafe
+        label, _, kind, _ = pip_road_label(dict(
+            base, status="onRoad", onRoad=True,
+            distanceKind="onRoad", sideDirection="right"))
+        self.assertIn("車道上", label)
+        self.assertEqual(kind, "unsafe")
+        # sideOnly 方向讀結構化欄位
+        label, _, kind, _ = pip_road_label(dict(
+            base, status="sideRoad",
+            distanceKind="sideOnly", sideDirection="left"))
+        self.assertEqual(label, "左側車路邊緣·留意")
+        self.assertEqual(kind, "degraded")
+        # poorGPS 無距離 / waiting / error 授權分流
+        self.assertIn("定位差", pip_road_label(dict(
+            base, status="poorGPS", precise=False,
+            distanceKind="none"))[0])
+        self.assertIn("未授權", pip_road_label(dict(
+            base, status="error",
+            authorizationIssue="denied"))[0])
+        self.assertIn("精確定位關閉", pip_road_label(dict(
+            base, status="waiting",
+            authorizationIssue="reducedAccuracy"))[0])
+        # 過期永不 info/白底
+        label, _, kind, fresh = pip_road_label(dict(
+            base, status="ok", fresh=False,
+            distanceKind="integer", displayNearestM=5.0,
+            uncertaintyM=1.0))
+        self.assertEqual(kind, "degraded")
+        self.assertFalse(fresh)
+        self.assertIn("過期", label)
+
+    def test_pip_layout_rect_matrix(self):
+        # 640x360/320x180/200x120/160x90 x 長文案：
+        # 矩形夾限不超窗、膠囊不撞 tilt、cap 避膠囊
+        for (w, h) in [(640, 360), (320, 180),
+                       (200, 120), (160, 90)]:
+            banner = min(40, max(22, h * 0.16))
+            ui = min(1, max(0.65, h / 300))
+            ego_y = h - min(20, max(8, h * 0.055))
+            scale = min(w / 8.4,
+                        (ego_y - banner
+                         - min(10, max(4, h * 0.025))) / 10.75)
+            layout = pip_layout(
+                w, h, banner, ui,
+                tilt=(44 * ui, 22 * ui),
+                corridor=(150 * ui, 18 * ui),
+                capsule=(min(190 * ui, w - 32), 15 * ui),
+                pad_x=8 * ui, pad_y=3 * ui,
+                legend=(min(260 * ui, w - 24), 12 * ui),
+                cap=(86 * ui, 15 * ui),
+                cap_top=ego_y - 6 * scale - 28 * ui)
+            for name, rect in layout.items():
+                if rect is None:
+                    continue
+                x, y, rw, rh = rect
+                self.assertGreaterEqual(x, 8, (w, h, name))
+                self.assertLessEqual(x + rw, w - 8 + 0.01,
+                                     (w, h, name))
+                self.assertGreaterEqual(y, banner + 4 - 0.01,
+                                        (w, h, name))
+                self.assertLessEqual(y + rh, h - 4 + 0.01,
+                                     (w, h, name))
+
+    def test_swift_wiring(self):
+        root = pathlib.Path(__file__).resolve().parent.parent
+        road = (root / "Sources/RoadAhead.swift").read_text()
+        for needle in ("var displayNearestM",
+                       "var uncertaintyM",
+                       "var distanceKind",
+                       "var intervalLoM",
+                       "var sideDirection",
+                       "var sideShallow",
+                       "static func distanceDisplay",
+                       's.distanceKind = "sideOnly"'):
+            self.assertIn(needle, road)
+        bridge = (root / "Sources/WebBridge.swift").read_text()
+        for needle in ("var displayNearestM: Double?",
+                       "var uncertaintyM: Double?",
+                       "var distanceKind: String?",
+                       "var sideDirection: String?",
+                       "var sideShallow: Bool?",
+                       "enum RoadSegmentPolygons",
+                       "0, 30, 1)", "0, 100, 1)",
+                       "abs(d - max($0, 0)) > 0.51"):
+            self.assertIn(needle, bridge)
+        engine = (root / "Sources/WarningEngine.swift") \
+            .read_text()
+        for needle in ("var pipDisplayState",
+                       "var roadPillText",
+                       "pipStatusText: String "
+                       "{ pipDisplayState.fullText }",
+                       "RoadSegmentPolygons.convert",
+                       "roadLabelShort: pipRoad.shortLabel",
+                       "roadFullText: pipRoad.fullText"):
+            self.assertIn(needle, engine)
+        # side 方向不從 statusText 猜左右
+        pip_label = engine[engine.index(
+            "private func pipRoadLabel()"):]
+        pip_label = pip_label[:pip_label.index(
+            "private func updatePiPWarningBanner")]
+        self.assertNotIn('contains("左側")', pip_label)
+        self.assertNotIn('contains("右側")', pip_label)
+        self.assertNotIn(".prefix(24)", pip_label)
+        pip = (root / "Sources/PiPController.swift").read_text()
+        for needle in ("var roadExpiresAtUptime",
+                       "var updatedAtUptime",
+                       "func roadStaleAt",
+                       "func isLiveAt",
+                       "struct PiPRadarLayout",
+                       "let headroomM = 0.75",
+                       "drawnEdgeGrades",
+                       "layout.reserveRects"):
+            self.assertIn(needle, pip)
+        # VO 覆寫行已刪、updateRadar 不補章
+        self.assertNotIn(
+            "accessibilityLabel = pendingRadar.roadLabel",
+            pip)
+        self.assertNotIn("stamped.updatedAt = Date()", pip)
+        self.assertNotIn("var roadExpiresAt: Date?", pip)
+
+
+class EvaluatePerfIncompleteDispatchI2(unittest.TestCase):
+    """I2：evaluate perf 語意等價預濾＋派工退避＋
+    舊投影/pending＋incomplete 兩級＋便宜併修。
+    工作量以確定性計數斷言，不靠計時。"""
+
+    CROSS = ([(-9, 5), (9, 5)], 4.0)
+
+    def test_perf_spatial_cull_worst_case_bounded(self):
+        # 256 條遠路（lat≈50）全 cull：records=0、
+        # culled=全部段數、seen/angle 仍插（遲滯鏈）。
+        ways = [([(50 + i * 0.01, j * 0.5)
+                   for j in range(32)], 4.0)
+                for i in range(256)]
+        angle_state = {}
+        result = evaluate_detail(ways, angle_state=angle_state)
+        self.assertEqual(result["work"]["records"], 0)
+        self.assertEqual(result["work"]["culled"], 256 * 31)
+        self.assertIsNone(result["nearest"])
+        self.assertEqual(len(angle_state), 0)  # mode None
+        # 近路不被 cull 誤殺：同批加一條前方橫路
+        result = evaluate_detail([self.CROSS] + ways[:255])
+        self.assertAlmostEqual(result["nearest"], 3.0)
+        self.assertGreater(result["work"]["culled"], 7000)
+
+    def test_perf_covered_budget_fail_open_bounded(self):
+        # 256 個 256 邊 area 表面、段落入比例小：
+        # 邊測試預算封頂、超支 fail-open 不抑制。
+        surfaces = []
+        for k in range(1024):
+            poly = [(8 * math.cos(2 * math.pi * i / 256),
+                     5 + 8 * math.sin(2 * math.pi * i / 256))
+                    for i in range(256)]
+            surfaces.append((poly, "residential", None, 1.0,
+                             poly_bbox(poly), []))
+        budget = [COVERED_WORK_BUDGET]
+        exhausted = [False]
+        covered = centerline_covered_by_area(
+            (-30, 12), (30, 12), "residential", surfaces,
+            budget, exhausted)
+        self.assertFalse(covered)  # fail-open 不漏路
+        self.assertTrue(exhausted[0])
+        spent = COVERED_WORK_BUDGET - budget[0]
+        # 超支至多多花一次中點檢查（256 邊）
+        self.assertLessEqual(spent, COVERED_WORK_BUDGET + 256)
+
+    def test_perf_nearest_segments_bucket_bounded(self):
+        # 512 段散布格點：近重複只比鄰格，檢查數
+        # 遠小於全比 512^2/2。
+        entries = []
+        for i in range(256):
+            lat = (i % 32) * 1.0 - 16
+            fwd = (i // 32) * 1.0
+            poly = [(lat, fwd), (lat + 0.4, fwd),
+                    (lat + 0.4, fwd + 0.4), (lat, fwd + 0.4)]
+            entries.append((float(i), poly, "default"))
+            # 近重複偏移段：必落 centroid 鄰格被比對
+            entries.append((float(i) + 0.5,
+                            [(x + 0.05, y) for x, y in poly],
+                            "default"))
+        work = {}
+        segs = nearest_segments(entries, work)
+        self.assertEqual(len(segs), MAX_SEGMENTS)
+        self.assertGreater(work["near_dup_checks"], 0)
+        self.assertLess(work["near_dup_checks"], 512 * 20)
+
+    def test_perf_covered_cache_hit_neighbor(self):
+        # 鄰段擴展重查同段走 SegmentKey 快取。
+        area = ([(2, 3), (5, 3), (5, 7), (2, 7)], 0, True,
+                "area", "residential", [])
+        road = ([(-9, 5), (9, 5), (0, 12)], 2.0,
+                False, "default", "residential")
+        result = evaluate_detail([area, road])
+        self.assertIsNotNone(result["nearest"])
+        self.assertGreaterEqual(
+            result["work"]["covered_cache_hits"], 1)
+
+    def test_incomplete_far_does_not_block_no_road(self):
+        far, relevant = classify_incomplete(
+            incomplete=True,
+            dropped_nearest_dist_from_center_m=50.0,
+            user_dist_from_center_m=10.0)
+        self.assertEqual((far, relevant), (True, False))
+        result = evaluate_detail(
+            [], cache_incomplete=True,
+            dropped_nearest_dist_from_center_m=50.0,
+            user_dist_from_center_m=10.0)
+        self.assertTrue(result["incomplete_far"])
+        self.assertFalse(result["incomplete_relevant"])
+
+    def test_incomplete_relevant_blocks_and_unknown(self):
+        # 距離近、未知、way-only（只標 incomplete）
+        # 皆 Relevant；stride 偏差分級。
+        for kwargs in (
+                {"incomplete": True,
+                 "dropped_nearest_dist_from_center_m": 15.0,
+                 "user_dist_from_center_m": 10.0},
+                {"incomplete": True,
+                 "dropped_nearest_dist_from_center_m": 100.0,
+                 "relevance_unknown": True},
+                {"incomplete": True}):
+            far, relevant = classify_incomplete(**kwargs)
+            self.assertTrue(relevant, kwargs)
+        self.assertEqual(classify_incomplete(
+            stride_max_deviation_m=0.2), (True, False))
+        self.assertEqual(classify_incomplete(
+            stride_max_deviation_m=0.5,
+            stride_deviation_dist_from_center_m=50.0,
+            user_dist_from_center_m=10.0), (True, False))
+        self.assertEqual(classify_incomplete(
+            stride_max_deviation_m=0.5), (False, True))
+        result = evaluate_detail([], cache_incomplete=True)
+        self.assertTrue(result["incomplete_relevant"])
+
+    def test_incomplete_relevant_with_road_suffix_wiring(self):
+        result = evaluate_detail(
+            [self.CROSS], cache_incomplete=True)
+        self.assertAlmostEqual(result["nearest"], 3.0)
+        self.assertTrue(result["incomplete_relevant"])
+        swift = (pathlib.Path(__file__).resolve().parent.parent
+                 / "Sources" / "RoadAhead.swift").read_text()
+        # 有路維持狀態加後綴、無路 waiting＋suppression
+        self.assertIn("·地圖不完整", swift)
+        self.assertIn(
+            "let incompleteNoRoad = "
+            "evaluation.incompleteRelevant", swift)
+        self.assertIn('incompleteNoRoad ? "incomplete"',
+                      swift)
+        self.assertIn("var incompleteFar: Bool", swift)
+        self.assertIn("var incompleteRelevant: Bool", swift)
+
+    def test_hole_overlimit_marked_incomplete(self):
+        holes = [[(i, 4), (i + 0.5, 4), (i + 0.5, 4.5)]
+                 for i in range(MAX_HOLES_PER_WAY + 1)]
+        near_area = ([(-4, 3), (4, 3), (4, 9), (-4, 9)],
+                     0, True, "area", "residential", holes)
+        result = evaluate_detail([near_area])
+        self.assertIsNone(result["nearest"])
+        self.assertTrue(result["incomplete_relevant"])
+        far_holes = [[(50 + i, 50), (50.5 + i, 50),
+                      (50.5 + i, 50.5)]
+                     for i in range(MAX_HOLES_PER_WAY + 1)]
+        far_area = ([(46, 46), (54, 46), (54, 54), (46, 54)],
+                    0, True, "area", "residential", far_holes)
+        result = evaluate_detail([far_area])
+        self.assertTrue(result["incomplete_far"])
+        self.assertFalse(result["incomplete_relevant"])
+
+    def test_dispatch_interval_and_completion_decision(self):
+        self.assertEqual(
+            evaluate_dispatch_interval_s(0.2, 0.05), 0.2)
+        self.assertEqual(
+            evaluate_dispatch_interval_s(0.2, 1.0), 1.0)
+        self.assertEqual(
+            evaluate_dispatch_interval_s(0.2, 5.0), 2.0)
+        self.assertEqual(
+            evaluate_dispatch_interval_s(1.0, 0.5), 1.0)
+        self.assertEqual(evaluation_completion_decision(
+            True, 0.5, True), "publish")
+        self.assertEqual(evaluation_completion_decision(
+            True, 2.0, True), "skip_stale_publish")
+        self.assertEqual(evaluation_completion_decision(
+            True, 2.0, False), "publish")
+        self.assertEqual(evaluation_completion_decision(
+            False, 0.1, True), "invalid")
+
+    def test_pending_priority_and_backoff_wiring(self):
+        swift = (pathlib.Path(__file__).resolve().parent.parent
+                 / "Sources" / "RoadAhead.swift").read_text()
+        complete = swift.split(
+            "private func completeEvaluation(", 1)[1].split(
+            "private func finishEvaluation(", 1)[0]
+        # pending 先取走、舊投影注入 latch、pending
+        # 先派不被 recompute 插隊、失效同輸入退避
+        self.assertLess(complete.index("var pending ="),
+                        complete.index("let decision ="))
+        self.assertIn(": updatedTriggerState", complete)
+        self.assertLess(
+            complete.index("dispatchEvaluation(pending)"),
+            complete.index("recompute(force: true)"))
+        self.assertIn("invalidEvaluationFingerprint", complete)
+        self.assertIn("invalidEvaluationBackoffUntil", complete)
+        dispatch = swift.split(
+            "private func dispatchEvaluation(", 1)[1].split(
+            "private func scheduleEvaluationWakeup(", 1)[0]
+        self.assertIn("evaluateDispatchIntervalS", dispatch)
+        self.assertIn("scheduleEvaluationWakeup", dispatch)
+        self.assertIn("lastEvaluateDurationS", dispatch)
+        # resetRoadLatch 丟 pending 保留
+        reset = swift.split(
+            "private func resetRoadLatch(", 1)[1].split(
+            "private func resetHysteresisState()", 1)[0]
+        self.assertIn("pendingEvaluation = nil", reset)
+
+    def test_empty_area_first_does_not_block(self):
+        empty_area = ([], 0, True, "area", "residential", [])
+        result = evaluate_detail([empty_area, self.CROSS])
+        self.assertAlmostEqual(result["nearest"], 3.0)
+        self.assertTrue(result["incomplete_relevant"])
+
+    def test_touches_does_not_inherit_latch(self):
+        contributor = [(-1, 5), (1, 5), (1, 5.3), (-1, 5.3)]
+        touches = [(0, 5), (2, 5), (2, 5.3), (0, 5.3)]
+        # 前方交集 0.3：進門檻 0.5 不過、退門檻 0.25 過
+        quals = centerline_qualifying(
+            [contributor, touches], keys=["a", "b"],
+            latched={"b"})
+        self.assertEqual(quals, [])
+        quals = centerline_qualifying(
+            [contributor, touches], keys=["a", "b"],
+            latched={"a"})
+        self.assertEqual(len(quals), 1)
+        self.assertIn(1, quals[0][3])  # touches 併入顯示
+
+    def test_hole_assigned_to_owning_lobe_only(self):
+        # T 自觸兩 lobe（下 fwd2-6、上 fwd6-10），
+        # 洞在上 lobe：下 lobe 照畫不被異地洞擋。
+        ring = [(-4, 2), (4, 2), (4, 10), (-4, 10),
+                (-4, 6), (4, 6)]
+        hole = [(-1, 7), (1, 7), (1, 9), (-1, 9)]
+        result = evaluate_detail(
+            [(ring, 0, True, "area", "residential", [hole])])
+        self.assertAlmostEqual(result["nearest"], 2.0)
+        self.assertTrue(result["segs"])
 
 
 if __name__ == "__main__":

@@ -11,6 +11,10 @@ import CoreMotion
 /// effWalk = clamp(max(設定步速, warningSpeed), 0.6, 2.6)，
 /// 低估/凍結/室內失效只會回到設定步速，永不壓低警告。
 /// 靜止只作顯示，不抑制任何警告（對向接近靠實測 closing）。
+/// 授權/精度/暫停與 RoadAhead 共用 SharedLocation
+/// 語意（第21項後半）：授權狀態讀共用中心、精度走
+/// 同一降載表、critical 停 GPS（pedometer 不需定位
+/// 授權、繼續量測，文案明示來源）。
 @MainActor
 final class SpeedFusionProvider: NSObject, CLLocationManagerDelegate {
     struct Estimate {
@@ -23,8 +27,16 @@ final class SpeedFusionProvider: NSObject, CLLocationManagerDelegate {
 
     var onEstimate: ((Estimate?) -> Void)?
     var onStatus: ((String) -> Void)?
+    /// 步態授權/錯誤狀態變化通知 Engine 重推導
+    /// guidance（probe 完成、pedometer error）。
+    var onMotionStateChange: (() -> Void)?
+    /// 步態問題（拒絕/不支援/量測錯誤），進
+    /// guidance 與 status 文案，不吞 error。
+    private(set) var motionIssue: String?
 
     private var locationManager: CLLocationManager?
+    // 已套用到 manager 的共用降載參數（中心廣播更新）。
+    private var appliedLoad: RoadAhead.LoadParams?
     private let pedometer = CMPedometer()
     private var running = false
     private var generation = 0
@@ -41,18 +53,91 @@ final class SpeedFusionProvider: NSObject, CLLocationManagerDelegate {
     private var peakAtUptime: TimeInterval = 0
     private var strideM = 0.72
 
+    // 發布節流（不合併回呼數學，融合每筆照算）：
+    // warningSpeed 上升 >0.05 立即發布（警告只能
+    // 提前、不得延遲速度上升），其餘估計發布合併
+    // 約 5Hz（尾隨補送最新筆）；status 文案 1Hz
+    // 且量化後相同不發。nil 估計（停止/撤銷）立即。
+    private var lastPublishedWarningMps: Double?
+    private var lastEstimatePublishUptime: TimeInterval = -1e9
+    private var pendingEstimate: Estimate?
+    private var estimateTrailing: Task<Void, Never>?
+    private var lastStatusText: String?
+    private var lastStatusPublishUptime: TimeInterval = -1e9
+    private var statusTrailing: Task<Void, Never>?
+
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
-    var authorizationStatus: CLAuthorizationStatus {
-        locationManager?.authorizationStatus ?? .notDetermined
+    override init() {
+        super.init()
+        // 共用授權/降載廣播：另一開關取得/失去授權、
+        // 熱/低電量變化時本消費者同步反應（第21項後半）。
+        SharedLocationAuthorization.shared
+            .registerAuthorizationHandler { [weak self] state in
+                self?.handleAuthorization(state)
+            }
+        SharedLocationAuthorization.shared
+            .registerLoadHandler { [weak self] load in
+                self?.handleLoad(load)
+            }
     }
 
-    /// 唯一權限請求點：使用者把開關關→開的明確手勢。
-    func requestAuthorizationIfNeeded() {
-        let manager = ensureManager()
-        if manager.authorizationStatus == .notDetermined {
-            manager.requestWhenInUseAuthorization()
+    /// 共用授權狀態（中心現值）：manager 未建立也
+    /// 不假報 notDetermined。
+    var authorizationStatus: CLAuthorizationStatus {
+        SharedLocationAuthorization.shared.state.status
+    }
+
+    /// 步態授權狀態（CMPedometer 現值）：協調者
+    /// guidance 推導與 start 閘門共用。不支援步數
+    /// 計量回 unavailable，不假報 notDetermined。
+    var motionAuthorizationState: MotionAuthorizationState {
+        guard CMPedometer.isStepCountingAvailable() else {
+            return .unavailable
         }
+        switch CMPedometer.authorizationStatus() {
+        case .notDetermined: return .notDetermined
+        case .restricted: return .restricted
+        case .denied: return .denied
+        case .authorized: return .authorized
+        @unknown default: return .restricted
+        }
+    }
+
+    /// 步態授權 probe：只有 AuthorizationCoordinator
+    /// 在 idle redeem/「授權步態」按鈕時呼叫，消費者
+    /// 不得自行 request。以短窗 query 觸發系統授權
+    /// 框（真機未驗：query 是否必跳框需真機確認，
+    /// 若不跳，guidance 按鈕仍在、可重按）；回 true
+    /// 表示 probe 實際發出，協調者才清 pending。
+    /// 完成/錯誤都記錄 motionIssue 並通知 Engine，
+    /// 不吞 error；不啟動持續更新（偵測 start 才啟）。
+    @discardableResult
+    func probeMotionAuthorization() -> Bool {
+        guard motionAuthorizationState == .notDetermined
+        else { return false }
+        let to = Date()
+        pedometer.queryPedometerData(
+            from: to.addingTimeInterval(-60), to: to
+        ) { [weak self] _, error in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let error {
+                    self.motionIssue = "步態量測錯誤："
+                        + error.localizedDescription
+                } else if self.motionAuthorizationState
+                            == .authorized {
+                    self.motionIssue = nil
+                }
+                self.onMotionStateChange?()
+                self.emitStatus()
+            }
+        }
+        return true
+    }
+
+    /// Engine 協調動作後刷新 status 文案（節流內）。
+    func refreshStatus() {
         emitStatus()
     }
 
@@ -60,14 +145,59 @@ final class SpeedFusionProvider: NSObject, CLLocationManagerDelegate {
         if let locationManager { return locationManager }
         let manager = CLLocationManager()
         manager.delegate = self
-        manager.desiredAccuracy = kCLLocationAccuracyBest
-        manager.activityType = .fitness
-        manager.distanceFilter = kCLDistanceFilterNone
-        manager.pausesLocationUpdatesAutomatically = false
-        manager.allowsBackgroundLocationUpdates = false
-        manager.showsBackgroundLocationIndicator = false
+        // 精度/暫停/filter 與 RoadAhead 同一政策
+        // （降載表），不再恆 Best 抵銷降載。
+        let load = SharedLocationAuthorization.shared
+            .currentLoadParams()
+        appliedLoad = load
+        SharedLocationPolicy.configure(manager, load: load)
         locationManager = manager
         return manager
+    }
+
+    /// 共用授權變化：可用且偵測中才啟 GPS；拒絕/受限/
+    /// 精確關閉停 GPS 並清 GPS 融合狀態（舊峰值不得
+    /// 在重新授權後復活），pedometer 下一筆重新融合，
+    /// 警告下限恆為設定步速。notDetermined 不清步態
+    /// 融合（步態不需定位授權）。
+    private func handleAuthorization(
+        _ state: SharedLocationAuthorizationState) {
+        let load = appliedLoad
+            ?? SharedLocationAuthorization.shared
+                .currentLoadParams()
+        if SharedLocationPolicy.shouldRunLocationUpdates(
+            issue: state.issue, load: load) {
+            if running { ensureManager().startUpdatingLocation() }
+        } else if let issue = state.issue,
+                  issue != .notDetermined {
+            locationManager?.stopUpdatingLocation()
+            vHat = nil
+            peakSpeed = 0
+            lastGPSUptime = -1e9
+            publishEstimate(nil)
+        }
+        emitStatus()
+    }
+
+    /// 共用降載變化：套用精度/暫停；critical 停 GPS
+    /// （pedometer 繼續），恢復且授權可用才重啟。
+    private func handleLoad(_ load: RoadAhead.LoadParams) {
+        appliedLoad = load
+        if let locationManager {
+            SharedLocationPolicy.applyLoad(
+                locationManager, load: load)
+        }
+        if load.suspended {
+            locationManager?.stopUpdatingLocation()
+        } else if running,
+                  SharedLocationPolicy
+                    .shouldRunLocationUpdates(
+                        issue: SharedLocationAuthorization
+                            .shared.state.issue,
+                        load: load) {
+            ensureManager().startUpdatingLocation()
+        }
+        emitStatus()
     }
 
     func start() {
@@ -79,21 +209,57 @@ final class SpeedFusionProvider: NSObject, CLLocationManagerDelegate {
         peakSpeed = 0
         lastStepCount = nil
         lastStepChangeUptime = now
+        // 降載背靠刷新（通知遺漏時）；廣播 handler
+        // 可能先啟 GPS，下方重複 start 無害。
+        SharedLocationAuthorization.shared.refreshLoad()
         let manager = ensureManager()
-        if manager.authorizationStatus == .authorizedWhenInUse
-            || manager.authorizationStatus == .authorizedAlways {
+        let load = appliedLoad
+            ?? SharedLocationAuthorization.shared
+                .currentLoadParams()
+        if SharedLocationPolicy.shouldRunLocationUpdates(
+            issue: SharedLocationAuthorization.shared
+                .state.issue,
+            load: load) {
             manager.startUpdatingLocation()
         }
-        if CMPedometer.isStepCountingAvailable() {
+        // 步態授權閘門：notDetermined 偵測中不
+        // startUpdates 免跳授權框（pending 由協調者
+        // 停止後 redeem）；denied/restricted/
+        // unavailable 產生 motionIssue 進 guidance，
+        // GPS 仍照常、警告下限恆為設定步速。
+        switch motionAuthorizationState {
+        case .authorized:
+            motionIssue = nil
             let gen = generation
-            pedometer.startUpdates(from: Date()) { [weak self] data, _ in
-                guard let data else { return }
+            pedometer.startUpdates(from: Date()) {
+                [weak self] data, error in
                 Task { @MainActor [weak self] in
                     guard let self, self.running,
                           self.generation == gen else { return }
+                    if let error {
+                        // error 不吞：記錄並呈現。
+                        self.motionIssue = "步態量測錯誤："
+                            + error.localizedDescription
+                        self.onMotionStateChange?()
+                        self.emitStatus()
+                        return
+                    }
+                    guard let data else { return }
+                    if self.motionIssue != nil {
+                        self.motionIssue = nil
+                        self.onMotionStateChange?()
+                    }
                     self.handlePedometer(data)
                 }
             }
+        case .notDetermined:
+            motionIssue = nil
+        case .denied, .restricted:
+            motionIssue = "步態授權未開啟：步態量測"
+                + "不可用，請至系統設定開啟「健身與運動」"
+        case .unavailable:
+            motionIssue = "此裝置不支援步數計量："
+                + "步態量測不可用"
         }
         emitStatus()
     }
@@ -106,7 +272,7 @@ final class SpeedFusionProvider: NSObject, CLLocationManagerDelegate {
         pedometer.stopUpdates()
         vHat = nil
         peakSpeed = 0
-        onEstimate?(nil)
+        publishEstimate(nil)
         emitStatus()
     }
 
@@ -131,26 +297,29 @@ final class SpeedFusionProvider: NSObject, CLLocationManagerDelegate {
     nonisolated func locationManagerDidChangeAuthorization(
         _ manager: CLLocationManager
     ) {
-        let status = manager.authorizationStatus
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            if self.running,
-               status == .authorizedWhenInUse
-                || status == .authorizedAlways {
-                self.locationManager?.startUpdatingLocation()
-            }
-            if status == .denied || status == .restricted {
-                self.locationManager?.stopUpdatingLocation()
-                self.onEstimate?(nil)
-            }
-            self.emitStatus()
+        // 回報共用中心去重廣播，兩消費者同步反應；
+        // 本類反應在 handleAuthorization。
+        Task { @MainActor in
+            SharedLocationAuthorization.shared
+                .noteAuthorizationChange()
         }
     }
 
     nonisolated func locationManager(
         _ manager: CLLocationManager, didFailWithError error: Error
     ) {
-        // locationUnknown 為暫時性：靠新鮮度過期自然回退，不處理。
+        // 共用失敗分類（第21項後半）：locationUnknown
+        // 暫時性靠新鮮度過期回退（與 RoadAhead 同）；
+        // denied 走授權路徑回報中心；其餘靠估計過期
+        // 回設定步速（明示差異：RoadAhead latch 清
+        // 投影，本類不 latch）。
+        guard SharedLocationPolicy.failureKind(error: error)
+            == .denied else { return }
+        Task { @MainActor [weak self] in
+            self?.locationManager?.stopUpdatingLocation()
+            SharedLocationAuthorization.shared
+                .noteAuthorizationChange()
+        }
     }
 
     private func handleGPS(speed: Double, speedAcc: Double,
@@ -239,7 +408,7 @@ final class SpeedFusionProvider: NSObject, CLLocationManagerDelegate {
         let stationary = clamped < 0.2
             && (source == "gps"
                 || t - lastStepChangeUptime > 2.0)
-        onEstimate?(Estimate(
+        publishEstimate(Estimate(
             speedMps: clamped,
             warningSpeedMps: min(peakSpeed + 0.5 * accuracy, 2.6),
             source: stationary ? "stationary" : source,
@@ -248,24 +417,135 @@ final class SpeedFusionProvider: NSObject, CLLocationManagerDelegate {
         emitStatus()
     }
 
-    private func emitStatus() {
+    /// 估計發布節流：融合每筆照算、發布合併約
+    /// 5Hz；warningSpeed 較上次發布上升 >0.05
+    /// 立即發布（警告只能提前，不得延遲上升）；
+    /// nil 立即發布並清節流狀態。
+    private func publishEstimate(_ estimate: Estimate?) {
+        guard let estimate else {
+            estimateTrailing?.cancel()
+            estimateTrailing = nil
+            pendingEstimate = nil
+            lastPublishedWarningMps = nil
+            lastEstimatePublishUptime = -1e9
+            onEstimate?(nil)
+            return
+        }
+        let t = now
+        let rise = estimate.warningSpeedMps
+            - (lastPublishedWarningMps ?? -Double.infinity)
+        if rise > 0.05
+            || t - lastEstimatePublishUptime >= 0.2 {
+            estimateTrailing?.cancel()
+            estimateTrailing = nil
+            pendingEstimate = nil
+            lastPublishedWarningMps =
+                estimate.warningSpeedMps
+            lastEstimatePublishUptime = t
+            onEstimate?(estimate)
+            return
+        }
+        pendingEstimate = estimate
+        guard estimateTrailing == nil else { return }
+        let delay = max(
+            0, lastEstimatePublishUptime + 0.2 - t)
+        let gen = generation
+        estimateTrailing = Task { @MainActor [weak self] in
+            try? await Task.sleep(
+                nanoseconds: UInt64(delay * 1e9))
+            guard !Task.isCancelled, let self,
+                  self.generation == gen,
+                  let pending = self.pendingEstimate
+            else { return }
+            self.estimateTrailing = nil
+            self.pendingEstimate = nil
+            self.lastPublishedWarningMps =
+                pending.warningSpeedMps
+            self.lastEstimatePublishUptime = self.now
+            self.onEstimate?(pending)
+        }
+    }
+
+    private func emitStatus(force: Bool = false) {
+        // 文案與共用授權/降載/步態狀態同源：拒絕/
+        // 精確關閉/過熱停 GPS/步態未授權都明示，
+        // 步態量測中標明來源，不再一律「未授權，
+        // 使用設定步速」掩蓋步態實際在量測（或反之）。
+        // 發布節流：量化（0.1 公尺/秒）後相同不發，
+        // 其餘 1Hz 合併，尾隨以當下狀態重算不送舊文。
+        let state = SharedLocationAuthorization.shared.state
+        let fresh = running && vHat != nil
+            && now - lastFusionUptime <= 4.0
+        let freshText = fresh
+            ? String(format: "%.1f 公尺/秒（%@）", vHat!,
+                     now - lastGPSUptime <= 4.0
+                        ? "GPS" : "步態")
+            : nil
         let text: String
-        switch authorizationStatus {
+        switch state.issue {
         case .denied, .restricted:
-            text = "自動步速：定位未授權，使用設定步速"
+            text = freshText.map {
+                "自動步速：定位未授權，步態量測 \($0)"
+            } ?? "自動步速：定位未授權，使用設定步速"
+        case .reducedAccuracy:
+            text = freshText.map {
+                "自動步速：精確定位已關閉，步態量測 \($0)，"
+                    + "請至系統設定開啟精確位置"
+            } ?? "自動步速：精確定位已關閉，使用設定步速，"
+                + "請至系統設定開啟精確位置"
         case .notDetermined:
-            text = "自動步速：待授權定位"
-        default:
-            if !running {
+            text = freshText.map {
+                "自動步速：待授權定位，步態量測 \($0)"
+            } ?? "自動步速：待授權定位"
+        case nil:
+            if appliedLoad?.suspended == true {
+                text = freshText.map {
+                    "自動步速：裝置過熱，GPS 已暫停，"
+                        + "步態量測 \($0)"
+                } ?? "自動步速：裝置過熱，GPS 已暫停，"
+                    + "使用設定步速"
+            } else if !running {
                 text = "自動步速：偵測啟動後量測（GPS＋步態）"
-            } else if let v = vHat, now - lastFusionUptime <= 4.0 {
-                let src = now - lastGPSUptime <= 4.0 ? "GPS" : "步態"
-                text = String(
-                    format: "自動步速：%.1f 公尺/秒（%@）", v, src)
+            } else if let freshText {
+                text = "自動步速：" + freshText
             } else {
                 text = "自動步速：訊號不足，使用設定步速"
             }
         }
-        onStatus?(text)
+        var fullText = text
+        switch motionAuthorizationState {
+        case .denied, .restricted:
+            fullText += "；步態未授權，請至系統設定"
+                + "開啟「健身與運動」"
+        case .unavailable:
+            fullText += "；此裝置不支援步數計量"
+        case .notDetermined:
+            fullText += "；步態待授權"
+        case .authorized:
+            if let motionIssue {
+                fullText += "；" + motionIssue
+            }
+        }
+        guard fullText != lastStatusText else { return }
+        let t = now
+        if !force, t - lastStatusPublishUptime < 1.0 {
+            guard statusTrailing == nil else { return }
+            let delay = max(
+                0, lastStatusPublishUptime + 1.0 - t)
+            statusTrailing = Task { @MainActor [weak self] in
+                try? await Task.sleep(
+                    nanoseconds: UInt64(delay * 1e9))
+                guard !Task.isCancelled, let self
+                else { return }
+                self.statusTrailing = nil
+                self.emitStatus(force: true)
+            }
+            return
+        }
+        statusTrailing?.cancel()
+        statusTrailing = nil
+        lastStatusText = fullText
+        lastStatusPublishUptime = t
+        onStatus?(fullText)
     }
 }

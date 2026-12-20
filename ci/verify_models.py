@@ -74,6 +74,12 @@ IO_EXPECT = {
         "single_array_output": False,
         "depth_shape": False,
         "class_labels": COCO_CLASS_LABELS,
+        # NMS 契約固定 iou=0.5/conf=0.25：pipeline
+        # nonMaximumSuppression 預設值與 feature 名稱
+        # 精確斷言（_nms_errors），兩路輸入須存在、
+        # optional、doubleType。
+        "nms_thresholds": {"iouThreshold": 0.5,
+                           "confidenceThreshold": 0.25},
     },
     "Models/YOLO26nDepth.mlpackage": {
         "image_input": ("image", 768, 768),
@@ -89,6 +95,18 @@ IO_EXPECT = {
         "depth_shape": False,
         "class_labels": None,
         "image_output": True,
+        # V2 介面收緊對齊 Swift：輸入恰一路名 image、
+        # 必填、恰 518x392、colorSpace 0（未指定）/
+        # RGB(20)/BGR(30)（Swift pixel format 0 或
+        # 32-bit 四通道）；輸出恰一路名 depth、image、
+        # 恰 518x392、colorSpace GRAYSCALE(10)/
+        # GRAYSCALE_FLOAT16(40)/GRAYSCALE_FLOAT32(50)
+        # （OneComponent8/16Half/32Float）。Bundled
+        # 實檔：in RGB(20)、out GRAYSCALE_FLOAT16(40)。
+        "exact_inputs": ["image"],
+        "input_color_spaces": {0, 20, 30},
+        "image_output_size": (518, 392),
+        "output_color_spaces": {10, 40, 50},
     },
     # DA3-Small 契約：image 504x504 -> depth_inv multiArray
     # 恰 [1,504,504]（exact_shape，不接受 [504,504]/
@@ -329,6 +347,50 @@ def _effective_shape(feat) -> list:
     return out
 
 
+def _nms_errors(model: str, spec, want_defaults: dict) -> list:
+    """NMS 契約精確斷言：spec 須為 pipeline、恰一個
+    nonMaximumSuppression、iou/confidence feature 名稱
+    恰 iouThreshold/confidenceThreshold、烘入預設值恰
+    iou=0.5/conf=0.25、輸出名稱恰 coordinates/
+    confidence。任一不符回錯誤（拒絕驗證，不放寬）；
+    proto 欄位讀不到同樣 fail-closed。"""
+    try:
+        if spec.WhichOneof("Type") != "pipeline":
+            return [f"{model}: spec type "
+                    f"{spec.WhichOneof('Type')!r}, expected "
+                    "pipeline with baked-in NMS"]
+        layers = [sub.nonMaximumSuppression
+                  for sub in spec.pipeline.models
+                  if sub.WhichOneof("Type")
+                  == "nonMaximumSuppression"]
+        if len(layers) != 1:
+            return [f"{model}: expected exactly 1 "
+                    f"nonMaximumSuppression layer, found "
+                    f"{len(layers)}"]
+        nms = layers[0]
+        defaults = {
+            nms.iouThresholdInputFeatureName: nms.iouThreshold,
+            nms.confidenceThresholdInputFeatureName:
+                nms.confidenceThreshold,
+        }
+        outputs = {nms.coordinatesOutputFeatureName,
+                   nms.confidenceOutputFeatureName}
+    except Exception as exc:
+        return [f"{model}: cannot parse NMS pipeline: {exc}"]
+    errors = []
+    if defaults != want_defaults:
+        errors.append(
+            f"{model}: NMS threshold defaults {defaults}, "
+            f"expected exactly {want_defaults} "
+            "(iou=0.5/conf=0.25 contract)")
+    if outputs != {"coordinates", "confidence"}:
+        errors.append(
+            f"{model}: NMS output feature names "
+            f"{sorted(outputs)}, expected exactly "
+            "['confidence', 'coordinates']")
+    return errors
+
+
 def verify_io(models_dir: Path = ROOT / "Models", only=None) -> list:
     """回傳錯誤清單；coremltools 缺席時回傳一筆錯誤（呼叫端決定是否致命）。
 
@@ -383,6 +445,47 @@ def verify_io(models_dir: Path = ROOT / "Models", only=None) -> list:
                 errors.append(
                     f"{model}: image input is {got[0]}x{got[1]}, "
                     f"expected {width}x{height} (wrong imgsz?)")
+            if feat.type.isOptional:
+                errors.append(
+                    f"{model}: image input '{name}' must be "
+                    "required, not optional")
+            if expect.get("input_color_spaces") is not None \
+                    and feat.type.imageType.colorSpace \
+                    not in expect["input_color_spaces"]:
+                errors.append(
+                    f"{model}: image input colorSpace "
+                    f"{feat.type.imageType.colorSpace}, expected "
+                    f"one of {sorted(expect['input_color_spaces'])} "
+                    "(0/RGB/BGR; Swift pixel format 0 or "
+                    "32-bit four-channel)")
+        if expect.get("exact_inputs") is not None \
+                and sorted(inputs) != sorted(expect["exact_inputs"]):
+            errors.append(
+                f"{model}: inputs {sorted(inputs)}, expected "
+                f"exactly {sorted(expect['exact_inputs'])}")
+        if expect.get("nms_thresholds"):
+            # 兩路 NMS 輸入須存在、optional、doubleType，
+            # 輸入集合恰 image+兩門檻（與 Detector 一致）；
+            # pipeline 預設值/名稱精確斷言見 _nms_errors。
+            want_inputs = {"image"} | set(expect["nms_thresholds"])
+            if set(inputs) != want_inputs:
+                errors.append(
+                    f"{model}: inputs {sorted(inputs)}, expected "
+                    f"exactly {sorted(want_inputs)}")
+            for thr_name in expect["nms_thresholds"]:
+                thr = inputs.get(thr_name)
+                if thr is None:
+                    errors.append(
+                        f"{model}: NMS input '{thr_name}' missing")
+                elif thr.type.WhichOneof("Type") != "doubleType" \
+                        or not thr.type.isOptional:
+                    errors.append(
+                        f"{model}: NMS input '{thr_name}' must "
+                        "be optional doubleType, found "
+                        f"{thr.type.WhichOneof('Type')!r} "
+                        f"optional={thr.type.isOptional}")
+            errors += _nms_errors(
+                model, spec, expect["nms_thresholds"])
         array_outputs = {n: f for n, f in outputs.items()
                          if f.type.WhichOneof("Type") == "multiArrayType"}
         if expect["single_array_output"]:
@@ -409,6 +512,27 @@ def verify_io(models_dir: Path = ROOT / "Models", only=None) -> list:
                 if feat is None or feat.type.WhichOneof("Type") != "imageType":
                     errors.append(
                         f"{model}: output '{out_name}' is not image")
+                    continue
+                if expect.get("image_output_size") is not None:
+                    got = (feat.type.imageType.width,
+                           feat.type.imageType.height)
+                    if got != expect["image_output_size"]:
+                        errors.append(
+                            f"{model}: output '{out_name}' is "
+                            f"{got[0]}x{got[1]}, expected exactly "
+                            f"{expect['image_output_size'][0]}x"
+                            f"{expect['image_output_size'][1]}")
+                if expect.get("output_color_spaces") is not None \
+                        and feat.type.imageType.colorSpace \
+                        not in expect["output_color_spaces"]:
+                    errors.append(
+                        f"{model}: output '{out_name}' colorSpace "
+                        f"{feat.type.imageType.colorSpace}, "
+                        "expected one of "
+                        f"{sorted(expect['output_color_spaces'])} "
+                        "(GRAYSCALE/GRAYSCALE_FLOAT16/"
+                        "GRAYSCALE_FLOAT32 = OneComponent8/"
+                        "16Half/32Float)")
         for out_name, feat in check:
             if feat.type.WhichOneof("Type") != "multiArrayType":
                 errors.append(

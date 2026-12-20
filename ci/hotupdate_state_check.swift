@@ -415,6 +415,104 @@ struct HotUpdateStateCheck {
                 v, than: fx.bundled),
               "dist version newer than bundled marker")
 
+        // --- rejectedParameterKeys 行為案（參數整組驗證
+        // 單一入口此前無行為測試，只有 needle 契約）---
+        do {
+            func rejected(
+                _ params: [String: Double]) -> [String] {
+                HotUpdater.rejectedParameterKeys(from: params)
+            }
+            check(rejected([:]).isEmpty,
+                  "rejectedParameterKeys empty dict passes")
+            check(rejected(["bogusKey": 1]).contains("bogusKey"),
+                  "rejectedParameterKeys unknown key rejected")
+            check(rejected(["vehicleNightThreshold": .nan])
+                    .contains("vehicleNightThreshold"),
+                  "rejectedParameterKeys NaN rejected")
+            check(rejected(["vehicleNightThreshold": .infinity])
+                    .contains("vehicleNightThreshold"),
+                  "rejectedParameterKeys +Inf rejected")
+            check(rejected(
+                    ["vehicleNightThreshold": -.infinity])
+                    .contains("vehicleNightThreshold"),
+                  "rejectedParameterKeys -Inf rejected")
+            // bounds 邊界 ±ε（4 位小數內）
+            check(rejected(["vehicleNightThreshold": 0.45])
+                    .isEmpty,
+                  "rejectedParameterKeys lower bound passes")
+            check(rejected(["vehicleNightThreshold": 0.4499])
+                    .contains("vehicleNightThreshold"),
+                  "rejectedParameterKeys below bound rejected")
+            check(rejected(["vehicleNightThreshold": 0.70])
+                    .isEmpty,
+                  "rejectedParameterKeys upper bound passes")
+            check(rejected(["vehicleNightThreshold": 0.7001])
+                    .contains("vehicleNightThreshold"),
+                  "rejectedParameterKeys above bound rejected")
+            // 幀數非整數
+            check(rejected(["predictMissFrames": 5.5])
+                    .contains("predictMissFrames"),
+                  "rejectedParameterKeys fractional frames "
+                  + "rejected")
+            check(rejected(["predictMissFrames": 5]).isEmpty,
+                  "rejectedParameterKeys integer frames passes")
+            // 5 位小數（canonical 上限 4 位）
+            check(rejected(["vehicleNightThreshold": 0.55001])
+                    .contains("vehicleNightThreshold"),
+                  "rejectedParameterKeys 5 decimals rejected")
+            check(rejected(["vehicleNightThreshold": 0.5501])
+                    .isEmpty,
+                  "rejectedParameterKeys 4 decimals passes")
+            // TTC gap/ratio 邊界：gap 恰 0.8 且 ratio 恰
+            // 1.4 過；gap 差 ε 或 ratio 不足拒，兩鍵皆
+            // supplied 時兩鍵皆標。
+            check(rejected(["dangerTtcSeconds": 2.0,
+                            "cautionTtcSeconds": 2.8]).isEmpty,
+                  "rejectedParameterKeys TTC gap/ratio exact "
+                  + "boundary passes")
+            check(rejected(["dangerTtcSeconds": 2.0,
+                            "cautionTtcSeconds": 2.7999])
+                    == ["cautionTtcSeconds", "dangerTtcSeconds"],
+                  "rejectedParameterKeys TTC gap epsilon "
+                  + "below marks both supplied")
+            check(rejected(["dangerTtcSeconds": 2.2,
+                            "cautionTtcSeconds": 3.0])
+                    == ["cautionTtcSeconds", "dangerTtcSeconds"],
+                  "rejectedParameterKeys TTC ratio below "
+                  + "marks both supplied")
+            // 跨參數 supplied/absent：只給一鍵違規只標
+            // 該鍵（另一鍵用預設有效值判定）。
+            check(rejected(["dangerTtcSeconds": 2.2])
+                    == ["dangerTtcSeconds"],
+                  "rejectedParameterKeys TTC supplied-only "
+                  + "marks supplied key")
+            check(rejected(["cautionTtcSeconds": 2.4])
+                    == ["cautionTtcSeconds"],
+                  "rejectedParameterKeys TTC caution-only "
+                  + "marks supplied key")
+            // road gap 邊界：exit-enter 恰 0.5 過、差 ε 拒
+            check(rejected(["roadEnterM": 10.0,
+                            "roadExitM": 10.5]).isEmpty,
+                  "rejectedParameterKeys road gap exact "
+                  + "boundary passes")
+            check(rejected(["roadEnterM": 10.0,
+                            "roadExitM": 10.4999])
+                    == ["roadEnterM", "roadExitM"],
+                  "rejectedParameterKeys road gap epsilon "
+                  + "below marks both supplied")
+            check(rejected(["roadExitM": 9.9]) == ["roadExitM"],
+                  "rejectedParameterKeys road supplied-only "
+                  + "marks supplied key")
+            // count 超限：12 已知鍵 + 1 未知 = 13 > bounds
+            var many: [String: Double] = ["bogusKey": 1]
+            for (key, value) in HotUpdater.parameterDefaults {
+                many[key] = value
+            }
+            check(rejected(many).contains("count"),
+                  "rejectedParameterKeys count over limit "
+                  + "rejected")
+        }
+
         _ = prepareBase()
 
         // --- installGate（尚無槽證據）---

@@ -49,19 +49,37 @@ struct Detection {
     /// 寬度被畫面左右緣截斷（半寬低估）。
     var widthTruncated: Bool { clippedLeft || clippedRight }
 
+    /// bicycle 進場門檻（固定例外，不隨熱更新車輛門檻）：
+    /// 車架細、停放/半遮時信心系統性偏低，套車輛門檻等於
+    /// 人行道上最常見的停放腳踏車永遠建不了 track。
+    /// 單一來源在此，Detector 標籤挑選與 WarningEngine
+    /// 進場判定共用，不各寫一份字面值。
+    static let bicycleEnterThreshold: Float = 0.40
+
     /// 新 track 進場信心門檻（續命門檻在追蹤層，低於此值）。
-    /// 車輛 0.55 是夜間地磚誤報的教訓；但 bicycle 車架細、
-    /// 停放/半遮時信心系統性偏低，套 0.55 等於人行道上最常見
-    /// 的停放腳踏車永遠建不了 track，故分開給 0.40。
-    /// 其餘障礙 0.45。數值未經實機影片回放驗證，待調。
+    /// 車輛/行人（含靜物與未知超類別）門檻來自熱更新參數
+    /// （vehicleNightThreshold/personThreshold，殼預設見
+    /// HotUpdater.parameterDefaults，單一來源）；呼叫端須傳
+    /// 當下生效值，Detector 標籤挑選與 WarningEngine 進場
+    /// 判定同源，調參不再被內建門檻繞過。無參版本只供
+    /// 未接熱參數的相容路徑，值同殼預設。
     var enterThreshold: Float {
-        Self.enterThreshold(fineLabel: fineLabel, superClass: superClass)
+        Self.enterThreshold(fineLabel: fineLabel,
+                            superClass: superClass)
     }
 
-    static func enterThreshold(fineLabel: String,
-                               superClass: SuperClass) -> Float {
-        if fineLabel.lowercased() == "bicycle" { return 0.40 }
-        return superClass == .vehicle ? 0.55 : 0.45
+    static func enterThreshold(
+        fineLabel: String, superClass: SuperClass,
+        vehicleThreshold: Double =
+            HotUpdater.defaultParameters.vehicleNightThreshold,
+        personThreshold: Double =
+            HotUpdater.defaultParameters.personThreshold
+    ) -> Float {
+        if fineLabel.lowercased() == "bicycle" {
+            return bicycleEnterThreshold
+        }
+        return Float(superClass == .vehicle
+            ? vehicleThreshold : personThreshold)
     }
 }
 
@@ -120,6 +138,16 @@ final class Detector {
         kCVPixelFormatType_32BGRA, kCVPixelFormatType_32ARGB,
         kCVPixelFormatType_32RGBA, kCVPixelFormatType_32ABGR,
     ]
+    /// NMS 契約固定門檻（ci/convert_models.py、
+    /// hotupdate/model_pack.py、ci/verify_models.py 解析
+    /// pipeline nonMaximumSuppression 精確斷言烘入預設
+    /// 值與 feature 名稱；bundled 實檔查證 iou=0.5/
+    /// conf=0.25、兩路輸入 double+optional，2026-12-21）。
+    /// direct 路徑依 modelDescription 明填此二值；Vision
+    /// 路徑無法明填，靠打包 proto 證據（殘留，見
+    /// validateInterface 註解）。
+    static let nmsIoUThreshold = 0.5
+    static let nmsConfidenceThreshold = 0.25
 
     // load（主執行緒/熱更新）與 detect（相機 queue）跨執行緒：
     // model/version/pixelFormat 以 lock 成對快照，不可讀到
@@ -147,6 +175,14 @@ final class Detector {
     /// 換模型後刪舊的、載入失敗刪當次的，不在暫存區累積
     /// （第5輪 P1-8）。bundle 內建 .mlmodelc 不是暫存，不刪。
     private var compiledTempStorage: URL?
+    /// 目前模型是否退 .cpuOnly 服役（無舊模型 ANE smoke
+    /// 失敗時，降級記錄供呈現）。
+    private var cpuOnlyDegradedStorage = false
+    var isCPUOnlyDegraded: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return (model != nil || mlModelStorage != nil)
+            && cpuOnlyDegradedStorage
+    }
     // letterbox 目標緩衝池（640×640）：逐幀 alloc IOSurface
     // 成本高，池化重用；格式隨模型，變更時重建。池本身
     // thread-safe，pool 變數以 poolLock 保護。
@@ -187,6 +223,7 @@ final class Detector {
         versionStorage = "none"
         pixelFormatStorage = kCVPixelFormatType_32BGRA
         compiledTempStorage = nil
+        cpuOnlyDegradedStorage = false
         lastSaturatedStorage = true
         stateLock.unlock()
         Self.removeCompiledTemp(oldTemp)
@@ -214,7 +251,8 @@ final class Detector {
     /// cpuAndNeuralEngine 對不支援 op 會靜默部分落 CPU，
     /// smoke 通過不證明全程 ANE，幀率仍須真機觀察。
     @discardableResult
-    func load(modelURL: URL, version: String) -> Bool {
+    func load(modelURL: URL, version: String,
+              allowCPUOnlyFallback: Bool = true) -> Bool {
         loadLock.lock()
         defer { loadLock.unlock() }
         guard !version.isEmpty, version != "none" else {
@@ -240,7 +278,8 @@ final class Detector {
             stateLock.lock()
             let hasPrevious = model != nil || mlModelStorage != nil
             stateLock.unlock()
-            let unitAttempts: [MLComputeUnits] = hasPrevious
+            let unitAttempts: [MLComputeUnits] =
+                hasPrevious || !allowCPUOnlyFallback
                 ? [.cpuAndNeuralEngine]
                 : [.cpuAndNeuralEngine, .cpuOnly]
             for units in unitAttempts {
@@ -290,6 +329,7 @@ final class Detector {
                     versionStorage = version
                     pixelFormatStorage = pixelFormat
                     compiledTempStorage = compiledTemp
+                    cpuOnlyDegradedStorage = units == .cpuOnly
                     stateLock.unlock()
                     // 舊模型暫存此時才刪：換上前舊模型仍在服役。
                     // 在途 detect 持舊 VNCoreMLModel 快照，POSIX
@@ -330,10 +370,16 @@ final class Detector {
 
     /// 模型介面完整驗證（第5輪條件 P0）：須恰為烘入 NMS 的
     /// COCO 物件偵測模型——
-    /// - 輸入：恰一路 image，名 "image"，640×640，像素格式
-    ///   為可做通道重排的 32-bit 四通道；僅允許 optional 的
-    ///   iouThreshold/confidenceThreshold 額外輸入（Vision
-    ///   不代填必填輸入，必填非 image 或未知輸入一律拒）。
+    /// - 輸入：恰三路——image（名 "image"，640×640，像素
+    ///   格式為可做通道重排的 32-bit 四通道，必填）＋
+    ///   iouThreshold/confidenceThreshold（兩路皆須存在、
+    ///   optional、型別 .double；bundled/dist 實檔查證
+    ///   皆 double+optional，嚴格化不誤 quarantine 舊
+    ///   模型）。NMS 烘入預設值 iou=0.5/conf=0.25 由
+    ///   打包端 proto 斷言（convert/model_pack/verify），
+    ///   runtime 無法讀 pipeline 預設值：direct 路徑明填
+    ///   0.5/0.25，Vision 路徑無法明填靠打包證據（殘留，
+    ///   不強制 direct，幀率未驗）。
     /// - 輸出：恰 coordinates＋confidence 兩路 multiArray，
     ///   浮點型別，形狀 [N,4]/[N,80]。NMS 彈性列數在 spec
     ///   是 shapeRange (0,-1)；constraint.shape 在不同
@@ -363,16 +409,22 @@ final class Detector {
         let inputs = desc.inputDescriptionsByName
         let allowedInputs: Set<String> = ["image", "iouThreshold",
                                           "confidenceThreshold"]
-        guard Set(inputs.keys).isSubset(of: allowedInputs) else {
-            return reject("unexpected inputs \(inputs.keys.sorted())")
+        guard Set(inputs.keys) == allowedInputs else {
+            return reject("inputs \(inputs.keys.sorted()), expected exactly [confidenceThreshold, image, iouThreshold]")
         }
         guard let image = inputs["image"], image.type == .image,
               !image.isOptional else {
             return reject("required image input 'image' missing/optional")
         }
         for name in ["iouThreshold", "confidenceThreshold"] {
-            if let input = inputs[name], !input.isOptional {
+            guard let input = inputs[name] else {
+                return reject("NMS input '\(name)' missing")
+            }
+            guard input.isOptional else {
                 return reject("input '\(name)' must be optional")
+            }
+            guard input.type == .double else {
+                return reject("input '\(name)' type \(input.type.rawValue), expected double")
             }
         }
         guard let constraint = image.imageConstraint else {
@@ -560,6 +612,30 @@ final class Detector {
     ///    有框——要求有框會把正常模型誤殺）。
     /// 直接路徑失敗回原因字串（nil = 通過），呼叫端保留
     /// 舊模型；Vision 路徑失敗只改走直接解碼（smokeVision）。
+    /// direct 路徑 feature provider：image＋依
+    /// modelDescription 條件式明填 NMS 門檻（有該輸入
+    /// 才填 iou=0.5/conf=0.25 契約值，不靠烘入預設值
+    /// 猜測）。Vision 路徑無此能力，靠打包 proto 證據。
+    private static func directProvider(
+        _ mlModel: MLModel, buffer: CVPixelBuffer)
+        throws -> MLDictionaryFeatureProvider {
+        var dictionary: [String: MLFeatureValue] = [
+            "image": MLFeatureValue(pixelBuffer: buffer),
+        ]
+        let inputs = mlModel.modelDescription
+            .inputDescriptionsByName
+        if inputs["iouThreshold"] != nil {
+            dictionary["iouThreshold"] =
+                MLFeatureValue(double: nmsIoUThreshold)
+        }
+        if inputs["confidenceThreshold"] != nil {
+            dictionary["confidenceThreshold"] =
+                MLFeatureValue(double: nmsConfidenceThreshold)
+        }
+        return try MLDictionaryFeatureProvider(
+            dictionary: dictionary)
+    }
+
     private static func smokeDirect(_ mlModel: MLModel,
                                     pixelFormat: OSType) -> String? {
         guard let buffer = syntheticBuffer(pixelFormat: pixelFormat)
@@ -567,9 +643,8 @@ final class Detector {
             return "cannot create synthetic buffer"
         }
         do {
-            let provider = try MLDictionaryFeatureProvider(dictionary: [
-                "image": MLFeatureValue(pixelBuffer: buffer),
-            ])
+            let provider = try directProvider(
+                mlModel, buffer: buffer)
             let result = try mlModel.prediction(from: provider)
             guard let coords = result.featureValue(for: "coordinates")?
                     .multiArrayValue,
@@ -719,10 +794,31 @@ final class Detector {
         return lastSaturatedStorage
     }
 
+    /// 候選保留粗篩下限（非進場門檻）：低於續命門檻與
+    /// 一切進場門檻下限，只濾噪點，把進場判斷留給追蹤層。
+    private static let candidateFloor: Float = 0.25
+    /// 非白名單首位壓制的強證據下限（非進場門檻）：候選
+    /// 信心達此值或達其熱更新進場門檻（取低者）即不被
+    /// 非白名單首位壓掉——調低進場門檻的候選不被舊下限
+    /// 吃掉，調高門檻時續命候選仍保留給追蹤層。
+    private static let suppressionEvidenceFloor: Float = 0.50
+    /// 穿戴/攜帶物首位時 person 候選保留下限（非進場
+    /// 門檻，理由同上：取與 person 熱門檻的低者）。
+    private static let wornPersonFloor: Float = 0.35
+
     /// 相容舊介面：旗標同步進 lastDetectSaturated，
     /// 新呼叫端應改用 detectBatch 原子取得旗標。
-    func detect(pixelBuffer: CVPixelBuffer) -> [Detection]? {
-        let batch = detectBatch(pixelBuffer: pixelBuffer)
+    func detect(
+        pixelBuffer: CVPixelBuffer,
+        vehicleThreshold: Double =
+            HotUpdater.defaultParameters.vehicleNightThreshold,
+        personThreshold: Double =
+            HotUpdater.defaultParameters.personThreshold
+    ) -> [Detection]? {
+        let batch = detectBatch(
+            pixelBuffer: pixelBuffer,
+            vehicleThreshold: vehicleThreshold,
+            personThreshold: personThreshold)
         stateLock.lock()
         lastSaturatedStorage = batch?.saturated ?? true
         stateLock.unlock()
@@ -730,9 +826,11 @@ final class Detector {
     }
 
     /// 同步推論（在相機 queue 上呼叫，呼叫端節流）。
-    /// 信心雙門檻在追蹤層處理：新 track 進場見 Detection.enterThreshold
-    /// （車輛 0.55、bicycle 0.40、其餘 0.45）、續命 0.30；
-    /// 這裡只做低門檻粗篩 0.25，把判斷留給追蹤/警告層。
+    /// 信心雙門檻在追蹤層處理：新 track 進場見
+    /// Detection.enterThreshold（車輛/行人讀熱更新參數、
+    /// bicycle 固定例外）、續命門檻在追蹤層；這裡只做
+    /// candidateFloor 粗篩，標籤挑選的進場比較與呼叫端
+    /// 傳入的當下生效門檻同源。
     /// 只發出障礙相關類別（superClass != .unknown），白名單單一
     /// 來源在 superClass(of:)；下游不應再維護第二份類別清單。
     /// nil = 推論失敗（模型未載入/前處理失敗/perform throw/
@@ -746,7 +844,13 @@ final class Detector {
     /// vImage 縮放 720×1280→360×640（池化緩衝、無逐幀
     /// alloc）與模型推論本身。截斷/丟棄近距候選時
     /// DetectionBatch.saturated = true 回報，不沉默。
-    func detectBatch(pixelBuffer: CVPixelBuffer) -> DetectionBatch? {
+    func detectBatch(
+        pixelBuffer: CVPixelBuffer,
+        vehicleThreshold: Double =
+            HotUpdater.defaultParameters.vehicleNightThreshold,
+        personThreshold: Double =
+            HotUpdater.defaultParameters.personThreshold
+    ) -> DetectionBatch? {
         // 失敗（nil）預設飽和，成功才以實際旗標覆寫。
         var batchSaturated = true
         defer {
@@ -777,11 +881,10 @@ final class Detector {
         if useDirect || model == nil {
             guard let mlModel else { return nil }
             do {
-                let provider = try MLDictionaryFeatureProvider(
-                    dictionary: [
-                        "image": MLFeatureValue(
-                            pixelBuffer: prepared.buffer),
-                    ])
+                // direct 路徑每次 prediction 明填 NMS 契約
+                // 門檻（依 modelDescription 有輸入才填）。
+                let provider = try Self.directProvider(
+                    mlModel, buffer: prepared.buffer)
                 let result = try mlModel.prediction(from: provider)
                 guard let coords = result.featureValue(
                         for: "coordinates")?.multiArrayValue,
@@ -926,7 +1029,8 @@ final class Detector {
             let whitelist = bestByLabel.values
                 .filter { Self.superClass(of: $0.identifier) != .unknown }
                 .sorted { $0.confidence > $1.confidence }
-            guard let best = whitelist.first, best.confidence >= 0.25
+            guard let best = whitelist.first,
+                  best.confidence >= Self.candidateFloor
             else {
                 // 低信心近距候選丟棄須回報飽和（見上）；
                 // 標籤全損壞（有標籤但無一有效）亦同。
@@ -939,19 +1043,26 @@ final class Detector {
             }
             // 白名單標籤選擇：最高信心者若未過其進場門檻、而
             // 另一白名單標籤信心接近（差 ≤0.15）且過其門檻
-            // （典型 bicycle 0.42 vs motorcycle 0.50：選後者
-            // 套 0.55 永遠建不了 track），選過門檻者。
+            // （典型 bicycle 過其固定門檻、motorcycle 未過
+            // 車輛門檻：選後者永遠建不了 track），選過門檻者。
+            // 進場門檻讀呼叫端傳入的熱更新生效值，與
+            // WarningEngine 進場判定同源，不用內建值繞過調參。
             // score 一律是所選標籤的信心，不借首位分數。
+            func enterThreshold(
+                _ identifier: String) -> Float {
+                Detection.enterThreshold(
+                    fineLabel: identifier,
+                    superClass: Self.superClass(of: identifier),
+                    vehicleThreshold: vehicleThreshold,
+                    personThreshold: personThreshold)
+            }
             let label: (identifier: String, confidence: Float)
-            if best.confidence >= Detection.enterThreshold(
-                fineLabel: best.identifier,
-                superClass: Self.superClass(of: best.identifier)) {
+            if best.confidence >= enterThreshold(best.identifier) {
                 label = best
             } else if let passing = whitelist.first(where: {
                 $0.confidence >= best.confidence - 0.15
-                    && $0.confidence >= Detection.enterThreshold(
-                        fineLabel: $0.identifier,
-                        superClass: Self.superClass(of: $0.identifier))
+                    && $0.confidence
+                        >= enterThreshold($0.identifier)
             }) {
                 label = passing
             } else {
@@ -960,25 +1071,29 @@ final class Detector {
             // 非白名單首位壓制規則（P1-3 修正）：舊版白名單
             // 須與整體最高差 ≤0.20，umbrella 0.95/person 0.74
             // 的高信心行人被擋下。新規則任一成立即放行：
-            // (a) 白名單信心 ≥0.50——本身已是強證據，非白名單
-            //     首位多半是同物體的另一解讀（背包/雨傘/車體
-            //     局部），不可壓掉；
+            // (a) 白名單信心達強證據下限或其熱更新進場門檻
+            //     （取低者，見 suppressionEvidenceFloor）——
+            //     本身已是強證據，非白名單首位多半是同物體的
+            //     另一解讀（背包/雨傘/車體局部），不可壓掉；
             // (b) 與整體最高差 ≤0.20（原漏檢修正保留）；
             // (c) 首位是穿戴/攜帶物（backpack/handbag/umbrella/
-            //     tie）且 person ≥0.35——攜帶物暗示有人，
-            //     框底雖是攜帶物下緣，person 標籤才是障礙語意。
-            // 反例仍擋：umbrella 0.90/person 0.40（差 0.50、
-            // person <0.50 但 ≥0.35 且首位攜帶物 → (c) 放行，
-            // 進場門檻 0.45 仍把關新 track，續命 0.30 只延續
-            // 已確認行人，屬 fail-safe）；boat 0.95/car 0.40
-            // 三條皆不成立 → 擋（多半是船體誤讀）。
+            //     tie）且 person 達保留下限或 person 熱門檻
+            //     （取低者）——攜帶物暗示有人，框底雖是攜帶物
+            //     下緣，person 標籤才是障礙語意。
+            // 反例仍擋：boat 0.95/car 0.40 三條皆不成立 → 擋
+            // （多半是船體誤讀）；放行者仍由進場門檻把關新
+            // track、續命門檻只延續已確認者，屬 fail-safe。
             let top = bestByLabel.values.max { $0.confidence < $1.confidence }
             let wornCarried: Set<String> = ["backpack", "handbag",
                                             "umbrella", "tie"]
-            let accepted = label.confidence >= 0.50
+            let accepted = label.confidence >= min(
+                    Self.suppressionEvidenceFloor,
+                    enterThreshold(label.identifier))
                 || label.confidence >= (top?.confidence ?? 0) - 0.20
                 || (label.identifier.lowercased() == "person"
-                    && label.confidence >= 0.35
+                    && label.confidence >= min(
+                        Self.wornPersonFloor,
+                        Float(personThreshold))
                     && top.map { wornCarried.contains(
                         $0.identifier.lowercased()) } == true)
             guard accepted else {

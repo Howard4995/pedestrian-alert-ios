@@ -120,6 +120,23 @@ final class DepthEstimator {
     // （凍結緩衝被重新蓋章成熟成 fresh）一律拒絕。
     private var lastEstimateCaptureT: TimeInterval = -.infinity
     private var lastEstimateFingerprint: UInt64?
+    /// 目前模型是否因 ANE smoke 失敗退 .cpuOnly 服役
+    /// （無舊模型時才允許，降級須記錄/呈現，不假裝 ANE）。
+    private var cpuOnlyDegradedStorage = false
+    /// 最近一次 load smoke 抽樣統計（finite/zero 比例、
+    /// min/max/mean、units），供真機基準判讀。
+    private var lastSmokeStatsStorage: String?
+    /// compileModel 暫存 .mlmodelc（目前模型在用者）；
+    /// 換模型後刪舊的、載入失敗刪當次的，不累積暫存。
+    private var compiledTempStorage: URL?
+    var isCPUOnlyDegraded: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return model != nil && cpuOnlyDegradedStorage
+    }
+    var lastSmokeStats: String? {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return lastSmokeStatsStorage
+    }
     // letterbox 目標緩衝池（P1）：同尺寸/格式重用，不逐幀配置。
     private var letterboxPool: CVPixelBufferPool?
     private var letterboxPoolKey: String = ""
@@ -345,14 +362,22 @@ final class DepthEstimator {
         lastUnknownScanSession = nil
     }
 
-    /// 載入模型。介面驗證通過才換上新模型；失敗回 false 並保留
-    /// 舊模型/舊校準/舊閘門繼續運作（熱更新壞包不可把能用的
-    /// 深度層打掉，舊版失敗即 model=nil 且校準作廢）。換到不同
-    /// version 才作廢尺度與校準（新模型尺度特性不同，舊倍率
-    /// 本身也不再適用，退回 1.0 未校準）；同 version 重載保留。
+    /// 載入模型。介面驗證＋合成圖 smoke 推論全過才換上
+    /// 新模型；失敗回 false 並保留舊模型/舊校準/舊閘門
+    /// 繼續運作（熱更新壞包不可把能用的深度層打掉）。
+    /// 換到不同 version 才作廢尺度與校準（新模型尺度
+    /// 特性不同，舊倍率本身也不再適用，退回 1.0 未
+    /// 校準）；同 version 重載保留。
+    ///
+    /// computeUnits：先 .cpuAndNeuralEngine；有舊模型
+    /// 時只試 ANE（以慢速 cpuOnly 新模型換掉 ANE 舊模型
+    /// 是降級不是修復）；無舊模型且 smoke/載入失敗才退
+    /// .cpuOnly 並記錄降級（isCPUOnlyDegraded，慢但不盲）。
+    /// 介面不符與 computeUnits 無關，不退 cpuOnly 重試。
     @discardableResult
     func load(modelURL: URL, version: String,
-              backend: Backend = .yolo26Depth) -> Bool {
+              backend: Backend = .yolo26Depth,
+              allowCPUOnlyFallback: Bool = true) -> Bool {
         // 序列化（P1）：並行 load（主執行緒 prepare＋watchdog
         // 背景重載＋熱更新）整段互斥，避免新舊模型/版本交錯。
         loadLock.lock(); defer { loadLock.unlock() }
@@ -363,27 +388,69 @@ final class DepthEstimator {
             return false
         }
         let identity = "\(version)#sha256:\(contentHash)"
+        var compiledTemp: URL?
+        let compiledURL: URL
         do {
+            // 熱更新下載的 .mlpackage/.mlmodel 需先 compileModel
+            if ["mlpackage", "mlmodel"].contains(
+                modelURL.pathExtension.lowercased()) {
+                compiledURL = try MLModel.compileModel(at: modelURL)
+                compiledTemp = compiledURL
+            } else {
+                compiledURL = modelURL
+            }
+        } catch {
+            Self.log.error("depth model compile failed (\(version, privacy: .public)): \(error.localizedDescription, privacy: .public); keeping previous model \(self.modelVersion, privacy: .public)")
+            return false
+        }
+        stateLock.lock()
+        let hasPrevious = model != nil
+        stateLock.unlock()
+        let unitAttempts: [MLComputeUnits] =
+            hasPrevious || !allowCPUOnlyFallback
+            ? [.cpuAndNeuralEngine]
+            : [.cpuAndNeuralEngine, .cpuOnly]
+        for units in unitAttempts {
             let config = MLModelConfiguration()
-            config.computeUnits = .cpuAndNeuralEngine
-            // 熱更新下載的 .mlpackage/.mlmodel 需先 compileModel 才能載入
-            let compiledURL = ["mlpackage", "mlmodel"].contains(modelURL.pathExtension)
-                ? try MLModel.compileModel(at: modelURL) : modelURL
-            let newModel = try MLModel(contentsOf: compiledURL, configuration: config)
-            guard let names = Self.validateInterface(newModel, backend: backend) else {
+            config.computeUnits = units
+            let newModel: MLModel
+            do {
+                newModel = try MLModel(
+                    contentsOf: compiledURL, configuration: config)
+            } catch {
+                Self.log.error("depth model load failed (\(version, privacy: .public), \(String(describing: units), privacy: .public)): \(error.localizedDescription, privacy: .public); keeping previous model \(self.modelVersion, privacy: .public)")
+                continue
+            }
+            guard let names = Self.validateInterface(
+                    newModel, backend: backend) else {
                 Self.log.error("depth model interface invalid (\(version, privacy: .public)), keeping previous model \(self.modelVersion, privacy: .public)")
+                Self.removeCompiledTemp(compiledTemp)
                 return false
+            }
+            // 換模型前 smoke（只證 liveness 不證語意，見
+            // smoke）：失敗保留舊模型；無舊模型才退 cpuOnly。
+            let smoke = Self.smoke(
+                newModel, backend: backend, inputName: names.input,
+                outputName: names.output, version: version,
+                units: units)
+            guard smoke.ok else {
+                Self.log.error("depth model smoke failed (\(version, privacy: .public), \(String(describing: units), privacy: .public)): \(smoke.stats, privacy: .public); keeping previous model \(self.modelVersion, privacy: .public)")
+                continue
             }
             stateLock.lock()
             // 同版本字串但內容不同（熱更新換權重）亦視為換
             // 模型：舊尺度/校準宣稱/掃描閘門/凍結指紋全作廢。
             let versionChanged = identity != versionStorage
+            let oldTemp = compiledTempStorage
             model = newModel
             backendStorage = backend
             versionStorage = identity
             plainVersionStorage = version
             inputName = names.input
             outputName = names.output
+            cpuOnlyDegradedStorage = units == .cpuOnly
+            lastSmokeStatsStorage = smoke.stats
+            compiledTempStorage = compiledTemp
             if versionChanged {
                 scaleStorage = 1.0
                 calibratedStorage = false
@@ -395,11 +462,236 @@ final class DepthEstimator {
                 lastEstimateFingerprint = nil
             }
             stateLock.unlock()
+            if oldTemp != compiledTemp {
+                Self.removeCompiledTemp(oldTemp)
+            }
+            if units == .cpuOnly {
+                Self.log.error("depth model (\(version, privacy: .public), \(backend.displayName, privacy: .public)) running CPU-only (ANE smoke failed, no previous model); degraded, expect low fps")
+            }
+            Self.log.info("depth smoke ok \(smoke.stats, privacy: .public)")
             return true
-        } catch {
-            Self.log.error("depth model load failed (\(version, privacy: .public)): \(error.localizedDescription, privacy: .public); keeping previous model \(self.modelVersion, privacy: .public)")
-            return false
         }
+        Self.removeCompiledTemp(compiledTemp)
+        return false
+    }
+
+    private static func removeCompiledTemp(_ url: URL?) {
+        guard let url else { return }
+        // 只刪系統暫存目錄內的 compileModel 產物，防誤刪
+        // bundle/使用者路徑（與 Detector 同規則）。
+        let tmp = FileManager.default.temporaryDirectory.path
+        guard url.path.hasPrefix(tmp) else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    /// 換模型前 smoke：只證 liveness，不證語意。以非
+    /// 對稱合成圖案在契約尺寸推論（YOLO-depth 768×768、
+    /// DA3 504×504、V2 518×392）。硬失敗僅：prediction
+    /// throw、輸出缺失/型別錯誤、實際形狀錯誤、stride
+    /// 不合法、抽樣有限值比例極低（<50%）、全零。
+    /// 允許近常數輸出、相對深度不錨定；不套
+    /// isDepthMapSane 的公尺/median/變化量門檻（合成圖
+    /// 無地面幾何，套了會誤殺相對後端與正常模型）。
+    /// 回傳抽樣統計字串供真機基準記錄。
+    private static func smoke(
+        _ mlModel: MLModel, backend: Backend,
+        inputName: String, outputName: String,
+        version: String, units: MLComputeUnits)
+        -> (ok: Bool, stats: String) {
+        let size: (width: Int, height: Int)
+        switch backend {
+        case .yolo26Depth: size = (inputSide, inputSide)
+        case .depthAnythingV3Small: size = (504, 504)
+        case .depthAnythingV2: size = (518, 392)
+        }
+        func fail(_ reason: String) -> (Bool, String) {
+            (false, "backend=\(backend.displayName) version=\(version) units=\(units) fail=\(reason)")
+        }
+        let desc = mlModel.modelDescription
+        guard let input = desc.inputDescriptionsByName[inputName],
+              input.type == .image,
+              let constraint = input.imageConstraint
+        else { return fail("input-description") }
+        let supported: [OSType] = [
+            kCVPixelFormatType_32BGRA, kCVPixelFormatType_32ARGB,
+            kCVPixelFormatType_32RGBA, kCVPixelFormatType_32ABGR]
+        let format = supported.contains(constraint.pixelFormatType)
+            ? constraint.pixelFormatType
+            : kCVPixelFormatType_32BGRA
+        guard let buffer = syntheticBuffer(
+                width: size.width, height: size.height,
+                pixelFormat: format)
+        else { return fail("synthetic-buffer") }
+        let result: MLFeatureProvider
+        do {
+            let provider = try MLDictionaryFeatureProvider(
+                dictionary: [
+                    inputName: MLFeatureValue(pixelBuffer: buffer),
+                ])
+            result = try mlModel.prediction(from: provider)
+        } catch {
+            return fail("prediction:\(error.localizedDescription)")
+        }
+        guard let output = result.featureValue(for: outputName)
+        else { return fail("output-missing") }
+        // 抽樣統計：finite/zero 比例 + min/max/mean。
+        var sampled = 0, finite = 0, zero = 0
+        var minValue = Double.greatestFiniteMagnitude
+        var maxValue = -Double.greatestFiniteMagnitude
+        var sum = 0.0
+        func sample(_ v: Double) {
+            sampled += 1
+            guard v.isFinite else { return }
+            finite += 1
+            if v == 0 { zero += 1 }
+            minValue = min(minValue, v)
+            maxValue = max(maxValue, v)
+            sum += v
+        }
+        if backend == .depthAnythingV2 {
+            guard output.type == .image,
+                  let buf = output.imageBufferValue
+            else { return fail("output-not-image") }
+            let w = CVPixelBufferGetWidth(buf)
+            let h = CVPixelBufferGetHeight(buf)
+            guard w == 518, h == 392 else {
+                return fail("output-shape:\(w)x\(h)")
+            }
+            let outFormat = CVPixelBufferGetPixelFormatType(buf)
+            let bytesPerPixel: Int
+            switch outFormat {
+            case kCVPixelFormatType_OneComponent8:
+                bytesPerPixel = 1
+            case kCVPixelFormatType_OneComponent16Half:
+                bytesPerPixel = 2
+            case kCVPixelFormatType_OneComponent32Float:
+                bytesPerPixel = 4
+            default:
+                return fail("output-format:\(outFormat)")
+            }
+            let rowBytes = CVPixelBufferGetBytesPerRow(buf)
+            guard rowBytes >= w * bytesPerPixel,
+                  rowBytes <= w * bytesPerPixel + 8192
+            else { return fail("output-stride:\(rowBytes)") }
+            guard CVPixelBufferLockBaseAddress(buf, .readOnly)
+                    == kCVReturnSuccess,
+                  let base = CVPixelBufferGetBaseAddress(buf)
+            else { return fail("output-lock") }
+            defer { CVPixelBufferUnlockBaseAddress(buf, .readOnly) }
+            for y in stride(from: 0, to: h, by: 4) {
+                let row = base.advanced(by: y * rowBytes)
+                for x in stride(from: 0, to: w, by: 4) {
+                    switch outFormat {
+                    case kCVPixelFormatType_OneComponent16Half:
+                        sample(Double(Float(Float16(bitPattern:
+                            row.assumingMemoryBound(
+                                to: UInt16.self)[x]))))
+                    case kCVPixelFormatType_OneComponent32Float:
+                        sample(Double(row.assumingMemoryBound(
+                            to: Float.self)[x]))
+                    default:
+                        sample(Double(row.assumingMemoryBound(
+                            to: UInt8.self)[x]) / 255)
+                    }
+                }
+            }
+        } else {
+            guard output.type == .multiArray,
+                  let arr = output.multiArrayValue
+            else { return fail("output-not-multiArray") }
+            let shape = arr.shape.map { $0.intValue }
+            if backend == .depthAnythingV3Small {
+                guard shape == [1, 504, 504] else {
+                    return fail("output-shape:\(shape)")
+                }
+            } else {
+                guard (2...4).contains(shape.count),
+                      shape.dropLast(2).allSatisfy({ $0 == 1 }),
+                      shape.suffix(2).allSatisfy({ $0 == inputSide })
+                else { return fail("output-shape:\(shape)") }
+            }
+            // strides/型別合法性與讀取走共用 multiArrayValues
+            // （stride 上限把關在內）；回 nil 即 stride/型別
+            // 不合法硬失敗。
+            guard let values = multiArrayValues(
+                    arr, expectedSide: size.width, multiplier: 1)
+            else { return fail("output-stride-or-type") }
+            for index in stride(from: 0, to: values.count, by: 16) {
+                sample(Double(values[index]))
+            }
+        }
+        guard sampled > 0 else { return fail("no-samples") }
+        let finiteRatio = Double(finite) / Double(sampled)
+        let zeroRatio = Double(zero) / Double(sampled)
+        let mean = finite > 0 ? sum / Double(finite) : 0
+        let stats = "backend=\(backend.displayName) version=\(version) units=\(units) sampled=\(sampled) finiteRatio=\(String(format: "%.4f", finiteRatio)) zeroRatio=\(String(format: "%.4f", zeroRatio)) min=\(finite > 0 ? minValue : 0) max=\(finite > 0 ? maxValue : 0) mean=\(mean)"
+        // 硬失敗門檻：有限值比例極低、全零。近常數允許
+        // （min≈max 不判失敗），語意正確性靠服役錨定/
+        // isDepthMapSane 與真機基準，不在此冒充證明。
+        guard finiteRatio >= 0.5 else {
+            return (false, stats + " fail=finite-ratio")
+        }
+        guard zeroRatio < 1 else {
+            return (false, stats + " fail=all-zero")
+        }
+        return (true, stats)
+    }
+
+    /// 非對稱合成圖案（左右/上下梯度+亮暗塊，非常數圖
+    /// 逼卷積路徑真的跑）；依目標 pixel format 通道序
+    /// 寫入，alpha=255。
+    private static func syntheticBuffer(
+        width: Int, height: Int, pixelFormat: OSType)
+        -> CVPixelBuffer? {
+        var buffer: CVPixelBuffer?
+        let attrs: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: pixelFormat,
+            kCVPixelBufferIOSurfacePropertiesKey as String:
+                [String: Any](),
+        ]
+        guard CVPixelBufferCreate(
+                kCFAllocatorDefault, width, height, pixelFormat,
+                attrs as CFDictionary, &buffer) == kCVReturnSuccess,
+              let buffer else { return nil }
+        guard CVPixelBufferLockBaseAddress(buffer, [])
+                == kCVReturnSuccess,
+              let base = CVPixelBufferGetBaseAddress(buffer)
+        else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+        let rowBytes = CVPixelBufferGetBytesPerRow(buffer)
+        let ptr = base.assumingMemoryBound(to: UInt8.self)
+        for y in 0..<height {
+            var p = ptr + y * rowBytes
+            let ny = Double(y) / Double(max(height - 1, 1))
+            for x in 0..<width {
+                let nx = Double(x) / Double(max(width - 1, 1))
+                var r = 40 + 140 * (1 - nx) + 50 * ny
+                var g = 30 + 90 * nx + 70 * (1 - ny)
+                var b = 200 - 120 * nx - 40 * ny
+                if nx >= 0.12, nx < 0.38, ny >= 0.18, ny < 0.55 {
+                    r = 245; g = 230; b = 210
+                }
+                if nx >= 0.62, nx < 0.88, ny >= 0.55, ny < 0.88 {
+                    r = 15; g = 20; b = 35
+                }
+                func clamp(_ v: Double) -> UInt8 {
+                    UInt8(min(max(v.rounded(), 0), 255))
+                }
+                let (rb, gb, bb) = (clamp(r), clamp(g), clamp(b))
+                switch pixelFormat {
+                case kCVPixelFormatType_32ARGB:
+                    p[0] = 255; p[1] = rb; p[2] = gb; p[3] = bb
+                case kCVPixelFormatType_32RGBA:
+                    p[0] = rb; p[1] = gb; p[2] = bb; p[3] = 255
+                case kCVPixelFormatType_32ABGR:
+                    p[0] = 255; p[1] = bb; p[2] = gb; p[3] = rb
+                default:   // BGRA
+                    p[0] = bb; p[1] = gb; p[2] = rb; p[3] = 255
+                }
+                p += 4
+            }
+        }
+        return buffer
     }
 
     /// 模型內容 SHA-256（P0-3）：檔案直接串流雜湊；目錄
@@ -468,34 +760,35 @@ final class DepthEstimator {
             0, kCVPixelFormatType_32BGRA, kCVPixelFormatType_32ARGB,
             kCVPixelFormatType_32RGBA, kCVPixelFormatType_32ABGR]
         if backend == .depthAnythingV2 {
-            // Apple 轉換版契約：恰一路 image 輸入（518×392
-            // 或彈性尺寸，estimate 一律 letterbox 到
-            // 518×392）、恰一路 image 輸出（灰階相對
-            // inverse depth）、無必填非 image 輸入。
-            let imageInputs = desc.inputDescriptionsByName
-                .filter { $0.value.type == .image }
-            guard imageInputs.count == 1,
-                  let input = imageInputs.first,
-                  !desc.inputDescriptionsByName.values.contains(
-                    where: { $0.type != .image && !$0.isOptional })
+            // Apple 轉換版契約（與 CI 對齊收緊）：輸入恰
+            // 一路名 image、必填、constraint 恰 518×392、
+            // pixel format 為 0（未指定）或四種 32-bit
+            // 四通道；輸出恰一路名 depth、image、
+            // constraint 恰 518×392、pixel format 為
+            // OneComponent8/16Half/32Float。彈性尺寸/
+            // 改名/多路/其他格式一律拒載，不猜幾何。
+            // Bundled DepthAnythingV2SmallF16 spec 佐證：
+            // image 518×392 colorSpace RGB、depth
+            // 518×392 colorSpace GRAYSCALE_FLOAT16
+            // （proto 原始解析，2026-12-21 查證）。
+            guard desc.inputDescriptionsByName.count == 1,
+                  let input = desc.inputDescriptionsByName["image"],
+                  input.type == .image, !input.isOptional,
+                  let inC = input.imageConstraint,
+                  inC.pixelsWide == 518, inC.pixelsHigh == 392,
+                  supportedFormats.contains(inC.pixelFormatType)
             else { return nil }
-            if let c = input.value.imageConstraint,
-               c.pixelsWide > 0, c.pixelsHigh > 0 {
-                guard c.pixelsWide == 518, c.pixelsHigh == 392
-                else { return nil }
-            }
-            let imageOutputs = desc.outputDescriptionsByName
-                .filter { $0.value.type == .image }
-            guard imageOutputs.count == 1,
-                  let output = imageOutputs.first,
-                  desc.outputDescriptionsByName.count == 1
+            guard desc.outputDescriptionsByName.count == 1,
+                  let output = desc.outputDescriptionsByName["depth"],
+                  output.type == .image,
+                  let outC = output.imageConstraint,
+                  outC.pixelsWide == 518, outC.pixelsHigh == 392,
+                  [kCVPixelFormatType_OneComponent8,
+                   kCVPixelFormatType_OneComponent16Half,
+                   kCVPixelFormatType_OneComponent32Float]
+                    .contains(outC.pixelFormatType)
             else { return nil }
-            if let c = output.value.imageConstraint,
-               c.pixelsWide > 0, c.pixelsHigh > 0 {
-                guard c.pixelsWide == 518, c.pixelsHigh == 392
-                else { return nil }
-            }
-            return (input.key, output.key)
+            return ("image", "depth")
         }
         if backend == .depthAnythingV3Small {
             // DA3-Small 契約（bundled DepthAnythingV3Small）：
@@ -646,7 +939,11 @@ final class DepthEstimator {
         lastUnknownScanSession = nil
         lastEstimateCaptureT = -.infinity
         lastEstimateFingerprint = nil
+        cpuOnlyDegradedStorage = false
+        let oldTemp = compiledTempStorage
+        compiledTempStorage = nil
         stateLock.unlock()
+        Self.removeCompiledTemp(oldTemp)
     }
 
     /// 深度圖：row-major 公尺值（已乘 scale），附寬高與擷取時間。
@@ -835,9 +1132,17 @@ final class DepthEstimator {
                           height: Int)?
                 switch backendSnapshot {
                 case .depthAnythingV2:
-                    rel = Self.relativeDepthValues(
+                    // 實際輸出恰 518×392 才錨定（宣告契約
+                    // 之外再驗實際形狀，錯尺寸圖以契約幾何
+                    // 錨定會全圖錯位）。
+                    if let values = Self.relativeDepthValues(
                         from: out.featureValue(for: outputName)?
-                            .imageBufferValue)
+                            .imageBufferValue),
+                       values.width == 518, values.height == 392 {
+                        rel = values
+                    } else {
+                        rel = nil
+                    }
                 case .depthAnythingV3Small:
                     if let arr = out.featureValue(
                         for: outputName)?.multiArrayValue,
@@ -1033,21 +1338,43 @@ final class DepthEstimator {
     }
 
     /// DepthAnythingV2 灰階輸出 → 相對 inverse depth 陣列
-    /// （越大越近）。支援 OneComponent16Half/32Float/8，
-    /// 其餘格式回 nil 不猜通道。
+    /// （越大越近）。實際尺寸恰 518×392、格式恰
+    /// OneComponent16Half/32Float/8、row stride 合法
+    /// 才讀，其餘回 nil 不猜通道/幾何。
     private static func relativeDepthValues(
         from buffer: CVPixelBuffer?)
         -> (values: [Float], width: Int, height: Int)? {
         guard let buffer else { return nil }
         let w = CVPixelBufferGetWidth(buffer)
         let h = CVPixelBufferGetHeight(buffer)
-        guard w >= 8, h >= 8, w <= 2048, h <= 2048 else { return nil }
+        guard w == 518, h == 392 else {
+            log.error("depth-anything output \(w)x\(h), expected exactly 518x392; rejecting")
+            return nil
+        }
+        let bytesPerPixel: Int
+        switch CVPixelBufferGetPixelFormatType(buffer) {
+        case kCVPixelFormatType_OneComponent8:
+            bytesPerPixel = 1
+        case kCVPixelFormatType_OneComponent16Half:
+            bytesPerPixel = 2
+        case kCVPixelFormatType_OneComponent32Float:
+            bytesPerPixel = 4
+        default:
+            log.error("depth-anything output pixel format unsupported")
+            return nil
+        }
+        let rowBytes = CVPixelBufferGetBytesPerRow(buffer)
+        guard rowBytes >= w * bytesPerPixel,
+              rowBytes <= w * bytesPerPixel + 8192
+        else {
+            log.error("depth-anything output stride \(rowBytes) illegal for 518x392")
+            return nil
+        }
         guard CVPixelBufferLockBaseAddress(buffer, .readOnly)
                 == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddress(buffer)
         else { return nil }
-        let rowBytes = CVPixelBufferGetBytesPerRow(buffer)
         var values = [Float](repeating: 0, count: w * h)
         switch CVPixelBufferGetPixelFormatType(buffer) {
         case kCVPixelFormatType_OneComponent16Half:

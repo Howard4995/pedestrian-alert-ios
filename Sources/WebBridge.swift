@@ -113,10 +113,28 @@ struct WebUIPayload: Encodable {
         /// statusText 區分。
         var onRoad: Bool = false
         /// 側邊弱提示（路緣進走廊、中心線未合格）：
-        /// 不報距離、不延伸雷達，膠囊 rangeM=6 仍可見。
+        /// 不報距離、不擴大雷達顯示，膠囊 rangeM=6 仍可見。
         /// 舊殼缺欄 JS 視為 false，文案仍由 statusText 區分。
         var sideRoad: Bool = false
         var accuracyM: Double?
+        /// 結構化顯示語意（原生 distanceDisplay 單一
+        /// 判定，見 RoadAhead.State）：displayNearestM
+        /// 平滑顯示值 0.1m（nearestRoadM 保留 raw
+        /// 語意不污染）、uncertaintyM 不確定度向上
+        /// 捨入 0.1m、distanceKind=integer/interval/
+        /// unknown/onRoad/footEdge/sideOnly（none 時
+        /// 省略）、sideDirection=left/right/center、
+        /// sideShallow 淺角旗標。interval lo/hi 不進
+        /// DTO，Web 區間文案用 statusText；kind 非
+        /// integer 時 JS 不得印單點距離，side 後綴
+        /// 不得取代前方距離。同屬新鮮度全閘：過期/
+        /// 關閉一併清空（省略 key，舊包忽略、缺欄
+        /// JS 只看 statusText 降級）。
+        var displayNearestM: Double? = nil
+        var uncertaintyM: Double? = nil
+        var distanceKind: String? = nil
+        var sideDirection: String? = nil
+        var sideShallow: Bool? = nil
         /// 最近車路路寬來源（width:carriageway/width/
         /// est_width/lanes/default/area）與採用寬度；
         /// 推估不冒充實測，文案 statusText 同步標示。
@@ -129,6 +147,11 @@ struct WebUIPayload: Encodable {
         /// 忽略、缺欄 JS 只看 statusText）。
         var waitingReason: String? = nil
         var retryInS: Int? = nil
+        /// 授權問題（denied/restricted/reducedAccuracy/
+        /// notDetermined，第21項前半）：文案缺失時 JS
+        /// 依此合成設定引導，不沉默；舊殼缺欄、舊包
+        /// 忽略，JS 只看 statusText。
+        var authorizationIssue: String? = nil
         var statusText: String
         var segments: [[[Double]]]  // polygon [lat,fwd]
         var attribution: String = "© OpenStreetMap contributors"
@@ -249,6 +272,11 @@ struct WebUIPayload: Encodable {
     var walkSpeedMps: Double? = nil
     var walkSpeedSource: String = "setting"
     var effectiveWalkSpeedMps: Double = 1.4
+    /// 當下生效的 TTC 門檻（熱更新參數快照）：說明文案
+    /// 讀此值顯示，不寫死殼預設秒數。nil = 未回報
+    /// （舊殼），JS 文案標門檻待確認、不假裝預設值。
+    var dangerTtcSeconds: Double? = nil
+    var cautionTtcSeconds: Double? = nil
     var settings: Settings
     var bev: BEV
     var obstacles: [ObstacleDTO]
@@ -272,6 +300,7 @@ extension WebUIPayload {
         case wakeLockHeld, geometryCalibrated, depthScaleCalibrated
         case depthBackend
         case walkSpeedMps, walkSpeedSource, effectiveWalkSpeedMps
+        case dangerTtcSeconds, cautionTtcSeconds
         case settings, bev, obstacles, sideWalls, roadAhead
     }
     /// Optional 欄位輸出明確 null（合成 Encodable 會省略 key）：
@@ -323,6 +352,10 @@ extension WebUIPayload {
         try c.encode(walkSpeedSource, forKey: .walkSpeedSource)
         try c.encode(effectiveWalkSpeedMps,
                      forKey: .effectiveWalkSpeedMps)
+        // Optional overload：nil -> 明確 null（未回報）
+        try c.encode(dangerTtcSeconds, forKey: .dangerTtcSeconds)
+        try c.encode(cautionTtcSeconds,
+                     forKey: .cautionTtcSeconds)
         try c.encode(settings, forKey: .settings)
         try c.encode(bev, forKey: .bev)
         try c.encode(obstacles, forKey: .obstacles)
@@ -378,6 +411,70 @@ extension WebUIPayload.ObstacleDTO {
         try c.encode(ttcText, forKey: .ttcText)
         try c.encode(srcText, forKey: .srcText)
         try c.encode(color, forKey: .color)
+    }
+}
+
+/// 車路顯示段共用轉換（DTO 與 PiP 同一 helper）：
+/// 座標量化 3 位小數（1mm）後去重（含首尾），
+/// <3 點整段丟；同形段（旋轉/反向不變鍵）只留
+/// 一段；先去重再封頂 cap——舊法先 prefix(24)
+/// 再轉換，重複/退化段先吃額度、真段被擠掉不畫。
+/// 丟棄計數分退化/同形/封頂回傳，呼叫端以轉換
+/// 才計（逐幀同值不重複灌水，見 webPayload）。
+enum RoadSegmentPolygons {
+    struct Result {
+        var polygons: [[[Double]]] = []
+        var degenerateDrops = 0
+        var duplicateDrops = 0
+        var truncatedDrops = 0
+    }
+    static func convert(
+        _ segments: [RoadAhead.Segment],
+        cap: Int = 24) -> Result {
+        func fin(_ x: Double) -> Double {
+            guard x.isFinite else { return 0 }
+            return (x * 1000).rounded() / 1000
+        }
+        var result = Result()
+        var seen: Set<String> = []
+        for seg in segments {
+            var pts: [[Double]] = []
+            for pt in seg.polygon {
+                let q = [fin(pt.lat), fin(pt.fwd)]
+                if pts.last != q { pts.append(q) }
+            }
+            if pts.count > 1, pts.first == pts.last {
+                pts.removeLast()
+            }
+            guard pts.count >= 3 else {
+                result.degenerateDrops += 1
+                continue
+            }
+            let flat = pts.map { "\($0[0]),\($0[1])" }
+            var key: String? = nil
+            for seq in [flat, Array(flat.reversed())] {
+                for start in seq.indices {
+                    let rotated = Array(seq[start...])
+                        + Array(seq[..<start])
+                    let joined = rotated
+                        .joined(separator: ";")
+                    if key == nil || joined < key! {
+                        key = joined
+                    }
+                }
+            }
+            guard let key, seen.insert(key).inserted
+            else {
+                result.duplicateDrops += 1
+                continue
+            }
+            if result.polygons.count >= cap {
+                result.truncatedDrops += 1
+                continue
+            }
+            result.polygons.append(pts)
+        }
+        return result
     }
 }
 
@@ -554,6 +651,84 @@ extension WarningEngine {
             && ProcessInfo.processInfo.systemUptime
                 - roadAheadState.updatedUptime
                 <= RoadAhead.Parameters.freshnessWindowS
+        // consumer drop 診斷（第29項）：DTO 新鮮度閘
+        // 丟棄整組 road 欄位不再沉默，轉換記 mapDrop、
+        // 恢復記 mapDropRecovered，累計進 export。
+        // 逐幀同狀態不重複計數（noteMapDrop 每呼叫
+        // 累計，10Hz 組包會把一次 stale 灌成數百）：
+        // 只在 drop key 轉換時計一次。
+        let dtoDropKey = roadFresh ? nil
+            : roadAheadState.status == "off" ? nil
+            : isRunning ? "stale" : "notRunning"
+        if dtoDropKey != lastDtoRoadDropKey {
+            lastDtoRoadDropKey = dtoDropKey
+            if let dtoDropKey {
+                WebDiagnostics.shared.noteMapDrop(
+                    consumer: "dto", reason: dtoDropKey)
+            } else if roadFresh {
+                WebDiagnostics.shared.noteMapConsumerOK(
+                    consumer: "dto")
+            }
+        }
+        // 結構化顯示欄位驗證（同新鮮度全閘，過期
+        // 一併清空）：finite/範圍/kind 合法，且
+        // display 與 raw（rawNearestRoadM，未平滑
+        // 真值）差 ≤0.51m（平滑死區上限 0.5＋量化
+        // 0.01）才放行，否則整組顯示欄降級清空、
+        // JS 只看 statusText，不送自相矛盾的單點。
+        // kind=integer 另須 uncertainty≤1.5，不符
+        // 降 interval（不印單點假精確）。
+        let roadDisplay: (nearest: Double?,
+                          uncertainty: Double?,
+                          kind: String?,
+                          side: String?,
+                          shallow: Bool?) = {
+            guard roadFresh else {
+                return (nil, nil, nil, nil, nil)
+            }
+            let s = roadAheadState
+            var kind: String? = [
+                "integer", "interval", "unknown",
+                "onRoad", "footEdge", "sideOnly",
+            ].contains(s.distanceKind)
+                ? s.distanceKind : nil
+            var uncertainty = clampOpt(
+                s.uncertaintyM, 0, 1000, 1)
+            if s.uncertaintyM.map({
+                !$0.isFinite || $0 < 0 || $0 > 1000
+            }) == true {
+                uncertainty = nil
+            }
+            if kind == "integer",
+               !(uncertainty.map { $0 <= 1.5 } ?? false) {
+                kind = "interval"
+            }
+            var display = clampOpt(
+                s.displayNearestM, 0, 30, 1)
+            let raw = s.rawNearestRoadM ?? s.nearestRoadM
+            if let d = s.displayNearestM {
+                if !d.isFinite || d < 0 || d > 30
+                    || raw.map({
+                        !$0.isFinite
+                            || abs(d - max($0, 0)) > 0.51
+                    }) ?? true {
+                    display = nil
+                    if kind == "integer"
+                        || kind == "interval" {
+                        kind = "unknown"
+                    }
+                }
+            }
+            if kind == "onRoad" || kind == "sideOnly" {
+                display = nil
+            }
+            let side: String? = [
+                "left", "right", "center",
+            ].contains(s.sideDirection ?? "")
+                ? s.sideDirection : nil
+            return (display, uncertainty, kind, side,
+                    side == nil ? nil : s.sideShallow)
+        }()
         let roadStatus = roadFresh
             ? roadAheadState.status
             : (isRunning && roadAheadState.status != "off"
@@ -619,6 +794,12 @@ extension WarningEngine {
             walkSpeedSource: displayWalkSpeed.source,
             effectiveWalkSpeedMps: clampFin(
                 effectiveWalkSpeed, 0.6, 2.6, 2),
+            // TTC 文案門檻讀當下生效熱參數快照（夾值只防
+            // 顯示欄位異常整包被 JS 打回，判定早已完成）。
+            dangerTtcSeconds: clampFin(
+                hotParameters.dangerTtcSeconds, 0, 10, 2),
+            cautionTtcSeconds: clampFin(
+                hotParameters.cautionTtcSeconds, 0, 10, 2),
             settings: .init(phoneHeightM: clampFin(phoneHeightM, 0.8, 1.4, 3),
                             longEdgeFovDeg: clampFin(longEdgeFovDeg, 40, 85, 2),
                             depthScale: clampFin(depthScale, 0.5, 2.0, 3),
@@ -637,15 +818,24 @@ extension WarningEngine {
                 status: roadStatus,
                 displayRangeM: roadFresh
                     ? roadAheadState.displayRangeM : 6.0,
-                // 整數公尺：GPS/朝向誤差下 0.1m 是假精確
+                // raw 語意保留（未平滑真值），精度
+                // 0.1m：舊整數化抵銷顯示平滑、JS 與
+                // 文案數字對不上；舊 JS isNum/Math.round
+                // 相容。顯示宣稱以 displayNearestM＋
+                // distanceKind 為準，不以本欄印單點。
                 nearestRoadM: clampOpt(
                     roadFresh ? roadAheadState.nearestRoadM : nil,
-                    0, 30, 0),
+                    0, 30, 1),
                 onRoad: roadFresh && roadAheadState.onRoad,
                 sideRoad: roadFresh && roadAheadState.sideRoad,
                 accuracyM: clampOpt(
                     roadFresh ? roadAheadState.accuracyM : nil,
-                    0, 100, 0),
+                    0, 100, 1),
+                displayNearestM: roadDisplay.nearest,
+                uncertaintyM: roadDisplay.uncertainty,
+                distanceKind: roadDisplay.kind,
+                sideDirection: roadDisplay.side,
+                sideShallow: roadDisplay.shallow,
                 widthSource: roadFresh
                     ? roadAheadState.widthSource : nil,
                 nearestWidthM: clampOpt(
@@ -657,28 +847,44 @@ extension WarningEngine {
                     ? roadAheadState.retryInS.map {
                         min(max($0, 0), 300)
                     } : nil,
+                authorizationIssue: roadFresh
+                    ? roadAheadState.authorizationIssue : nil,
                 statusText: roadStatusText,
-                // 座標 3 位小數（1mm）：舊 0.1m 四捨五入
-                // 會把窄耳/近共線點壓成重複或共線，JS
-                // 耳切找不到耳停損少畫整塊路面。顯示幾何
-                // 精度非距離宣稱（nearest 仍整數公尺）。
-                // 四捨五入後去重（含首尾），<3 點整段丟，
-                // 不送退化段讓 JS sanitize 整段陪葬。
-                segments: (roadFresh
-                    ? roadAheadState.segments : [])
-                    .prefix(24).compactMap { seg in
-                        var pts: [[Double]] = []
-                        for pt in seg.polygon {
-                            let q = [fin(pt.lat, 3),
-                                     fin(pt.fwd, 3)]
-                            if pts.last != q { pts.append(q) }
+                // 共用 helper（RoadSegmentPolygons，
+                // PiP 同一轉換）：座標 3 位小數去重、
+                // 同形去重、先去重再封頂 24。段丟棄
+                // 計數只在三元組轉換時計（逐幀同值
+                // 不灌水）。
+                segments: {
+                    let converted = RoadSegmentPolygons
+                        .convert(roadFresh
+                            ? roadAheadState.segments : [])
+                    let dropKey = "\(converted.degenerateDrops)"
+                        + "/\(converted.duplicateDrops)"
+                        + "/\(converted.truncatedDrops)"
+                    if dropKey != lastDtoSegmentDropKey {
+                        lastDtoSegmentDropKey = dropKey
+                        if converted.degenerateDrops > 0 {
+                            WebDiagnostics.shared.noteMapDrop(
+                                consumer: "dtoSegments",
+                                reason: "degenerate",
+                                count: converted.degenerateDrops)
                         }
-                        if pts.count > 1,
-                           pts.first == pts.last {
-                            pts.removeLast()
+                        if converted.duplicateDrops > 0 {
+                            WebDiagnostics.shared.noteMapDrop(
+                                consumer: "dtoSegments",
+                                reason: "duplicate",
+                                count: converted.duplicateDrops)
                         }
-                        return pts.count >= 3 ? pts : nil
-                    }),
+                        if converted.truncatedDrops > 0 {
+                            WebDiagnostics.shared.noteMapDrop(
+                                consumer: "dtoSegments",
+                                reason: "truncated24",
+                                count: converted.truncatedDrops)
+                        }
+                    }
+                    return converted.polygons
+                }()),
             sideWalls: .init(
                 left: .init(
                     hasWall: sideWalls.left.hasWall,
@@ -1303,6 +1509,16 @@ struct WebUIView: UIViewRepresentable {
                     object: nil, queue: .main) { [weak self] _ in
                     MainActor.assumeIsolated { self?.appDidBecomeActive() }
                 },
+                // Dynamic Type 變更即時同步 WebUI 膠囊字級
+                // (--dt-scale),不需重載頁面。
+                center.addObserver(
+                    forName: UIContentSizeCategory
+                        .didChangeNotification,
+                    object: nil, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.applyDynamicTypeScale()
+                    }
+                },
             ]
         }
 
@@ -1393,6 +1609,7 @@ struct WebUIView: UIViewRepresentable {
                 return
             }
             if jsReady {
+                applyDynamicTypeScale()
                 pushSnapshot(force: true)   // 回前景立即同步最新狀態
             } else if loadPhase != .idle, loadPhase != .ready {
                 scheduleReadyDeadline(generation: loadGeneration)
@@ -2644,6 +2861,41 @@ struct WebUIView: UIViewRepresentable {
         /// 世代與 phase 皆未變時進行：phase 已推進
         /// （didFinish 會另行注入）或世代已換（新載入自有
         /// 注入）時舊重試不得把舊世代值寫進新頁。
+        /// Dynamic Type 倍率(body 17pt 為 1.0):WKWebView 的
+        /// CSS px 不隨系統字級縮放,膠囊字級靠此倍率乘
+        /// --dt-scale(style.css/bridge.js)。封頂 2.0:AX 大字級
+        /// 下膠囊堆疊(傾角/步速/車路)與操作列再大會蓋滿
+        /// 雷達/擠出停止鈕,2 倍為版面可承受上限;下限跟隨
+        /// 最小字級(body 14pt ≈ 0.82)。
+        private static var dynamicTypeScale: Double {
+            let category = UIApplication.shared
+                .preferredContentSizeCategory
+            let body = UIFontMetrics(forTextStyle: .body)
+                .scaledFont(
+                    for: .systemFont(ofSize: 17),
+                    compatibleWith: UITraitCollection(
+                        preferredContentSizeCategory: category))
+                .pointSize
+            return min(max(Double(body) / 17, 0.82), 2)
+        }
+
+        private static var dynamicTypeScaleJS: String {
+            "document.documentElement.style.setProperty("
+                + "'--dt-scale','"
+                + String(format: "%.3f", dynamicTypeScale)
+                + "');"
+        }
+
+        /// 字級變更/回前景時把新倍率套進已載入頁面;未 commit
+        /// 的頁面不套(ready token 注入時會帶最新值)。
+        private func applyDynamicTypeScale() {
+            guard !detached, let webView,
+                  loadPhase == .committed
+                    || loadPhase == .finished
+                    || loadPhase == .ready else { return }
+            webView.evaluateJavaScript(Self.dynamicTypeScaleJS)
+        }
+
         private func deliverReadyGenerationToken(
             to webView: WKWebView, attempt: Int = 0,
             completion: ((Bool) -> Void)? = nil) {
@@ -2651,6 +2903,7 @@ struct WebUIView: UIViewRepresentable {
             let phase = loadPhase
             webView.evaluateJavaScript(
                 "(function(){window.__pedestrianLoadGeneration = \(generation);"
+                + Self.dynamicTypeScaleJS
                 + "return window.__pedestrianLoadGeneration;})()")
             { [weak self, weak webView] result, error in
                 MainActor.assumeIsolated {

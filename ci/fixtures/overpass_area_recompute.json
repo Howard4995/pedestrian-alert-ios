@@ -1,0 +1,222 @@
+{
+ "version": 0.6,
+ "generator": "fixture (synthetic, Overpass out geom shape)",
+ "osm3s": {
+  "timestamp_osm_base": "2026-12-21T00:00:00Z",
+  "copyright": "fixture"
+ },
+ "elements": [
+  {
+   "type": "relation",
+   "id": 9001,
+   "tags": {
+    "type": "multipolygon",
+    "area:highway": "residential"
+   },
+   "members": [
+    {
+     "type": "way",
+     "ref": 101,
+     "role": "outer",
+     "geometry": [
+      {
+       "lat": 25.0000452,
+       "lon": 121.4999009
+      },
+      {
+       "lat": 25.0000452,
+       "lon": 121.5000991
+      },
+      {
+       "lat": 25.0000814,
+       "lon": 121.5000991
+      },
+      {
+       "lat": 25.0000814,
+       "lon": 121.4999009
+      },
+      {
+       "lat": 25.0000452,
+       "lon": 121.4999009
+      }
+     ]
+    },
+    {
+     "type": "way",
+     "ref": 102,
+     "role": "inner",
+     "geometry": [
+      {
+       "lat": 25.0000543,
+       "lon": 121.4999802
+      },
+      {
+       "lat": 25.0000543,
+       "lon": 121.5000198
+      },
+      {
+       "lat": 25.0000724,
+       "lon": 121.5000198
+      },
+      {
+       "lat": 25.0000724,
+       "lon": 121.4999802
+      },
+      {
+       "lat": 25.0000543,
+       "lon": 121.4999802
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "type": "way",
+   "id": 101,
+   "tags": {},
+   "geometry": [
+    {
+     "lat": 25.0000452,
+     "lon": 121.4999009
+    },
+    {
+     "lat": 25.0000452,
+     "lon": 121.5000991
+    },
+    {
+     "lat": 25.0000814,
+     "lon": 121.5000991
+    },
+    {
+     "lat": 25.0000814,
+     "lon": 121.4999009
+    },
+    {
+     "lat": 25.0000452,
+     "lon": 121.4999009
+    }
+   ]
+  },
+  {
+   "type": "way",
+   "id": 102,
+   "tags": {},
+   "geometry": [
+    {
+     "lat": 25.0000543,
+     "lon": 121.4999802
+    },
+    {
+     "lat": 25.0000543,
+     "lon": 121.5000198
+    },
+    {
+     "lat": 25.0000724,
+     "lon": 121.5000198
+    },
+    {
+     "lat": 25.0000724,
+     "lon": 121.4999802
+    },
+    {
+     "lat": 25.0000543,
+     "lon": 121.4999802
+    }
+   ]
+  },
+  {
+   "type": "way",
+   "id": 201,
+   "tags": {
+    "highway": "residential",
+    "width": "13"
+   },
+   "geometry": [
+    {
+     "lat": 25.0000633,
+     "lon": 121.4999009
+    },
+    {
+     "lat": 25.0000633,
+     "lon": 121.5000991
+    }
+   ]
+  },
+  {
+   "type": "way",
+   "id": 201,
+   "tags": {
+    "highway": "residential"
+   }
+  },
+  {
+   "type": "way",
+   "id": 202,
+   "tags": {
+    "highway": "pedestrian"
+   },
+   "geometry": [
+    {
+     "lat": 25.0000181,
+     "lon": 121.4999009
+    },
+    {
+     "lat": 25.0000181,
+     "lon": 121.5000991
+    }
+   ]
+  },
+  {
+   "type": "way",
+   "id": 203,
+   "tags": {
+    "highway": "residential",
+    "motorcycle": "no"
+   },
+   "geometry": [
+    {
+     "lat": 25.000009,
+     "lon": 121.4999009
+    },
+    {
+     "lat": 25.000009,
+     "lon": 121.5000991
+    }
+   ]
+  },
+  {
+   "type": "way",
+   "id": 204,
+   "tags": {
+    "highway": "motorway"
+   },
+   "geometry": [
+    {
+     "lat": 25.0000271,
+     "lon": 121.4999009
+    },
+    {
+     "lat": 25.0000271,
+     "lon": 121.5000991
+    }
+   ]
+  },
+  {
+   "type": "way",
+   "id": 205,
+   "tags": {
+    "highway": "service"
+   },
+   "geometry": [
+    {
+     "lat": 24.9999548,
+     "lon": 121.5000793
+    },
+    {
+     "lat": 25.0001357,
+     "lon": 121.5000793
+    }
+   ]
+  }
+ ]
+}

@@ -213,9 +213,12 @@ def mark_nms_thresholds_optional(pkg: Path) -> None:
     ci/verify_model_io.swift 的「非 image 輸入須 optional」契約
     就會拒載、ci/verify_models.py 也會判必填輸入。就地改
     model.mlmodel proto 這兩個欄位（權重 weight.bin 與
-    Manifest.json 不動，Manifest 不含雜湊）；改前斷言形狀
-    （pipeline + NMS 預設值 + 兩路 double 輸入恰各一），
-    形狀不符直接失敗，不猜。
+    Manifest.json 不動，Manifest 不含雜湊）；改前精確
+    斷言 NMS 契約（pipeline 恰一個 nonMaximumSuppression、
+    iou/confidence feature 名稱恰 iouThreshold/
+    confidenceThreshold、烘入預設值恰 iou=0.5/conf=0.25、
+    輸出名稱恰 coordinates/confidence、兩路 double 輸入
+    恰各一），不符拒絕轉換，不猜、不放寬。
     """
     from coremltools.proto import Model_pb2
 
@@ -226,21 +229,41 @@ def mark_nms_thresholds_optional(pkg: Path) -> None:
         raise SystemExit(
             f"::error::{pkg}: expected pipeline spec with NMS, "
             f"got {spec.WhichOneof('Type')!r}")
-    nms_defaults = {}
-    for sub in spec.pipeline.models:
-        if sub.WhichOneof("Type") == "nonMaximumSuppression":
-            nms = sub.nonMaximumSuppression
-            nms_defaults[nms.iouThresholdInputFeatureName] = \
-                nms.iouThreshold
-            nms_defaults[nms.confidenceThresholdInputFeatureName] = \
-                nms.confidenceThreshold
-    want = {"iouThreshold", "confidenceThreshold"}
-    if set(nms_defaults) != want or \
-            any(v <= 0 for v in nms_defaults.values()):
+    nms_layers = [sub.nonMaximumSuppression
+                  for sub in spec.pipeline.models
+                  if sub.WhichOneof("Type")
+                  == "nonMaximumSuppression"]
+    if len(nms_layers) != 1:
         raise SystemExit(
-            f"::error::{pkg}: NMS threshold defaults missing/invalid: "
-            f"{nms_defaults}; refusing to mark inputs optional "
-            "without baked-in defaults")
+            f"::error::{pkg}: expected exactly 1 "
+            f"nonMaximumSuppression layer, found "
+            f"{len(nms_layers)}; refusing conversion")
+    nms = nms_layers[0]
+    # NMS 契約固定 iou=0.5/conf=0.25：feature 名稱與
+    # 烘入預設值精確斷言（0.5/0.25 為二進位精確值，
+    # proto double 逐值相等），不符拒絕轉換。
+    nms_defaults = {
+        nms.iouThresholdInputFeatureName: nms.iouThreshold,
+        nms.confidenceThresholdInputFeatureName:
+            nms.confidenceThreshold,
+    }
+    want_defaults = {"iouThreshold": 0.5,
+                     "confidenceThreshold": 0.25}
+    if nms_defaults != want_defaults:
+        raise SystemExit(
+            f"::error::{pkg}: NMS threshold contract violated: "
+            f"defaults {nms_defaults}, expected exactly "
+            f"{want_defaults}; refusing conversion")
+    nms_outputs = {
+        nms.coordinatesOutputFeatureName,
+        nms.confidenceOutputFeatureName,
+    }
+    if nms_outputs != {"coordinates", "confidence"}:
+        raise SystemExit(
+            f"::error::{pkg}: NMS output feature names "
+            f"{sorted(nms_outputs)}, expected exactly "
+            "['confidence', 'coordinates']; refusing conversion")
+    want = {"iouThreshold", "confidenceThreshold"}
     marked = []
     for feat in spec.description.input:
         if feat.name in want:

@@ -132,8 +132,8 @@ targets:
         # 開啟時背景/鎖屏浮窗預覽續跑；須與 App/Info.plist
         # 片段逐值一致（CI 斷言）。
         NSCameraUsageDescription: 行走時用後鏡頭偵測前方障礙物並警告；開啟 PiP 浮窗時，切到背景或鎖屏後仍可能用後鏡頭在浮窗顯示預覽並繼續偵測。影像只在本機處理，不上傳。
-        NSLocationWhenInUseUsageDescription: 偵測期間估計步行速度調整警告時機；開啟前方車路時，座標四捨五入後送至 Overpass 伺服器（主站 overpass-api.de 或備援站 overpass.kumi.systems）查詢周圍道路，伺服器可能記錄 IP 位址與 User-Agent。本 App 不儲存軌跡。
-        NSMotionUsageDescription: 偵測期間用步態感測估計步行速度以調整警告時機；只在本機計算，不儲存或上傳。
+        NSLocationWhenInUseUsageDescription: 自動步速開啟時，偵測期間用定位速度估計步速調整警告時機，該功能本身只在本機計算、不上傳座標；前方車路開啟時，偵測期間會反覆把四捨五入到小數 5 位（約 1.1 公尺）、移動中可能沿行進方向前移最多 10 公尺的查詢座標送至 Overpass 伺服器（主站 overpass-api.de 或備援站 overpass.kumi.systems）查詢周圍道路，不附帳號或裝置 ID、不送也不保存 cookie。伺服器會看到你的 IP 位址與 User-Agent（PedestrianAlert/〈App 版號〉 (personal)），並可能依其政策記錄查詢座標與時間；多次查詢的記錄可拼出約略移動軌跡，App 無法控制該記錄。App 不在本機儲存座標歷史；前方車路診斷（車路狀態、最近邊距離、定位精度、朝向與時間）僅保留在記憶體、不寫入本機檔案，App 重啟即消失，關閉前方車路不清當次記憶體診斷（可於診斷面板按「清除 log」清除）；其他非位置診斷 log 則保存在本機 7 天、逾期自動清除，也可於診斷面板立即清除。自動步速與前方車路兩開關預設關且狀態會保存，下次開啟 App 仍保持，啟動偵測即依開關定位/查詢；關閉前方車路即停止查詢並清除道路記憶體快取。
+        NSMotionUsageDescription: 自動步速開啟時，偵測期間用步態感測估計步行速度以調整警告時機；步態資料只在本機計算，不儲存或上傳（前方車路開啟時送出的是定位座標，見定位說明）。
         # audio 供背景/浮窗期間警告音與暫停提示音播放（非
         # 錄音/音樂，PiP 關閉仍宣告，聲震依通道開關/靜音/
         # 可用性）；voip 供 PiP 視訊預覽浮窗（運行時開關、

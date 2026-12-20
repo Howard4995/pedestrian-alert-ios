@@ -34,6 +34,10 @@
   <div class="global-banner" id="globalBanner" aria-hidden="true"></div>
   <div class="sr-only" id="liveAlert" aria-live="assertive" aria-atomic="true"></div>
   <div class="sr-only" id="liveStatus" aria-live="polite" aria-atomic="true"></div>
+  <!-- 前方車路專用 polite live region：車路膠囊只畫在 canvas，
+       VoiceOver 原本聽不到；獨立 region 不與警告/一般狀態互搶
+       （bridge.js announceRoad，display-only 不升級 assertive） -->
+  <div class="sr-only" id="liveRoad" aria-live="polite" aria-atomic="true"></div>
 
   <!-- Hero：大字坐在氛圍上（不包玻璃面板）；eyebrow 與
        nearestCard 的 aria-label 重複，故對輔助科技隱藏。 -->
@@ -61,7 +65,7 @@
       <div class="big statement">走路時多一層提醒</div>
       <p id="idleTiltText">按下方「啟動鏡頭」，把手機舉到平常滑手機的姿勢，後鏡頭朝向斜前方路面。</p>
       <p class="limits">原型限制：部分障礙物仍可能認不出，細桿在遠處可能漏檢。距離未校準前僅供參考。輔助警告，不能取代自己看路。</p>
-      <p id="idlePermText">影像只在這支手機上運算，不會上傳。載入失敗會誠實顯示未就緒。</p>
+      <p id="idlePermText">影像不上傳；若前方車路開啟，偵測中查詢座標會送至 Overpass（見設定說明）。載入失敗會誠實顯示未就緒。</p>
       <p class="ver" id="idleVer">介面 · 熱更新已部署（簽章驗證後套用）</p>
     </div>
     <div class="tilt-overlay" id="tiltOverlay" aria-hidden="true"></div>
@@ -69,9 +73,13 @@
   </section>
 
   <div class="actions floating-actions inert-target" role="group" aria-label="主要操作">
-    <button type="button" class="btn primary toggle-main" id="btnStart" aria-pressed="false">▶ 啟動鏡頭</button>
-    <button type="button" class="btn side" id="btnMute" aria-pressed="false">靜音30秒</button>
-    <button type="button" class="btn side" id="btnSettings" aria-expanded="false" aria-haspopup="dialog" aria-controls="settingsSheet">⚙ 設定</button>
+    <button type="button" class="btn primary toggle-main" id="btnStart" aria-pressed="false" aria-describedby="startHint">▶ 啟動鏡頭</button>
+    <button type="button" class="btn side" id="btnMute" aria-pressed="false" aria-describedby="muteHint">靜音30秒</button>
+    <button type="button" class="btn side" id="btnSettings" aria-expanded="false" aria-haspopup="dialog" aria-controls="settingsSheet" aria-describedby="settingsHint">⚙ 設定</button>
+    <!-- VoiceOver hint:bridge.js 依狀態(偵測中/待確認/stale/靜音剩秒/sheet 開關)改寫,不可寫死 -->
+    <span class="sr-only" id="startHint">狀態未確認,點按送出停止</span>
+    <span class="sr-only" id="muteHint">靜音只擋警告聲音,震動不受影響</span>
+    <span class="sr-only" id="settingsHint">開啟設定</span>
   </div>
 
   <div class="intent-notice" id="intentNotice" role="status" aria-live="polite"></div>
@@ -80,7 +88,8 @@
   <div class="sheet glass-sheet" id="settingsSheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
     <div class="sheet-grabber" aria-hidden="true"></div>
     <h2 class="sheet-head"><span id="sheetTitle">設定</span>
-      <span><button type="button" class="sheet-stop" id="btnSheetStop">停止</button>
+      <span><button type="button" class="sheet-stop" id="btnSheetStop" aria-describedby="sheetStopHint">停止</button>
+      <span class="sr-only" id="sheetStopHint">立即停止偵測並關閉設定</span>
       <button type="button" class="close" id="btnCloseSettings">完成</button></span></h2>
     <div class="sheet-group glass-panel">
       <h3 class="panel-label">權限與模型</h3>
@@ -93,7 +102,7 @@
       <div class="perm-row list-row"><span>螢幕保持喚醒</span><b id="permWake">尚未請求</b></div>
     </div>
     <div class="model-box list-row" id="modelBox">
-      <b>辨識模型</b> <span id="modelStatusText">原生 CoreML，影像不會上傳。</span>
+      <b>辨識模型</b> <span id="modelStatusText">原生 CoreML。影像不上傳；若前方車路開啟，偵測中查詢座標會送至 Overpass（見設定說明）。</span>
     </div>
     </div>
     <div class="sheet-group glass-panel">
@@ -134,7 +143,7 @@
       <label class="toggle list-row">預覽小窗 <input type="checkbox" id="previewToggle" checked></label>
     </div>
     <div class="hint hint-block" id="depthHint">
-      深度輔助：實際後端顯示於上方模型狀態（原生設定切換，預設 YOLO26n-depth；閒置切換立即重載，偵測中切換待停止後生效）。相對深度後端（DepthAnythingV2／DA3-Small）永遠降級、距離僅供參考。深度圖同時補「未知障礙層」（例如柱子）：1.2 公尺內危險、2.5 公尺內注意、更遠只顯示不警告，細桿在遠處可能漏檢；深度關閉、尚未就緒或資料過期時此層停用並誠實標示，距離降級為純幾何。模型差異、融合與門檻詳見下方「說明與版本」。影像不上傳。
+      深度輔助：實際後端顯示於上方模型狀態（原生設定切換，預設 YOLO26n-depth；閒置切換立即重載，偵測中切換待停止後生效）。相對深度後端（DepthAnythingV2／DA3-Small）永遠降級、距離僅供參考。深度圖同時補「未知障礙層」（例如柱子）：1.2 公尺內危險、2.5 公尺內注意、更遠只顯示不警告，細桿在遠處可能漏檢；深度關閉、尚未就緒或資料過期時此層停用並誠實標示，距離降級為純幾何。模型差異、融合與門檻詳見下方「說明與版本」。影像不上傳；若前方車路開啟，偵測中查詢座標會送至 Overpass（見設定說明）。
     </div>
     <div class="hint hint-block" id="soundVibHint">
       警告聲音與震動由原生層發出，方向同時編進兩邊：往左閃避＝聲音偏左＋兩下短震，往右閃避＝聲音偏右＋一下長震，停下＝聲音置中＋三下急震。注意是中音單聲、危險是高音雙聲且震動較強；同方向持續警告時間隔會逐漸拉長，升級或換方向立即再發。警告暫停或未就緒時發一次低音雙聲＋兩下長鈍震，恢復偵測時發一次上升雙聲＋一下短震，沉默不代表安全。警告聲不受側邊靜音開關影響，但音量為 0 或過低會聽不到（畫面會標示降級）；手機喇叭左右方向感弱，耳機才明顯，震動節奏是主要方向提示。「靜音30秒」只擋聲音、不擋震動。
@@ -165,7 +174,7 @@
         </div>
         <div class="angle-hint" id="angleHint"></div>
       </section>
-      <div class="disclaimer">輔助警告，不能取代自己看路 · 影像不上傳 · YOLO26n＋深度模型（原生 CoreML，實際後端見上方模型狀態）作備援，載入失敗顯示未就緒，不假裝能偵測</div>
+      <div class="disclaimer">輔助警告，不能取代自己看路 · 影像不上傳；若前方車路開啟，偵測中查詢座標會送至 Overpass（見設定說明） · YOLO26n＋深度模型（原生 CoreML，實際後端見上方模型狀態）作備援，載入失敗顯示未就緒，不假裝能偵測</div>
       <div class="hint hint-block-sm">目前參數：高度 <span class="mono" id="setHeightVal">1.10公尺</span> · 長邊視野角 <span class="mono" id="setFovVal">60°</span> · 步速 <span class="mono" id="setWalkVal">1.4</span></div>
     </div>
     <div class="sheet-group glass-panel">
@@ -180,13 +189,13 @@
           <li><b>深度未知障礙層（補柱子）</b>：逐列用焦距幾何算預期地面深度，候選區塊須同時滿足：位於前方走廊（總寬 60 公分，左右各 0.3 公尺）內、實測比預期地面近（未校準時須近 50% 以上，防整片地面誤報；校準後 25%）、水平距離 6 公尺內、連通區塊面積與寬高達最小門檻（濾掉噪點）；區塊距離取近端值。經連續 2 張不同深度圖確認後才報（1.8 公尺內 1 張即報），同時最多報最近 3 個；同一物體的碎片會去重，與已知偵測位置接近時以偵測標籤為準不重複報。等級：1.2 公尺內危險、2.5 公尺內注意、2.5 公尺外只顯示不警告——未知層不估接近速度，沒有「接近中」的例外，也不會外推距離。地面尺度不會自動校正，深度尺度偏差會直接影響上述門檻。細桿在遠處可能漏檢；深度關閉、尚未就緒、運算失敗退避或圖齡超過 1.2 秒時此層停用，橫幅會誠實標示，不假裝有補到。</li>
           <li><b>效能</b>：沒有降速等級。偵測逐幀運算、忙碌時丟幀不排隊；深度在背景約每 0.7 秒一張（過熱降載），失敗退避重試。辨識速度（FPS）在設定狀態列，低於 3 FPS 時降級、不給綠色。</li>
           <li>通道外的側邊障礙物：危險降為注意並發非方向性提醒（不給閃避方向）；注意且距離超過 2 公尺、又非快速接近時只顯示不警告。</li>
-          <li>障礙物偵測與影像處理在裝置端運算，影像不上傳。例外是原生層「前方車路（地圖）」開關（預設關）：開啟後會請求定位授權，偵測期間把四捨五入到小數 5 位（約 1.1 公尺）的座標送至 Overpass 伺服器（主站 overpass-api.de 或備援站 overpass.kumi.systems，資料來自 OpenStreetMap）查詢周圍道路，不附帳號或裝置 ID，App 不存軌跡，關閉即停止查詢並清除快取；伺服器可能依其政策記錄你的 IP 位址、User-Agent 與查詢座標/時間，App 無法控制該記錄。介面熱更新與模型下載也會連網下載檔案，但不送影像。玻璃門、透明與懸空障礙物、夜間低光是已知弱點——<b>輔助警告，不能取代自己看路</b>。</li>
+          <li>障礙物偵測與影像處理在裝置端運算。影像不上傳；若前方車路開啟，偵測中查詢座標會送至 Overpass（見設定說明）。原生層「自動步速（GPS＋步態）」開關（預設關、狀態會保存）開啟時，偵測期間用定位速度與步態感測估計步速，該功能本身只在本機計算、不上傳座標；但若「前方車路（地圖）」同時開啟，座標會由前方車路送出（見下），關閉自動步速不會停止該送出。例外是原生層「前方車路（地圖）」開關（預設關、狀態會保存，下次開啟 App 仍保持，啟動偵測即依開關定位並查詢，不會每次再問；清除已存設定會重置為關）：開啟後會請求定位授權，查詢周圍 24–36 公尺（依目前參數，預設 30）道路。偵測期間會反覆查詢（移動時約每 9–15 公尺或數秒至十餘秒一次，靜止較少）：查詢座標四捨五入到小數 5 位（約 1.1 公尺），移動中可能沿行進方向前移最多 10 公尺，送至 Overpass 伺服器（主站 overpass-api.de 或備援站 overpass.kumi.systems，資料來自 OpenStreetMap），不附帳號或裝置 ID、不送也不保存 cookie。伺服器會看到你的 IP 位址與 User-Agent（PedestrianAlert/〈App 版號〉 (personal)，只含 App 名稱與版號），並可能依其政策記錄查詢座標與時間；多次查詢的記錄可拼出約略移動軌跡，App 無法控制該記錄。App 不在本機儲存座標歷史：座標與地圖快取僅保留在記憶體，關閉前方車路或停止偵測即停止查詢並清除；車路診斷狀態僅保留在記憶體、不落盤，關閉或停止後一併清除。介面熱更新與模型下載也會連網下載檔案（下載伺服器會看到你的 IP 位址與系統預設 User-Agent），但不送影像或座標。玻璃門、透明與懸空障礙物、夜間低光是已知弱點——<b>輔助警告，不能取代自己看路</b>。</li>
           <li>YOLO26n 與深度模型權重隨 App 內建（原生 CoreML）作備援，不上傳影像；模型下載通道已部署，下載版經簽章與雜湊驗證才採用，失敗退上一版下載版或內建版。偵測模型載入失敗時顯示未就緒，App 內沒有重試按鈕，下載新版模型成功會自動重載，否則需重新開啟 App 才會重新載入，不會用其他模型假裝偵測；深度模型失敗只降級為純幾何距離，未知障礙層停用。</li>
         </ul>
         <table aria-label="聲音與震動對照表">
           <tr><th>狀態</th><th>畫面</th><th>聲音</th><th>震動</th></tr>
-          <tr><td>危險（1.2公尺內，或約1.8秒內撞上）</td><td>紅色橫幅＋鳥瞰圖紅框</td><td>高音雙聲，依閃避方向偏左／偏右／置中</td><td>依方向節奏（見下），強度最強</td></tr>
-          <tr><td>注意（2.5公尺內、約3秒內，或4.5公尺內接近中）</td><td>黃色橫幅＋鳥瞰圖黃框</td><td>中音單聲，依閃避方向偏左／偏右／置中</td><td>依方向節奏（見下），強度較弱</td></tr>
+          <tr><td>危險（1.2公尺內，或<span id="dangerTtcVal">接近時間達危險門檻（秒數待原生回報）</span>）</td><td>紅色橫幅＋鳥瞰圖紅框</td><td>高音雙聲，依閃避方向偏左／偏右／置中</td><td>依方向節奏（見下），強度最強</td></tr>
+          <tr><td>注意（2.5公尺內、<span id="cautionTtcVal">接近時間達注意門檻（秒數待原生回報）</span>，或4.5公尺內接近中）</td><td>黃色橫幅＋鳥瞰圖黃框</td><td>中音單聲，依閃避方向偏左／偏右／置中</td><td>依方向節奏（見下），強度較弱</td></tr>
           <tr><td>警告暫停／未就緒</td><td>橫幅說明原因</td><td>低音雙聲（轉入時只播一次）</td><td>兩下長鈍震（只震一次）</td></tr>
           <tr><td>恢復正常</td><td>綠色或黃色橫幅（有降級原因時黃色）</td><td>上升雙聲（穩定恢復後只播一次，正有警告時不疊加）</td><td>一下短震</td></tr>
         </table>
@@ -200,7 +209,7 @@
     <div class="model-actions">
         <button id="btnClearSettings" type="button" aria-describedby="clearSettingsHint">清除已存設定</button>
       </div>
-      <div class="hint hint-block-sm" id="clearSettingsHint">清除已存設定會把深度模型重置為 YOLO26n-depth（預設），並撤銷幾何與深度校準、還原其他設定；偵測中不可清除，請先停止偵測。</div>
+      <div class="hint hint-block-sm" id="clearSettingsHint">清除已存設定會把深度模型重置為 YOLO26n-depth（預設），關閉自動步速與前方車路（保存的開關狀態一併重置為關），關閉預覽小窗（PiP）與 AR 牆面顯示，並撤銷幾何與深度校準、還原其他設定。</div>
       <div class="ver-box ver-box-spaced" id="verBox">介面：WebUI 三檔 · 熱更新已部署 · 警告決策在原生，介面只顯示</div>
     </div>
   </div>

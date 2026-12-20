@@ -116,9 +116,9 @@ struct PreviewOverlay: View {
                 // 綠框已由 effectivePaused 改灰藍。
                 VStack(spacing: 2) {
                     Text("畫面凍結")
-                        .font(.system(size: 17, weight: .heavy))
+                        .font(.headline.weight(.heavy))
                     Text("不是即時畫面")
-                        .font(.system(size: 11.5, weight: .bold))
+                        .font(.caption2.weight(.bold))
                 }
                 .foregroundStyle(.white)
                 .padding(.horizontal, 12)
@@ -131,9 +131,9 @@ struct PreviewOverlay: View {
                 // 不誤標凍結、也不讓舊 clear 冒充安全。
                 VStack(spacing: 2) {
                     Text("偵測過期")
-                        .font(.system(size: 17, weight: .heavy))
+                        .font(.headline.weight(.heavy))
                     Text("結果未更新，請停下")
-                        .font(.system(size: 11.5, weight: .bold))
+                        .font(.caption2.weight(.bold))
                 }
                 .foregroundStyle(.white)
                 .padding(.horizontal, 12)
@@ -182,8 +182,8 @@ struct PreviewOverlay: View {
                 .fill(borderColor)
                 .frame(width: 7, height: 7)
             Text(displayModeLabel)
-                .font(.system(size: 11.5, weight: .bold))
-                .lineLimit(1)
+                .font(.caption2.weight(.bold))
+                .fixedSize(horizontal: false, vertical: true)
         }
         .foregroundStyle(.white)
         .padding(.horizontal, 8)
@@ -196,17 +196,17 @@ struct PreviewOverlay: View {
     private var closeButton: some View {
         Button(action: onClose) {
             Image(systemName: "xmark")
-                .font(.system(size: 13, weight: .bold))
+                .font(.footnote.weight(.bold))
                 .foregroundStyle(.white)
-                .frame(width: 34, height: 34)
+                .frame(minWidth: 34, minHeight: 34)
                 .background(Color.black.opacity(0.72))
                 .clipShape(Circle())
-                .frame(width: 44, height: 44)   // 觸控區 44，視覺圓 34
+                .frame(minWidth: 44, minHeight: 44)   // 觸控區至少 44，視覺圓至少 34，隨字級長高
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("關閉預覽小窗")
-        .accessibilityHint("可在設定重新開啟預覽小窗")
+        .accessibilityHint("目前\(displayModeLabel)；關閉不停偵測，可在設定重新開啟預覽小窗")
     }
 }
 

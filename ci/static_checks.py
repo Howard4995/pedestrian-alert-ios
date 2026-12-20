@@ -36,7 +36,14 @@
   PreciseLocation，linked=false、tracking=false、purpose 恰
   [AppFunctionality]——前方車路開啟時座標四捨五入小數 5 位送
   Overpass、不附帳號/裝置 ID；刪宣告/改 linked/tracking/
-  purpose/多蒐集一類都紅，不得回退成「不蒐集」假宣告）
+  purpose/多蒐集一類都紅，不得回退成「不蒐集」假宣告；
+  required-reason 恰 UserDefaults CA92.1 + SystemBootTime
+  35F9.1 + FileTimestamp C617.1——HotUpdate slotFingerprint
+  讀 container 內槽檔 contentModificationDate 組指紋，
+  漏宣告上架審查擋，workflow 產物斷言同期望不得鎖舊值）
+- 診斷 log 保留契約：WebDiagnostics 7 天 TTL（啟動/log/
+  面板/匯出 prune）+ clearAll 全清快照、ContentView 清除
+  按鈕與保留期限文案、workflow privacy 期望與本檔一致
 - Sources/App 唯讀檢查（不改 Sources/App）：無
   #if/#elseif FEATURE_PIP 閘門殘留（PiP 由運行時開關控制）、
   pipEnabled 型別/預設值/載入預設恰 false（翻預設即紅）、
@@ -74,7 +81,11 @@
   內容漂移即紅；關鍵契約 bridge 圖齡 1200ms、index 深度
   768×768 文案，兩邊一起退回 900/640 亦紅）、
   同步常數交叉比對（hotupdate.py / HotUpdate.swift / project.yml /
-  README 託管 URL 與殼版號；版號同步：py MINIMUM_PACK_VERSION
+  README 託管 URL 與殼版號；road 五鍵 bounds/defaults/gap
+  兩端一致、預設遲滯帶 exit-enter>=gap、RoadAhead.Parameters
+  五預設第三副本與 HotUpdate defaults 相等且 HotParameters
+  接線/衍生公式/bounds 衍生關係（半徑下限-displayRoadM>=14
+  等）鎖死；版號同步：py MINIMUM_PACK_VERSION
   == Swift minimumPackVersion、py BUNDLED_PACK_VERSION ==
   WebUI/version.json——常數若改為執行期讀取（讀 version.json /
   解析 Swift 錨點）則改驗讀取證據，兩種形狀都不得靜默漂移）、
@@ -114,6 +125,8 @@ import importlib.util
 import io
 import json
 import math
+import os
+import platform
 import plistlib
 import re
 import struct
@@ -365,7 +378,14 @@ def _shell_segments(line: str):
 def _segment_executes_needle(seg: str, needle: str) -> bool:
     if needle not in seg:
         return False
-    body = re.sub(r"^(?:if|then|else|elif|!|\()\s+", "", seg)
+    # `! 把關` 反轉 exit code：把關失敗變 step 成功、
+    # 成功變失敗，失敗不紅 = 繞過，不計數（舊版把 ! 當
+    # 合法前綴剝掉照計）。行尾單 & 背景執行：step 不等
+    # 結果、失敗不紅，同樣不計數（&& 已在切段處理，
+    # 此處只剩單 &；2>&1 形狀不以 & 結尾，不誤傷）。
+    if re.match(r"!\s", seg) or seg.rstrip().endswith("&"):
+        return False
+    body = re.sub(r"^(?:if|then|else|elif|\()\s+", "", seg)
     body = re.sub(r"^(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)+", "",
                   body)
     if re.match(r"(?:echo|printf)\b", body):
@@ -516,6 +536,22 @@ def effective_run_lines(yml: str):
 
 
 # 必須出現在實際 run 行的指令/把關（註解不算數）。
+# 第27項前半 deferred（A 寄生＋B 防自鎖，2026-12-21）：
+# test_road_ahead/test_tracking_filter/test_unknown_wall/
+# test_sidewall_imu/test_shared_location 五鏡像已加入本地
+# .github/workflows/ios.yml static gate 作文件形狀，但
+# 本機 gh 無 workflow scope、該檔未推。2026-12-21 以 gh
+# 實讀遠端舊 workflow：僅 53 行 build-only（macos-15、
+# push main+dispatch），根本沒跑 static_checks.py、也沒
+# 編譯 hotupdate_state_check——寄生 discovery（main 內
+# run_test_discovery）在 workflow 可推前只保護本地
+# gate，不保護遠端，勿誤宣稱遠端已覆蓋。此處若先列五
+# 行為 required/needle，static_checks 一推、遠端舊 yml
+# 無此五行必紅自鎖，故暫不列；過渡保護 = discovery
+# manifest 對照（刪 test 檔即紅）。退場條件：workflow
+# 可推後改單一步驟跑 static_checks（discovery 全跑）
+# 或把五行加入本清單與 _COMMAND_NEEDLES，並移除寄生
+# discovery 的過渡註記。
 WORKFLOW_RUN_REQUIRED = [
     ("python3 ci/static_checks.py", "static checks step"),
     ("python3 ci/test_ci_static.py", "unit test step"),
@@ -709,6 +745,33 @@ def workflow_required_errors(yml: str) -> list:
     # static gate 必須永遠跑：trigger 不得加 paths filter，否則
     # dist-only push 連 static gate 都跳過（required check 語意
     # 見 ios.yml 註解：把關靠 static-checks，macOS build 才可跳）。
+    # trigger 精確錨定（B targeted）：push/PR branches 恰
+    # [main]。改 branches-ignore/tags/加 paths 讓 gate
+    # 不在 main push/PR 跑 = 繞過；形狀偏離即紅。錨的是
+    # 本地新 yml 形狀——遠端舊 yml（53 行 build-only、
+    # 無 pull_request/outputs）形狀不符，本檢查在
+    # workflow 可推前只保護本地，不得宣稱遠端已錨。
+    for trigger in ("push", "pull_request"):
+        if not re.search(
+                r"^  " + trigger + r":\n    branches: "
+                r"\[main\]\s*(?:#.*)?$", struct_text, re.M):
+            errs.append(
+                f"workflow trigger {trigger} must be exactly "
+                "'branches: [main]' (branch/tag/paths "
+                "filtering would let the static gate skip "
+                "main pushes/PRs)")
+    # shell_changed outputs 映射精確錨定：改映射來源
+    # （寫死 'false'、指到別的 step）會讓 macOS build
+    # 被 fail-open 跳過，子字串 'shell_changed:' 擋不住。
+    if not re.search(
+            r"^      shell_changed: \$\{\{ steps\.changes\."
+            r"outputs\.shell_changed \}\}\s*$",
+            struct_text, re.M):
+        errs.append(
+            "workflow static-checks outputs.shell_changed "
+            "must map exactly from steps.changes.outputs."
+            "shell_changed (a hard-coded or re-pointed "
+            "mapping fail-open skips the macOS build)")
     if re.search(r"^\s*paths(-ignore)?:", struct_text, re.M):
         errs.append("workflow trigger has paths filter; the "
                     "static gate must run on every push/PR "
@@ -1467,9 +1530,13 @@ def privacy_manifest_errors(d: dict) -> list:
         e.get("NSPrivacyAccessedAPIType"): sorted(
             e.get("NSPrivacyAccessedAPITypeReasons") or [])
         for e in d.get("NSPrivacyAccessedAPITypes") or []}
+    # FileTimestamp C617.1：HotUpdate slotFingerprint 讀
+    # App container 內熱更新槽檔 contentModificationDate
+    # （+size/inode）組本機指紋；漏宣告即紅。
     expected = {
         "NSPrivacyAccessedAPICategoryUserDefaults": ["CA92.1"],
-        "NSPrivacyAccessedAPICategorySystemBootTime": ["35F9.1"]}
+        "NSPrivacyAccessedAPICategorySystemBootTime": ["35F9.1"],
+        "NSPrivacyAccessedAPICategoryFileTimestamp": ["C617.1"]}
     if accessed != expected:
         errs.append(
             f"PrivacyInfo accessed APIs={accessed} != {expected}")
@@ -1499,6 +1566,57 @@ def check_privacy_and_icon():
         err("AppIcon icon-1024.png is not a 1024x1024 PNG")
     if "icon-1024.png" not in contents.read_text():
         err("AppIcon Contents.json does not reference icon-1024.png")
+
+
+def check_diagnostics_retention_contract():
+    # 診斷 log（含 map 狀態行）保留期限與清除：7 天 TTL
+    # 自動清 + 使用者立即全清，任一環節被拿掉即紅。
+    diag = read("Sources/WebDiagnostics.swift")
+    for needle in (
+            "static let logRetentionSeconds: TimeInterval "
+            "= 7 * 24 * 60 * 60",
+            "func pruneExpired()",
+            "func clearAll()",
+            "pruneExpiredLines(now:",
+            "savedAtEpoch",
+            "deleteSnapshotFile()"):
+        if needle not in diag:
+            err(f"WebDiagnostics retention contract missing "
+                f"{needle!r} (7-day TTL + clear must stay)")
+    # prune 須接在啟動還原/log/匯出三路徑（定義 1 處 +
+    # 呼叫至少 3 處），只定義不呼叫不算自動清。
+    if diag.count("pruneExpiredLines(now:") < 4:
+        err("WebDiagnostics pruneExpiredLines must be called "
+            "from init/log/exportText (definition + >=3 calls)")
+    content = read("App/ContentView.swift")
+    for needle in ("webDiag.clearAll()",
+                   "webDiag.pruneExpired()",
+                   "只保留 7 天，逾期自動清除"):
+        if needle not in content:
+            err(f"ContentView diagnostics panel missing "
+                f"{needle!r} (clear button/retention notice)")
+    # workflow 產物斷言期望須與本檔一致：不得鎖回
+    # 「不蒐集」空宣告或漏 FileTimestamp。
+    workflow = read(".github/workflows/ios.yml")
+    for needle in (
+            '"NSPrivacyAccessedAPICategoryFileTimestamp": '
+            '["C617.1"]',
+            "NSPrivacyCollectedDataTypePreciseLocation"):
+        if needle not in workflow:
+            err(f"workflow privacy assertion missing {needle!r} "
+                "(must match static_checks expectation)")
+    if "must be empty (app collects nothing)" in workflow:
+        err("workflow privacy assertion still locks empty "
+            "NSPrivacyCollectedDataTypes (false declaration; "
+            "road-ahead sends coordinates to Overpass)")
+    # file-timestamp API 實際使用點與宣告成對：
+    # HotUpdate 讀 mtime 就必須有 C617.1 宣告（反之亦然
+    # 由 privacy_manifest_errors 精確期望把關）。
+    if "contentModificationDateKey" in read(
+            "Sources/HotUpdate.swift") and "C617.1" not in read(
+            "ci/PrivacyInfo.xcprivacy"):
+        err("HotUpdate uses contentModificationDateKey but "
+            "PrivacyInfo lacks FileTimestamp C617.1")
 
 
 def check_sources_readonly():
@@ -2304,6 +2422,11 @@ def parse_swift_constants(text: str) -> dict:
         r"static let minimumCautionDangerRatio\s*=\s*([0-9.]+)",
         text)
     out["min_ttc_ratio"] = float(ratio.group(1)) if ratio else None
+    road_gap = re.search(
+        r"static let minimumRoadExitEnterGapM\s*=\s*([0-9.]+)",
+        text)
+    out["min_road_gap"] = (float(road_gap.group(1))
+                           if road_gap else None)
     ext_block = _swift_block(text, "allowedExtensions") or ""
     out["allowed_extensions"] = set(
         re.findall(r'"([^"]+)"', ext_block))
@@ -2318,6 +2441,7 @@ def parse_py_constants(text: str) -> dict:
               "ALLOWED_EXTENSIONS", "UI_RESOURCE_PATHS",
               "CURRENT_SHELL_VERSION", "TEST_PUBLIC_KEYS",
               "MIN_TTC_GAP_SECONDS", "MIN_CAUTION_DANGER_RATIO",
+              "MIN_ROAD_EXIT_ENTER_GAP_M",
               "MINIMUM_PACK_VERSION", "BUNDLED_PACK_VERSION"}
     out = {}
     for node in tree.body:
@@ -2353,15 +2477,198 @@ def seed_shape_whitelist(swift_consts, py_consts) -> frozenset:
     return frozenset(allowed)
 
 
+# road 五鍵：HotUpdate parameterDefaults 鍵 -> RoadAhead
+# Parameters 第三副本常數名（HotParameters 預設全取
+# Parameters，見下方接線檢查）。
+ROAD_DEFAULT_PARAMETERS = {
+    "roadQueryRadiusM": "queryRadiusM",
+    "roadEnterM": "roadEnterM",
+    "roadExitM": "roadExitM",
+    "roadHoldS": "roadHoldS",
+    "roadQueryMinIntervalS": "queryMinIntervalS",
+}
+# 衍生關係用到的 RoadAhead.Parameters 常數（預設副本與
+# bounds 關係的另一端）：缺席/重複定義都 fail-closed。
+ROAD_DERIVED_PARAMETERS = (
+    "displayRoadM", "freshnessWindowS",
+    "queryMinIntervalFloorS", "cacheValidRadiusM",
+    "cacheValidEnterRadiusM", "queryMoveTriggerM",
+    "queryMoveTriggerMaxM", "stationaryMoveTriggerM",
+    "keepRadiusM",
+)
+
+
+def _road_ahead_sync_errors(road_ahead_text, swift):
+    """RoadAhead.swift 第三副本 + 衍生關係檢查（mutation 可測）。
+
+    road 五預設在 HotUpdate.parameterDefaults、hotupdate.py
+    PARAMETER_DEFAULTS 之外，RoadAhead.Parameters 還有一份
+    （HotParameters.defaults 實際消費的那份）：只比前兩端時
+    第三份單邊漂移 CI 全綠、bundled/無包行為與簽發端認知
+    脫節。故五值逐一相等、HotParameters 五欄預設接線須恰
+    `= Parameters.<同名>`（改字面值繞過第三副本同樣紅）、
+    HotParameters 衍生公式形狀釘死（空間有效半徑=半徑-
+    displayRoadM 等，公式改掉靜態副本還在也會紅），且
+    Parameters 靜態衍生副本與預設推導值相等、bounds 與
+    displayRoadM/freshnessWindowS/queryMinIntervalFloorS
+    的關係成立（半徑下限-displayRoadM>=14、enter 上限<=
+    displayRoadM、hold 上限<freshnessWindowS、查詢間隔
+    下限>=queryMinIntervalFloorS；兩端 bounds 一起改壞
+    也擋）。註解/字串內的同名文字不算證據。"""
+    if not road_ahead_text:
+        return ["RoadAhead.swift text missing; road default "
+                "third copy (RoadAhead.Parameters) sync "
+                "unverifiable (fail-closed)"]
+    code = _strip_code_comments(road_ahead_text,
+                                keep_strings=False)
+    errs = []
+    values = {}
+    for name in (list(ROAD_DEFAULT_PARAMETERS.values())
+                 + list(ROAD_DERIVED_PARAMETERS)):
+        found = re.findall(
+            r"\bstatic\s+let\s+" + name
+            + r"\s*=\s*([0-9][0-9_]*(?:\.[0-9]+)?)\b", code)
+        if len(found) != 1:
+            errs.append(
+                f"RoadAhead.Parameters.{name} defined "
+                f"{len(found)} times as a numeric literal, "
+                "expected exactly 1 (road default/derived "
+                "sync cannot be verified otherwise)")
+            values[name] = None
+        else:
+            values[name] = float(found[0].replace("_", ""))
+    defaults = swift["parameter_defaults"]
+    for key, name in ROAD_DEFAULT_PARAMETERS.items():
+        if values[name] is None \
+                or defaults.get(key) is None \
+                or abs(values[name] - defaults[key]) > 1e-9:
+            errs.append(
+                f"road default third-copy drift: "
+                f"RoadAhead.Parameters.{name}={values[name]} "
+                f"!= HotUpdate.swift parameterDefaults "
+                f"{key}={defaults.get(key)}")
+    # HotParameters 接線 + 衍生公式（去空白後逐字比對；
+    # 形狀改寫須同步改這裡，不靜默放行新公式）。
+    compact = re.sub(r"\s+", "", code)
+    wiring = [
+        "varqueryRadiusM:Double=Parameters.queryRadiusM",
+        "varroadEnterM:Double=Parameters.roadEnterM",
+        "varroadExitM:Double=Parameters.roadExitM",
+        "varroadHoldS:Double=Parameters.roadHoldS",
+        "varqueryMinIntervalS:Double="
+        "Parameters.queryMinIntervalS",
+        "varcacheValidRadiusM:Double{"
+        "queryRadiusM-Parameters.displayRoadM}",
+        "varcacheValidEnterRadiusM:Double{"
+        "cacheValidRadiusM-2}",
+        "varqueryMoveTriggerM:Double{"
+        "min(Parameters.queryMoveTriggerM,"
+        "cacheValidRadiusM-5)}",
+        "varqueryMoveTriggerMaxM:Double{"
+        "cacheValidRadiusM-2}",
+        "varstationaryMoveTriggerM:Double{"
+        "cacheValidRadiusM+5}",
+        "varkeepRadiusM:Double{queryRadiusM*2}",
+    ]
+    for needle in wiring:
+        if needle not in compact:
+            errs.append(
+                f"RoadAhead.HotParameters wiring/formula "
+                f"missing {needle!r} (defaults must come "
+                "from Parameters and derived values from "
+                "queryRadiusM; a literal/formula change "
+                "bypasses the third-copy sync)")
+    # 靜態衍生副本 == 預設推導值（任一端缺席已在上面紅，
+    # 這裡只在可比時判，避免重複洗版）。
+    def derived(name, expected, label):
+        if values.get(name) is not None \
+                and expected is not None \
+                and abs(values[name] - expected) > 1e-9:
+            errs.append(
+                f"RoadAhead.Parameters.{name}="
+                f"{values[name]} != {label} ({expected}) "
+                "(derived road constant drift)")
+
+    radius = values.get("queryRadiusM")
+    display = values.get("displayRoadM")
+    valid = (radius - display
+             if radius is not None and display is not None
+             else None)
+    derived("cacheValidRadiusM", valid,
+            "queryRadiusM - displayRoadM")
+    derived("cacheValidEnterRadiusM",
+            valid - 2 if valid is not None else None,
+            "cacheValidRadiusM - 2")
+    derived("queryMoveTriggerM",
+            valid - 5 if valid is not None else None,
+            "cacheValidRadiusM - 5 at the default radius")
+    derived("queryMoveTriggerMaxM",
+            valid - 2 if valid is not None else None,
+            "cacheValidRadiusM - 2")
+    derived("stationaryMoveTriggerM",
+            valid + 5 if valid is not None else None,
+            "cacheValidRadiusM + 5")
+    derived("keepRadiusM",
+            radius * 2 if radius is not None else None,
+            "2 * queryRadiusM")
+    # bounds 衍生關係：bounds 兩端一起改（py 同步跟上）也
+    # 不能破壞覆蓋/新鮮度/防 429 前提。
+    bounds = swift["parameter_bounds"]
+
+    def bound(key):
+        return bounds.get(key)
+
+    checks = []
+    if bound("roadQueryRadiusM") and display is not None:
+        checks.append((
+            bound("roadQueryRadiusM")[0] - display >= 14 - 1e-9,
+            f"roadQueryRadiusM lower bound "
+            f"{bound('roadQueryRadiusM')[0]} - displayRoadM "
+            f"{display} < 14 (spatial valid radius at the "
+            "minimum query radius must stay >= 14m)"))
+    if bound("roadEnterM") and display is not None:
+        checks.append((
+            bound("roadEnterM")[1] <= display + 1e-9,
+            f"roadEnterM upper bound {bound('roadEnterM')[1]} "
+            f"> displayRoadM {display} (enter must stay "
+            "within the displayed range)"))
+    freshness = values.get("freshnessWindowS")
+    if bound("roadHoldS") and freshness is not None:
+        checks.append((
+            bound("roadHoldS")[1] < freshness - 1e-9,
+            f"roadHoldS upper bound {bound('roadHoldS')[1]} "
+            f">= freshnessWindowS {freshness} (hold must "
+            "expire inside the freshness window)"))
+    floor = values.get("queryMinIntervalFloorS")
+    if bound("roadQueryMinIntervalS") and floor is not None:
+        checks.append((
+            bound("roadQueryMinIntervalS")[0] >= floor - 1e-9,
+            f"roadQueryMinIntervalS lower bound "
+            f"{bound('roadQueryMinIntervalS')[0]} < "
+            f"queryMinIntervalFloorS {floor} (anti-429 "
+            "query interval floor)"))
+    for key in ROAD_DEFAULT_PARAMETERS:
+        if bound(key) is None:
+            errs.append(
+                f"HotUpdate.swift parameterBounds missing "
+                f"{key}; road derived-bound relations "
+                "unverifiable (fail-closed)")
+    errs.extend(msg for ok, msg in checks if not ok)
+    return errs
+
+
 def sync_constant_errors(swift_text, py_text, project_text,
                          readme_text, hotupdate_readme_text,
-                         bundled_version=None):
+                         bundled_version=None,
+                         road_ahead_text=None):
     """回 (errors, consts)：consts 供 dist 佈局驗證重用。
 
     bundled_version 是 WebUI/version.json 的版號（呼叫端解析
     後傳入），供 py BUNDLED_PACK_VERSION 同步比對；標記缺席/
     格式壞時呼叫端傳 None，這裡 fail-closed 報錯，不靜默跳過
-    版號同步（標記本身的錯誤另由 bundled_marker_errors 報）。"""
+    版號同步（標記本身的錯誤另由 bundled_marker_errors 報）。
+    road_ahead_text 是 Sources/RoadAhead.swift 全文，供 road
+    五預設第三副本/衍生關係比對；缺席同樣 fail-closed。"""
     errs = []
     swift = parse_swift_constants(swift_text)
     try:
@@ -2379,6 +2686,7 @@ def sync_constant_errors(swift_text, py_text, project_text,
         "ui_paths": swift["ui_paths"],
         "min_ttc_gap": swift.get("min_ttc_gap"),
         "min_ttc_ratio": swift.get("min_ttc_ratio"),
+        "min_road_gap": swift.get("min_road_gap"),
         "shell_version": marketing[0] if len(marketing) == 1
         else None,
     }
@@ -2455,6 +2763,19 @@ def sync_constant_errors(swift_text, py_text, project_text,
                     f"{swift.get('min_ttc_ratio')} != hotupdate.py "
                     f"MIN_CAUTION_DANGER_RATIO="
                     f"{py.get('min_caution_danger_ratio')}")
+    # road 遲滯帶最小間隔（Swift minimumRoadExitEnterGapM
+    # / py MIN_ROAD_EXIT_ENTER_GAP_M）：同 TTC 規則，缺一
+    # 邊或值不同都紅。
+    if swift.get("min_road_gap") is None \
+            or py.get("min_road_exit_enter_gap_m") is None \
+            or swift.get("min_road_gap") \
+            != py.get("min_road_exit_enter_gap_m"):
+        errs.append(
+            f"road gap drift: HotUpdate.swift "
+            f"minimumRoadExitEnterGapM="
+            f"{swift.get('min_road_gap')} != hotupdate.py "
+            f"MIN_ROAD_EXIT_ENTER_GAP_M="
+            f"{py.get('min_road_exit_enter_gap_m')}")
     if set(swift["parameter_defaults"]) != \
             set(swift["parameter_bounds"]):
         errs.append("HotUpdate.swift parameterDefaults keys != "
@@ -2483,6 +2804,25 @@ def sync_constant_errors(swift_text, py_text, project_text,
                 f"parameter defaults caution ({def_caution}) < "
                 f"danger ({def_danger}) * minimumCautionDanger"
                 f"Ratio ({swift['min_ttc_ratio']})")
+    # 預設 road 遲滯帶同理：預設 exit-enter 須 >= gap
+    # （空 parameters {} 有效值就是預設表；兩端預設一起
+    # 改到帶寬塌陷、bounds 內也紅）。預設鍵/gap 缺席已由
+    # 上面的 defaults 全表與 road gap 漂移檢查紅。
+    def_road_enter = swift["parameter_defaults"].get("roadEnterM")
+    def_road_exit = swift["parameter_defaults"].get("roadExitM")
+    if def_road_enter is not None and def_road_exit is not None \
+            and swift.get("min_road_gap") is not None \
+            and def_road_exit - def_road_enter \
+            < swift["min_road_gap"] - 1e-9:
+        errs.append(
+            f"parameter defaults roadExitM ({def_road_exit}) "
+            f"- roadEnterM ({def_road_enter}) < "
+            f"minimumRoadExitEnterGapM "
+            f"({swift['min_road_gap']}) (default road "
+            "hysteresis band must not collapse)")
+    # RoadAhead.Parameters 第三副本 + HotParameters 接線/
+    # 衍生公式 + bounds 衍生關係（見 _road_ahead_sync_errors）。
+    errs.extend(_road_ahead_sync_errors(road_ahead_text, swift))
     # UI 三檔白名單與副檔名白名單。
     if set(py.get("ui_resource_paths") or ()) != swift["ui_paths"]:
         errs.append(f"UI resource paths drift: hotupdate.py "
@@ -2785,6 +3125,30 @@ def _manifest_content_errors(manifest, label, consts,
                 f" must be >= {ratio}x effective "
                 f"dangerTtcSeconds ({danger}) (TTC ratio rule; "
                 "warning tiers must not collapse)")
+    # road 遲滯帶以有效值判（缺鍵補預設，與客戶端/
+    # 簽發端同語意）；常數缺席即紅不靜默跳過。
+    road_enter = params.get("roadEnterM",
+                            defaults.get("roadEnterM"))
+    road_exit = params.get("roadExitM",
+                           defaults.get("roadExitM"))
+    if isinstance(road_enter, (int, float)) and \
+            not isinstance(road_enter, bool) and \
+            isinstance(road_exit, (int, float)) and \
+            not isinstance(road_exit, bool) and \
+            math.isfinite(road_enter) and \
+            math.isfinite(road_exit):
+        road_gap = consts.get("min_road_gap")
+        if road_gap is None:
+            errs.append(
+                f"{label} cannot verify road gap rule: "
+                "minimumRoadExitEnterGapM missing from sync "
+                "constants")
+        elif road_exit - road_enter < road_gap - 1e-9:
+            errs.append(
+                f"{label} effective roadExitM ({road_exit})"
+                f" - roadEnterM ({road_enter}) must be >= "
+                f"{road_gap} (road hysteresis band must not "
+                "collapse)")
     files = manifest["files"]
     ui_paths = consts.get("ui_paths") or set()
     if not isinstance(files, list):
@@ -3152,7 +3516,8 @@ def check_hotupdate():
     sync_errs, consts = sync_constant_errors(
         swift_text, py_text, read("project.yml"), read("README.md"),
         read("hotupdate/README.md"),
-        bundled_version=bundled_version)
+        bundled_version=bundled_version,
+        road_ahead_text=read("Sources/RoadAhead.swift"))
     for e in sync_errs:
         err(e)
     whitelist = seed_shape_whitelist(consts.get("swift"),
@@ -3203,6 +3568,238 @@ def check_hotupdate():
             err(e)
 
 
+def _strip_code_comments(text: str, js: bool = False,
+                         keep_strings: bool = True) -> str:
+    """剔除 Swift/JS 註解（保留換行）；keep_strings=False
+    時連字串內容一併剔除（字串內插的程式碼保留）。
+
+    needle 盲點修復（第27項後半）：舊版尾段契約檢查全是
+    raw `needle in text`——把 needle 寫進註解（或字串
+    字面量）就能假綠，實作刪掉也照樣通過；反之禁止式
+    needle 出現在註解又誤紅。此掃描器讓 needle 只認
+    真程式碼：Swift 巢狀區塊註解、多行字串、字串內插；
+    JS regex literal（/[&<>"']/ 內的引號不可誤吞後文）、
+    template literal 與 ${} 內插皆處理。
+    """
+    out = []
+    # stack: (kind, aux)；code aux=內插括號深度（None=一般
+    # 程式碼）；block aux=巢狀深度；string aux=引號字元。
+    stack = [("code", None)]
+    prev = ""  # 前一個有效（非空白）程式碼字元，JS regex 判定用
+    i, n = 0, len(text)
+    while i < n:
+        kind, aux = stack[-1]
+        c = text[i]
+        two = text[i:i + 2]
+        if kind == "line":
+            if c == "\n":
+                stack.pop()
+                out.append(c)
+            else:
+                out.append(" ")
+            i += 1
+            continue
+        if kind == "block":
+            if two == "/*" and not js:
+                stack[-1] = ("block", aux + 1)
+                out.append("  ")
+                i += 2
+            elif two == "*/":
+                out.append("  ")
+                i += 2
+                if aux == 1:
+                    stack.pop()
+                else:
+                    stack[-1] = ("block", aux - 1)
+            else:
+                out.append("\n" if c == "\n" else " ")
+                i += 1
+            continue
+        if kind in ("string", "mlstring", "template"):
+            emit = c if keep_strings else (
+                "\n" if c == "\n" else " ")
+            if isinstance(aux, tuple):
+                # Swift raw string #"…"# / ##"…"##（含多行
+                # #"""…"""#）：終止符須帶同數 #，內插是
+                # \#…#(，一般 " 與 \( 只是內容。舊掃描器
+                # 不認 raw，needle 塞進 raw string 會被當
+                # 程式碼假綠、raw 內引號還會吞後文。
+                hashes, multi = aux[1], aux[2]
+                term = ('"""' if multi else '"') + hashes
+                if text.startswith(term, i):
+                    out.append(term if keep_strings
+                               else " " * len(term))
+                    i += len(term)
+                    stack.pop()
+                    prev = '"'
+                    continue
+                if text.startswith("\\" + hashes + "(", i):
+                    out.append("\\" + hashes + "("
+                               if keep_strings
+                               else " " * (len(hashes) + 2))
+                    i += len(hashes) + 2
+                    stack.append(("code", 1))
+                    prev = "("
+                    continue
+                if c == "\n" and not multi:
+                    out.append(c)
+                    i += 1
+                    stack.pop()
+                    continue
+                out.append(emit)
+                i += 1
+                continue
+            if kind == "mlstring" and text[i:i + 3] == '"""':
+                out.append('"""' if keep_strings else "   ")
+                i += 3
+                stack.pop()
+                prev = '"'
+                continue
+            interp = "\\(" if not js else "${"
+            if two == interp:
+                out.append(two if keep_strings else "  ")
+                i += 2
+                stack.append(("code", 1))
+                prev = "("
+                continue
+            if c == "\\" and i + 1 < n:
+                out.append(text[i:i + 2] if keep_strings
+                           else " \n" if text[i + 1] == "\n"
+                           else "  ")
+                i += 2
+                continue
+            if kind == "string" and c == aux:
+                out.append(emit)
+                i += 1
+                stack.pop()
+                prev = aux
+                continue
+            if kind == "template" and c == "`":
+                out.append(emit)
+                i += 1
+                stack.pop()
+                prev = "`"
+                continue
+            if kind == "string" and c == "\n":
+                # 未閉合字串：復原為程式碼，不吞後文。
+                out.append(c)
+                i += 1
+                stack.pop()
+                continue
+            out.append(emit)
+            i += 1
+            continue
+        if kind == "regex":
+            out.append(c if keep_strings else " ")
+            if c == "\\" and i + 1 < n:
+                out.append(text[i + 1] if keep_strings else " ")
+                i += 2
+                continue
+            if c == "[":
+                stack[-1] = ("regex", True)
+            elif c == "]":
+                stack[-1] = ("regex", False)
+            elif c == "/" and not aux:
+                stack.pop()
+                prev = "/"
+            elif c == "\n":
+                stack.pop()
+            i += 1
+            continue
+        # code
+        if two == "//":
+            stack.append(("line", None))
+            out.append("  ")
+            i += 2
+            continue
+        if two == "/*":
+            stack.append(("block", 1))
+            out.append("  ")
+            i += 2
+            continue
+        if not js and c == "#":
+            m = re.match(r'(#+)(""")?', text[i:])
+            if m and (m.group(2)
+                      or text[i + len(m.group(1)):][:1] == '"'):
+                multi = bool(m.group(2))
+                opener = m.group(1) + ('"""' if multi else '"')
+                stack.append(("string" if not multi
+                              else "mlstring",
+                              ("raw", m.group(1), multi)))
+                out.append(opener if keep_strings
+                           else " " * len(opener))
+                i += len(opener)
+                continue
+        if not js and text[i:i + 3] == '"""':
+            stack.append(("mlstring", None))
+            out.append('"""' if keep_strings else "   ")
+            i += 3
+            continue
+        if c == '"' or (js and c == "'"):
+            stack.append(("string", c))
+            out.append(c if keep_strings else " ")
+            i += 1
+            continue
+        if js and c == "`":
+            stack.append(("template", None))
+            out.append(c if keep_strings else " ")
+            i += 1
+            continue
+        if js and c == "/" and (
+                prev == "" or prev in "(,=:[!&|?{};+-*%<>^~"):
+            stack.append(("regex", False))
+            out.append(c if keep_strings else " ")
+            i += 1
+            continue
+        if aux is not None:
+            if c == "(" or (js and c == "{"):
+                stack[-1] = ("code", aux + 1)
+            elif c == ")" or (js and c == "}"):
+                if aux == 1:
+                    stack.pop()
+                    out.append(c if keep_strings else " ")
+                    i += 1
+                    prev = c
+                    continue
+                stack[-1] = ("code", aux - 1)
+        out.append(c)
+        if not c.isspace():
+            prev = c
+        i += 1
+    return "".join(out)
+
+
+def needle_in_code(text: str, needle: str,
+                   js: bool = False) -> bool:
+    """needle 是否出現在真程式碼（非註解）中。
+
+    含引號或 CJK 的 needle 本身就是字串內容契約
+    （UI 文案、QL/參數鍵），只剔註解、保留字串比對；
+    純程式碼形狀的 needle 連字串內容一併剔除——把
+    `preferredContentSize = CGSize(...)` 寫成字串
+    字面量不算實作。
+    """
+    keep_strings = ('"' in needle or "'" in needle
+                    or "\\(" in needle
+                    or any(ord(ch) > 0x2FFF for ch in needle))
+    hay = _strip_code_comments(text, js=js,
+                               keep_strings=keep_strings)
+    return needle in hay
+
+
+def needle_errors(checks, prefix: str, js_texts=()) -> list:
+    """(text, needle, msg) 清單的行為化 needle 檢查
+    （mutation 可測）：註解/字串裡的 needle 不算數。
+    js_texts 以物件身分標記哪些 text 是 JS（regex/
+    template 掃描規則不同）。"""
+    errs = []
+    for text, needle, msg in checks:
+        js = any(text is t for t in js_texts)
+        if not needle_in_code(text, needle, js=js):
+            errs.append(f"{prefix}: {msg}（缺 {needle!r}）")
+    return errs
+
+
 def check_arkit_cover_contract():
     """ARKit 遮罩死鎖契約：ARKit 模式不啟動 AVCapture，
     cameraReady 永遠 false，遮罩新鮮度必須分流到 ARFrame
@@ -3225,17 +3822,16 @@ def check_arkit_cover_contract():
         (content, "ARKit 牆面讀數尚未驗證新鮮",
          "降級理由必須有 ARKit 分流文案"),
     ]
-    for text, needle, msg in checks:
-        if needle not in text:
-            err(f"ARKit cover contract: {msg}（缺 {needle!r}）")
-    if "if reading.isFrameReading" not in engine:
+    for e in needle_errors(checks, "ARKit cover contract"):
+        err(e)
+    if not needle_in_code(engine, "if reading.isFrameReading"):
         err("ARKit cover contract: 只有 isFrameReading 可刷新新鮮度")
     # planeExtent 大小進雷達契約：寬/高實測值須一路貫穿
     # detector -> engine Obstacle.heightM -> bridge DTO ->
     # bridge.js 牆面薄板，不可退回走廊裁切寬正方體。
     bridge_swift = read("Sources/WebBridge.swift")
     bridge_js = read("WebUI/bridge.js")
-    for text, needle, msg in [
+    for e in needle_errors([
         (detector, "planeWidthM: planeW, planeHeightM: planeH",
          "Reading 必須帶 planeExtent 寬/高"),
         (engine, "widthM: planeW, heightM: planeH",
@@ -3244,9 +3840,8 @@ def check_arkit_cover_contract():
          "bridge DTO 必須輸出 heightM"),
         (bridge_js, "h: clamp(o.heightM, 0.15, 3.0), d: 0.15",
          "3D 雷達必須以 planeExtent 寬/高畫牆面薄板（高封頂 3m、厚 0.15）"),
-    ]:
-        if needle not in text:
-            err(f"ARKit planeExtent contract: {msg}（缺 {needle!r}）")
+    ], "ARKit planeExtent contract", js_texts=(bridge_js,)):
+        err(e)
 
 
 
@@ -3257,18 +3852,26 @@ def check_pip_landscape_contract() -> None:
     提示小字單行（24pt、橫幅至少 40pt），不得退回
     直式 360×640 / 大字 36pt 橫幅。"""
     pip = read("Sources/PiPController.swift")
-    for needle, msg in [
+    for e in pip_landscape_errors(pip):
+        err(e)
+
+
+def pip_landscape_errors(pip: str) -> list:
+    """PiP 橫式契約純函式（mutation 可測）：needle 只認
+    真程式碼，註解/字串裡的 640×360 不算實作；直式
+    360×640 只在真程式碼出現才紅（註解提及不誤紅）。"""
+    errs = needle_errors([(pip, needle, msg) for needle, msg in [
         ("preferredContentSize = CGSize(width: 640, height: 360)",
          "PiP 必須大尺寸橫式 640×360"),
         ("bannerLabel.font = .systemFont(ofSize: 24, weight: .heavy)",
          "PiP 上方提示必須小字 24pt"),
         ("bannerLabel.numberOfLines = 1",
          "PiP 上方提示必須單行"),
-    ]:
-        if needle not in pip:
-            err(f"PiP landscape contract: {msg}（缺 {needle!r}）")
-    if "CGSize(width: 360, height: 640)" in pip:
-        err("PiP landscape contract: 不得退回直式 360×640")
+    ]], "PiP landscape contract")
+    if needle_in_code(pip, "CGSize(width: 360, height: 640)"):
+        errs.append(
+            "PiP landscape contract: 不得退回直式 360×640")
+    return errs
 
 def check_side_wall_ransac_contract() -> None:
     """左右側牆深度點雲 RANSAC 契約：濾地板 0.15m、左右
@@ -3279,7 +3882,7 @@ def check_side_wall_ransac_contract() -> None:
     bridge_js = read("WebUI/bridge.js")
     geometry = read("Sources/Geometry.swift")
     imu = read("Sources/IMUAttitude.swift")
-    for text, needle, msg in [
+    for e in needle_errors([
         (detector, "var groundClearanceM: Double = 0.15",
          "離地門檻必須集中參數 0.15m"),
         (detector, "var minForwardExtentM: Double = 0.8",
@@ -3330,11 +3933,14 @@ def check_side_wall_ransac_contract() -> None:
          "bridge DTO 必須輸出步速來源"),
         (engine, "var displayWalkSpeed",
          "engine 必須提供步速顯示新鮮度裁決"),
-        (bridge_js, "speedChip", "主介面必須顯示走路速度膠囊"),
+        # 拆 needle：$("speedChip") 含引號會觸發
+        # keep_strings，整串塞進 JS 字串即可假綠；程式碼
+        # 骨架 $( 與 id 字串分開驗，骨架走剔字串掃描。
+        (bridge_js, "$(", "主介面必須以 $( 取 DOM"),
+        (bridge_js, '"speedChip"', "主介面必須顯示走路速度膠囊"),
         (bridge_js, "量測中", "自動步速未量測必須誠實標示"),
-    ]:
-        if needle not in text:
-            err(f"side-wall RANSAC contract: {msg}（缺 {needle!r}）")
+    ], "side-wall RANSAC contract", js_texts=(bridge_js,)):
+        err(e)
 
 
 def _strip_swift_comments_and_strings(text: str) -> str:
@@ -3476,8 +4082,10 @@ def measured_width_half_width_errors(file_texts: dict) -> list:
 
 
 def check_tracking_filter_contract() -> None:
-    """追蹤三層契約（needle 查原始碼，不依賴 workflow；
-    行為鏡像測試 ci/test_tracking_filter.py）：
+    """追蹤三層契約（needle 查原始碼；行為鏡像測試
+    ci/test_tracking_filter.py 已進本地 workflow static
+    gate，workflow scope 未推前 static_checks 不要求
+    run 行，見 WORKFLOW_RUN_REQUIRED deferred 註解）：
     Kalman 預測框進 IoU 關聯、遲滯觸發/取消接線且
     cancel 參數不被 predict 遮蔽、距離 MA 與前景中位數、
     三幀數熱更新參數預設 5/3/5。"""
@@ -3485,7 +4093,7 @@ def check_tracking_filter_contract() -> None:
     engine = read("Sources/WarningEngine.swift")
     depth = read("Sources/DepthEstimator.swift")
     hot = read("Sources/HotUpdate.swift")
-    for text, needle, msg in [
+    for e in needle_errors([
         (tf, "struct BoxKalmanFilter", "缺框 Kalman"),
         (tf, "struct WarningHysteresis", "缺警告遲滯狀態機"),
         (tf, "struct DistanceMovingAverage", "缺距離移動平均"),
@@ -3496,20 +4104,23 @@ def check_tracking_filter_contract() -> None:
         (engine, "max(snap.hot.predictMissFrames,",
          "cancel 參數不可被 predict 遮蔽"),
         (engine, "track.distMA.push(d)", "距離必須入移動平均窗"),
-        (depth, "前景子集", "框內深度必須前景中位數"),
+        (depth, "let foreground = samples.filter {",
+         "框內深度必須前景中位數（p35 錨點切前景子集）"),
+        (depth, "return foreground[foreground.count / 2]",
+         "框內深度必須取前景子集中位數"),
         (hot, '"predictMissFrames": 5', "預測幀預設必須 5"),
         (hot, '"warningTriggerFrames": 3', "觸發幀預設必須 3"),
         (hot, '"warningCancelFrames": 5', "取消幀預設必須 5"),
-    ]:
-        if needle not in text:
-            err(f"tracking filter contract: {msg} ({needle})")
+    ], "tracking filter contract"):
+        err(e)
 
 
 def check_unknown_wall_contract() -> None:
-    """右牆維修 A+B+C-lite 契約（needle 只查原始碼，
-    不依賴 workflow run 行——遠端舊 workflow 未部署
-    新測試，static_checks 不可要求 workflow 含
-    test_unknown_wall，否則遠端 CI 紅）：
+    """右牆維修 A+B+C-lite 契約（needle 查原始碼；
+    行為鏡像 ci/test_unknown_wall.py 已進本地 workflow
+    static gate，workflow scope 未推前 static_checks
+    不要求 run 行，見 WORKFLOW_RUN_REQUIRED deferred
+    註解——先要求會使遠端舊 workflow 紅）：
     A 縱向側平面 TierA/B 側擋旗標貫穿
     DepthEstimator->WarningEngine（TierB 亦依
     latMed 符號設旗標防中央導向穿牆；只擋該側
@@ -3525,7 +4136,7 @@ def check_unknown_wall_contract() -> None:
     bridge_swift = read("Sources/WebBridge.swift")
     bridge_js = read("WebUI/bridge.js")
     pip = read("Sources/PiPController.swift")
-    for text, needle, msg in [
+    for e in needle_errors([
         (depth, "var sidePlaneBlockedLeft: Bool = false",
          "UnknownScanResult 必須帶 TierA/B 左側旗標"),
         (depth, "var sidePlaneBlockedRight: Bool = false",
@@ -3578,14 +4189,15 @@ def check_unknown_wall_contract() -> None:
          "PiP 必須帶超類別供薄盒封頂"),
         (pip, "var safetyHalfWidthM: Double? = nil",
          "PiP 必須帶安全半寬畫不確定帶"),
-    ]:
-        if needle not in text:
-            err(f"unknown-wall contract: {msg}（缺 {needle!r}）")
+    ], "unknown-wall contract", js_texts=(bridge_js,)):
+        err(e)
     # TierB 亦須設側擋旗標（v1.27 FAIL2）：TierA 與
     # TierB 各一處賦值，少一處即中央 TierB 可導向穿牆。
+    depth_code = _strip_code_comments(depth,
+                                      keep_strings=False)
     for flag in ("sidePlaneBlockedLeft = true",
                  "sidePlaneBlockedRight = true"):
-        if depth.count(flag) < 2:
+        if depth_code.count(flag) < 2:
             err(f"unknown-wall contract: {flag} 必須在 "
                 "TierA 與 TierB 各設一次（依 latMed 符號）")
     # 全 Sources 掃描 halfWidth*2 式實測寬度賦值
@@ -3600,7 +4212,7 @@ def check_unknown_wall_contract() -> None:
             "halfWidth*2 掃描不可假綠")
     for e in measured_width_half_width_errors(sources):
         err(f"unknown-wall contract: {e}")
-    if "g.cube(" in bridge_js:
+    if needle_in_code(bridge_js, "g.cube(", js=True):
         err("unknown-wall contract: 雷達不得退回正方體 g.cube")
 
 
@@ -3617,7 +4229,7 @@ def check_corridor_60cm_contract() -> None:
     bridge_js = read("WebUI/bridge.js")
     pip = read("Sources/PiPController.swift")
     arkit = read("Sources/ARKitWallDetector.swift")
-    for text, needle, msg in [
+    for e in needle_errors([
         (geo, "static let corridorWidthM: Double = 0.6",
          "走廊總寬必須 0.6m"),
         (geo, "static let corridorHalfWidthM: Double = corridorWidthM / 2",
@@ -3638,18 +4250,20 @@ def check_corridor_60cm_contract() -> None:
          "DepthEstimator 預設走廊必須用半寬常數"),
         (bridge_swift, "corridorHalfM: GroundGeometry.corridorHalfWidthM",
          "payload corridorHalfM 必須用半寬常數"),
-    ]:
-        if needle not in text:
-            err(f"corridor-60cm contract: {msg}（缺 {needle!r}）")
+    ], "corridor-60cm contract", js_texts=(bridge_js,)):
+        err(e)
     # WarningEngine 走廊判定不得退回寫死 ±0.6
     for bad in ("<= 0.6 && hi >= -0.6",
                 "intervalHi >= -0.6, intervalLo <= 0.6",
                 "corridorHalfM: 0.6",
                 "abs($0) <= 0.95"):
-        if bad in engine:
+        if needle_in_code(engine, bad):
             err(f"corridor-60cm contract: WarningEngine "
                 f"殘留舊走廊門檻 {bad!r}")
-    if engine.count("GroundGeometry.corridorHalfWidthM") < 10:
+    engine_code = _strip_code_comments(engine,
+                                       keep_strings=False)
+    if engine_code.count(
+            "GroundGeometry.corridorHalfWidthM") < 10:
         err("corridor-60cm contract: WarningEngine 走廊判定"
             "必須普遍引用半寬常數")
 
@@ -3667,7 +4281,8 @@ def check_road_filter_contract() -> None:
     判定；QL 查 relation 路面與帶限制的父 relation，
     regex 不分大小寫、容忍多 token/連字號變體，條件型
     highway 以機車證據過濾查詢。QL 與 accept 同步。"""
-    road = read("Sources/RoadAhead.swift")
+    road = _strip_code_comments(
+        read("Sources/RoadAhead.swift"))
     if "motorway" in road:
         err("RoadAhead 不得含 motorway（高速公路不顯示）")
     for needle in ('"access", "vehicle", "motor_vehicle", "motorcycle"',
@@ -3682,12 +4297,21 @@ def check_road_filter_contract() -> None:
                    # multipolygon、成員 way tags 查表、膨脹
                    # 降級 way-only、截斷 incomplete 降 waiting
                    'rel(bw.roads)["type"~"^ *multipolygon *$",i]',
-                   "way(r.roads)(around:30,",
+                   r"way(r.roads)(around:\(radiusText),",
                    "relationInheritsRestrictions(",
                    "shouldDegradeToWayOnly(",
                    "degradedWayOnlyCooldownS = 300.0",
                    "maxRelationElements = 128",
-                   "mergedElement(existing, el)",
+                   # duplicate merge 新簽名（member
+                   # indexByKey 跨重複 merge 重用）；
+                   # 合併後 element 仍須過
+                   # acceptNormalized 才進候選：way／
+                   # relation／member 三路排除 guard
+                   # 一併綁定，被排除者不進候選。
+                   "mergedElement(\n                    existing, el, indexByKey: &index)",
+                   "guard RoadAhead.acceptNormalized(ntags)",
+                   "RoadAhead.acceptNormalized(rtagsN),",
+                   "guard memberOk else { continue }",
                    "incompleteNoRoad",
                    "wayTagsById[",
                    "trunk[ _-]+link", "living[ _-]+street",
@@ -3731,7 +4355,8 @@ def check_road_width_contract() -> None:
     0.5–2 倍且 lanes 優先不得窄於候選、實測相對
     檢查 0.25–5 倍、範圍單位繼承＋全形正規化、
     車道數等級上限。"""
-    road = read("Sources/RoadAhead.swift")
+    road = _strip_code_comments(
+        read("Sources/RoadAhead.swift"))
     for needle in ('case "trunk": return 13',
                    'case "primary": return 12',
                    'case "secondary": return 10',
@@ -3764,16 +4389,378 @@ def check_road_width_contract() -> None:
                    'widthSourceSummary'):
         if needle not in road:
             err(f"RoadAhead 路寬契約缺 {needle}")
+    # keep_strings 拆驗：case "trunk": return 13 含引號，
+    # 整串塞進 Swift 字串字面量即可假綠。剔字串後骨架
+    # case<空白/逗號>: return <值> 必須是真程式碼；
+    # 標籤與值配對仍由上列 keep_strings needle 把關，
+    # 兩者皆須過（殘留：骨架與標籤不在同一 case 的
+    # 極端拼湊擋不住，列殘留不假裝全覆蓋）。
+    road_code = _strip_code_comments(
+        read("Sources/RoadAhead.swift"), keep_strings=False)
+    for value in ("13", "12", "10", "7", "5.6", "4.5", "4",
+                  "6.5", "6", "5", "3.25"):
+        if not re.search(r"case[\s,]+:\s*return "
+                         + re.escape(value) + r"\b",
+                         road_code):
+            err(f"RoadAhead 路寬 case 骨架缺 return {value}"
+                "（字串冒充不算實作）")
     # clamp 25 靜默低估寬路不得回歸（註解提及除外，
     # 只查實際 clamp 形狀）
     for bad in ('min(max(w, 2), 25)', 'max(byLanes, fallback), 2.5), 25'):
         if bad in road:
             err(f"RoadAhead 路寬 clamp25 回歸 {bad!r}")
-    bridge = read("Sources/WebBridge.swift")
+    bridge = _strip_code_comments(
+        read("Sources/WebBridge.swift"),
+        keep_strings=False)
     for needle in ('var widthSource: String?',
                    'var nearestWidthM: Double?'):
         if needle not in bridge:
             err(f"WebBridge 路寬來源欄位缺 {needle}")
+
+
+def check_hot_parameter_single_source_contract() -> None:
+    """熱更新參數單一來源/統一驗證契約（第30項前半）：
+    預設只在 HotUpdater.parameterDefaults 一表（消費端
+    不得重寫字面預設/fallback、幀數預設不得脫節）、整組
+    驗證只走 rejectedParameterKeys（manifest/引擎不得
+    自寫較弱跨參數檢查）、Detector 標籤挑選讀熱門檻
+    不繞過、說明文案 TTC 秒數讀生效參數不寫死。"""
+    hot = read("Sources/HotUpdate.swift")
+    engine = read("Sources/WarningEngine.swift")
+    detector = read("Sources/Detector.swift")
+    bridge_swift = read("Sources/WebBridge.swift")
+    bridge_js = read("WebUI/bridge.js")
+    index = read("WebUI/index.html")
+    for e in needle_errors([
+        (hot, "static func rejectedParameterKeys(",
+         "缺統一整組驗證入口 rejectedParameterKeys"),
+        (hot, "rejectedParameterKeys(\n            from: manifest.parameters)",
+         "manifest 驗證必須走統一入口"),
+        (engine, "HotUpdater.rejectedParameterKeys(",
+         "引擎套用必須走統一驗證入口"),
+        (engine, "self.init(HotUpdater.defaultParameters)",
+         "HotParameters 預設必須源自 defaultParameters"),
+        (engine, "vehicleThreshold: snap.hot.vehicleNightThreshold",
+         "detectBatch 必須傳入生效車輛門檻"),
+        (engine, "personThreshold: snap.hot.personThreshold",
+         "detectBatch 必須傳入生效行人門檻"),
+        (detector, "vehicleThreshold: vehicleThreshold",
+         "Detector 標籤挑選必須用傳入熱門檻"),
+        (bridge_swift, "hotParameters.dangerTtcSeconds",
+         "payload TTC 必須讀生效熱參數"),
+        (bridge_js, 'isNum(p.dangerTtcSeconds)',
+         "bridge 文案必須讀 payload TTC"),
+        (index, 'id="dangerTtcVal"',
+         "說明表 danger TTC 必須為動態欄位"),
+        (index, 'id="cautionTtcVal"',
+         "說明表 caution TTC 必須為動態欄位"),
+    ], "hot parameter single-source contract"):
+        err(e)
+    # 禁止回歸形狀：消費端字面 fallback/幀數字面預設/
+    # 引擎自寫 TTC 倒置弱檢查/文案寫死預設秒數。
+    for label, text, banned in [
+        ("WarningEngine", engine, 'parameterDefaults["'),
+        ("WarningEngine", engine, "predictMissFrames: Int ="),
+        ("WarningEngine", engine, "warningTriggerFrames: Int ="),
+        ("WarningEngine", engine, "warningCancelFrames: Int ="),
+        ("WarningEngine", engine,
+         "next.dangerTtcSeconds >= next.cautionTtcSeconds"),
+        ("Detector", detector, "superClass == .vehicle ? 0.55"),
+        ("index.html", index, "約1.8秒內撞上"),
+        ("index.html", index, "約3秒內"),
+    ]:
+        if banned in text:
+            err("hot parameter single-source contract: "
+                f"{label} 不得重現硬編碼 {banned!r}")
+
+
+# ----------------------------------------------------------------
+# 鏡像漂移安全門檻（第27項後半，範圍以便宜為限）：
+# Python 鏡像測試手刻常數與 Swift 脫節時，鏡像照樣綠、
+# 真機行為已變。此處解析 Swift static let 數值與下表
+# 逐鍵比對（容差 1e-9，只吸收 binary64 表示誤差）；
+# 改名/刪常數/解析不到即紅，不 skip。優先 road
+# enter/exit/hold、tracking 幀數預設、深度錨定係數；
+# sidewall/unknown 其餘常數接受殘留（見 CI.md 退場）。
+# 表值 = Swift 現行值（2026-12-21 實讀）；改 Swift
+# 安全常數必須同步改表與鏡像，否則 gate 紅——這正是
+# 要的摩擦。深度錨定係數在 Swift 是函式內字面量（非
+# static let），以錨定 regex 抽取，抽不到即紅。
+MIRROR_SWIFT_CONSTANTS = {
+    # (檔案, static let 名): 期望值
+    ("Sources/RoadAhead.swift", "roadEnterM"): 9.5,
+    ("Sources/RoadAhead.swift", "roadExitM"): 10.5,
+    ("Sources/RoadAhead.swift", "roadHoldS"): 3.0,
+    ("Sources/RoadAhead.swift", "queryRadiusM"): 30.0,
+    ("Sources/RoadAhead.swift", "displayRoadM"): 10.0,
+    ("Sources/RoadAhead.swift", "visionRangeM"): 6.0,
+    ("Sources/RoadAhead.swift", "corridorHalfM"): 0.9,
+    ("Sources/RoadAhead.swift", "centerlineMinOverlapM"): 0.5,
+    ("Sources/RoadAhead.swift",
+     "centerlineExitOverlapM"): 0.25,
+    ("Sources/RoadAhead.swift", "onRoadEnterDepthM"): 0.3,
+    ("Sources/RoadAhead.swift", "sideHintMinAreaM2"): 0.25,
+    ("Sources/RoadAhead.swift", "sideHintExitAreaM2"): 0.05,
+    ("Sources/RoadAhead.swift", "miterLimitRatio"): 2.5,
+    ("Sources/RoadAhead.swift", "queryMinIntervalS"): 12.0,
+    ("Sources/RoadAhead.swift",
+     "queryMinIntervalFloorS"): 8.0,
+    ("Sources/RoadAhead.swift", "cacheTTLS"): 60.0,
+    ("Sources/RoadAhead.swift", "freshnessWindowS"): 6.0,
+    ("Sources/HotUpdate.swift",
+     "minimumRoadExitEnterGapM"): 0.5,
+    ("Sources/HotUpdate.swift",
+     "minimumCautionDangerGapSeconds"): 0.8,
+    ("Sources/HotUpdate.swift",
+     "minimumCautionDangerRatio"): 1.4,
+}
+# HotUpdate parameterDefaults 字典值（tracking 幀數 +
+# road 預設）：字典形狀解析，缺鍵即紅。
+MIRROR_PARAMETER_DEFAULTS = {
+    "predictMissFrames": 5,
+    "warningTriggerFrames": 3,
+    "warningCancelFrames": 5,
+    "dangerTtcSeconds": 1.8,
+    "cautionTtcSeconds": 3.0,
+    "roadEnterM": 9.5,
+    "roadExitM": 10.5,
+    "roadHoldS": 3,
+    "roadQueryRadiusM": 30,
+    "roadQueryMinIntervalS": 12,
+}
+# 深度錨定（anchorRelativeDepth 內字面量）：regex 抽
+# 數值逐鍵比對。注意 ci/test_depth_direction.py 鏡像
+# tol/keep 比例已與 Swift 漂移（鏡像 max(0.04, mad*4)、
+# keep>=0.35；Swift min(max(0.03, mad*3.5), 0.08)、
+# keep>=0.5）——下表以 Swift 為準，鏡像修正屬殘留，
+# 不在此假裝鏡像已同步。
+MIRROR_DEPTH_ANCHOR = [
+    (r"samples\.count >= (\d+)", 200, "anchor min samples"),
+    (r"invRange > ([0-9.]+)", 0.15, "anchor invRange floor"),
+    (r"keep\.count >= (\d+)", 120, "anchor keep floor"),
+    (r"\(([0-9.]+)\.\.\.50\)\.contains\(a\)", 0.0005,
+     "anchor a lower bound"),
+    (r"\(-1\.0\.\.\.([0-9.]+)\)\.contains\(b\)", 0.5,
+     "anchor b upper bound"),
+    (r"let tol = min\(max\(([0-9.]+), mad \* ([0-9.]+)\), "
+     r"([0-9.]+)\)", (0.03, 3.5, 0.08), "anchor tol clamp"),
+    (r"Double\(keep\.count\) >= Double\(samples\.count\)"
+     r" \* ([0-9.]+)", 0.5, "anchor keep ratio"),
+]
+
+
+def _swift_number(expr: str):
+    """Swift 數值字面量（可含 _ 與 a * b）求值；失敗回 None。"""
+    expr = expr.replace("_", "").strip()
+    if not re.fullmatch(r"[0-9.]+(?:\s*\*\s*[0-9.]+)?", expr):
+        return None
+    value = 1.0
+    for part in expr.split("*"):
+        value *= float(part)
+    return value
+
+
+def mirror_constant_errors(texts: dict) -> list:
+    """Swift 安全常數 vs Python 常數表逐鍵比對（mutation
+    可測：改值/改名/刪常數必紅，不 skip）。texts:
+    {相對路徑: 內容}。容差 1e-9 明示。"""
+    errs = []
+    stripped = {}
+    for (rel, name), expected in MIRROR_SWIFT_CONSTANTS.items():
+        text = texts.get(rel, "")
+        if rel not in stripped:
+            stripped[rel] = _strip_code_comments(
+                text, keep_strings=False)
+        m = re.search(
+            r"static let " + re.escape(name)
+            + r"(?:\s*:\s*[A-Za-z]+)?\s*=\s*"
+            r"([0-9][0-9_.]*(?:\s*\*\s*[0-9][0-9_.]*)?)",
+            stripped[rel])
+        value = _swift_number(m.group(1)) if m else None
+        if value is None:
+            errs.append(
+                f"mirror constant {rel} {name} not found "
+                "(renamed/deleted/unparseable; mirror tests "
+                "would silently drift, so this is red, "
+                "not skipped)")
+        elif abs(value - expected) > 1e-9:
+            errs.append(
+                f"mirror constant {rel} {name}={value} != "
+                f"table {expected} (tol 1e-9; update Swift, "
+                "this table and the python mirror together)")
+    hot = _strip_code_comments(
+        texts.get("Sources/HotUpdate.swift", ""))
+    defaults_at = hot.find("parameterDefaults")
+    defaults = hot[defaults_at:defaults_at + 2000] \
+        if defaults_at >= 0 else ""
+    for key, expected in MIRROR_PARAMETER_DEFAULTS.items():
+        m = re.search(r'"' + re.escape(key)
+                      + r'"\s*:\s*([0-9.]+)', defaults)
+        if not m:
+            errs.append(
+                f"mirror parameterDefaults {key} not found "
+                "(deleted/renamed; tracking/road defaults "
+                "must stay pinned)")
+        elif abs(float(m.group(1)) - expected) > 1e-9:
+            errs.append(
+                f"mirror parameterDefaults {key}="
+                f"{m.group(1)} != table {expected} (tol 1e-9)")
+    depth = _strip_code_comments(
+        texts.get("Sources/DepthEstimator.swift", ""),
+        keep_strings=False)
+    anchor_at = depth.find("func anchorRelativeDepth")
+    anchor = depth[anchor_at:anchor_at + 12000] \
+        if anchor_at >= 0 else ""
+    for pattern, expected, label in MIRROR_DEPTH_ANCHOR:
+        m = re.search(pattern, anchor)
+        if not m:
+            errs.append(
+                f"mirror depth {label} not found "
+                f"({pattern!r}; renamed/reshaped anchor "
+                "coefficient must be re-pinned, not skipped)")
+            continue
+        got = tuple(float(g) for g in m.groups())
+        want = expected if isinstance(expected, tuple) \
+            else (float(expected),)
+        if len(got) != len(want) or any(
+                abs(g - w) > 1e-9 for g, w in zip(got, want)):
+            errs.append(
+                f"mirror depth {label}={got} != table "
+                f"{want} (tol 1e-9)")
+    return errs
+
+
+def check_mirror_constants() -> None:
+    texts = {rel: read(rel) for rel in (
+        "Sources/RoadAhead.swift", "Sources/HotUpdate.swift",
+        "Sources/DepthEstimator.swift")}
+    for e in mirror_constant_errors(texts):
+        err(e)
+
+
+# 揭露文案契約（22/23/26 便宜指名項）：前方車路開啟時
+# 座標送 Overpass，主畫面/說明不得無條件宣稱不上傳；
+# 座標例外（5 位小數、Overpass、開關預設關）必須在場。
+# VO/標籤覆蓋不假裝，列殘留。
+DISCLOSURE_REQUIRED = (
+    "前方車路", "Overpass", "小數 5 位", "預設關")
+DISCLOSURE_FORBIDDEN = (
+    "座標永不上傳", "絕不上傳", "完全不上傳",
+    "任何資料不上傳", "不上傳任何資料", "座標不上傳。")
+
+
+def disclosure_errors(index_html: str) -> list:
+    errs = []
+    for needle in DISCLOSURE_REQUIRED:
+        if needle not in index_html:
+            errs.append(
+                f"disclosure: WebUI/index.html missing "
+                f"{needle!r} (road-ahead coordinate "
+                "exception must stay disclosed)")
+    for bad in DISCLOSURE_FORBIDDEN:
+        if bad in index_html:
+            errs.append(
+                f"disclosure: WebUI/index.html claims "
+                f"{bad!r} unconditionally, but road-ahead "
+                "sends 5-decimal coordinates to Overpass "
+                "when enabled")
+    return errs
+
+
+def check_disclosure_contract() -> None:
+    for e in disclosure_errors(read("WebUI/index.html")):
+        err(e)
+
+
+# ----------------------------------------------------------------
+# A 寄生 discovery（過渡保護）：main() 在 Linux 全跑
+# ci/test_*.py，manifest 檔名集合對照（刪檔/改名即紅）、
+# sorted 逐檔傳播 exit code、缺檔/空集合即紅、子程序
+# env REQUIRE_NODE=1（node 缺席不得 skip 假綠）+
+# 遞迴旗標防 test 內再跑 static_checks main 無限遞迴。
+# 平台條件寫死程式：只在 Linux 跑，macOS（Darwin）
+# 跳過避免雙跑吃 timeout（macOS job 已有 Swift harness
+# 與 preflight）；不接受 env 開關繞過——env 只能防遞迴，
+# 不能關閉 discovery。本地 gate 統一
+# `python3 ci/static_checks.py`。
+# numpy：2026-12-21 本地量測 python3 有 numpy 1.26.4，
+# sidewall 全跑、不例外；CI ubuntu job 已釘 numpy。
+# 若未來環境無 numpy，sidewall 會紅（誠實紅，不假裝
+# 覆蓋），屆時才評估例外+退場條件。
+# 退場：workflow 可推後改單一步驟+required，移除寄生
+# （見 WORKFLOW_RUN_REQUIRED 註解）。遠端舊 workflow
+# 沒跑 static_checks，寄生在可推前只保護本地。
+TEST_MANIFEST = [
+    "test_bridge_contract.py",
+    "test_ci_static.py",
+    "test_depth_direction.py",
+    "test_road_ahead.py",
+    "test_shared_location.py",
+    "test_sidewall_imu.py",
+    "test_tracking_filter.py",
+    "test_unknown_wall.py",
+    "test_webdiagnostics_privacy.py",
+]
+_DISCOVERY_ENV_FLAG = "STATIC_CHECKS_DISCOVERY_CHILD"
+
+
+def discovery_plan(names, system: str, env_flag: str):
+    """discovery 決策（mutation 可測）：回 (run, errors)。
+    names = ci/ 下實際 test_*.py 檔名集合。"""
+    if system != "Linux":
+        return [], []
+    if env_flag:
+        return [], []
+    errs = []
+    if not names:
+        errs.append(
+            "test discovery: no ci/test_*.py found; an "
+            "empty gate must fail, not pass")
+        return [], errs
+    missing = [n for n in TEST_MANIFEST if n not in names]
+    extra = sorted(set(names) - set(TEST_MANIFEST))
+    if missing:
+        errs.append(
+            f"test discovery: manifest tests missing "
+            f"{missing} (deleted/renamed test file must "
+            "fail the gate, not silently shrink coverage)")
+    if extra:
+        errs.append(
+            f"test discovery: unlisted test files {extra} "
+            "(add to TEST_MANIFEST so deletion is caught)")
+    return sorted(names), errs
+
+
+def run_test_discovery() -> int:
+    """Linux 全跑 ci/test_*.py；回非零 exit 數。"""
+    ci_dir = ROOT / "ci"
+    names = sorted(p.name for p in ci_dir.glob("test_*.py"))
+    run, errs = discovery_plan(
+        names, platform.system(),
+        os.environ.get(_DISCOVERY_ENV_FLAG, ""))
+    for e in errs:
+        err(e)
+    if errs:
+        return len(errs)
+    if not run:
+        print("test discovery: skipped on "
+              f"{platform.system()} (Linux-only by design; "
+              "macOS runs Swift harnesses instead)")
+        return 0
+    env = dict(os.environ)
+    env[_DISCOVERY_ENV_FLAG] = "1"
+    env["REQUIRE_NODE"] = "1"
+    failures = 0
+    for name in run:
+        print(f"test discovery: running ci/{name}")
+        proc = subprocess.run(
+            [sys.executable, str(ci_dir / name)],
+            cwd=str(ROOT), env=env)
+        if proc.returncode != 0:
+            failures += 1
+            err(f"test discovery: ci/{name} exited "
+                f"{proc.returncode}")
+    return failures
 
 
 def main() -> int:
@@ -3784,6 +4771,7 @@ def main() -> int:
     check_requirements()
     check_export_options()
     check_privacy_and_icon()
+    check_diagnostics_retention_contract()
     check_sources_readonly()
     check_verify_script()
     check_hotupdate_state_harness()
@@ -3796,8 +4784,19 @@ def main() -> int:
     check_corridor_60cm_contract()
     check_road_filter_contract()
     check_road_width_contract()
+    check_hot_parameter_single_source_contract()
+    check_mirror_constants()
+    check_disclosure_contract()
     for w in warnings:
         print(f"::warning::static checks: {w}")
+    for e in errors:
+        print(f"::error::static checks: {e}")
+    if errors:
+        print(f"Static checks FAILED ({len(errors)} problem(s))")
+        return 1
+    # A 寄生：靜態契約過了才跑 discovery（紅了先報契約，
+    # 不浪費 test 時間）；discovery 失敗同樣讓 main 紅。
+    run_test_discovery()
     for e in errors:
         print(f"::error::static checks: {e}")
     if errors:

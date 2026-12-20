@@ -3,7 +3,7 @@
 > 狀態（2026-12-20）：**已有 CI unsigned IPA 經 Howard 自簽安裝真機的紀錄，
 > PiP 基本浮起經 Howard 真機回報正常**（見下）；但其後模型介面驗證
 > （`Int.min` 哨兵）、Native 介面改版與模型下載等變更**尚未經新版 IPA
-> 真機確認**，熱更新已部署至公開 dist repo（目前 dist `2026.12.21-45`、bundle 標記 `2026.12.21-42`、殼 0.1.3），真機套用仍待裝置回報，不可宣稱整體已完成或可上架。
+> 真機確認**，熱更新已部署至公開 dist repo（目前 dist `2026.12.21-47`、bundle 標記 `2026.12.21-42`、殼 0.1.3），真機套用仍待裝置回報，不可宣稱整體已完成或可上架。
 > 定位：自用優先。**實際分發路徑只有一條：CI 產 unsigned IPA，Howard 下載後
 > 用自己的 p12/profile 自簽安裝**（CI 不持有任何簽名 secret；沒有 signed /
 > Ad Hoc / TestFlight job，那些只是 `CI.md` 裡未實作的未來設計）。殼每次更新
@@ -62,7 +62,7 @@ pedestrian-native/
 ├── Models/                    內建 CoreML 模型（隨 repo 提交、CI 逐檔驗雜湊）
 ├── ci/                        模型轉換/驗證腳本、icon、privacy manifest、佔位 ExportOptions
 ├── hotupdate/                 熱更新打包工具 + 發版/金鑰文件（已部署公開 dist repo，見下）
-├── hotupdate-dist/            熱更新通道（已部署公開 dist repo）：根 manifest.json + 三檔，packs/2026.12.21-45/ 為目前 dist 存檔；三檔與現行 WebUI 同步
+├── hotupdate-dist/            熱更新通道（已部署公開 dist repo）：根 manifest.json + 三檔，packs/2026.12.21-47/ 為目前 dist 存檔；三檔與現行 WebUI 同步
 ├── App/
 │   ├── PedestrianApp.swift    @main 入口
 │   ├── ContentView.swift      WKWebView 宿主 + 載入失敗原生備援
@@ -72,7 +72,7 @@ pedestrian-native/
 │   ├── index.html             狀態帶 / BEV / 巨字 / 三按鈕 / 設定 sheet（CSP 鎖遠端）
 │   ├── style.css              原型 CSS 原樣
 │   ├── bridge.js              只顯示 WarningState 快照、回傳按鈕/設定事件，無警告邏輯
-│   └── version.json           bundle 版號標記 2026.12.21-42（dash 格式、seq≥1；首包 2026.12.20-1 為歷史、目前 dist 2026.12.21-45 勝出）
+│   └── version.json           bundle 版號標記 2026.12.21-42（dash 格式、seq≥1；首包 2026.12.20-1 為歷史、目前 dist 2026.12.21-47 勝出）
 └── Sources/
     ├── CameraSession.swift    AVCaptureSession（1280×720）+ 影格輸出；PiP 開啟且支援多工相機時背景續跑，否則切背景停相機降級暫停
     ├── PiPController.swift    PiP 視訊預覽浮窗+警告橫幅（編入正式 build，運行時開關預設關；收起即暫停偵測）
@@ -118,7 +118,7 @@ pedestrian-native/
   `hotupdate/README.md` §5.9），但試啟動接線未真機驗證。
   內建版標記 `WebUI/version.json` = `2026.12.21-42`
   （dash 格式、seq≥1），首包 `2026.12.20-1` 為歷史，目前 dist
-  `2026.12.21-45`（`parameters {}`、minShell 0.1.3）三檔與現行
+  `2026.12.21-47`（`parameters {}`、minShell 0.1.3）三檔與現行
   WebUI 同步，dist 根與 packs 存檔已跑 `verify-dist`。殼內重播下限
   `minimumPackVersion = "2026.12.20-1"`。包內容恰 WebUI 三檔
   （不齊 pack/verify 硬擋）+ 白名單參數（整組取代；包絡
@@ -400,7 +400,7 @@ CoreHaptics、語音、熱更新器。網頁原型已驗證的規則（寬幅焦
   是未實作的未來設計，不是現行流程。
 - **更新路徑**：殼更新 = 新 unsigned IPA + Howard 重新自簽安裝（無法免除）；
   介面/參數熱更新已接通本機（Ed25519 驗簽、A/B 槽、失敗退回），但尚未
-  公開 dist repo（目前 dist `2026.12.21-45`，真機套用待驗證），
+  公開 dist repo（目前 dist `2026.12.21-47`，真機套用待驗證），
   介面/參數免重簽且不碰警告邏輯；模型下載通道恰雙 YOLO 模型
   （DA2/DA3 bundled-only），換 YOLO 模型發 model manifest、不重簽殼，
   內建模型保留備援。

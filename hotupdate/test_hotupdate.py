@@ -240,7 +240,10 @@ assert hotupdate.PARAMETER_DEFAULTS == {
     "vehicleNightThreshold": 0.55, "personThreshold": 0.45,
     "dangerTtcSeconds": 1.8, "cautionTtcSeconds": 3.0,
     "predictMissFrames": 5, "warningTriggerFrames": 3,
-    "warningCancelFrames": 5}
+    "warningCancelFrames": 5,
+    "roadQueryRadiusM": 30, "roadEnterM": 9.5,
+    "roadExitM": 10.5, "roadHoldS": 3,
+    "roadQueryMinIntervalS": 12}
 assert hotupdate.PARAMETER_BOUNDS == {
     "vehicleNightThreshold": (0.45, 0.70),
     "personThreshold": (0.35, 0.60),
@@ -248,7 +251,12 @@ assert hotupdate.PARAMETER_BOUNDS == {
     "cautionTtcSeconds": (2.4, 3.8),
     "predictMissFrames": (1, 10),
     "warningTriggerFrames": (1, 5),
-    "warningCancelFrames": (1, 10)}
+    "warningCancelFrames": (1, 10),
+    "roadQueryRadiusM": (24, 36),
+    "roadEnterM": (8, 10),
+    "roadExitM": (9, 11.5),
+    "roadHoldS": (0, 5),
+    "roadQueryMinIntervalS": (8, 30)}
 assert hotupdate.MIN_TTC_GAP_SECONDS == 0.8
 assert hotupdate.MIN_CAUTION_DANGER_RATIO == 1.4
 
@@ -331,6 +339,26 @@ params_rejected({"cautionTtcSeconds": 2.4}, "by at least")
 # Inverted / collapsed tiers inside the bounds.
 params_rejected({"dangerTtcSeconds": 2.2,
                  "cautionTtcSeconds": 2.4})
+# Road keys (item 30): bounds + exit-enter gap on effective
+# values (absent = shell default 9.5/10.5).
+for good in ({"roadQueryRadiusM": 24}, {"roadQueryRadiusM": 36},
+             {"roadEnterM": 8}, {"roadEnterM": 10},
+             {"roadExitM": 11.5}, {"roadHoldS": 0},
+             {"roadHoldS": 5}, {"roadQueryMinIntervalS": 8},
+             {"roadQueryMinIntervalS": 30},
+             {"roadEnterM": 10, "roadExitM": 10.5}):
+    hotupdate.validate_parameters(good)
+for bad in ({"roadQueryRadiusM": 23.9},
+            {"roadQueryRadiusM": 36.1},
+            {"roadEnterM": 7.9}, {"roadEnterM": 10.1},
+            {"roadExitM": 8.9}, {"roadExitM": 11.6},
+            {"roadHoldS": -0.1}, {"roadHoldS": 5.1},
+            {"roadQueryMinIntervalS": 7.9},
+            {"roadQueryMinIntervalS": 30.1}):
+    params_rejected(bad, "outside")
+params_rejected({"roadEnterM": 10, "roadExitM": 10.4},
+                "road hysteresis")
+params_rejected({"roadExitM": 9.9}, "road hysteresis")
 print("cross-parameter effective values + envelope ok")
 
 # --- P1: replay floor / bundled / UI trio unit gates ---

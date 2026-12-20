@@ -9,18 +9,25 @@
     前方車路（RoadAhead）開關預設關；使用者開啟且偵測中才定位，
     座標四捨五入小數 5 位（約 1.1m，仍屬 Apple 定義的 precise）
     送 Overpass（主站 overpass-api.de 或備援站 overpass.kumi.systems）查前方車行路面，
-    不附帳號/裝置 ID、App 不存軌跡；伺服器端可能依其政策
+    不附帳號/裝置 ID、App 不存軌跡（車路 map 診斷僅記憶體、
+    不落盤，重啟即消失；其他診斷 log 本機 7 天可清除）；
+    伺服器端可能依其政策
     記錄 IP 位址、User-Agent 與查詢座標/時間，App 無法
     控制該記錄（揭露文案已同步 ContentView/index/Info.plist）。故 linked=false（不與身分連結）、
     tracking=false（非跨 App/網站追蹤）、purpose 僅
     AppFunctionality（前方車路顯示）。關閉開關即不定位、不送座標；
     日後若改送出內容/對象/用途，須同步改本宣告。
-  - Required-reason API 兩類，皆為程式現行實際使用：
+  - Required-reason API 三類，皆為程式現行實際使用：
     * UserDefaults（WarningEngine 設定、HotUpdate A/B 槽指標）→ CA92.1
       （存取自己 App 的 defaults）
     * systemUptime（WarningEngine 幀齡/TTC 計時）→ 35F9.1
       （量測 App 內事件間隔時間）
-  未使用 file timestamp / disk space / active keyboard 等其他 required-reason API；
+    * file timestamp（HotUpdate slotFingerprint 讀 App container 內
+      熱更新槽檔案的 contentModificationDate，與 size/inode 組本機
+      指紋偵測雜湊期間目錄被改、決定驗證快取是否可沿用）→ C617.1
+      （存取 App container 內檔案的時間戳/size/metadata）；
+      mtime 只進本機指紋雜湊，不外送、不顯示。
+  未使用 disk space / active keyboard 等其他 required-reason API；
   日後新增使用時必須同步在此宣告，否則上架審查會擋。
 -->
 <plist version="1.0">
@@ -60,6 +67,14 @@
 			<key>NSPrivacyAccessedAPITypeReasons</key>
 			<array>
 				<string>35F9.1</string>
+			</array>
+		</dict>
+		<dict>
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategoryFileTimestamp</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>C617.1</string>
 			</array>
 		</dict>
 	</array>

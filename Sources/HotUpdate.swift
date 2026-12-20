@@ -212,6 +212,14 @@ struct HotUpdateParameters: Equatable {
     var predictMissFrames: Double
     var warningTriggerFrames: Double
     var warningCancelFrames: Double
+    /// 前方車路（display-only）關鍵參數：查詢半徑/進入退出
+    /// 遲滯/hold/最小查詢間隔。預設與 RoadAhead.Parameters
+    /// 同值，消費端 WarningEngine 轉交 RoadAheadService。
+    var roadQueryRadiusM: Double
+    var roadEnterM: Double
+    var roadExitM: Double
+    var roadHoldS: Double
+    var roadQueryMinIntervalS: Double
     var sourceVersion: String
 
     func value(forKey key: String) -> Double? {
@@ -223,8 +231,32 @@ struct HotUpdateParameters: Equatable {
         case "predictMissFrames": return predictMissFrames
         case "warningTriggerFrames": return warningTriggerFrames
         case "warningCancelFrames": return warningCancelFrames
+        case "roadQueryRadiusM": return roadQueryRadiusM
+        case "roadEnterM": return roadEnterM
+        case "roadExitM": return roadExitM
+        case "roadHoldS": return roadHoldS
+        case "roadQueryMinIntervalS": return roadQueryMinIntervalS
         default: return nil
         }
+    }
+
+    /// 型別化參數 -> manifest 形狀字典（消費端整組重驗用，
+    /// 鍵集合與 parameterBounds 一致；新增參數須同步此處與
+    /// value(forKey:)，CI sync 檢查 parameterDefaults/bounds
+    /// 鍵集合，漏接會在整組驗證時以缺席預設呈現而非生效值）。
+    var dictionary: [String: Double] {
+        ["vehicleNightThreshold": vehicleNightThreshold,
+         "personThreshold": personThreshold,
+         "dangerTtcSeconds": dangerTtcSeconds,
+         "cautionTtcSeconds": cautionTtcSeconds,
+         "predictMissFrames": predictMissFrames,
+         "warningTriggerFrames": warningTriggerFrames,
+         "warningCancelFrames": warningCancelFrames,
+         "roadQueryRadiusM": roadQueryRadiusM,
+         "roadEnterM": roadEnterM,
+         "roadExitM": roadExitM,
+         "roadHoldS": roadHoldS,
+         "roadQueryMinIntervalS": roadQueryMinIntervalS]
     }
 }
 
@@ -556,7 +588,18 @@ final class HotUpdater {
         "predictMissFrames": 1...10,
         "warningTriggerFrames": 1...5,
         "warningCancelFrames": 1...10,
+        // road（display-only）：半徑下限24保證空間有效
+        // 半徑（半徑-顯示10m）≥14m、移動觸發仍在覆蓋內；
+        // 上限36封頂 Overpass 負載/揭露範圍。enter≤顯示
+        // 10m、exit-enter 跨參數 ≥0.5（遲滯帶不塌陷）；
+        // hold≤5<freshnessWindowS 6；查詢間隔下限8防429。
+        "roadQueryRadiusM": 24...36,
+        "roadEnterM": 8...10,
+        "roadExitM": 9...11.5,
+        "roadHoldS": 0...5,
+        "roadQueryMinIntervalS": 8...30,
     ]
+    static let minimumRoadExitEnterGapM = 0.5
     static let minimumCautionDangerGapSeconds = 0.8
     static let minimumCautionDangerRatio = 1.4
     /// 殼預設參數表（與 hotupdate.py PARAMETER_DEFAULTS 同步，
@@ -573,40 +616,134 @@ final class HotUpdater {
         "predictMissFrames": 5,
         "warningTriggerFrames": 3,
         "warningCancelFrames": 5,
+        "roadQueryRadiusM": 30,
+        "roadEnterM": 9.5,
+        "roadExitM": 10.5,
+        "roadHoldS": 3,
+        "roadQueryMinIntervalS": 12,
     ]
 
     /// 全預設參數（bundled / 任何驗證失敗時的消費值）。
+    /// 單一來源 = parameterDefaults 表，經同一驗證入口組裝；
+    /// 不在別處重寫字面預設（舊版 fallback 字面表與消費端
+    /// ?? 字面值會與表脫節）。表本身若被改壞（缺鍵/越界/
+    /// 跨參數違規，CI sync 檢查先擋），退 bounds 推導的
+    /// fail-safe 組合：門檻取下限（多偵測）、TTC danger 取
+    /// 下限/caution 取上限（早警告且兩層不塌）、幀數
+    /// predict/cancel 取上限、trigger 取下限（快觸發慢取消）、
+    /// road enter 取下限/exit 取上限（遲滯帶最寬）；仍不
+    /// 引入第二份字面預設。
     static var defaultParameters: HotUpdateParameters {
-        // 預設表為編譯期常數且已滿足 bounds/跨參數檢查；
-        // effectiveParameters 仍重驗，失敗時逐欄位回退字面預設。
-        effectiveParameters(from: [:], sourceVersion: "bundled")
-            ?? HotUpdateParameters(
-                vehicleNightThreshold: 0.55, personThreshold: 0.45,
-                dangerTtcSeconds: 1.8, cautionTtcSeconds: 3.0,
-                predictMissFrames: 5, warningTriggerFrames: 3,
-                warningCancelFrames: 5,
-                sourceVersion: "bundled")
+        if let params = effectiveParameters(
+            from: [:], sourceVersion: "bundled") {
+            return params
+        }
+        func bound(_ key: String, upper: Bool) -> Double {
+            guard let range = parameterBounds[key] else {
+                preconditionFailure(
+                    "parameterBounds missing \(key)")
+            }
+            return upper ? range.upperBound : range.lowerBound
+        }
+        return HotUpdateParameters(
+            vehicleNightThreshold: bound(
+                "vehicleNightThreshold", upper: false),
+            personThreshold: bound(
+                "personThreshold", upper: false),
+            dangerTtcSeconds: bound(
+                "dangerTtcSeconds", upper: false),
+            cautionTtcSeconds: bound(
+                "cautionTtcSeconds", upper: true),
+            predictMissFrames: bound(
+                "predictMissFrames", upper: true),
+            warningTriggerFrames: bound(
+                "warningTriggerFrames", upper: false),
+            warningCancelFrames: bound(
+                "warningCancelFrames", upper: true),
+            roadQueryRadiusM: bound(
+                "roadQueryRadiusM", upper: false),
+            roadEnterM: bound("roadEnterM", upper: false),
+            roadExitM: bound("roadExitM", upper: true),
+            roadHoldS: bound("roadHoldS", upper: true),
+            roadQueryMinIntervalS: bound(
+                "roadQueryMinIntervalS", upper: true),
+            sourceVersion: "bundled")
     }
 
-    /// 由已驗簽 manifest 的 parameters 組有效參數：未知鍵、
-    /// 超 bounds、非有限、有效值 danger>=caution 一律 nil。
+    /// 參數整組驗證的單一入口（manifest 驗證、
+    /// effectiveParameters、WarningEngine 套用全走此處，
+    /// 不再各寫一份弱檢查）：回被拒鍵（排序、去重），
+    /// 空陣列 = 整組可套。判準：
+    /// - 未知鍵、非有限、超 bounds、幀數非整數、
+    ///   超過 4 位小數（canonical 格式上限，與簽發端一致）；
+    /// - 有效值（包內值 ?? parameterDefaults）逐鍵同驗：
+    ///   預設表缺鍵/越界亦拒，不只驗包內出現的鍵；
+    /// - 跨參數以有效值判定：caution-danger >= gap 且
+    ///   caution >= danger*ratio、roadExit-roadEnter >=
+    ///   遲滯下限（1e-9 浮點容差與簽發端/CI 一致，只吸收
+    ///   binary64 表示誤差）。違規時標包內出現的相關鍵；
+    ///   兩鍵皆缺席（預設表本身違規）標兩鍵。
+    static func rejectedParameterKeys(
+        from parameters: [String: Double]) -> [String] {
+        var rejected: Set<String> = []
+        if parameters.count > parameterBounds.count {
+            rejected.insert("count")
+        }
+        for key in parameters.keys
+        where parameterBounds[key] == nil {
+            rejected.insert(key)
+        }
+        func effective(_ key: String) -> Double? {
+            parameters[key] ?? parameterDefaults[key]
+        }
+        for (key, bounds) in parameterBounds {
+            guard let value = effective(key),
+                  value.isFinite, bounds.contains(value),
+                  abs(value * 10000
+                      - (value * 10000).rounded()) < 0.001,
+                  !key.hasSuffix("Frames")
+                      || value == value.rounded()
+            else {
+                rejected.insert(key)
+                continue
+            }
+        }
+        // 跨參數：任一有效值缺席/非有限已在上逐鍵標記，
+        // 此處只在兩值可比時判，避免重複誤標無關鍵。
+        func crossCheck(_ lowKey: String, _ highKey: String,
+                        gap: Double, ratio: Double?) {
+            guard let low = effective(lowKey),
+                  let high = effective(highKey),
+                  low.isFinite, high.isFinite else { return }
+            let gapOK = high - low >= gap - 1e-9
+            let ratioOK = ratio.map {
+                high >= low * $0 - 1e-9
+            } ?? true
+            guard !gapOK || !ratioOK else { return }
+            let supplied = [lowKey, highKey].filter {
+                parameters[$0] != nil
+            }
+            rejected.formUnion(
+                supplied.isEmpty ? [lowKey, highKey] : supplied)
+        }
+        crossCheck("dangerTtcSeconds", "cautionTtcSeconds",
+                   gap: minimumCautionDangerGapSeconds,
+                   ratio: minimumCautionDangerRatio)
+        crossCheck("roadEnterM", "roadExitM",
+                   gap: minimumRoadExitEnterGapM, ratio: nil)
+        return rejected.sorted()
+    }
+
+    /// 由已驗簽 manifest 的 parameters 組有效參數：整組
+    /// 驗證（rejectedParameterKeys）任一被拒即 nil。
     /// 缺席鍵用 parameterDefaults（整組取代，不沿用上一包）。
     static func effectiveParameters(
         from parameters: [String: Double],
         sourceVersion: String) -> HotUpdateParameters? {
-        for (key, value) in parameters {
-            guard let bounds = parameterBounds[key],
-                  value.isFinite, bounds.contains(value)
-            else { return nil }
-            // 幀數參數只收整數值（5.5 幀無語意，整組拒）。
-            if key.hasSuffix("Frames"),
-               value != value.rounded() { return nil }
-        }
-        // 缺鍵只准用 parameterDefaults；預設表缺鍵是殼 bug，
-        // 明確 nil（fail-closed），絕不 ?? 0 靜默代入。
+        guard rejectedParameterKeys(from: parameters).isEmpty
+        else { return nil }
         func effective(_ key: String) -> Double? {
-            if let value = parameters[key] { return value }
-            return parameterDefaults[key]
+            parameters[key] ?? parameterDefaults[key]
         }
         guard let vehicle = effective("vehicleNightThreshold"),
               let person = effective("personThreshold"),
@@ -615,14 +752,12 @@ final class HotUpdater {
               let predictMiss = effective("predictMissFrames"),
               let warnTrigger = effective("warningTriggerFrames"),
               let warnCancel = effective("warningCancelFrames"),
-              // 1e-9 浮點容差與簽發端 hotupdate.py / CI 一致：
-              // 恰 gap=0.8 的組合（danger 1.6/caution 2.4、
-              // 2.0/2.8）在 binary64 差值為 0.7999…，無容差
-              // 會簽得出但裝置拒；ratio 同理。容差只吸收
-              // 表示誤差，不放寬實質門檻。
-              caution - danger
-                  >= minimumCautionDangerGapSeconds - 1e-9,
-              caution >= danger * minimumCautionDangerRatio - 1e-9
+              let roadRadius = effective("roadQueryRadiusM"),
+              let roadEnter = effective("roadEnterM"),
+              let roadExit = effective("roadExitM"),
+              let roadHold = effective("roadHoldS"),
+              let roadInterval =
+                  effective("roadQueryMinIntervalS")
         else { return nil }
         return HotUpdateParameters(
             vehicleNightThreshold: vehicle,
@@ -632,6 +767,10 @@ final class HotUpdater {
             predictMissFrames: predictMiss,
             warningTriggerFrames: warnTrigger,
             warningCancelFrames: warnCancel,
+            roadQueryRadiusM: roadRadius,
+            roadEnterM: roadEnter, roadExitM: roadExit,
+            roadHoldS: roadHold,
+            roadQueryMinIntervalS: roadInterval,
             sourceVersion: sourceVersion)
     }
 
@@ -641,7 +780,7 @@ final class HotUpdater {
     /// 無安裝出處（state 被拼湊指向舊槽：既非 pendingTrial
     /// 試啟動、也非 lastKnownGood 健康確認、也非無歷史證據
     /// 的 legacy active）、槽重驗不過、版號與狀態不符，任一
-    /// 成立回全預設（0.55/0.45/1.8/3.0）。rollback 後的
+    /// 成立回全預設（parameterDefaults）。rollback 後的
     /// lastKnownGood 參數屬本地已驗證槽，照常套用；遠端舊包
     /// 參數永不遮蔽較新 active/殼預設。
     /// 注意：effectiveParameters(from:) 是純函式，不做出處/
@@ -4486,22 +4625,14 @@ final class HotUpdater {
             }
         }
 
-        guard manifest.parameters.count <= parameterBounds.count else {
-            throw HotUpdateError.parameterOutOfRange("count")
-        }
-        for (key, value) in manifest.parameters {
-            guard let bounds = parameterBounds[key],
-                  value.isFinite, bounds.contains(value),
-                  abs(value * 10000 - (value * 10000).rounded()) < 0.001
-            else { throw HotUpdateError.parameterOutOfRange(key) }
-        }
-        // 跨參數有效值檢查與 effectiveParameters 同一判準
-        // （缺席用殼預設、caution-danger 間隔與倍率下限），
-        // 簽發端須同步相同包絡。
-        guard effectiveParameters(from: manifest.parameters,
-                                  sourceVersion: manifest.version)
-                != nil else {
-            throw HotUpdateError.parameterOutOfRange("dangerTtcSeconds")
+        // 參數整組驗證單一入口（rejectedParameterKeys）：
+        // 未知鍵/越界/非有限/幀數非整數/超 4 位小數/跨參數
+        // 有效值違規（TTC gap+ratio、road 遲滯帶）全在此判，
+        // 與 effectiveParameters、引擎套用同一判準，簽發端
+        // hotupdate.py 須同步相同包絡。
+        if let badKey = rejectedParameterKeys(
+            from: manifest.parameters).first {
+            throw HotUpdateError.parameterOutOfRange(badKey)
         }
     }
 

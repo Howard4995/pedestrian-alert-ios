@@ -79,7 +79,17 @@ PARAMETER_BOUNDS = {
     "predictMissFrames": (1, 10),
     "warningTriggerFrames": (1, 5),
     "warningCancelFrames": (1, 10),
+    # Road-ahead (display-only) keys, sync HotUpdate.swift:
+    # radius 24-36, enter 8-10, exit 9-11.5 with cross rule
+    # exit-enter >= MIN_ROAD_EXIT_ENTER_GAP_M, hold 0-5
+    # (< freshness window 6s), query interval 8-30 (>=8 anti-429).
+    "roadQueryRadiusM": (24, 36),
+    "roadEnterM": (8, 10),
+    "roadExitM": (9, 11.5),
+    "roadHoldS": (0, 5),
+    "roadQueryMinIntervalS": (8, 30),
 }
+MIN_ROAD_EXIT_ENTER_GAP_M = 0.5
 MIN_TTC_GAP_SECONDS = 0.8
 MIN_CAUTION_DANGER_RATIO = 1.4
 # Shell defaults for the cross-parameter check: a parameter absent
@@ -96,6 +106,11 @@ PARAMETER_DEFAULTS = {
     "predictMissFrames": 5,
     "warningTriggerFrames": 3,
     "warningCancelFrames": 5,
+    "roadQueryRadiusM": 30,
+    "roadEnterM": 9.5,
+    "roadExitM": 10.5,
+    "roadHoldS": 3,
+    "roadQueryMinIntervalS": 12,
 }
 
 # Resource/data extensions (sync: HotUpdater.allowedExtensions).
@@ -607,6 +622,21 @@ def validate_parameters(params: dict) -> None:
             "parameters take shell defaults "
             f"(danger {PARAMETER_DEFAULTS['dangerTtcSeconds']}, "
             f"caution {PARAMETER_DEFAULTS['cautionTtcSeconds']})")
+    # Road hysteresis band on EFFECTIVE values (absent =
+    # shell default): exit must exceed enter by >=0.5m or
+    # the 10m display latch flaps at the boundary.
+    road_enter = float(params.get(
+        "roadEnterM", PARAMETER_DEFAULTS["roadEnterM"]))
+    road_exit = float(params.get(
+        "roadExitM", PARAMETER_DEFAULTS["roadExitM"]))
+    if road_exit - road_enter < MIN_ROAD_EXIT_ENTER_GAP_M - 1e-9:
+        die(f"effective roadExitM ({road_exit}) must exceed "
+            f"effective roadEnterM ({road_enter}) by at least "
+            f"{MIN_ROAD_EXIT_ENTER_GAP_M}m (road hysteresis "
+            "band must not collapse); absent parameters take "
+            "shell defaults (enter "
+            f"{PARAMETER_DEFAULTS['roadEnterM']}, exit "
+            f"{PARAMETER_DEFAULTS['roadExitM']})")
 
 
 def _reject_duplicate_keys(pairs):
