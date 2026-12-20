@@ -156,6 +156,7 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
     private var ways: [RoadAhead.Way] = []
     private var queryCenter: CLLocationCoordinate2D?
     private var lastQueryAt: TimeInterval = -1e9
+    private var lastSuccessAt: TimeInterval = -1e9
     private var lastQueryCoord: CLLocationCoordinate2D?
     private var backoffUntil: TimeInterval = 0
     private var failStreak = 0
@@ -315,6 +316,7 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
                     return
                 }
                 self.failStreak = 0
+                self.lastSuccessAt = self.now
                 self.ways = parsed
                 self.queryCenter = center
                 self.recompute()
@@ -328,6 +330,7 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         -> [RoadAhead.Way]? {
         guard let obj = try? JSONSerialization.jsonObject(with: data)
                 as? [String: Any],
+              obj["remark"] == nil,
               let elements = obj["elements"] as? [[String: Any]]
         else { return nil }
         let cosLat = cos(center.latitude * .pi / 180)
@@ -376,8 +379,8 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
             return
         }
         guard let center = queryCenter,
-              now - lastQueryAt <= RoadAhead.Parameters.staleLimitS
-                || task != nil else {
+              now - lastSuccessAt <= RoadAhead.Parameters.staleLimitS
+        else {
             emit(status: "waiting", text: "前方車路：查詢中…",
                  accuracy: acc)
             return
