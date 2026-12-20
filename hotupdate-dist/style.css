@@ -130,7 +130,7 @@ body{ height:100dvh;
   background-image:var(--atmosphere-scenic);
   background-repeat:no-repeat;
   /* 頂部預留原生 PiP chip/pill 單列（69+44），banner 不與其重疊 */
-  padding:calc(env(safe-area-inset-top,0px) + 121px)
+  padding:calc(env(safe-area-inset-top,0px) + 64px)
           max(16px, env(safe-area-inset-right,0px))
           max(env(safe-area-inset-bottom,0px), var(--bottom-padding,0px))
           max(16px, env(safe-area-inset-left,0px)); }
@@ -195,7 +195,7 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
   text-overflow:ellipsis; }
 
 /* ---------- 警告橫幅：全畫面最大字，語意色只在此與最近卡 ---------- */
-.banner{ position:relative; z-index:5; flex:none; min-height:52px;
+.banner{ position:relative; z-index:5; flex:none; min-height:52px; max-height:76px; overflow:hidden;
   display:none; align-items:center; justify-content:center;
   padding:8px 16px; border-radius:var(--radius-tile); text-align:center;
   font-size:clamp(18px,5.2vw,22px); font-weight:700; line-height:1.32;
@@ -281,7 +281,7 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
    先縮 BEV、永不把控制列（停止鈕）擠出畫面。近區/ego
    在 canvas 底部（ego 距底 30px），原生狀態條入流後
    不再疊住此區。 */
-.bev-wrap{ flex:1 1 auto; min-height:0; position:relative;
+.bev-wrap{ flex:1 1 auto; min-height:min(300px,36dvh); position:relative;
   border-radius:var(--radius-hero); border:1px solid var(--rim);
   box-shadow:var(--shadow-panel); overflow:hidden; background:var(--bev-bg); }
 .bev-wrap canvas.bev{ position:absolute; inset:0; width:100%; height:100%;
@@ -346,19 +346,19 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
   background:var(--caution-bg); }
 .nearest-card.level-ok{ border-color:var(--ok-border); }
 .nearest-card.level-unknown{ border-color:var(--hairline); }
-.nearest-main{ display:flex; align-items:center; gap:14px; min-width:0; }
+.nearest-main{ display:flex; align-items:center; gap:10px; min-width:0; }
 .nearest-label{ flex:none; font-size:13px; font-weight:600;
   color:var(--ink-2); }
-.nearest-arrow{ flex:none; font-size:40px; font-weight:600; line-height:1;
-  min-width:44px; text-align:center; color:var(--ink-3); }
+.nearest-arrow{ flex:none; font-size:32px; font-weight:600; line-height:1;
+  min-width:36px; text-align:center; color:var(--ink-3); }
 .nearest-card.level-danger .nearest-arrow{ color:var(--danger); }
 .nearest-card.level-caution .nearest-arrow{ color:var(--amber); }
 .nearest-card.level-ok .nearest-arrow{ color:var(--ok); }
 .nearest-card.level-unknown .nearest-arrow{ color:var(--ink-3); }
 .nearest-text{ display:flex; flex-direction:column; min-width:0; flex:1; }
-.nearest-main b{ font-weight:600; line-height:1.12; letter-spacing:-.01em;
-  color:var(--ink); white-space:normal; overflow:visible;
-  text-overflow:clip; overflow-wrap:anywhere;
+.nearest-main b{ display:block; font-weight:600; line-height:1.15; letter-spacing:-.01em;
+  color:var(--ink); white-space:nowrap; overflow:hidden;
+  text-overflow:ellipsis;
   font-variant-numeric:tabular-nums; }
 .nearest-line1{ font-size:clamp(24px,7vw,34px); }
 .nearest-line2{ font-size:clamp(22px,6.4vw,31px); }
@@ -374,8 +374,8 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
 .nearest-line2.fit-19{font-size:19px}
 .nearest-main .nearest-dir{ flex:none; font-size:15px; font-weight:600;
   color:var(--ink-2); }
-.nearest-sub{ font-size:14.5px; color:var(--ink-2); font-weight:500;
-  white-space:normal; overflow:visible; text-overflow:clip;
+.nearest-sub{ display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; font-size:13.5px; color:var(--ink-2); font-weight:500;
+  white-space:normal; overflow:hidden; text-overflow:ellipsis;
   overflow-wrap:anywhere; line-height:1.4; margin-top:1px; }
 .nearest-card .obs-row{ min-height:25px; margin-top:3px; gap:6px; }
 
@@ -432,11 +432,10 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
 
 /* ---------- 動作列：主膠囊 glow＋ink 字，側鈕玻璃膠囊 ---------- */
 .actions{ flex:none; display:flex; gap:9px; }
-.btn{ height:52px; border-radius:var(--radius-full);
+.btn{ height:52px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; border-radius:var(--radius-full);
   border:1px solid var(--rim); background:var(--glass-panel);
   color:var(--ink); font-size:17px; font-weight:600;
-  padding:4px 8px; min-width:0; white-space:normal;
-  overflow-wrap:anywhere; line-height:1.25;
+  padding:4px 6px; min-width:0; font-variant-numeric:tabular-nums; line-height:1.25;
   box-shadow:var(--shadow-panel);
   backdrop-filter:blur(16px); -webkit-backdrop-filter:blur(16px);
   transition:transform .15s ease, opacity .15s ease; }
@@ -449,11 +448,12 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
   border-color:var(--rim); color:var(--ink-on-glow); }
 .btn.stop{ flex:1; color:var(--danger-ink);
   border-color:var(--danger-border); background:var(--danger-bg); }
-.btn.toggle-main{ flex:2.4; height:60px;
+.btn.toggle-main{ flex:1.7; height:60px;
   font-size:clamp(17px,5.4vw,20px); }
 .btn.toggle-main.running{ background:var(--danger-bg);
   border-color:var(--danger-border); color:var(--danger-ink); }
-.btn.side{ flex:1; height:60px; font-size:clamp(13.5px,4.2vw,15.5px); }
+.btn.side{ flex:1; height:60px; font-size:clamp(13px,3.8vw,15px); }
+#btnMute{ flex:1.25; }
 .btn.side.muted{ border-color:var(--caution-border);
   color:var(--caution-ink); background:var(--caution-bg); }
 
@@ -687,7 +687,7 @@ summary{ cursor:pointer; min-height:48px; display:flex; align-items:center;
    只有危險/注意等級保留語意色底（警告可見性優先於不包面板）。 */
 .hero{ flex:none; display:flex; flex-direction:column;
   padding:2px 4px 0; min-width:0; }
-.toolbar{ flex:none; display:flex; align-items:center;
+.toolbar{ flex:none; display:none; align-items:center;
   justify-content:space-between; gap:10px; min-height:44px; }
 .context-pill{ margin:0; display:inline-flex; align-items:center; gap:8px;
   min-height:44px; padding:6px 16px 6px 14px;
@@ -699,7 +699,7 @@ summary{ cursor:pointer; min-height:48px; display:flex; align-items:center;
   -webkit-backdrop-filter:blur(var(--glass-blur)) saturate(1.2); }
 .context-glyph{ flex:none; color:var(--amber); font-size:13px;
   line-height:1; }
-.eyebrow{ margin:16px 0 2px; font-size:17px; font-weight:600;
+.eyebrow{ display:none; margin:16px 0 2px; font-size:17px; font-weight:600;
   line-height:1.3; color:var(--ink-2); }
 .hero .nearest-card{ background:transparent; border-color:transparent;
   box-shadow:none; border-radius:var(--radius-tile);
@@ -722,8 +722,7 @@ summary{ cursor:pointer; min-height:48px; display:flex; align-items:center;
    故 absolute＋z-index 6（高於 canvas/idle-msg 5，低於
    tilt-overlay 8/start-status 9），不攔觸控；底用深色漸層
    保證在深色島與 canvas 繪圖上都可讀。 */
-.panel-head{ position:absolute; z-index:6; top:0; left:0; right:0;
-  display:flex; align-items:baseline; justify-content:space-between;
+.panel-head{ display:none !important; position:absolute; z-index:6; top:0; left:0; right:0; align-items:baseline; justify-content:space-between;
   gap:10px; padding:12px 18px 18px; pointer-events:none;
   border-radius:var(--radius-hero) var(--radius-hero) 0 0;
   background:linear-gradient(180deg,
@@ -734,13 +733,13 @@ summary{ cursor:pointer; min-height:48px; display:flex; align-items:center;
   color:var(--on-dark-2); text-align:right;
   white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 /* idle 說明讓開 panel-head，避免大字被標題列壓住 */
-.bev-wrap .idle-msg{ padding-top:54px; }
+.bev-wrap .idle-msg{ padding-top:16px; }
 
 /* ---------- 浮動操作列：玻璃膠囊容器，鈕在其中 ----------
    仍在 flex 流內（不 absolute 蓋鳥瞰圖、sheet 開啟時停止鈕
    位置不變）；容器 6px padding＋54px 鈕＝66px，sheet 的
    bottom:72px 仍在其上方。 */
-.actions.floating-actions{ gap:6px; padding:6px;
+.actions.floating-actions{ gap:8px; padding:6px;
   border-radius:var(--radius-full);
   background:var(--glass-panel); border:1px solid var(--rim);
   box-shadow:var(--shadow-panel);
@@ -926,3 +925,6 @@ summary{ cursor:pointer; min-height:48px; display:flex; align-items:center;
     transition:none !important; }
   .viewport.danger .flash,.viewport.caution .flash{ opacity:1; }
 }
+
+/* 預覽開啟時 hero/banner 右側讓位，預覽不蓋警告文字 */
+.wrap.preview-on .hero,.wrap.preview-on .banner{ padding-right:118px; }
