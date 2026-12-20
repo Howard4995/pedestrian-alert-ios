@@ -600,8 +600,8 @@
     var corridorHalf = (p.bev && isNum(p.bev.corridorHalfM)) ?
       p.bev.corridorHalfM : CORRIDOR_HALF;
     var ds = displayState(p);
-    /* 相機：自己後上方，俯視前方 3D 空間 */
-    var eye = [0, 3.0, 2.8], center = [0, 0.2, -2.0];
+    /* 相機：自己後上方 10m，俯視前方 3D 空間 */
+    var eye = [0, 10.0, 2.8], center = [0, 0.2, -2.0];
     var mvp = matMul(
       matPerspective(55 * Math.PI / 180, w / Math.max(1, h), 0.1, 60),
       matLookAt(eye, center, [0, 1, 0]));
