@@ -541,7 +541,6 @@ final class WarningEngine: ObservableObject {
     @Published var pipEnabled: Bool = false {
         didSet {
             UserDefaults.standard.set(pipEnabled, forKey: "pipEnabled")
-        d.set(arWallEnabled, forKey: "arWallEnabled")
             guard pipEnabled != oldValue else { return }
             handlePiPEnabledChanged()
         }
