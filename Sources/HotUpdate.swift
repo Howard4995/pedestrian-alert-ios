@@ -2655,11 +2655,21 @@ final class HotUpdater {
                     + " expected=\(file.size)",
                     version: manifest.version)
                 return nil }
-            guard streamingSHA256Hex(at: dest,
-                                     expectedSize: file.size)
-                      == file.sha256 else {
-                recordVerifyFailure("VM16d-hash:\(file.path)",
-                                    version: manifest.version)
+            // VM16d 根因排查（2026-12-20 真機）：下載串流
+            // hash 已驗 == manifest、落檔 size 相符，槽重驗
+            // 串流 hash 卻不符——兩條雜湊路徑不一致。改走
+            // 與 manifest/parameters 相同且真機已通過的
+            // readRegularFile + sha256Hex 路徑（UI 三檔
+            // <=5MB，整檔讀入無虞），消除串流路徑差異；
+            // 失敗時記錄實際 hash 前綴供定位。
+            let actualHash = fileHashHex(at: dest,
+                                         expectedSize: file.size)
+            guard actualHash == file.sha256 else {
+                recordVerifyFailure(
+                    "VM16d-hash:\(file.path)"
+                    + " actual=\(actualHash?.prefix(12) ?? "nil")"
+                    + " expected=\(file.sha256.prefix(12))",
+                    version: manifest.version)
                 return nil }
         }
         // 雜湊期間目錄被改：指紋不一致只不進快取，不誤殺
@@ -2837,16 +2847,35 @@ final class HotUpdater {
         return data
     }
 
+    /// 檔案雜湊：小檔（<=8MB，含 UI 三檔）走 readRegularFile
+    /// + sha256Hex——與 manifest/parameters 重驗同一路徑，
+    /// 真機已證明可用；大檔才串流。大小須恰好等於預期。
+    static func fileHashHex(at url: URL,
+                            expectedSize: Int) -> String? {
+        if expectedSize <= maxTextPayloadBytes {
+            guard let data = readRegularFile(
+                      at: url, cap: expectedSize),
+                  data.count == expectedSize
+            else { return nil }
+            return sha256Hex(data)
+        }
+        return streamingSHA256Hex(at: url,
+                                  expectedSize: expectedSize)
+    }
+
     /// 串流雜湊（不把整檔讀進記憶體），大小須恰好等於預期。
+    /// finalize 以逐位元組 hex（與下載路徑相同寫法，不經
+    /// Data(Digest) 轉換）；讀取前 seek 0、256KB 分塊。
     static func streamingSHA256Hex(at url: URL,
                                    expectedSize: Int) -> String? {
         guard let handle = try? FileHandle(forReadingFrom: url)
         else { return nil }
         defer { try? handle.close() }
+        try? handle.seek(toOffset: 0)
         var hasher = SHA256()
         var total = 0
         while true {
-            guard let chunk = try? handle.read(upToCount: 1 << 20)
+            guard let chunk = try? handle.read(upToCount: 1 << 18)
             else { return nil }
             if chunk.isEmpty { break }
             total += chunk.count
@@ -2854,7 +2883,8 @@ final class HotUpdater {
             hasher.update(data: chunk)
         }
         guard total == expectedSize else { return nil }
-        return hexString(Data(hasher.finalize()))
+        return hasher.finalize()
+            .map { String(format: "%02x", $0) }.joined()
     }
 
     /// payload 消毒（與簽發端 _check_payload 須同步）：
@@ -3040,6 +3070,13 @@ final class HotUpdater {
                     throw HotUpdateError.slotInvalid
                 }
                 try FileManager.default.moveItem(at: temp, to: dest)
+                // 落檔後立即以重驗同一路徑複驗 dest：寫入/
+                // rename 若損壞位元組，當場以 hashMismatch
+                // 暴露，不拖到槽重驗變 VM16d 無從分辨。
+                guard Self.fileHashHex(at: dest,
+                                       expectedSize: file.size)
+                          == file.sha256
+                else { throw HotUpdateError.hashMismatch(file.path) }
             } catch {
                 try? FileManager.default.removeItem(at: temp)
                 throw error
