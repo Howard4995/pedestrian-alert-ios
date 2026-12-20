@@ -124,6 +124,14 @@ struct WebUIPayload: Encodable {
         /// 實測高度（ARKit 牆面 planeExtent.height）；非 null
         /// 時雷達畫寬×高牆面薄板。舊熱更新包忽略此欄。
         var heightM: Double?
+        /// 安全半寬（公尺，Obstacle.halfWidth）：雷達地面
+        /// 半透明不確定帶半寬，與實測 widthM 分離
+        /// （右牆維修 B）。明確 null = 未知；舊殼缺欄，
+        /// JS 對 unknown 視 widthM 為舊安全直徑縮小核心。
+        var safetyHalfWidthM: Double? = nil
+        /// 寬度被截斷（畫面/掃描邊緣）：明確 null =
+        /// 未知；舊殼缺欄 JS 放行。
+        var widthTruncated: Bool? = nil
         var level: String          // clear / caution / danger
         var levelRaw: Int          // WarningLevel.rawValue（2/3/4）
         var inCorridor: Bool
@@ -292,7 +300,7 @@ extension WebUIPayload.BEV {
 
 extension WebUIPayload.ObstacleDTO {
     private enum CodingKeys: String, CodingKey {
-        case id, label, superClass, dist, lat, bearing, widthM, heightM, level, levelRaw
+        case id, label, superClass, dist, lat, bearing, widthM, heightM, safetyHalfWidthM, widthTruncated, level, levelRaw
         case inCorridor, tooClose, depthUnknown
         case distText, distRangeText, ttcText, srcText, color
     }
@@ -308,6 +316,9 @@ extension WebUIPayload.ObstacleDTO {
         try c.encode(bearing, forKey: .bearing)
         try c.encode(widthM, forKey: .widthM)
         try c.encode(heightM, forKey: .heightM)
+        // Optional overload：nil -> 明確 null（不省略 key）
+        try c.encode(safetyHalfWidthM, forKey: .safetyHalfWidthM)
+        try c.encode(widthTruncated, forKey: .widthTruncated)
         try c.encode(level, forKey: .level)
         try c.encode(levelRaw, forKey: .levelRaw)
         try c.encode(inCorridor, forKey: .inCorridor)
@@ -414,6 +425,9 @@ extension WarningEngine {
                     bearing: clampFin(o.bearing, -180, 180, 1),
                     widthM: clampOpt(o.widthM, 0.05, 12, 3),
                     heightM: clampOpt(o.heightM, 0.05, 12, 3),
+                    safetyHalfWidthM: clampOpt(
+                        o.halfWidth, 0, 6, 3),
+                    widthTruncated: o.widthTruncated,
                     level: levelName(obstacleLevel),
                     levelRaw: obstacleLevel.rawValue,
                     inCorridor: o.inCorridor,

@@ -84,6 +84,14 @@ struct Obstacle: Identifiable {
     /// 可警告、不可單獨產生閃避方向（publish/avoidDirection
     /// 強制 stop，fail-closed）；作為車道障礙仍照常擋車道。
     var coastUncertain: Bool = false
+    /// 決策區間相對 lat 的偏移（右牆維修 C-lite）：
+    /// 區間 = [lat+latLoOff, lat+latHiOff]，含 pad 與
+    /// 截斷側 +0.4，非對稱。inCorridor 以區間與
+    /// [-0.6, 0.6] 重疊判定；avoidDirection 仍用對稱
+    /// halfWidth 保守不放寬。nil = 無區間資訊，退舊
+    /// 對稱判定（fail-closed）。已知 YOLO 障礙為 nil。
+    var latLoOff: Double? = nil
+    var latHiOff: Double? = nil
 }
 
 /// 深度圖擷取當下的姿態/幾何設定（第3輪整合）：深度圖可被
@@ -1179,6 +1187,8 @@ final class WarningEngine: ObservableObject {
             self.unknownScanSaturated = false
             self.unknownLaneUnevaluableLeft = false
             self.unknownLaneUnevaluableRight = false
+            self.unknownSidePlaneBlockedLeft = false
+            self.unknownSidePlaneBlockedRight = false
             self.unknownDropOffUnevaluable = false
             self.unknownScannedCaptureT = -1
             self.sideWallTracker.reset()
@@ -1641,10 +1651,10 @@ final class WarningEngine: ObservableObject {
     /// rate = 逐圖實測接近速率（圖齡補償的運動證據，P0-1）；
     /// levelRaw = 上次等級（遲滯，P1-12）；halfWidth/bearing 供
     /// coasting 沿用（P1-13）。
-    nonisolated(unsafe) private var unknownTracks: [(lat: Double, dist: Double, count: Int, t: TimeInterval, rate: Double, levelRaw: Int, halfWidth: Double, bearing: Double, widthTruncated: Bool, blocksAhead: Bool, maxCautionOnly: Bool, yaw: Double?)] = []
+    nonisolated(unsafe) private var unknownTracks: [(lat: Double, dist: Double, count: Int, t: TimeInterval, rate: Double, levelRaw: Int, halfWidth: Double, bearing: Double, widthTruncated: Bool, blocksAhead: Bool, maxCautionOnly: Bool, yaw: Double?, measuredWidthM: Double?, latLoOff: Double?, latHiOff: Double?)] = []
     /// 未知障礙 coasting（第2輪A P1-13）：已確認未知物在新圖
     /// 掃不到/深度短暫過期時，短窗外推沿用，不一幀消失。
-    nonisolated(unsafe) private var unknownCoast: [(lat: Double, dist: Double, t: TimeInterval, rate: Double, levelRaw: Int, halfWidth: Double, bearing: Double, until: TimeInterval, widthTruncated: Bool, yaw: Double?, blocksAhead: Bool, maxCautionOnly: Bool)] = []
+    nonisolated(unsafe) private var unknownCoast: [(lat: Double, dist: Double, t: TimeInterval, rate: Double, levelRaw: Int, halfWidth: Double, bearing: Double, until: TimeInterval, widthTruncated: Bool, yaw: Double?, blocksAhead: Bool, maxCautionOnly: Bool, measuredWidthM: Double?, latLoOff: Double?, latHiOff: Double?)] = []
     /// 已掃描過的深度圖 captureT：同一張圖只掃一次、只計一次確認，
     /// 結果快取到下一張圖（深度非同步後同圖會被多幀偵測重用，
     /// 不可每幀重掃把「2 張確認」灌成 1 張圖確認）。
@@ -1652,7 +1662,7 @@ final class WarningEngine: ObservableObject {
     /// 最近一張判定 unevaluable 的圖：同圖後續幀不可因
     /// captureT 已登記就誤報已掃描可評估（第5輪P0-4）。
     nonisolated(unsafe) private var unknownUnevaluableCaptureT: TimeInterval = -1
-    nonisolated(unsafe) private var unknownCached: [(dist: Double, lat: Double, bearing: Double, captureT: TimeInterval, halfWidth: Double, rate: Double, levelRaw: Int, widthTruncated: Bool, provisional: Bool, blocksAhead: Bool, maxCautionOnly: Bool, yaw: Double?)] = []
+    nonisolated(unsafe) private var unknownCached: [(dist: Double, lat: Double, bearing: Double, captureT: TimeInterval, halfWidth: Double, rate: Double, levelRaw: Int, widthTruncated: Bool, provisional: Bool, blocksAhead: Bool, maxCautionOnly: Bool, yaw: Double?, measuredWidthM: Double?, latLoOff: Double?, latHiOff: Double?)] = []
     /// 未知掃描飽和（truncated/達上限）隨快取保存至下一張
     /// 可評估新掃描：同圖後續幀不重掃，局部旗標只擋掃描幀
     /// 一幀、次幀假淨空（P0）。深度過期/unevaluable 不清，
@@ -1666,6 +1676,13 @@ final class WarningEngine: ObservableObject {
     /// 同圖後續幀沿用至下一張可評估掃描。
     nonisolated(unsafe) private var unknownLaneUnevaluableLeft = false
     nonisolated(unsafe) private var unknownLaneUnevaluableRight = false
+    /// 縱向側平面 TierA 抑制（右牆維修 A）：側牆不發
+    /// 障礙、只擋該側閃避車道。與分車道旗標同生命
+    /// 週期（可評估新掃描才更新，unevaluable 不清），
+    /// 但不進 degraded/不擋綠——publish 獨立參數傳入，
+    /// 只在 avoidDirection 處 OR 進 laneBlocked。
+    nonisolated(unsafe) private var unknownSidePlaneBlockedLeft = false
+    nonisolated(unsafe) private var unknownSidePlaneBlockedRight = false
     /// 落差層不可評估（整合接線）：地面比值 k 估不出時
     /// dropOffEvaluable=false、落差候選整層缺席，舊版
     /// truncated 不含此因而完全沉默。存在即降級＋擋
@@ -2900,6 +2917,8 @@ final class WarningEngine: ObservableObject {
             self.unknownScanSaturated = false
             self.unknownLaneUnevaluableLeft = false
             self.unknownLaneUnevaluableRight = false
+            self.unknownSidePlaneBlockedLeft = false
+            self.unknownSidePlaneBlockedRight = false
             self.unknownDropOffUnevaluable = false
             self.unknownScannedCaptureT = -1
             self.sideWallTracker.reset()
@@ -3377,6 +3396,9 @@ final class WarningEngine: ObservableObject {
                 PiPRadarObstacle(
                     distM: o.dist, latM: o.lat, bearingDeg: o.bearing,
                     widthM: o.widthM, heightM: o.heightM,
+                    safetyHalfWidthM: o.halfWidth,
+                    widthTruncated: o.widthTruncated,
+                    superClassRaw: o.superClass.rawValue,
                     level: o.level == .danger ? .danger
                         : o.level == .caution ? .caution
                         : o.level == .clear ? .clear : .degraded,
@@ -6001,6 +6023,32 @@ final class WarningEngine: ObservableObject {
             return (max(0.2, distNow),
                     lat * cos(r) - dist * sin(r))
         }
+        // 決策區間偏移的 yaw 旋轉（C-lite）：區間兩端
+        // (dist, lat+off) 各自旋轉，偏移以旋轉後 lat
+        // 為基準重算；任一端無法旋轉回 nil，呼叫端退
+        // 對稱判定（fail-closed），不回未旋轉偏移冒充。
+        func yawRotatedOffsets(dist: Double, lat: Double,
+                               latLoOff: Double?,
+                               latHiOff: Double?,
+                               fromYaw: Double?,
+                               toYaw: Double?)
+            -> (loOff: Double, hiOff: Double)? {
+            guard let latLoOff, let latHiOff,
+                  let center = yawRotated(dist: dist, lat: lat,
+                                          fromYaw: fromYaw,
+                                          toYaw: toYaw),
+                  let lo = yawRotated(dist: dist,
+                                      lat: lat + latLoOff,
+                                      fromYaw: fromYaw,
+                                      toYaw: toYaw),
+                  let hi = yawRotated(dist: dist,
+                                      lat: lat + latHiOff,
+                                      fromYaw: fromYaw,
+                                      toYaw: toYaw)
+            else { return nil }
+            return (min(lo.lat, hi.lat) - center.lat,
+                    max(lo.lat, hi.lat) - center.lat)
+        }
         // 未知物被鄰近已知物覆蓋而移除時，區間併入該已知物
         // （P0）：中心距 ≤0.6m 內、未知近至 0.49m 仍被吞，
         // 舊版區間不併入，閃避車道可貼著未知柱子導。擴大
@@ -6008,7 +6056,9 @@ final class WarningEngine: ObservableObject {
         // 走廊判定隨之生效。回 true = 已覆蓋併入、未知不發。
         func mergeCoveredUnknown(latNow: Double,
                                  halfWidth: Double,
-                                 distNow: Double) -> Bool {
+                                 distNow: Double,
+                                 latLoOff: Double? = nil,
+                                 latHiOff: Double? = nil) -> Bool {
             guard let idx = result.firstIndex(where: { o in
                 guard let oLat = o.lat, let oDist = o.dist,
                       !o.provisional else { return false }
@@ -6019,11 +6069,22 @@ final class WarningEngine: ObservableObject {
                         < max(0.5, distNow * 0.25)
                     && distNow >= oDist - 0.5
             }), let oLat = result[idx].lat else { return false }
+            // C-lite：未知決策區間（有偏移時）為真區間，
+            // 無偏移退對稱 latNow±halfWidth（fail-closed）。
+            // halfWidth 擴大涵蓋區間聯集（avoidDirection
+            // 對稱保守不放寬）；inCorridor 只在區間與
+            // 走廊 [-0.6, 0.6] 真重疊時點亮，不以擴大後
+            // 的對稱半寬假裝侵入（右牆 [0.7, 2] 被覆蓋
+            // 合併後仍不進走廊）。
+            let intervalLo = latLoOff.map { latNow + $0 }
+                ?? (latNow - halfWidth)
+            let intervalHi = latHiOff.map { latNow + $0 }
+                ?? (latNow + halfWidth)
             result[idx].halfWidth = max(
                 result[idx].halfWidth,
-                oLat - (latNow - halfWidth),
-                (latNow + halfWidth) - oLat)
-            if abs(oLat) <= 0.6 + result[idx].halfWidth {
+                oLat - intervalLo,
+                intervalHi - oLat)
+            if intervalHi >= -0.6, intervalLo <= 0.6 {
                 result[idx].inCorridor = true
             }
             return true
@@ -6161,7 +6222,8 @@ final class WarningEngine: ObservableObject {
                      // 快取自存擷取 yaw：深度過期時 depthPose
                      // 為 nil，舊版 yaw=nil 永不旋轉（P0）。
                      c.yaw, c.blocksAhead,
-                     c.maxCautionOnly))
+                     c.maxCautionOnly, c.measuredWidthM,
+                     c.latLoOff, c.latHiOff))
             }
             unknownCached = []
         }
@@ -6324,7 +6386,9 @@ final class WarningEngine: ObservableObject {
                              // prev 自存擷取 yaw，不可用本張
                              // unevaluable 圖的 yaw（P0）。
                              prev.yaw, prev.blocksAhead,
-                             prev.maxCautionOnly))
+                             prev.maxCautionOnly,
+                             prev.measuredWidthM,
+                             prev.latLoOff, prev.latHiOff))
                     }
                 }
                 // resultTruncated 降級已接（第5輪整合）：
@@ -6358,6 +6422,13 @@ final class WarningEngine: ObservableObject {
                         !scan.laneEvaluableLeft
                     unknownLaneUnevaluableRight =
                         !scan.laneEvaluableRight
+                    // TierA 側平面只擋該側閃避（右牆維修
+                    // A）：不進 otherScanSaturated/truncated、
+                    // 不降級、不擋綠。
+                    unknownSidePlaneBlockedLeft =
+                        scan.sidePlaneBlockedLeft
+                    unknownSidePlaneBlockedRight =
+                        scan.sidePlaneBlockedRight
                     // dropOffUnevaluable 降級（整合接線）：
                     // k 估不出、落差層整層缺席，truncated
                     // 不含此因，須獨立消費降級＋擋方向。
@@ -6399,7 +6470,10 @@ final class WarningEngine: ObservableObject {
                                   widthTruncated: Bool,
                                   blocksAhead: Bool,
                                   maxCautionOnly: Bool,
-                                  yaw: Double?)] = []
+                                  yaw: Double?,
+                                  measuredWidthM: Double?,
+                                  latLoOff: Double?,
+                                  latHiOff: Double?)] = []
                 for unk in unknowns {
                     var best: (index: Int, error: Double,
                                prevDist: Double)?
@@ -6477,8 +6551,16 @@ final class WarningEngine: ObservableObject {
                     // 本圖等級（含遲滯，P1-12）先算好存回軌跡，
                     // 下一張圖/沿用期間以此為遲滯基準，邊界不閃爍。
                     let levelFactor = depthMap.scaleCalibrated ? 0.82 : 0.70
-                    let inCorridorNow = abs(unk.latM)
-                        <= 0.6 + unk.halfWidthM
+                    // C-lite：決策區間與走廊重疊判定（貼邊
+                    // 算進）；無區間退對稱（fail-closed）。
+                    let inCorridorNow: Bool = {
+                        if let lo = unk.latLoM,
+                           let hi = unk.latHiM {
+                            return hi >= -0.6 && lo <= 0.6
+                        }
+                        return abs(unk.latM)
+                            <= 0.6 + unk.halfWidthM
+                    }()
                     // 實測 rate/TTC 進等級（與已知軌跡同慣例：
                     // TTC 以原始距離/rate 計，距離折減不重複
                     // 折進 TTC）：4m、rate2.9 真 TTC1.38s 須
@@ -6511,13 +6593,23 @@ final class WarningEngine: ObservableObject {
                     let requiredConfirmations = max(
                         unk.requiredConfirmations,
                         unk.strength == .weak ? 3 : 2)
+                    // 決策區間偏移（相對 latM）與實測寬度
+                    // 貫穿三 tuple（右牆維修 B/C-lite）。
+                    let unkLatLoOff = unk.latLoM.map {
+                        $0 - unk.latM
+                    }
+                    let unkLatHiOff = unk.latHiM.map {
+                        $0 - unk.latM
+                    }
                     nextTracks.append((unk.latM, unk.distance, count,
                                        depthMap.captureT, rate,
                                        lvl.rawValue, unk.halfWidthM,
                                        unk.bearingDeg,
                                        unk.widthTruncated,
                                        unk.blocksAhead, cautionOnly,
-                                       depthPose.yawDeg))
+                                       depthPose.yawDeg,
+                                       unk.measuredWidthM,
+                                       unkLatLoOff, unkLatHiOff))
                     // 快速接近不等 2 圖（第5輪P0-3）：深度
                     // 間隔約 1 秒，3m 外單圖未知下一張圖前
                     // 已走近 1.4m。單圖一律進快取標
@@ -6532,7 +6624,8 @@ final class WarningEngine: ObservableObject {
                          !(count >= requiredConfirmations
                            || unk.distance <= 1.8),
                          unk.blocksAhead, cautionOnly,
-                         depthPose.yawDeg))
+                         depthPose.yawDeg, unk.measuredWidthM,
+                         unkLatLoOff, unkLatHiOff))
                 }
                 // 未配對的已確認軌跡轉 coasting（第2輪A P1-13）：
                 // 新圖掃不到不代表物體消失（遮擋/掃描門檻抖動），
@@ -6548,7 +6641,8 @@ final class WarningEngine: ObservableObject {
                          prev.t + 1.6, prev.widthTruncated,
                          // prev 自存擷取 yaw，不可用本圖 yaw。
                          prev.yaw, prev.blocksAhead,
-                         prev.maxCautionOnly))
+                         prev.maxCautionOnly, prev.measuredWidthM,
+                         prev.latLoOff, prev.latHiOff))
                 }
                 unknownTracks = nextTracks
                 }
@@ -6590,14 +6684,27 @@ final class WarningEngine: ObservableObject {
                 // 且未知不可明顯更近；寬/截斷已知物只認
                 // 中心距 <0.4m。被覆蓋移除時區間併入覆蓋者
                 // 車道阻擋（mergeCoveredUnknown，P0），不整根吞。
+                // C-lite 區間偏移隨 yaw 旋轉；無法旋轉
+                // 回 nil 退對稱判定（fail-closed）。
+                let cachedOffsets = yawRotatedOffsets(
+                    dist: cached.dist, lat: cached.lat,
+                    latLoOff: cached.latLoOff,
+                    latHiOff: cached.latHiOff,
+                    fromYaw: cached.yaw, toYaw: snap.yaw)
                 let coveredByDetection = latNow.map {
-                    mergeCoveredUnknown(latNow: $0,
-                                        halfWidth: halfWidth,
-                                        distNow: distNow)
+                    mergeCoveredUnknown(
+                        latNow: $0, halfWidth: halfWidth,
+                        distNow: distNow,
+                        latLoOff: cachedOffsets?.loOff,
+                        latHiOff: cachedOffsets?.hiOff)
                 } ?? false
                 if !coveredByDetection {
-                    let inCorridor = latNow.map {
-                        abs($0) <= 0.6 + halfWidth
+                    let inCorridor = latNow.map { lat in
+                        if let cachedOffsets {
+                            return lat + cachedOffsets.hiOff >= -0.6
+                                && lat + cachedOffsets.loOff <= 0.6
+                        }
+                        return abs(lat) <= 0.6 + halfWidth
                     } ?? true
                     let levelFactor = depthMap.scaleCalibrated ? 0.82 : 0.70
                     // 已確認/快取未知同樣以實測 rate/TTC 定
@@ -6650,7 +6757,11 @@ final class WarningEngine: ObservableObject {
                             ? "深度未知障礙層，轉向後橫向位置無法確認，不給閃避方向"
                             : "深度未知障礙層（圖齡已補償）",
                         halfWidth: halfWidth,
-                        widthM: min(max(halfWidth*2,0.05),12.0),
+                        // B：widthM = 實測跨度，禁止
+                        // halfWidth×2 安全直徑冒充。
+                        widthM: cached.measuredWidthM.map {
+                            min(max($0, 0.05), 12.0)
+                        },
                         ttc: distNow / max(abs(cached.rate), 0.6),
                         ttcIsMeasured: cached.rate > 0.3,
                         widthTruncated: cached.widthTruncated,
@@ -6661,7 +6772,9 @@ final class WarningEngine: ObservableObject {
                                ? 0.06 : 0.18),
                         blocksAhead: cached.blocksAhead,
                         maxCautionOnly: cached.maxCautionOnly,
-                        coastUncertain: rotated == nil))
+                        coastUncertain: rotated == nil,
+                        latLoOff: cachedOffsets?.loOff,
+                        latHiOff: cachedOffsets?.hiOff))
                 }
             }
         } else {
@@ -6698,14 +6811,25 @@ final class WarningEngine: ObservableObject {
             let latNow = rotated?.lat
             let coastHalfWidth = coast.halfWidth + age * 0.3
                 + distNow * 0.14 + (rotated == nil ? 0.6 : 0)
+            let coastOffsets = yawRotatedOffsets(
+                dist: coast.dist, lat: coast.lat,
+                latLoOff: coast.latLoOff,
+                latHiOff: coast.latHiOff,
+                fromYaw: coast.yaw, toYaw: snap.yaw)
             let duplicated = latNow.map {
-                mergeCoveredUnknown(latNow: $0,
-                                    halfWidth: coastHalfWidth,
-                                    distNow: distNow)
+                mergeCoveredUnknown(
+                    latNow: $0, halfWidth: coastHalfWidth,
+                    distNow: distNow,
+                    latLoOff: coastOffsets?.loOff,
+                    latHiOff: coastOffsets?.hiOff)
             } ?? false
             guard !duplicated else { continue }
-            let inCorridor = latNow.map {
-                abs($0) <= 0.6 + coast.halfWidth
+            let inCorridor = latNow.map { lat in
+                if let coastOffsets {
+                    return lat + coastOffsets.hiOff >= -0.6
+                        && lat + coastOffsets.loOff <= 0.6
+                }
+                return abs(lat) <= 0.6 + coast.halfWidth
             } ?? true
             // coasting 折減誠實：未知層恆以未校準深度折減計
             // （無圖可查 scaleCalibrated 時不假設已校準）。
@@ -6752,7 +6876,11 @@ final class WarningEngine: ObservableObject {
                     ? "未知障礙短暫未更新，距離以實測速率外推"
                     : "未知障礙短暫未更新，無實測接近速率，不給閃避方向",
                 halfWidth: coastHalfWidth,
-                widthM: min(max(coast.halfWidth*2,0.05),12.0),
+                // B：widthM = 實測跨度，禁止
+                // halfWidth×2 安全直徑冒充。
+                widthM: coast.measuredWidthM.map {
+                    min(max($0, 0.05), 12.0)
+                },
                 ttc: distNow / max(abs(coast.rate), 0.6),
                 ttcIsMeasured: coast.rate > 0.3,
                 widthTruncated: coast.widthTruncated,
@@ -6765,7 +6893,9 @@ final class WarningEngine: ObservableObject {
                 // coasting 不可單獨產生閃避方向（只警告，
                 // publish 強制 stop）。
                 coastUncertain: coast.rate <= 0.3
-                    || rotated == nil))
+                    || rotated == nil,
+                latLoOff: coastOffsets?.loOff,
+                latHiOff: coastOffsets?.hiOff))
         }
 
         // 掃描飽和隨快取保存（P0）：未掃描新圖的幀（同圖
@@ -6838,6 +6968,10 @@ final class WarningEngine: ObservableObject {
                          obstacleSaturated: obstacleSaturated,
                          laneBlockedLeft: unknownLaneUnevaluableLeft,
                          laneBlockedRight: unknownLaneUnevaluableRight,
+                         sidePlaneBlockedLeft:
+                             unknownSidePlaneBlockedLeft,
+                         sidePlaneBlockedRight:
+                             unknownSidePlaneBlockedRight,
                          dropOffUnevaluable: unknownDropOffUnevaluable,
                          frameTilt: snap.tilt, frameRoll: snap.roll,
                          frameYaw: snap.yaw,
@@ -7298,6 +7432,8 @@ final class WarningEngine: ObservableObject {
                          obstacleSaturated: Bool = false,
                          laneBlockedLeft: Bool = false,
                          laneBlockedRight: Bool = false,
+                         sidePlaneBlockedLeft: Bool = false,
+                         sidePlaneBlockedRight: Bool = false,
                          dropOffUnevaluable: Bool = false,
                          frameTilt: Double? = nil,
                          frameRoll: Double? = nil,
@@ -7559,6 +7695,14 @@ final class WarningEngine: ObservableObject {
             && laneBlockedLeft
         let effectiveLaneBlockedRight = laneScanUsable
             && laneBlockedRight
+        // TierA 側平面（右牆維修 A）：只擋該側閃避，
+        // 不進 degraded 清單（不擋綠、不降級）——側牆
+        // 在走廊外不是前方障礙。下方 avoidDirection
+        // 處 OR 進 laneBlockedLeft/Right。
+        let effectiveSidePlaneBlockedLeft = laneScanUsable
+            && sidePlaneBlockedLeft
+        let effectiveSidePlaneBlockedRight = laneScanUsable
+            && sidePlaneBlockedRight
         if effectiveLaneBlockedLeft {
             degraded.append("左側深度覆蓋不足，左側可能有未列入障礙物，不往左閃避")
         }
@@ -7786,8 +7930,10 @@ final class WarningEngine: ObservableObject {
                         target: target, all: newObstacles,
                         frameTilt: frameTilt ?? tilt,
                         frameRoll: frameRoll ?? roll,
-                        laneBlockedLeft: effectiveLaneBlockedLeft,
-                        laneBlockedRight: effectiveLaneBlockedRight),
+                        laneBlockedLeft: effectiveLaneBlockedLeft
+                            || effectiveSidePlaneBlockedLeft,
+                        laneBlockedRight: effectiveLaneBlockedRight
+                            || effectiveSidePlaneBlockedRight),
                     urgent: urgent)
             if !directionBlocked.isEmpty {
                 // P0：一幀 blocked 不可清鎖——次幀立即反向會

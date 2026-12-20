@@ -116,6 +116,14 @@ struct PiPRadarObstacle: Sendable, Equatable {
     /// 實測高度（ARKit 牆面 planeExtent.height）；非 nil
     /// 畫寬×高牆面薄板而非正方體。
     var heightM: Double? = nil
+    /// 安全半寬（公尺）：地面半透明不確定帶半寬，與
+    /// 實測 widthM 分離（右牆維修 B，PiP 同步薄盒）。
+    var safetyHalfWidthM: Double? = nil
+    /// 寬度被截斷（畫面/掃描邊緣）。
+    var widthTruncated: Bool = false
+    /// 超類別 rawValue（vehicle/person/static/unknown）：
+    /// 薄盒三軸尺寸依類別封頂，與主雷達同一張表。
+    var superClassRaw: String = "unknown"
     var level: PiPWarningLevel
     var tooClose: Bool
     var isTarget: Bool
@@ -1587,15 +1595,47 @@ private final class PiPRadarView: UIView {
                     x = egoX + sin(a) * (rangeM * scale - 14)
                     y = egoY - cos(a) * (rangeM * scale - 14)
                 }
-                if let heightM = o.heightM {
-                    drawWall(ctx, cx: x, cy: y,
-                             widthM: min(max(o.widthM ?? 0.3, 0.15), 8.0),
-                             heightM: min(max(heightM, 0.15), 8.0),
+                // 三軸薄盒（右牆維修 B，與主雷達同表）：
+                // unknown w=clamp(widthM,.15,4) nil->0.45、
+                // h=1.25、d=0.30；vehicle h1.55 d0.55；
+                // person w<=0.6 h1.7；static h<=1.9；
+                // wall（heightM 非 nil）h clamp<=3 d0.15。
+                // 近面錨定：盒中心前移 d/2，近面落在
+                // dist 平面（y 已是 dist 的投影，向下
+                // 移 d/2×scale）。地面半透明不確定帶
+                // 半寬 safetyHalfWidthM 先畫在盒下。
+                let dims = Self.thinBoxDims(o)
+                if let safety = o.safetyHalfWidthM,
+                   safety > 0 {
+                    ctx.setFillColor(UIColor(
+                        red: 0.16, green: 0.2, blue: 0.24,
+                        alpha: 0.16).cgColor)
+                    let bandW = min(max(safety, 0), 3.4)
+                        * 2 * scale
+                    ctx.fill(CGRect(
+                        x: x - bandW / 2,
+                        y: y - 0.15 * scale,
+                        width: bandW,
+                        height: max(0.30 * scale, 4)))
+                }
+                let cyNear = y + dims.d / 2 * scale
+                if o.heightM != nil {
+                    drawWall(ctx, cx: x, cy: cyNear,
+                             widthM: dims.w,
+                             heightM: dims.h,
                              scale: scale, level: o.level,
                              isTarget: o.isTarget)
+                } else if o.superClassRaw == "person" {
+                    drawPerson(ctx, cx: x, cy: cyNear,
+                               widthM: dims.w, heightM: dims.h,
+                               scale: scale, level: o.level,
+                               isTarget: o.isTarget)
                 } else {
-                    drawCube(ctx, cx: x, cy: y, sizeM: min(max(o.widthM ?? 0.3, 0.15), 4.0),
-                             scale: scale, level: o.level, isTarget: o.isTarget)
+                    drawThinBox(ctx, cx: x, cy: cyNear,
+                                widthM: dims.w, heightM: dims.h,
+                                depthM: dims.d,
+                                scale: scale, level: o.level,
+                                isTarget: o.isTarget)
                 }
                 if let dist = o.distM, o.isTarget {
                     drawText(String(format: "%.1fm", dist),
@@ -1654,8 +1694,8 @@ private final class PiPRadarView: UIView {
                           widthM: Double, heightM: Double,
                           scale: CGFloat, level: PiPWarningLevel,
                           isTarget: Bool) {
-        let wpx = min(max(widthM * scale * 1.15, 32), bounds.width - 16)
-        let hpx = min(max(heightM * scale * 1.15, 24), bounds.height * 0.45)
+        let wpx = min(max(widthM * scale, 10), bounds.width - 16)
+        let hpx = min(max(heightM * scale, 10), bounds.height * 0.6)
         let dx = min(hpx * 0.18, 18), dy = -min(hpx * 0.18, 18)
         let x0 = cx - wpx / 2 - dx / 2, y0 = cy - hpx - dy / 2
         let faces: [UIColor]
@@ -1707,57 +1747,135 @@ private final class PiPRadarView: UIView {
         ctx.stroke(CGRect(x: x0, y: y0, width: wpx, height: hpx))
     }
 
-    private func drawCube(_ ctx: CGContext, cx: CGFloat, cy: CGFloat,
-                          sizeM: Double, scale: CGFloat,
-                          level: PiPWarningLevel, isTarget: Bool) {
-        let side = min(max(sizeM * scale * 1.15, 28), 72)
-        let dx = side * 0.32, dy = -side * 0.32
-        let x0 = cx - side / 2 - dx / 2, y0 = cy - side - dy / 2
-        let faces: [UIColor]
-        if !state.gateReady {
-            faces = [UIColor(red: 0.89, green: 0.91, blue: 0.92, alpha: 1),
-                     UIColor(red: 0.83, green: 0.85, blue: 0.87, alpha: 1),
-                     UIColor(red: 0.75, green: 0.78, blue: 0.80, alpha: 1)]
-        } else {
-            switch level {
-            case .danger:
-                faces = [UIColor(red: 0.91, green: 0.64, blue: 0.60, alpha: 1),
-                         UIColor(red: 0.85, green: 0.48, blue: 0.42, alpha: 1),
-                         UIColor(red: 0.76, green: 0.27, blue: 0.18, alpha: 1)]
-            case .caution:
-                faces = [UIColor(red: 0.95, green: 0.83, blue: 0.58, alpha: 1),
-                         UIColor(red: 0.91, green: 0.71, blue: 0.36, alpha: 1),
-                         UIColor(red: 0.71, green: 0.47, blue: 0.12, alpha: 1)]
-            case .clear:
-                faces = [UIColor(red: 0.62, green: 0.91, blue: 0.71, alpha: 1),
-                         UIColor(red: 0.37, green: 0.84, blue: 0.54, alpha: 1),
-                         UIColor(red: 0.18, green: 0.62, blue: 0.34, alpha: 1)]
-            case .degraded:
-                faces = [UIColor(red: 0.79, green: 0.81, blue: 0.83, alpha: 1),
-                         UIColor(red: 0.68, green: 0.71, blue: 0.75, alpha: 1),
-                         UIColor(red: 0.54, green: 0.58, blue: 0.62, alpha: 1)]
-            }
+    /// 三軸薄盒尺寸表（右牆維修 B，與 bridge.js
+    /// thinBoxDims 同一張表，static_checks 鎖兩邊）：
+    /// unknown w=clamp(widthM,0.15,4) nil->0.45、
+    /// h=1.25 固定、d=0.30；vehicle h=1.55、d=0.55；
+    /// person w<=0.6、h=1.7；static h<=1.9；
+    /// wall h=clamp(heightM,0.15,3)、d=0.15。
+    /// widthM 是實測跨度，不是安全直徑。
+    static func thinBoxDims(_ o: PiPRadarObstacle)
+        -> (w: Double, h: Double, d: Double) {
+        if let heightM = o.heightM {
+            return (min(max(o.widthM ?? 0.3, 0.15), 8.0),
+                    min(max(heightM, 0.15), 3.0), 0.15)
         }
+        switch o.superClassRaw {
+        case "vehicle":
+            return (min(max(o.widthM ?? 0.45, 0.15), 4.0),
+                    1.55, 0.55)
+        case "person":
+            return (min(max(o.widthM ?? 0.45, 0.15), 0.6),
+                    1.7, 0.30)
+        case "static":
+            let w = min(max(o.widthM ?? 0.45, 0.15), 4.0)
+            return (w, min(max(w, 0.15), 1.9), 0.30)
+        default:  // unknown
+            return (o.widthM.map {
+                        min(max($0, 0.15), 4.0)
+                    } ?? 0.45,
+                    1.25, 0.30)
+        }
+    }
+
+    private func facesForLevel(_ level: PiPWarningLevel)
+        -> [UIColor] {
+        if !state.gateReady {
+            return [UIColor(red: 0.89, green: 0.91, blue: 0.92, alpha: 1),
+                    UIColor(red: 0.83, green: 0.85, blue: 0.87, alpha: 1),
+                    UIColor(red: 0.75, green: 0.78, blue: 0.80, alpha: 1)]
+        }
+        switch level {
+        case .danger:
+            return [UIColor(red: 0.91, green: 0.64, blue: 0.60, alpha: 1),
+                    UIColor(red: 0.85, green: 0.48, blue: 0.42, alpha: 1),
+                    UIColor(red: 0.76, green: 0.27, blue: 0.18, alpha: 1)]
+        case .caution:
+            return [UIColor(red: 0.95, green: 0.83, blue: 0.58, alpha: 1),
+                    UIColor(red: 0.91, green: 0.71, blue: 0.36, alpha: 1),
+                    UIColor(red: 0.71, green: 0.47, blue: 0.12, alpha: 1)]
+        case .clear:
+            return [UIColor(red: 0.62, green: 0.91, blue: 0.71, alpha: 1),
+                    UIColor(red: 0.37, green: 0.84, blue: 0.54, alpha: 1),
+                    UIColor(red: 0.18, green: 0.62, blue: 0.34, alpha: 1)]
+        case .degraded:
+            return [UIColor(red: 0.79, green: 0.81, blue: 0.83, alpha: 1),
+                    UIColor(red: 0.68, green: 0.71, blue: 0.75, alpha: 1),
+                    UIColor(red: 0.54, green: 0.58, blue: 0.62, alpha: 1)]
+        }
+    }
+
+    /// 三軸薄盒（2D 投影）：寬 widthM、高 heightM、
+    /// 深 depthM 皆公尺×雷達比例，斜移只反映深度，
+    /// 不再邊長=widthM 正方體。
+    private func drawThinBox(_ ctx: CGContext, cx: CGFloat,
+                             cy: CGFloat, widthM: Double,
+                             heightM: Double, depthM: Double,
+                             scale: CGFloat,
+                             level: PiPWarningLevel,
+                             isTarget: Bool) {
+        let wpx = min(max(widthM * scale, 10),
+                      bounds.width - 16)
+        let hpx = min(max(heightM * scale, 10),
+                      bounds.height * 0.6)
+        let dx = min(max(depthM * scale * 0.5, 3), 18)
+        let dy = -dx
+        let x0 = cx - wpx / 2 - dx / 2, y0 = cy - hpx - dy / 2
+        let faces = facesForLevel(level)
         ctx.setFillColor(UIColor(red: 0.16, green: 0.2, blue: 0.24, alpha: 0.22).cgColor)
-        ctx.fillEllipse(in: CGRect(x: cx - side * 0.62, y: cy + 4 - side * 0.14,
-                                    width: side * 1.24, height: side * 0.28))
+        ctx.fillEllipse(in: CGRect(x: cx - wpx * 0.55, y: cy + 4 - 6,
+                                    width: wpx * 1.1, height: 12))
         func poly(_ pts: [CGPoint], _ color: UIColor) {
             ctx.beginPath(); ctx.move(to: pts[0])
             for pt in pts.dropFirst() { ctx.addLine(to: pt) }
             ctx.closePath(); ctx.setFillColor(color.cgColor); ctx.fillPath()
         }
         poly([CGPoint(x: x0, y: y0), CGPoint(x: x0 + dx, y: y0 + dy),
-              CGPoint(x: x0 + side + dx, y: y0 + dy), CGPoint(x: x0 + side, y: y0)], faces[0])
-        poly([CGPoint(x: x0 + side, y: y0), CGPoint(x: x0 + side + dx, y: y0 + dy),
-              CGPoint(x: x0 + side + dx, y: y0 + side + dy),
-              CGPoint(x: x0 + side, y: y0 + side)], faces[1])
+              CGPoint(x: x0 + wpx + dx, y: y0 + dy),
+              CGPoint(x: x0 + wpx, y: y0)], faces[0])
+        poly([CGPoint(x: x0 + wpx, y: y0), CGPoint(x: x0 + wpx + dx, y: y0 + dy),
+              CGPoint(x: x0 + wpx + dx, y: y0 + hpx + dy),
+              CGPoint(x: x0 + wpx, y: y0 + hpx)], faces[1])
         ctx.setFillColor(faces[2].cgColor)
-        ctx.fill(CGRect(x: x0, y: y0, width: side, height: side))
+        ctx.fill(CGRect(x: x0, y: y0, width: wpx, height: hpx))
         ctx.setStrokeColor(isTarget && state.gateReady
             ? UIColor.black.cgColor
             : UIColor(red: 0.22, green: 0.25, blue: 0.29, alpha: 0.65).cgColor)
         ctx.setLineWidth(isTarget ? 2.2 : 1.2)
-        ctx.stroke(CGRect(x: x0, y: y0, width: side, height: side))
+        ctx.stroke(CGRect(x: x0, y: y0, width: wpx, height: hpx))
+    }
+
+    /// 路人圖示（PiP）：寬封頂 0.6m、高 1.7m 比例。
+    private func drawPerson(_ ctx: CGContext, cx: CGFloat,
+                            cy: CGFloat, widthM: Double,
+                            heightM: Double, scale: CGFloat,
+                            level: PiPWarningLevel,
+                            isTarget: Bool) {
+        let faces = facesForLevel(level)
+        let wpx = min(max(widthM * scale, 12), 48)
+        let hpx = min(max(heightM * scale, 24),
+                      bounds.height * 0.6)
+        ctx.setFillColor(UIColor(red: 0.16, green: 0.2, blue: 0.24, alpha: 0.22).cgColor)
+        ctx.fillEllipse(in: CGRect(x: cx - wpx * 0.6, y: cy + 4 - 6,
+                                    width: wpx * 1.2, height: 12))
+        ctx.setFillColor(faces[2].cgColor)
+        // 雙腿 + 軀幹 + 頭（比例同主雷達 2D 備援）
+        ctx.fill(CGRect(x: cx - wpx * 0.42, y: cy - hpx * 0.47,
+                        width: wpx * 0.3, height: hpx * 0.47))
+        ctx.fill(CGRect(x: cx + wpx * 0.12, y: cy - hpx * 0.47,
+                        width: wpx * 0.3, height: hpx * 0.47))
+        ctx.fill(CGRect(x: cx - wpx * 0.55, y: cy - hpx * 0.85,
+                        width: wpx * 1.1, height: hpx * 0.38))
+        let headR = wpx * 0.34
+        ctx.fillEllipse(in: CGRect(
+            x: cx - headR, y: cy - hpx,
+            width: headR * 2, height: headR * 2))
+        if isTarget && state.gateReady {
+            ctx.setStrokeColor(UIColor.black.cgColor)
+            ctx.setLineWidth(2)
+            ctx.stroke(CGRect(x: cx - wpx * 0.62, y: cy - hpx,
+                              width: wpx * 1.24, height: hpx))
+        }
     }
 
     private func drawText(_ text: String, at point: CGPoint, size: CGFloat,

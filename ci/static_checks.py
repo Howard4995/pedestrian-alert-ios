@@ -2947,8 +2947,8 @@ def check_arkit_cover_contract():
          "ARKit Obstacle 必須以 planeExtent 寬/高進雷達"),
         (bridge_swift, "heightM: clampOpt(o.heightM, 0.05, 12, 3)",
          "bridge DTO 必須輸出 heightM"),
-        (bridge_js, "g.box(lat, 0, -dist, wallW, wallH, 0.15",
-         "3D 雷達必須以 planeExtent 寬/高畫牆面薄板"),
+        (bridge_js, "h: clamp(o.heightM, 0.15, 3.0), d: 0.15",
+         "3D 雷達必須以 planeExtent 寬/高畫牆面薄板（高封頂 3m、厚 0.15）"),
     ]:
         if needle not in text:
             err(f"ARKit planeExtent contract: {msg}（缺 {needle!r}）")
@@ -3042,6 +3042,80 @@ def check_side_wall_ransac_contract() -> None:
             err(f"side-wall RANSAC contract: {msg}（缺 {needle!r}）")
 
 
+def check_unknown_wall_contract() -> None:
+    """右牆維修 A+B+C-lite 契約（needle 只查原始碼，
+    不依賴 workflow run 行——遠端舊 workflow 未部署
+    新測試，static_checks 不可要求 workflow 含
+    test_unknown_wall，否則遠端 CI 紅）：
+    A 縱向側平面 TierA/B 抑制旗標貫穿
+    DepthEstimator->WarningEngine（只擋該側閃避、
+    不進 degraded）；B measuredWidthM 與安全半寬
+    分離（禁止 halfWidth*2 發 widthM）、DTO
+    safetyHalfWidthM/widthTruncated、bridge.js/PiP
+    三軸薄盒同表；C-lite 決策區間 latLoM/latHiM 與
+    latLoOff/latHiOff 貫穿 tuple。"""
+    depth = read("Sources/DepthEstimator.swift")
+    engine = read("Sources/WarningEngine.swift")
+    bridge_swift = read("Sources/WebBridge.swift")
+    bridge_js = read("WebUI/bridge.js")
+    pip = read("Sources/PiPController.swift")
+    for text, needle, msg in [
+        (depth, "var sidePlaneBlockedLeft: Bool = false",
+         "UnknownScanResult 必須帶 TierA 左側旗標"),
+        (depth, "var sidePlaneBlockedRight: Bool = false",
+         "UnknownScanResult 必須帶 TierA 右側旗標"),
+        (depth, "depthP95 - depthP05 >= 1.2",
+         "側平面 forward 延伸門檻必須 1.2m"),
+        (depth, "slope <= 0.12",
+         "側平面 lat 斜率門檻必須 0.12"),
+        (depth, "innerEdge > 0.75",
+         "TierA innerEdge 門檻必須 0.75m"),
+        (depth, "var measuredWidthM: Double? = nil",
+         "UnknownObstacle 必須帶實測寬度"),
+        (depth, "var latLoM: Double? = nil",
+         "UnknownObstacle 必須帶決策區間下界"),
+        (depth, "var latHiM: Double? = nil",
+         "UnknownObstacle 必須帶決策區間上界"),
+        (engine, "unknownSidePlaneBlockedLeft",
+         "engine 必須保存 TierA 左側狀態"),
+        (engine, "unknownSidePlaneBlockedRight",
+         "engine 必須保存 TierA 右側狀態"),
+        (engine, "effectiveSidePlaneBlockedLeft",
+         "TierA 必須只在 avoidDirection 處 OR 擋側"),
+        (engine, "cached.measuredWidthM",
+         "快取發出 widthM 必須用實測寬度"),
+        (engine, "coast.measuredWidthM",
+         "coast 發出 widthM 必須用實測寬度"),
+        (engine, "latLoOff: Double?",
+         "Obstacle/tuple 必須帶決策區間偏移"),
+        (bridge_swift, "var safetyHalfWidthM: Double? = nil",
+         "DTO 必須輸出安全半寬（明確 null）"),
+        (bridge_swift, "var widthTruncated: Bool? = nil",
+         "DTO 必須輸出寬度截斷旗標（明確 null）"),
+        (bridge_js, "function thinBoxDims(o)",
+         "bridge.js 必須有三軸薄盒尺寸表"),
+        (bridge_js, "h: 1.25, d: 0.30",
+         "unknown 薄盒必須 h=1.25、d=0.30"),
+        (bridge_js, "h: 1.55, d: 0.55",
+         "vehicle 薄盒必須 h=1.55、d=0.55"),
+        (bridge_js, "eye = [0, 10.0, 2.8]",
+         "雷達相機高度必須維持 10m"),
+        (pip, "static func thinBoxDims",
+         "PiP 必須同步三軸薄盒尺寸表"),
+        (pip, "var superClassRaw: String",
+         "PiP 必須帶超類別供薄盒封頂"),
+        (pip, "var safetyHalfWidthM: Double? = nil",
+         "PiP 必須帶安全半寬畫不確定帶"),
+    ]:
+        if needle not in text:
+            err(f"unknown-wall contract: {msg}（缺 {needle!r}）")
+    if "halfWidth*2" in engine or "halfWidth * 2" in engine:
+        err("unknown-wall contract: 禁止以 halfWidth*2 "
+            "安全直徑發 widthM")
+    if "g.cube(" in bridge_js:
+        err("unknown-wall contract: 雷達不得退回正方體 g.cube")
+
+
 def main() -> int:
     check_workflow()
     check_project()
@@ -3057,6 +3131,7 @@ def main() -> int:
     check_arkit_cover_contract()
     check_pip_landscape_contract()
     check_side_wall_ransac_contract()
+    check_unknown_wall_contract()
     for w in warnings:
         print(f"::warning::static checks: {w}")
     for e in errors:

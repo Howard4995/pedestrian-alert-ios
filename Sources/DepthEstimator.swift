@@ -1388,6 +1388,20 @@ final class DepthEstimator {
         /// 等）：回報的窄柱不代表該側淨空，widthTruncated
         /// 同步為 true、結果 truncated 飽和，不可往丟棄側閃。
         var stripRemainderDiscarded: Bool = false
+        /// 實測橫向跨度（公尺，加安全餘裕前）：近面/全區塊
+        /// lat p5–p95 跨度。雷達寬度只准用此值，禁止以
+        /// halfWidthM×2（安全直徑）冒充實測寬度畫大方塊
+        /// （右牆維修 B）。nil = 無實測跨度，顯示層退最小
+        /// 可見尺寸，不假造體積。
+        var measuredWidthM: Double? = nil
+        /// 決策橫向區間（公尺，含距離不確定性 pad；
+        /// touchesScanEdge 的 +0.4 只加截斷側）：走廊判定
+        /// 看此區間與 [-0.6, 0.6] 是否重疊，不再以
+        /// latM±halfWidthM 對稱外擴把右側牆面假裝侵入
+        /// 走廊（右牆維修 C-lite）。nil = 退舊對稱判定
+        /// （fail-closed）。latM 本身不改為區間中點。
+        var latLoM: Double? = nil
+        var latHiM: Double? = nil
     }
 
     /// 未知掃描詳細結果（P0-1）：區分「掃了、沒看到」
@@ -1432,6 +1446,15 @@ final class DepthEstimator {
         /// UnknownObstacle.stripRemainderDiscarded）；
         /// 為 true 時 truncated 同步為 true。
         var stripRemainderDiscarded: Bool = false
+        /// 縱向側平面（側牆）TierA 抑制（右牆維修 A）：
+        /// 內緣離走廊 >0.75m 的縱向側牆不發障礙物，改以
+        /// 此旗標擋該側閃避車道。只擋該側方向，不進
+        /// 等級、不擋綠、不設 truncated——側牆在走廊外
+        /// 本就不是前方障礙，舊版發成未知障礙大方塊
+        /// 才是誤報。警告層 OR 進 avoidDirection 的
+        /// laneBlockedLeft/Right（不進 degraded）。
+        var sidePlaneBlockedLeft: Bool = false
+        var sidePlaneBlockedRight: Bool = false
     }
 
     /// 未知障礙掃描（相容入口）：只回區塊清單。不可評估與
@@ -1829,6 +1852,9 @@ final class DepthEstimator {
         // 該處實際有東西但未進清單，結果須標 truncated
         // 讓警告層飽和降級＋擋方向，車道不可因此看似淨空。
         var rejectedWideLaneBlock = false
+        // 縱向側平面 TierA 抑制累積（右牆維修 A）。
+        var sidePlaneBlockedLeft = false
+        var sidePlaneBlockedRight = false
         // 窄條抽取丟棄寬部餘部（P0）：柱貼牆只報柱、牆面
         // 被丟棄時，該側實際仍有東西，結果須 truncated
         // 飽和，不可往丟棄側閃。
@@ -2038,13 +2064,110 @@ final class DepthEstimator {
                     && depthP90 <= depthP10 * 1.35
                     && heightPx >= minHeight * 2
                     && depths.count >= minArea
-                if physicalWidth > 1.2, !isWall {
+                // 縱向側平面分類（右牆維修 A）：沿行進方向
+                // 延伸、lat 穩定的側牆面。判準（全區塊像素，
+                // forward = horizontalOf 水平距離）：
+                // - forward 延伸 depthP95−depthP05 ≥ 1.2m
+                // - lat 穩定：lat p90−p10 ≤ min(0.35,
+                //   0.18+0.03×depthP50)，且近/遠三分位
+                //   bin 中位斜率 |dlat/dforward| ≤ 0.12
+                //   （穩健斜率，不用逐像素回歸吃噪聲）
+                // - 同側：lat p10/p90 同號（不跨走廊中心）
+                // - 非貼臉大量像素：近面 ≥0.35m 且區塊
+                //   ≤ valid 面積 35%（貼臉大片是近物/遮擋，
+                //   不可當側牆抑制）
+                // - 殘差突出物：朝走廊殘差 >0.22m 的像素
+                //   在 0.5m forward bin 內成簇（牆上突出柱/
+                //   掛物）→ 整塊不抑制，保留一般未知障礙
+                //   （殘差抽取的保守版：不切分，只放棄抑制）
+                // 永不抑制：前方牆面 blocksAhead（isWall）、
+                // weak 窄柱（strength 判定在下，weak 只走
+                // narrowTall/isWall，兩者皆在此排除）、窄條
+                // 抽取丟棄餘部者（抽出的就是柱）、落差候選
+                // （獨立路徑不經此處）、已知 YOLO（不在此層）。
+                // DepthAnythingV2 相對錨定圖不抑制（安全
+                // 選擇）：相對深度經地面錨定，延伸/斜率的
+                // 公尺判準不可信，誤抑制會把真障礙洗掉；
+                // DA 模式右牆仍發障礙，但 B/C 的實測寬度
+                // 薄盒＋不對稱區間已修大方塊與假侵入走廊，
+                // 殘留只是該側車道保守阻擋，不假淨空。
+                let depthP05 = pct(sortedDepths, 0.05)
+                let depthP50 = pct(sortedDepths, 0.50)
+                let depthP95 = pct(sortedDepths, 0.95)
+                let latP10 = pct(sortedLats, 0.10)
+                let latP90 = pct(sortedLats, 0.90)
+                let latMed = sortedLats[sortedLats.count / 2]
+                let latSpread90 = latP90 - latP10
+                var sidePlaneInnerEdge: Double? = nil
+                if isCore, !isWall, !blockStripDiscarded,
+                   !map.isRelativeAnchored,
+                   depths.count >= minArea,
+                   heightPx >= minHeight,
+                   depthP95 - depthP05 >= 1.2,
+                   depthP10 >= 0.35,
+                   Double(depths.count) <= validArea * 0.35,
+                   (latP10 > 0 && latP90 > 0)
+                       || (latP10 < 0 && latP90 < 0),
+                   latSpread90
+                       <= min(0.35, 0.18 + 0.03 * depthP50) {
+                    // 近/遠三分位 bin 中位斜率（穩健）。
+                    let paired = zip(depths, lats)
+                        .sorted { $0.0 < $1.0 }
+                    let third = max(1, paired.count / 3)
+                    let nearBin = Array(paired.prefix(third))
+                    let farBin = Array(paired.suffix(third))
+                    func medianOf(_ xs: [Double]) -> Double {
+                        let s = xs.sorted()
+                        return s[s.count / 2]
+                    }
+                    let dNear = medianOf(nearBin.map { $0.0 })
+                    let dFar = medianOf(farBin.map { $0.0 })
+                    let slope = dFar > dNear + 0.3
+                        ? abs(medianOf(farBin.map { $0.1 })
+                              - medianOf(nearBin.map { $0.1 }))
+                            / (dFar - dNear)
+                        : Double.infinity
+                    // 殘差突出簇：朝走廊殘差 >0.22m 者依
+                    // 0.5m forward bin 計數，任一 bin 達簇
+                    // 門檻即有突出物，整塊不抑制。
+                    var protrusionBins: [Int: Int] = [:]
+                    for i in depths.indices {
+                        let residual = latMed > 0
+                            ? latMed - lats[i] : lats[i] - latMed
+                        if residual > 0.22 {
+                            protrusionBins[Int(depths[i] / 0.5),
+                                           default: 0] += 1
+                        }
+                    }
+                    let clusterThreshold = max(24, minArea / 2)
+                    let hasProtrusion = protrusionBins.values
+                        .contains { $0 >= clusterThreshold }
+                    if slope <= 0.12, !hasProtrusion {
+                        sidePlaneInnerEdge = abs(latMed)
+                            - latSpread90 / 2 - 0.10
+                    }
+                }
+                if let innerEdge = sidePlaneInnerEdge,
+                   innerEdge > 0.75 {
+                    // TierA：內緣離走廊 >0.75m，不發障礙，
+                    // 只擋該側閃避車道；不設 truncated、
+                    // 不進等級/不擋綠（警告層語意）。
+                    if latMed < 0 {
+                        sidePlaneBlockedLeft = true
+                    } else {
+                        sidePlaneBlockedRight = true
+                    }
+                    continue
+                }
+                if physicalWidth > 1.2, !isWall,
+                   sidePlaneInnerEdge == nil {
                     rejectedWideLaneBlock = true
                     continue
                 }
                 let strength: UnknownObstacle.Strength
                 if isCore {
                     guard standardSize || narrowTall || isWall
+                        || sidePlaneInnerEdge != nil
                     else { continue }
                     strength = .core
                 } else {
@@ -2053,36 +2176,101 @@ final class DepthEstimator {
                     guard narrowTall || isWall else { continue }
                     strength = .weak
                 }
-                var halfWidth = max(
-                    0.35, (pct(nearLats, 0.90) - pct(nearLats, 0.10))
-                        / 2 / 0.8)
-                // 涵蓋 L 形遠臂區間（以 latM 為中心的最遠端）。
-                halfWidth = max(halfWidth, latM - latLo, latHi - latM)
-                // 距離不確定性項（P1）：距離越遠/未校準，lat
-                // 換算誤差越大，半寬加項不可假裝精確。
-                halfWidth += map.scaleCalibrated
+                // 距離不確定性 pad（P1）：距離越遠/未校準，
+                // lat 換算誤差越大，不可假裝精確。halfWidth
+                // 安全公式與決策區間共用同一 pad。
+                let uncertaintyPad = map.scaleCalibrated
                     ? 0.05 + depthP10 * 0.015
                     : 0.10 + depthP10 * 0.03
-                if touchesScanEdge { halfWidth += 0.4 }
-                halfWidth = min(halfWidth, 6.0)
+                // 實測跨度（右牆維修 B）：全區塊 lat
+                // p5–p95 跨度（latLo/latHi 已併近面子集），
+                // 加餘裕前的值；雷達寬度只准用此值。
+                let measuredWidthM = min(
+                    max(latHi - latLo, 0.05), 12.0)
+                var halfWidth: Double
+                var decisionLo: Double
+                var decisionHi: Double
+                var obstacleLatM = latM
+                var cautionOnly = strength == .weak
+                if let innerEdge = sidePlaneInnerEdge {
+                    // TierB（innerEdge ≤ 0.75）：側牆侵入
+                    // 閃避車道/走廊邊，發整形障礙。halfWidth
+                    // 只反映平面 lat 散布＋0.10，不加 0.35
+                    // 下限、不加 touchesScanEdge 0.4（截斷
+                    // 的是 forward 延伸、非 lat 寬度）；
+                    // blocksAhead=false；innerEdge ≥ 0.35
+                    // 等級封頂 caution，< 0.35（貼進走廊）
+                    // 恢復 core 全等級。latM 用平面中位。
+                    halfWidth = min(
+                        max(latSpread90 / 2 + 0.10, 0.15), 0.35)
+                    obstacleLatM = latMed
+                    decisionLo = latP10 - 0.10
+                    decisionHi = latP90 + 0.10
+                    cautionOnly = innerEdge >= 0.35
+                } else {
+                    halfWidth = max(
+                        0.35, (pct(nearLats, 0.90)
+                               - pct(nearLats, 0.10)) / 2 / 0.8)
+                    // 涵蓋 L 形遠臂區間（以 latM 為中心的最遠端）。
+                    halfWidth = max(halfWidth, latM - latLo,
+                                    latHi - latM)
+                    halfWidth += uncertaintyPad
+                    if touchesScanEdge { halfWidth += 0.4 }
+                    halfWidth = min(halfWidth, 6.0)
+                    // 決策區間（C-lite）：實測區間＋pad；
+                    // touchesScanEdge 的 +0.4 只加截斷側
+                    // （區塊所在側的外側），非截斷側不對稱
+                    // 外擴。跨中心又截斷者兩側皆加（fail-
+                    // closed）。窄條抽取丟棄餘部者餘部側
+                    // 未知，兩側皆加 0.4。
+                    decisionLo = latLo - uncertaintyPad
+                    decisionHi = latHi + uncertaintyPad
+                    if touchesScanEdge {
+                        if latLo < 0, latHi > 0 {
+                            decisionLo -= 0.4
+                            decisionHi += 0.4
+                        } else if latM >= 0 {
+                            decisionHi += 0.4
+                        } else {
+                            decisionLo -= 0.4
+                        }
+                    }
+                    if blockStripDiscarded {
+                        decisionLo -= 0.4
+                        decisionHi += 0.4
+                    }
+                }
+                // 決策區間必須涵蓋 latM 本身（統計子集
+                // 不一致時 fail-closed 擴到涵蓋）。
+                decisionLo = min(decisionLo, obstacleLatM)
+                decisionHi = max(decisionHi, obstacleLatM)
                 let obstacle = UnknownObstacle(
-                    distance: depthP10, latM: latM,
+                    distance: depthP10, latM: obstacleLatM,
                     halfWidthM: halfWidth,
-                    bearingDeg: atan2(latM, depthP10) * 180 / .pi,
+                    bearingDeg: atan2(obstacleLatM, depthP10)
+                        * 180 / .pi,
                     pixelCount: depths.count, captureT: map.captureT,
                     widthTruncated: touchesScanEdge
                         || blockStripDiscarded,
                     strength: strength,
                     requiredConfirmations: strength == .core ? 2 : 3,
-                    maxCautionOnly: strength == .weak,
-                    blocksAhead: isWall,
+                    maxCautionOnly: cautionOnly,
+                    blocksAhead: isWall
+                        && sidePlaneInnerEdge == nil,
                     resultTruncated: false,
                     corePixelCount: coreCount,
                     modelVersion: map.modelVersion,
                     isDropOffCandidate: false,
-                    stripRemainderDiscarded: blockStripDiscarded)
-                found.append((obstacle, latM - halfWidth,
-                              latM + halfWidth, corridorOverlap))
+                    stripRemainderDiscarded: blockStripDiscarded,
+                    measuredWidthM: sidePlaneInnerEdge != nil
+                        ? min(max(latSpread90, 0.05), 12.0)
+                        : measuredWidthM,
+                    latLoM: decisionLo, latHiM: decisionHi)
+                // found 存真決策區間（C-lite），corridorOverlap
+                // 以區間與走廊重疊重算（貼邊算進）。
+                found.append((obstacle, decisionLo, decisionHi,
+                              decisionHi >= -corridorHalfM
+                                  && decisionLo <= corridorHalfM))
             }
         }
 
@@ -2159,7 +2347,11 @@ final class DepthEstimator {
                     corePixelCount: 0,
                     modelVersion: map.modelVersion,
                     isDropOffCandidate: true,
-                    stripRemainderDiscarded: false)
+                    stripRemainderDiscarded: false,
+                    measuredWidthM: min(
+                        max(halfWidth * 2, 0.05), 12.0),
+                    latLoM: latM - halfWidth,
+                    latHiM: latM + halfWidth)
                 found.append((
                     obstacle, latM - halfWidth, latM + halfWidth,
                     latM + halfWidth >= -corridorHalfM
@@ -2191,9 +2383,28 @@ final class DepthEstimator {
                 m.latHi = max(m.latHi, item.latHi)
                 m.corridorOverlap = m.corridorOverlap
                     || item.corridorOverlap
-                m.obstacle.latM = (m.latLo + m.latHi) / 2
-                m.obstacle.halfWidthM = min(
-                    max(0.35, (m.latHi - m.latLo) / 2), 6.0)
+                // C-lite：latM 不改區間中點（保留最近碎片
+                // 的近面 lat，合併不把中心假裝移到聯集
+                // 中央）；決策區間存真聯集；halfWidth 維持
+                // 對稱保守——須涵蓋聯集兩端與兩碎片原
+                // halfWidth，閃避判定不因合併變窄。
+                m.obstacle.latLoM = m.latLo
+                m.obstacle.latHiM = m.latHi
+                m.obstacle.halfWidthM = min(max(
+                    m.obstacle.halfWidthM,
+                    item.obstacle.halfWidthM,
+                    m.obstacle.latM - m.latLo,
+                    m.latHi - m.obstacle.latM), 6.0)
+                // 實測寬度聯集：取兩碎片實測與聯集真寬
+                // 的大者（聯集含 pad，略高估顯示寬度，
+                // 不低估；優先 measuredWidthM 語意不變）。
+                m.obstacle.measuredWidthM = min(max(
+                    m.obstacle.measuredWidthM ?? 0,
+                    item.obstacle.measuredWidthM ?? 0,
+                    (m.latHi - m.latLo) * 0.9), 12.0)
+                if item.obstacle.maxCautionOnly {
+                    m.obstacle.maxCautionOnly = true
+                }
                 m.obstacle.distance = min(m.obstacle.distance,
                                           item.obstacle.distance)
                 m.obstacle.pixelCount += item.obstacle.pixelCount
@@ -2284,7 +2495,9 @@ final class DepthEstimator {
             laneEvaluableRight: laneEvaluable[2],
             hasDropOffCandidate: hasDropOffCandidate,
             dropOffEvaluable: groundK != nil,
-            stripRemainderDiscarded: stripRemainderDiscarded)
+            stripRemainderDiscarded: stripRemainderDiscarded,
+            sidePlaneBlockedLeft: sidePlaneBlockedLeft,
+            sidePlaneBlockedRight: sidePlaneBlockedRight)
     }
 
     /// 地面比值眾數估計：z/expectedGroundZ 的直方圖峰。地面是

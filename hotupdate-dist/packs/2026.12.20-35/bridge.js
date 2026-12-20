@@ -569,16 +569,6 @@
   Geo.prototype.quad = function (a, b, c, d, col) {
     this.tri(a, b, c, col); this.tri(a, c, d, col);
   };
-  /* 真 3D 正方體：中心 (cx, size/2, cz)，邊長 size（公尺） */
-  Geo.prototype.cube = function (cx, cz, size, col) {
-    var s = size / 2, y0 = 0, y1 = size;
-    var x0 = cx - s, x1 = cx + s, z0 = cz - s, z1 = cz + s;
-    this.quad([x0,y1,z1],[x1,y1,z1],[x1,y1,z0],[x0,y1,z0], col); // top
-    this.quad([x0,y0,z1],[x1,y0,z1],[x1,y1,z1],[x0,y1,z1], col); // back(+z, 朝自己)
-    this.quad([x1,y0,z0],[x0,y0,z0],[x0,y1,z0],[x1,y1,z0], col); // front
-    this.quad([x0,y0,z0],[x0,y0,z1],[x0,y1,z1],[x0,y1,z0], col); // left
-    this.quad([x1,y0,z1],[x1,y0,z0],[x1,y1,z0],[x1,y1,z1], col); // right
-  };
   Geo.prototype.box = function (cx, y0, cz, w, h, d, col) {
     var x0=cx-w/2, x1=cx+w/2, z0=cz-d/2, z1=cz+d/2, y1=y0+h;
     this.quad([x0,y1,z1],[x1,y1,z1],[x1,y1,z0],[x0,y1,z0], col);
@@ -587,9 +577,54 @@
     this.quad([x0,y0,z0],[x0,y0,z1],[x0,y1,z1],[x0,y1,z0], col);
     this.quad([x1,y0,z1],[x1,y0,z0],[x1,y1,z0],[x1,y1,z1], col);
   };
-  function cubeSizeM3(o) {
-    return (typeof o.widthM === "number" && isFinite(o.widthM))
-      ? clamp(o.widthM, 0.15, 4.0) : 0.3;
+  /* 三軸薄盒尺寸表（右牆維修 B，與 PiPController
+     thinBoxDims 同一張表，static_checks 鎖兩邊）：
+     widthM 是實測跨度、不是安全直徑；安全半寬
+     safetyHalfWidthM 只畫地面半透明不確定帶。
+     unknown w=clamp(widthM,0.15,4) nil->0.45、
+     h=1.25 固定、d=0.30；vehicle h=1.55、d=0.55；
+     person w<=0.6、h=1.7；static h<=1.9；
+     wall（heightM 非空）h=clamp(heightM,0.15,3)、
+     d=0.15。舊殼 fallback：safetyHalfWidthM 缺欄
+     且 unknown 時，widthM 是舊版 halfWidth×2 安全
+     直徑——核心寬縮小（×0.35、上限 0.6）畫實測
+     核心，安全帶半寬取舊 widthM/2，不再畫大方塊。 */
+  function thinBoxDims(o) {
+    var hasSafety = isNum(o.safetyHalfWidthM);
+    var safetyHalf = hasSafety ?
+      clamp(o.safetyHalfWidthM, 0, 3.4) :
+      (o.superClass === "unknown" && isNum(o.widthM) ?
+        clamp(o.widthM / 2, 0, 3.4) : null);
+    if (isNum(o.heightM)) {
+      return { w: clamp(o.widthM || 0.3, 0.15, 8.0),
+               h: clamp(o.heightM, 0.15, 3.0), d: 0.15,
+               safetyHalf: safetyHalf };
+    }
+    var measured = isNum(o.widthM) ? o.widthM : null;
+    if (o.superClass === "unknown" && !hasSafety &&
+        measured != null) {
+      measured = clamp(measured * 0.35, 0.15, 0.6);
+    }
+    if (o.superClass === "vehicle") {
+      return { w: clamp(measured == null ? 0.45 : measured,
+                        0.15, 4.0),
+               h: 1.55, d: 0.55, safetyHalf: safetyHalf };
+    }
+    if (o.superClass === "person") {
+      return { w: clamp(measured == null ? 0.45 : measured,
+                        0.15, 0.6),
+               h: 1.7, d: 0.30, safetyHalf: safetyHalf };
+    }
+    if (o.superClass === "static") {
+      var sw = clamp(measured == null ? 0.45 : measured,
+                     0.15, 4.0);
+      return { w: sw, h: clamp(sw, 0.15, 1.9), d: 0.30,
+               safetyHalf: safetyHalf };
+    }
+    /* unknown */
+    return { w: measured == null ? 0.45 :
+               clamp(measured, 0.15, 4.0),
+             h: 1.25, d: 0.30, safetyHalf: safetyHalf };
   }
   function drawBev3D(p) {
     var gl = initGL3D();
@@ -656,19 +691,18 @@
         prev = pt;
       }
     });
-    /* 障礙物：辨識到路人（superClass=person）用 3D 路人模型，
-       其他用真 3D 正方體；尺寸 = bbox 反推實測寬度 widthM */
+    /* 障礙物：路人用 3D 路人模型，其他用三軸薄盒
+       （thinBoxDims：實測寬×封頂高×薄深，近面錨定
+       dist，地面半透明帶 = 安全半寬不確定性） */
     var obstacles = p.isRunning ? (p.obstacles || []) : [];
     var target = pickDisplayTarget(p);
     var labelPts = [];
     obstacles.forEach(function (o) {
-      var size = cubeSizeM3(o), lat, dist;
-      /* 牆面（heightM 非空）：寬×高 = planeExtent 實測，
-         同空間比例畫薄板；位置用實際 dist/lat，不走
-         tooClose 的 0.9m 近似（牆面中心/距離是實測）。 */
+      var dims = thinBoxDims(o), lat, dist;
+      /* 牆面（heightM 非空）：寬×高 = planeExtent 實測
+         （高封頂 3m），同空間比例畫薄板；位置用實際
+         dist/lat，不走 tooClose 的 0.9m 近似。 */
       var isWall = isNum(o.heightM);
-      var wallW = isWall ? clamp(o.widthM || 0.3, 0.15, 8.0) : 0;
-      var wallH = isWall ? clamp(o.heightM, 0.15, 8.0) : 0;
       if (isWall && o.dist != null) {
         dist = clamp(o.dist, 0.3, rangeM);
         lat = clamp(o.lat == null ? 0 : o.lat, -3.4, 3.4);
@@ -688,44 +722,46 @@
         o.level === "danger" ? "#C2452D" :
         o.level === "caution" ? "#D99A2B" :
         ds.green ? "#2E9E57" : "#8A939E";
-      /* 影子 */
-      var shW = isWall ? wallW / 2 : size * 0.62;
-      var shD = isWall ? 0.12 : size * 0.62;
-      g.quad([lat-shW,0.035,-dist+shD],
-             [lat+shW,0.035,-dist+shD],
-             [lat+shW,0.035,-dist-shD],
-             [lat-shW,0.035,-dist-shD],
-             rgba("#3A4652", 0.28));
-      var height = size;
-      if (o.superClass === "person") {
-        /* 3D 路人模型：雙腿 + 軀幹 + 頭，寬度依實測 widthM */
-        var pw = clamp(size, 0.3, 0.9), ps = pw / 0.45;
-        height = 1.7 * ps;
-        g.box(lat - 0.11 * ps, 0, -dist, 0.15 * ps, 0.8 * ps, 0.18 * ps, rgba(hex, 1));
-        g.box(lat + 0.11 * ps, 0, -dist, 0.15 * ps, 0.8 * ps, 0.18 * ps, rgba(hex, 1));
-        g.box(lat, 0.8 * ps, -dist, pw, 0.6 * ps, 0.24 * ps, rgba(hex, 1));
-        g.box(lat, 1.42 * ps, -dist, 0.26 * ps, 0.28 * ps, 0.26 * ps, rgba(hex, 1));
-      } else if (isWall) {
-        /* 牆面薄板：寬 wallW、高 wallH、厚 0.15m */
-        height = wallH;
-        g.box(lat, 0, -dist, wallW, wallH, 0.15, rgba(hex, 1));
+      /* 近面錨定：盒中心前移 d/2，近面落在 dist 平面
+         （dist 是近面距離，不是盒中心）。 */
+      var centerDist = dist + dims.d / 2;
+      /* 地面半透明不確定帶：半寬 safetyHalf（安全
+         半寬），無安全資訊退盒寬一半；widthTruncated
+         時透明度更低（真寬超出帶外未知）。 */
+      var bandHalf = dims.safetyHalf != null ?
+        dims.safetyHalf : dims.w / 2;
+      g.quad([lat-bandHalf,0.035,-dist],
+             [lat+bandHalf,0.035,-dist],
+             [lat+bandHalf,0.035,-dist-dims.d],
+             [lat-bandHalf,0.035,-dist-dims.d],
+             rgba("#3A4652", o.widthTruncated ? 0.14 : 0.28));
+      var height = dims.h;
+      if (o.superClass === "person" && !isWall) {
+        /* 3D 路人模型：雙腿 + 軀幹 + 頭，高固定 1.7m，
+           寬封頂 0.6m（thinBoxDims） */
+        var pw = dims.w;
+        g.box(lat - pw * 0.24, 0, -centerDist, pw * 0.33, 0.8, 0.18, rgba(hex, 1));
+        g.box(lat + pw * 0.24, 0, -centerDist, pw * 0.33, 0.8, 0.18, rgba(hex, 1));
+        g.box(lat, 0.8, -centerDist, pw, 0.6, 0.24, rgba(hex, 1));
+        g.box(lat, 1.42, -centerDist, 0.26, 0.28, 0.26, rgba(hex, 1));
       } else {
-        g.cube(lat, -dist, size, rgba(hex, 1));
+        /* 三軸薄盒：實測寬 × 封頂高 × 薄深 */
+        g.box(lat, 0, -centerDist, dims.w, dims.h, dims.d, rgba(hex, 1));
       }
       if (o === target && p.gateReady) {
-        var e = (isWall ? wallW : size) / 2 + 0.03;
-        [[-e,-e],[e,-e],[e,e],[-e,e]].forEach(function (c, idx, arr) {
+        var e = dims.w / 2 + 0.03, ez = dims.d / 2 + 0.03;
+        [[-e,-ez],[e,-ez],[e,ez],[-e,ez]].forEach(function (c, idx, arr) {
           var n = arr[(idx + 1) % 4];
-          lines.quad([lat+c[0],height+0.02,-dist+c[1]],
-                     [lat+n[0],height+0.02,-dist+n[1]],
-                     [lat+n[0],height+0.07,-dist+n[1]],
-                     [lat+c[0],height+0.07,-dist+c[1]], rgba("#111113", 1));
+          lines.quad([lat+c[0],height+0.02,-centerDist+c[1]],
+                     [lat+n[0],height+0.02,-centerDist+n[1]],
+                     [lat+n[0],height+0.07,-centerDist+n[1]],
+                     [lat+c[0],height+0.07,-centerDist+c[1]], rgba("#111113", 1));
         });
       }
-      var top = project(lat, height, -dist);
+      var top = project(lat, height, -centerDist);
       o._bevX = top ? top[0] : w / 2;
       o._bevY = top ? top[1] : h / 2;
-      labelPts.push({ o: o, lat: lat, dist: dist, size: height });
+      labelPts.push({ o: o, lat: lat, dist: centerDist, size: height });
     });
     /* 自己：平面原點標記（貼地面圓點，無 3D 行人） */
     [[0.22, "#FFFFFF", 0.04], [0.15, "#2B2F36", 0.05]].forEach(function (disc) {
@@ -1012,58 +1048,35 @@
       ctx.fillText(legend, w - lw, 16.5);
     }
     if (!p.isRunning) { ctx.fillStyle="rgba(60,70,80,.95)"; ctx.font="700 13px 'PingFang TC',sans-serif"; ctx.textAlign="center"; ctx.fillText("未偵測 · 前方未知", egoX, 24); ctx.textAlign="left"; }
-    /* FSD 風格立方體：以大概物理體積畫正方體框，不顯示類別。
-       邊長 = 原生以 bbox 左右緣跨度反推的實測寬度 widthM。 */
-    function drawCube(cx, cy, sizeM, level, isTarget) {
-      var side = clamp(sizeM * scale * 1.15, 32, 84);
-      var dx = side * 0.32, dy = -side * 0.32;
-      var x0 = cx - side / 2 - dx / 2, y0 = cy - side - dy / 2;
-      var faces = level === "danger" ? ["#E8A49A", "#D97B6C", "#C2452D"] :
-        level === "caution" ? ["#F2D492", "#E9B45C", "#B4791F"] :
-        ds.green ? ["#9FE8B4", "#5FD68A", "#2E9E57"] : ["#C9CED4", "#AEB6BF", "#8A939E"];
-      if (!p.gateReady) faces = ["#E4E7EA", "#D4D9DE", "#BFC6CD"];
-      ctx.lineJoin = "round";
-      ctx.fillStyle="rgba(40,50,60,.22)"; ctx.beginPath(); ctx.ellipse(cx,cy+4,side*0.62,side*0.14,0,0,2*Math.PI); ctx.fill();
-      // top face
-      ctx.beginPath();
-      ctx.moveTo(x0, y0); ctx.lineTo(x0 + dx, y0 + dy);
-      ctx.lineTo(x0 + side + dx, y0 + dy); ctx.lineTo(x0 + side, y0);
-      ctx.closePath(); ctx.fillStyle = faces[0]; ctx.fill();
-      // right face
-      ctx.beginPath();
-      ctx.moveTo(x0 + side, y0); ctx.lineTo(x0 + side + dx, y0 + dy);
-      ctx.lineTo(x0 + side + dx, y0 + side + dy); ctx.lineTo(x0 + side, y0 + side);
-      ctx.closePath(); ctx.fillStyle = faces[1]; ctx.fill();
-      // front face
-      ctx.fillStyle = faces[2];
-      ctx.fillRect(x0, y0, side, side);
-      ctx.strokeStyle = isTarget && p.gateReady ? "#111113" : "rgba(55,65,75,.65)";
-      ctx.lineWidth = isTarget ? 2.2 : 1.2;
-      ctx.strokeRect(x0, y0, side, side);
-      ctx.beginPath();
-      ctx.moveTo(x0, y0); ctx.lineTo(x0 + dx, y0 + dy);
-      ctx.lineTo(x0 + side + dx, y0 + dy); ctx.lineTo(x0 + side + dx, y0 + side + dy);
-      ctx.lineTo(x0 + side, y0 + side);
-      ctx.stroke();
-      ctx.beginPath(); ctx.moveTo(x0 + side, y0); ctx.lineTo(x0 + side + dx, y0 + dy); ctx.stroke();
-    }
-    function cubeSizeM(o) {
-      // bbox 寬度+距離反推的實測物理寬度（原生 widthM），不用類別概估；
-      // 無 widthM 時退回最小可見尺寸，不假造體積。
-      return (typeof o.widthM === "number" && isFinite(o.widthM))
-        ? clamp(o.widthM, 0.15, 4.0) : 0.3;
-    }
-    function drawWall2D(cx, cy, o, isTarget) {
-      /* 牆面薄板：寬/高 = planeExtent 實測 × 雷達比例 */
-      var wpx = clamp((o.widthM || 0.3) * scale * 1.15, 32, w - 16);
-      var hpx = clamp(o.heightM * scale * 1.15, 24, h * 0.6);
-      var dx = Math.min(hpx * 0.18, 18), dy = -Math.min(hpx * 0.18, 18);
+    /* 三軸薄盒 2D 投影（與 3D 同表 thinBoxDims）：
+       寬/高 = 實測寬×封頂高（公尺×雷達比例），斜移
+       只反映薄深 d；地面半透明帶 = 安全半寬。 */
+    function drawThinBox2D(cx, cy, o, isTarget) {
+      var dims = thinBoxDims(o);
+      var wpx = clamp(dims.w * scale, 10, w - 16);
+      var hpx = clamp(dims.h * scale, 10, h * 0.6);
+      var dx = clamp(dims.d * scale * 0.5, 3, 18), dy = -dx;
       var x0 = cx - wpx / 2 - dx / 2, y0 = cy - hpx - dy / 2;
       var faces = o.level === "danger" ? ["#E8A49A", "#D97B6C", "#C2452D"] :
         o.level === "caution" ? ["#F2D492", "#E9B45C", "#B4791F"] :
         ds.green ? ["#9FE8B4", "#5FD68A", "#2E9E57"] : ["#C9CED4", "#AEB6BF", "#8A939E"];
       if (!p.gateReady) faces = ["#E4E7EA", "#D4D9DE", "#BFC6CD"];
       ctx.lineJoin = "round";
+      /* 地面半透明不確定帶（安全半寬） */
+      if (dims.safetyHalf != null && dims.safetyHalf > 0) {
+        var bandW = clamp(dims.safetyHalf, 0, 3.4) * 2 * scale;
+        ctx.fillStyle = o.widthTruncated ?
+          "rgba(58,70,82,.14)" : "rgba(58,70,82,.28)";
+        ctx.fillRect(cx - bandW / 2, cy - dims.d * scale,
+                     bandW, Math.max(dims.d * scale, 4));
+        if (o.widthTruncated) {
+          ctx.strokeStyle = "rgba(58,70,82,.55)";
+          ctx.lineWidth = 1; ctx.setLineDash([4, 3]);
+          ctx.strokeRect(cx - bandW / 2, cy - dims.d * scale,
+                         bandW, Math.max(dims.d * scale, 4));
+          ctx.setLineDash([]);
+        }
+      }
       ctx.fillStyle="rgba(40,50,60,.22)"; ctx.beginPath();
       ctx.ellipse(cx,cy+4,wpx*0.55,6,0,0,2*Math.PI); ctx.fill();
       ctx.beginPath();
@@ -1081,22 +1094,32 @@
       ctx.strokeRect(x0, y0, wpx, hpx);
     }
     function drawObstacle2D(cx, cy, o, isTarget) {
-      if (isNum(o.heightM)) { drawWall2D(cx, cy, o, isTarget); return; }
-      if (o.superClass !== "person") { drawCube(cx, cy, cubeSizeM(o), o.level, isTarget); return; }
-      /* 2D 備援路人圖示：頭 + 軀幹 + 雙腿 */
+      if (o.superClass !== "person" || isNum(o.heightM)) {
+        drawThinBox2D(cx, cy, o, isTarget); return;
+      }
+      /* 2D 備援路人圖示：頭 + 軀幹 + 雙腿，寬封頂
+         0.6m、高 1.7m（thinBoxDims） */
+      var dims = thinBoxDims(o);
       var col = !p.gateReady ? "#BFC6CD" : o.level === "danger" ? "#C2452D" :
         o.level === "caution" ? "#D99A2B" : ds.green ? "#2E9E57" : "#8A939E";
-      var u = clamp(cubeSizeM(o) * scale * 0.55, 14, 34);
+      var wpx = clamp(dims.w * scale, 12, 48);
+      var hpx = clamp(dims.h * scale, 24, h * 0.6);
+      if (dims.safetyHalf != null && dims.safetyHalf > 0) {
+        var bandW = clamp(dims.safetyHalf, 0, 3.4) * 2 * scale;
+        ctx.fillStyle = "rgba(58,70,82,.28)";
+        ctx.fillRect(cx - bandW / 2, cy - dims.d * scale,
+                     bandW, Math.max(dims.d * scale, 4));
+      }
       ctx.fillStyle = "rgba(40,50,60,.22)";
-      ctx.beginPath(); ctx.ellipse(cx, cy + 4, u * 0.7, u * 0.16, 0, 0, 2 * Math.PI); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(cx, cy + 4, wpx * 0.6, 6, 0, 0, 2 * Math.PI); ctx.fill();
       ctx.fillStyle = col;
-      ctx.fillRect(cx - u * 0.42, cy - u * 1.05, u * 0.3, u * 1.05);
-      ctx.fillRect(cx + u * 0.12, cy - u * 1.05, u * 0.3, u * 1.05);
-      ctx.fillRect(cx - u * 0.55, cy - u * 1.85, u * 1.1, u * 0.85);
-      ctx.beginPath(); ctx.arc(cx, cy - u * 2.12, u * 0.34, 0, 2 * Math.PI); ctx.fill();
+      ctx.fillRect(cx - wpx * 0.42, cy - hpx * 0.47, wpx * 0.3, hpx * 0.47);
+      ctx.fillRect(cx + wpx * 0.12, cy - hpx * 0.47, wpx * 0.3, hpx * 0.47);
+      ctx.fillRect(cx - wpx * 0.55, cy - hpx * 0.85, wpx * 1.1, hpx * 0.38);
+      ctx.beginPath(); ctx.arc(cx, cy - hpx * 0.92, wpx * 0.34, 0, 2 * Math.PI); ctx.fill();
       if (isTarget && p.gateReady) {
         ctx.strokeStyle = "#111113"; ctx.lineWidth = 2;
-        ctx.strokeRect(cx - u * 0.62, cy - u * 2.52, u * 1.24, u * 2.52);
+        ctx.strokeRect(cx - wpx * 0.62, cy - hpx, wpx * 1.24, hpx);
       }
     }
     var obstacles = p.isRunning ? (p.obstacles || []) : [];
@@ -1134,7 +1157,7 @@ drawObstacle2D(x, y, o, isTarget);
         /* 目前地面可見區外的標記（深度/coasting 位置）加虛線圈，
            不讓人以為該處正被鏡頭看著 */
         if (visPoly && !pointInPolygon(x, y, visPoly)) {
-          ctx.beginPath(); ctx.arc(x, y, Math.max(20, cubeSizeM(o)*scale*0.75), 0, 2 * Math.PI);
+          ctx.beginPath(); ctx.arc(x, y, Math.max(20, thinBoxDims(o).w*scale*0.75), 0, 2 * Math.PI);
           ctx.strokeStyle = "rgba(90,100,110,.8)"; ctx.lineWidth = 1.4;
           ctx.setLineDash([3, 3]); ctx.stroke(); ctx.setLineDash([]);
         }
@@ -1682,9 +1705,14 @@ drawObstacle2D(x, y, o, isTarget);
     if ("walkSpeedMps" in p && !(p.walkSpeedMps == null ||
         (isNum(p.walkSpeedMps) && p.walkSpeedMps >= 0 &&
          p.walkSpeedMps <= 6))) return false;
-    /* walkSpeedSource/effectiveWalkSpeedMps 不把關整包：
-       來源未知時 render 降級標「量測/設定」，effective 未
-       渲染，未使用欄位不該否決整個介面。 */
+    /* walkSpeedSource 未知時 render 降級標「量測/設定」，
+       不把關整包；effectiveWalkSpeedMps 缺欄（舊殼）放行，
+       帶了須在原生 clamp 範圍 0.6–2.6 內（畸形整包無效，
+       與 walkSpeedMps 同規格）。 */
+    if ("effectiveWalkSpeedMps" in p &&
+        !(isNum(p.effectiveWalkSpeedMps) &&
+          p.effectiveWalkSpeedMps >= 0.6 &&
+          p.effectiveWalkSpeedMps <= 2.6)) return false;
     if ("warnTargetId" in p && !(p.warnTargetId == null ||
         (isStr(p.warnTargetId) && p.warnTargetId &&
          p.warnTargetId.length <= 128))) return false;
@@ -1768,6 +1796,16 @@ drawObstacle2D(x, y, o, isTarget);
       if (!(o.widthM == null || (isNum(o.widthM) && o.widthM >= 0.05 && o.widthM <= 12))) return false;
       /* heightM：ARKit 牆面 planeExtent.height，舊殼無此欄 */
       if (!(o.heightM == null || (isNum(o.heightM) && o.heightM >= 0.05 && o.heightM <= 12))) return false;
+      /* safetyHalfWidthM/widthTruncated（右牆維修 B）：
+         缺欄（舊殼）放行——unknown 走舊安全直徑縮小
+         fallback；present 必須合規（null=未知放行，
+         數值驗範圍、截斷旗標驗布林），畸形整包無效。 */
+      if ("safetyHalfWidthM" in o && o.safetyHalfWidthM != null &&
+          !(isNum(o.safetyHalfWidthM) &&
+            o.safetyHalfWidthM >= 0 &&
+            o.safetyHalfWidthM <= 6)) return false;
+      if ("widthTruncated" in o && o.widthTruncated != null &&
+          !isBool(o.widthTruncated)) return false;
       if (["clear", "caution", "danger"].indexOf(o.level) < 0) return false;
       if (o.levelRaw !== rawByLevel[o.level]) return false;
       if (!isBool(o.inCorridor) || !isBool(o.tooClose) || !isBool(o.depthUnknown))
