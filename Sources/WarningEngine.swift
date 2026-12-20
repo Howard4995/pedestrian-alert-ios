@@ -573,6 +573,21 @@ final class WarningEngine: ObservableObject {
     }
     @Published private(set) var arWallStatusText = "牆面輔助：關閉（不偵測牆面）"
     @Published private(set) var arWallDistanceM: Double?
+    /// ARKit 模式新鮮度（遮罩解除用）：最近一筆 ARFrame 讀數
+    /// 時刻（單調時鐘）與該筆 tracking 是否 normal。ARKit
+    /// 模式不啟動 AVCapture，cameraReady 永遠 false，遮罩
+    /// 不可以它為解除條件（確定性死鎖）；改以 ARSession
+    /// 運行＋最近讀數為新鮮定義。gateReady 仍恆 false，
+    /// 永不給綠語意不變。
+    @Published private(set) var arWallTrackingNormal = false
+    @Published private(set) var arWallLastReadingUptime: TimeInterval?
+    var arWallModeActive: Bool { isRunning && arWallEnabled }
+    var arWallReadingFresh: Bool {
+        guard arWallModeActive, arWall.isRunning,
+              let t = arWallLastReadingUptime else { return false }
+        let age = ProcessInfo.processInfo.systemUptime - t
+        return age >= 0 && age < 1.2
+    }
     private let arWall = ARKitWallDetector()
     private var arWallDangerActive = false
     func setPiPEnabled(_ enabled: Bool) {
@@ -1180,7 +1195,26 @@ final class WarningEngine: ObservableObject {
                 .object(forKey: "depthBackend") as? String ?? "")
             ?? .yolo26Depth
         if chosenBackend == .depthAnythingV2 {
-            let detectorOK = detector.loadBundled()
+            // 偵測模型仍用下載版（若有），只換深度後端；
+            // 下載偵測載入失敗隔離該版退 bundled。
+            var detectorOK = false
+            if let downloaded =
+                ModelStore.verifiedInstalledModels() {
+                detectorOK = detector.load(
+                    modelURL: downloaded.detectorURL,
+                    version: "downloaded-\(downloaded.version)")
+                if detectorOK {
+                    ModelStore.confirmVersionHealthy(
+                        downloaded.version)
+                } else {
+                    detector.unload()
+                    ModelStore.quarantineFailedVersion(
+                        downloaded.version)
+                }
+            }
+            if !detectorOK {
+                detectorOK = detector.loadBundled()
+            }
             let depthOK = depth.loadBundled(
                 backend: .depthAnythingV2)
             guard detectorOK, depthOK else {
@@ -2364,6 +2398,8 @@ final class WarningEngine: ObservableObject {
             refreshSettingsSnapshot()
             degradedReasons = ["ARKit 牆面模式：YOLO/深度/PiP 已暫停，未偵測到平面不代表無牆"]
             directionBlockedReasons = degradedReasons
+            arWallTrackingNormal = false
+            arWallLastReadingUptime = nil
             arWall.onReading = { [weak self] reading in
                 self?.handleARWallReading(reading)
             }
@@ -2581,6 +2617,11 @@ final class WarningEngine: ObservableObject {
         guard isRunning, arWallEnabled else { return }
         arWallStatusText = reading.statusText
         arWallDistanceM = reading.forwardM
+        arWallTrackingNormal = reading.trackingNormal
+        if reading.isFrameReading {
+            arWallLastReadingUptime =
+                ProcessInfo.processInfo.systemUptime
+        }
         if let dist = reading.forwardM {
             let danger = dist < 1.5 || (arWallDangerActive && dist < 1.8)
             arWallDangerActive = danger
@@ -2652,6 +2693,8 @@ final class WarningEngine: ObservableObject {
         arWall.stop()
         arWallDistanceM = nil
         arWallDangerActive = false
+        arWallTrackingNormal = false
+        arWallLastReadingUptime = nil
         camera.stop()
         // 偵測停止即停用多工相機並 detach PiP preview：
         // camera.stop 已先排入 camera queue，旗標停用在

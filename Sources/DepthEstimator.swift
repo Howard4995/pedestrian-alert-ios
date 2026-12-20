@@ -718,13 +718,13 @@ final class DepthEstimator {
                     Self.log.error("depth-anything relative depth anchoring failed; honest no-depth")
                     return nil
                 }
-                let s = Float(scaleSnapshot)
+                // 錨定已是公尺：不疊 YOLO 尺度倍率。
                 let map = DepthMap(
-                    values: anchored.map { $0 * s },
+                    values: anchored,
                     width: rel.width, height: rel.height,
                     captureT: captureT,
                     validRect: prepared.validRect,
-                    scaleUsed: scaleSnapshot,
+                    scaleUsed: 1.0,
                     scaleCalibrated: false,
                     modelVersion: identitySnapshot,
                     poseTiltDeg: poseTiltDeg,
