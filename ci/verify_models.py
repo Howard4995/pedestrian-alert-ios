@@ -26,7 +26,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 HASH_FILE = ROOT / "ci" / "model_hashes.json"
-MODELS = ["Models/YOLO26n.mlpackage", "Models/YOLO26nDepth.mlpackage"]
+MODELS = ["Models/YOLO26n.mlpackage", "Models/YOLO26nDepth.mlpackage",
+          "Models/DepthAnythingV2SmallF16.mlpackage"]
 
 # Swift 端介面契約（Detector.swift / DepthEstimator.swift validateInterface）：
 # detect 經 Vision 吃 image、回 coordinates+confidence（nms 已烘入）；
@@ -70,6 +71,14 @@ IO_EXPECT = {
         "single_array_output": True,
         "depth_shape": True,
         "class_labels": None,
+    },
+    "Models/DepthAnythingV2SmallF16.mlpackage": {
+        "image_input": ("image", 518, 392),
+        "named_outputs": ["depth"],
+        "single_array_output": False,
+        "depth_shape": False,
+        "class_labels": None,
+        "image_output": True,
     },
 }
 
@@ -359,6 +368,13 @@ def verify_io(models_dir: Path = ROOT / "Models") -> list:
                     f"exactly {sorted(expect['named_outputs'])}")
             check = [(n, outputs[n]) for n in expect["named_outputs"]
                      if n in outputs]
+        if expect.get("image_output"):
+            check = []
+            for out_name in expect["named_outputs"]:
+                feat = outputs.get(out_name)
+                if feat is None or feat.type.WhichOneof("Type") != "imageType":
+                    errors.append(
+                        f"{model}: output '{out_name}' is not image")
         for out_name, feat in check:
             if feat.type.WhichOneof("Type") != "multiArrayType":
                 errors.append(

@@ -2981,7 +2981,8 @@ struct ContentView: View {
                 + "）"
         let depth = !engine.depthOn
             ? "深度輔助：已關閉"
-            : (engine.depthReady ? "深度模型：已載入"
+            : (engine.depthReady
+                ? "深度模型：已載入（\(engine.actualDepthBackend.displayName)\(engine.actualDepthBackend != engine.depthBackend ? "，切換待停止後生效" : "")）"
                                  : "深度模型：尚未就緒")
         return "\(detector) · \(depth)"
     }
@@ -3127,6 +3128,7 @@ struct ContentView: View {
                 .pedNativeCapsule(fill: PedNativeTheme.well)
                 .accessibilityHint("開啟診斷 log，可複製或分享回報")
                 pipToggleRow
+                depthBackendRow
                 arWallToggleRow
             }
         }
@@ -3199,6 +3201,35 @@ struct ContentView: View {
     /// ARKit 牆面實驗模式開關（原生層，預設關）：開啟後
     /// 下次啟動偵測改 ARSession 持有鏡頭，YOLO/深度/PiP
     /// 暫停；<1.5m 警告。未找到平面不代表無牆。
+    /// 深度模型切換（原生層）：YOLO26n-depth（預設、
+    /// metric）與 DepthAnythingV2（相對深度地面錨定、
+    /// 永遠降級）並存，舊模型不刪。偵測中切換下次啟動
+    /// 生效，閒置立即重載。
+    private var depthBackendRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("深度模型")
+                .font(.headline)
+                .foregroundStyle(PedNativeTheme.ink)
+            Picker("深度模型", selection: Binding(
+                get: { engine.depthBackend },
+                set: { engine.depthBackend = $0 })) {
+                Text("YOLO26n-depth").tag(
+                    DepthEstimator.Backend.yolo26Depth)
+                Text("DepthAnythingV2").tag(
+                    DepthEstimator.Backend.depthAnythingV2)
+            }
+            .pickerStyle(.segmented)
+            .frame(minHeight: 44)
+            Text(engine.depthBackend == .depthAnythingV2
+                 ? "DepthAnythingV2：相對深度經地面幾何錨定轉距離，非公尺校準、永遠降級；錨定失敗時誠實無深度。偵測中切換下次啟動生效。"
+                 : "YOLO26n-depth：metric 公尺深度（預設）。切換 DepthAnythingV2 不刪舊模型，隨時切回。")
+                .font(.footnote)
+                .foregroundStyle(PedNativeTheme.ink2)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private var arWallToggleRow: some View {
         VStack(alignment: .leading, spacing: 6) {
             Toggle(isOn: Binding(get: { engine.arWallEnabled },

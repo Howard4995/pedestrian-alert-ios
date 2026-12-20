@@ -62,6 +62,10 @@ targets:
         type: file
         buildPhase: sources
         optional: true
+      - path: Models/DepthAnythingV2SmallF16.mlpackage
+        type: file
+        buildPhase: sources
+        optional: true
       # AppIcon（1024 單尺寸，actool 生成各尺寸進 Assets.car）與
       # privacy manifest 放在 ci/ 下明列引用；缺 icon/privacy 會被
       # CI 產物斷言擋下（Assets.car / PrivacyInfo.xcprivacy 必須進 bundle）。

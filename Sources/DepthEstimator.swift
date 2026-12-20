@@ -21,6 +21,28 @@ import os
 /// 見 unknownObstacles），改以本圖地面比值眾數自適應；但自適應只
 /// 調門檻、不宣稱尺度已校準，降級狀態不因此解除。
 final class DepthEstimator {
+    /// 深度後端（設定切換、並存不刪舊）：
+    /// - yolo26Depth：metric 公尺深度（原有，含下載版成對載入）。
+    /// - depthAnythingV2：Apple DepthAnythingV2SmallF16，相對
+    ///   inverse depth（越大越近、逐幀正規化，非公尺）。進
+    ///   既有公尺管線前以地面幾何做仿射錨定
+    ///   1/z = a·d + b（見 anchorRelativeDepth），錨定失敗
+    ///   誠實回 nil；永不宣稱捲尺校準、永遠降級。
+    enum Backend: String, CaseIterable {
+        case yolo26Depth
+        case depthAnythingV2
+        var displayName: String {
+            switch self {
+            case .yolo26Depth: return "YOLO26n-depth"
+            case .depthAnythingV2: return "DepthAnythingV2"
+            }
+        }
+    }
+    private var backendStorage: Backend = .yolo26Depth
+    var backend: Backend {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return backendStorage
+    }
     private static let log = Logger(subsystem: "pedestrian.native", category: "DepthEstimator")
 
     // 跨執行緒狀態（load 在主執行緒/熱更新、estimate 在 depth
@@ -251,7 +273,10 @@ final class DepthEstimator {
     /// publish 併入 degraded 清單：未校準深度不可支撐 clear，
     /// 距離只能當區間/第二意見。
     var degradedReason: String? {
-        isScaleCalibrated ? nil
+        if backend == .depthAnythingV2 {
+            return "DepthAnythingV2 相對深度經地面幾何錨定，非公尺校準，距離僅供參考"
+        }
+        return isScaleCalibrated ? nil
             : "深度尺度未捲尺校準，深度距離可能偏差達 \(Int(Self.uncalibratedScaleErrorUpperBound * 100))%"
     }
     var isDegraded: Bool { degradedReason != nil }
@@ -272,7 +297,8 @@ final class DepthEstimator {
     /// version 才作廢尺度與校準（新模型尺度特性不同，舊倍率
     /// 本身也不再適用，退回 1.0 未校準）；同 version 重載保留。
     @discardableResult
-    func load(modelURL: URL, version: String) -> Bool {
+    func load(modelURL: URL, version: String,
+              backend: Backend = .yolo26Depth) -> Bool {
         // 序列化（P1）：並行 load（主執行緒 prepare＋watchdog
         // 背景重載＋熱更新）整段互斥，避免新舊模型/版本交錯。
         loadLock.lock(); defer { loadLock.unlock() }
@@ -290,7 +316,7 @@ final class DepthEstimator {
             let compiledURL = ["mlpackage", "mlmodel"].contains(modelURL.pathExtension)
                 ? try MLModel.compileModel(at: modelURL) : modelURL
             let newModel = try MLModel(contentsOf: compiledURL, configuration: config)
-            guard let names = Self.validateInterface(newModel) else {
+            guard let names = Self.validateInterface(newModel, backend: backend) else {
                 Self.log.error("depth model interface invalid (\(version, privacy: .public)), keeping previous model \(self.modelVersion, privacy: .public)")
                 return false
             }
@@ -299,6 +325,7 @@ final class DepthEstimator {
             // 模型：舊尺度/校準宣稱/掃描閘門/凍結指紋全作廢。
             let versionChanged = identity != versionStorage
             model = newModel
+            backendStorage = backend
             versionStorage = identity
             plainVersionStorage = version
             inputName = names.input
@@ -377,9 +404,40 @@ final class DepthEstimator {
     /// 讀錯輸出還宣稱 isReady；改為載入時驗證並記下名稱。
     /// 偵測模型（coordinates+confidence 兩路輸出）誤載進來會
     /// 在此被擋，且不換掉舊深度模型。
-    private static func validateInterface(_ mlModel: MLModel)
+    private static func validateInterface(_ mlModel: MLModel,
+                                          backend: Backend)
         -> (input: String, output: String)? {
         let desc = mlModel.modelDescription
+        if backend == .depthAnythingV2 {
+            // Apple 轉換版契約：恰一路 image 輸入（518×392
+            // 或彈性尺寸，estimate 一律 letterbox 到
+            // 518×392）、恰一路 image 輸出（灰階相對
+            // inverse depth）、無必填非 image 輸入。
+            let imageInputs = desc.inputDescriptionsByName
+                .filter { $0.value.type == .image }
+            guard imageInputs.count == 1,
+                  let input = imageInputs.first,
+                  !desc.inputDescriptionsByName.values.contains(
+                    where: { $0.type != .image && !$0.isOptional })
+            else { return nil }
+            if let c = input.value.imageConstraint,
+               c.pixelsWide > 0, c.pixelsHigh > 0 {
+                guard c.pixelsWide == 518, c.pixelsHigh == 392
+                else { return nil }
+            }
+            let imageOutputs = desc.outputDescriptionsByName
+                .filter { $0.value.type == .image }
+            guard imageOutputs.count == 1,
+                  let output = imageOutputs.first,
+                  desc.outputDescriptionsByName.count == 1
+            else { return nil }
+            if let c = output.value.imageConstraint,
+               c.pixelsWide > 0, c.pixelsHigh > 0 {
+                guard c.pixelsWide == 518, c.pixelsHigh == 392
+                else { return nil }
+            }
+            return (input.key, output.key)
+        }
         let imageInputs = desc.inputDescriptionsByName.filter { $0.value.type == .image }
         guard imageInputs.count == 1, let input = imageInputs.first else { return nil }
         let requiredNonImage = desc.inputDescriptionsByName.values
@@ -440,15 +498,21 @@ final class DepthEstimator {
     }
 
     @discardableResult
-    func loadBundled() -> Bool {
+    func loadBundled(backend: Backend = .yolo26Depth) -> Bool {
         // Xcode 會把 .mlpackage 編成 .mlmodelc 放進 bundle，優先找編譯版
-        guard let url = Bundle.main.url(forResource: "YOLO26nDepth", withExtension: "mlmodelc")
-                ?? Bundle.main.url(forResource: "YOLO26nDepth", withExtension: "mlpackage")
+        let resource = backend == .depthAnythingV2
+            ? "DepthAnythingV2SmallF16" : "YOLO26nDepth"
+        guard let url = Bundle.main.url(forResource: resource, withExtension: "mlmodelc")
+                ?? Bundle.main.url(forResource: resource, withExtension: "mlpackage")
         else {
-            Self.log.error("bundled depth model not found in bundle; keeping previous model \(self.modelVersion, privacy: .public)")
+            Self.log.error("bundled depth model \(resource, privacy: .public) not found in bundle; keeping previous model \(self.modelVersion, privacy: .public)")
             return false
         }
-        return load(modelURL: url, version: "bundled-yolo26n-depth")
+        return load(modelURL: url,
+                    version: backend == .depthAnythingV2
+                        ? "bundled-depth-anything-v2-small-f16"
+                        : "bundled-yolo26n-depth",
+                    backend: backend)
     }
 
     var isReady: Bool {
@@ -468,6 +532,7 @@ final class DepthEstimator {
         defer { loadLock.unlock() }
         stateLock.lock()
         model = nil
+        backendStorage = .yolo26Depth
         versionStorage = "none"
         plainVersionStorage = "none"
         inputName = nil
@@ -513,6 +578,9 @@ final class DepthEstimator {
         /// expectedTiltDeg/RollDeg 核對配對，不符回 unevaluable。
         var poseTiltDeg: Double?
         var poseRollDeg: Double?
+        /// DepthAnythingV2 相對深度經地面錨定轉公尺的圖：
+        /// 永遠降級、不可宣稱校準（isStructurallySane 把關）。
+        var isRelativeAnchored: Bool = false
 
         /// 圖齡（秒）：now 與 captureT 須同鐘（epoch 秒）。
         func ageSeconds(now: TimeInterval) -> TimeInterval { now - captureT }
@@ -527,7 +595,10 @@ final class DepthEstimator {
         /// 這張圖的降級原因（尺度未校準時非 nil），供
         /// WarningEngine 以實際使用的圖判定 degraded。
         var degradedReason: String? {
-            (scaleCalibrated && modelVersion != "none") ? nil
+            if isRelativeAnchored {
+                return "DepthAnythingV2 相對深度經地面幾何錨定，非公尺校準，距離僅供參考"
+            }
+            return (scaleCalibrated && modelVersion != "none") ? nil
                 : "深度尺度未捲尺校準，深度距離可能偏差達 \(Int(DepthEstimator.uncalibratedScaleErrorUpperBound * 100))%"
         }
         /// 結構健全性（P1-6）：尺寸/元素數/validRect/captureT/
@@ -546,6 +617,7 @@ final class DepthEstimator {
                   // 宣稱已校準卻無模型 identity = 宣稱無所綁，
                   // fail-closed 視為不健全（P0-3）。
                   !scaleCalibrated || modelVersion != "none",
+                  !isRelativeAnchored || !scaleCalibrated,
                   poseTiltDeg?.isFinite ?? true,
                   poseRollDeg?.isFinite ?? true
             else { return false }
@@ -578,14 +650,19 @@ final class DepthEstimator {
     /// 走呼叫端退避＋誠實降級。
     func estimate(pixelBuffer: CVPixelBuffer, captureT: TimeInterval,
                   poseTiltDeg: Double? = nil,
-                  poseRollDeg: Double? = nil) -> DepthMap? {
+                  poseRollDeg: Double? = nil,
+                  groundZ: ((Double, Double) -> Double?)? = nil)
+        -> DepthMap? {
         stateLock.lock()
         let model = self.model
         let inputName = self.inputName
         let outputName = self.outputName
         let scaleSnapshot = scaleStorage
+        let backendSnapshot = backendStorage
         // 校準快照成對核對（旗標+scale+identity），不讀半套。
-        let calibratedSnapshot = calibratedStorage
+        // DepthAnything 相對深度永不宣稱校準。
+        let calibratedSnapshot = backendSnapshot == .yolo26Depth
+            && calibratedStorage
             && calibratedScaleStorage == scaleStorage
             && calibratedIdentityStorage == versionStorage
             && versionStorage != "none"
@@ -609,12 +686,17 @@ final class DepthEstimator {
         let desc = model.modelDescription
         guard let input = desc.inputDescriptionsByName[inputName],
               input.type == .image,
-              desc.outputDescriptionsByName[outputName]?.type == .multiArray
+              desc.outputDescriptionsByName[outputName]?.type
+                == (backendSnapshot == .depthAnythingV2
+                    ? .image : .multiArray)
         else {
             Self.log.error("depth model description no longer matches validated interface")
             return nil
         }
-        guard let prepared = letterbox(pixelBuffer, constraint: input.imageConstraint) else {
+        guard let prepared = letterbox(
+            pixelBuffer, constraint: input.imageConstraint,
+            targetSize: backendSnapshot == .depthAnythingV2
+                ? (518, 392) : nil) else {
             return nil   // letterbox 已 os_log 原因
         }
         do {
@@ -622,6 +704,46 @@ final class DepthEstimator {
                 inputName: MLFeatureValue(pixelBuffer: prepared.buffer)
             ])
             let out = try model.prediction(from: provider)
+            if backendSnapshot == .depthAnythingV2 {
+                guard let groundZ,
+                      let rel = Self.relativeDepthValues(
+                        from: out.featureValue(for: outputName)?
+                            .imageBufferValue),
+                      let anchored = Self.anchorRelativeDepth(
+                        rel.values, width: rel.width,
+                        height: rel.height,
+                        validRect: prepared.validRect,
+                        groundZ: groundZ)
+                else {
+                    Self.log.error("depth-anything relative depth anchoring failed; honest no-depth")
+                    return nil
+                }
+                let s = Float(scaleSnapshot)
+                let map = DepthMap(
+                    values: anchored.map { $0 * s },
+                    width: rel.width, height: rel.height,
+                    captureT: captureT,
+                    validRect: prepared.validRect,
+                    scaleUsed: scaleSnapshot,
+                    scaleCalibrated: false,
+                    modelVersion: identitySnapshot,
+                    poseTiltDeg: poseTiltDeg,
+                    poseRollDeg: poseRollDeg,
+                    isRelativeAnchored: true)
+                guard Self.isDepthMapSane(map) else { return nil }
+                let fingerprint = Self.fingerprint(of: map)
+                stateLock.lock()
+                let frozen = captureT <= lastEstimateCaptureT
+                    || (lastEstimateFingerprint != nil
+                        && fingerprint == lastEstimateFingerprint)
+                if !frozen {
+                    lastEstimateCaptureT = captureT
+                    lastEstimateFingerprint = fingerprint
+                }
+                stateLock.unlock()
+                guard !frozen else { return nil }
+                return map
+            }
             guard let arr = out.featureValue(for: outputName)?.multiArrayValue else {
                 Self.log.error("depth output \(outputName, privacy: .public) is not a multiArray")
                 return nil
@@ -712,6 +834,135 @@ final class DepthEstimator {
         } catch {
             Self.log.error("depth prediction failed: \(error.localizedDescription, privacy: .public)")
             return nil
+        }
+    }
+
+    /// DepthAnything 灰階輸出 → 相對 inverse depth 陣列
+    /// （越大越近）。支援 OneComponent16Half/32Float/8，
+    /// 其餘格式回 nil 不猜通道。
+    private static func relativeDepthValues(
+        from buffer: CVPixelBuffer?)
+        -> (values: [Float], width: Int, height: Int)? {
+        guard let buffer else { return nil }
+        let w = CVPixelBufferGetWidth(buffer)
+        let h = CVPixelBufferGetHeight(buffer)
+        guard w >= 8, h >= 8, w <= 2048, h <= 2048 else { return nil }
+        guard CVPixelBufferLockBaseAddress(buffer, .readOnly)
+                == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer)
+        else { return nil }
+        let rowBytes = CVPixelBufferGetBytesPerRow(buffer)
+        var values = [Float](repeating: 0, count: w * h)
+        switch CVPixelBufferGetPixelFormatType(buffer) {
+        case kCVPixelFormatType_OneComponent16Half:
+            for y in 0..<h {
+                let row = base.advanced(by: y * rowBytes)
+                    .assumingMemoryBound(to: UInt16.self)
+                for x in 0..<w {
+                    values[y * w + x] =
+                        Float(Float16(bitPattern: row[x]))
+                }
+            }
+        case kCVPixelFormatType_OneComponent32Float:
+            for y in 0..<h {
+                let row = base.advanced(by: y * rowBytes)
+                    .assumingMemoryBound(to: Float.self)
+                for x in 0..<w { values[y * w + x] = row[x] }
+            }
+        case kCVPixelFormatType_OneComponent8:
+            for y in 0..<h {
+                let row = base.advanced(by: y * rowBytes)
+                    .assumingMemoryBound(to: UInt8.self)
+                for x in 0..<w {
+                    values[y * w + x] = Float(row[x]) / 255
+                }
+            }
+        default:
+            log.error("depth-anything output pixel format unsupported")
+            return nil
+        }
+        return (values, w, h)
+    }
+
+    /// 相對 inverse depth → 公尺 z：以走廊地面像素的預期
+    /// 地面 z 仿射錨定 1/z = a·d + b（disparity 空間仿射
+    /// 是相對深度對齊的標準做法）。穩健擬合：迭代最小
+    /// 平方＋正殘差（障礙比地面近、d 偏大）剔除。樣本
+    /// 不足、a≤0、殘差過大一律回 nil（誠實無深度），
+    /// 不用假設尺度硬湊公尺。
+    private static func anchorRelativeDepth(
+        _ rel: [Float], width w: Int, height h: Int,
+        validRect: CGRect,
+        groundZ: (Double, Double) -> Double?) -> [Float]? {
+        var samples: [(d: Double, invZ: Double)] = []
+        let xLo = Int(Double(validRect.minX) * Double(w))
+        let xHi = Int(Double(validRect.maxX) * Double(w))
+        let yLo = Int(Double(validRect.minY) * Double(h))
+        let yHi = Int(Double(validRect.maxY) * Double(h))
+        guard xHi > xLo, yHi > yLo else { return nil }
+        for y in stride(from: yLo, to: yHi, by: 2) {
+            for x in stride(from: xLo, to: xHi, by: 2) {
+                let u = (Double(x) + 0.5) / Double(w)
+                let v = (Double(y) + 0.5) / Double(h)
+                let cu = (u - Double(validRect.minX))
+                    / Double(validRect.width)
+                let cv = (v - Double(validRect.minY))
+                    / Double(validRect.height)
+                guard (0.32...0.68).contains(cu),
+                      (0.52...0.98).contains(cv),
+                      let z = groundZ(cu, cv),
+                      z.isFinite, (0.5...8).contains(z)
+                else { continue }
+                let d = Double(rel[y * w + x])
+                guard d.isFinite else { continue }
+                samples.append((d, 1 / z))
+            }
+        }
+        guard samples.count >= 200 else { return nil }
+        let invRange = (samples.map(\.invZ).max() ?? 0)
+            - (samples.map(\.invZ).min() ?? 0)
+        guard invRange > 0.15 else { return nil }
+        var keep = samples
+        var a = 0.0, b = 0.0
+        for _ in 0..<6 {
+            let n = Double(keep.count)
+            guard keep.count >= 120 else { return nil }
+            let md = keep.reduce(0) { $0 + $1.d } / n
+            let mi = keep.reduce(0) { $0 + $1.invZ } / n
+            var sdd = 0.0, sdi = 0.0
+            for s in keep {
+                sdd += (s.d - md) * (s.d - md)
+                sdi += (s.d - md) * (s.invZ - mi)
+            }
+            guard sdd > 1e-9 else { return nil }
+            a = sdi / sdd
+            b = mi - a * md
+            guard a > 0, a.isFinite, b.isFinite else { return nil }
+            let residuals = keep.map { $0.invZ - (a * $0.d + b) }
+            let sorted = residuals.map(abs).sorted()
+            let mad = sorted[sorted.count / 2]
+            let tol = max(0.04, mad * 4)
+            // 障礙比地面近 → d 偏大 → residual 為負，
+            // 負側剔得更嚴。
+            let next = zip(keep, residuals).filter {
+                $0.1 > -tol * 0.7 && $0.1 < tol
+            }.map(\.0)
+            if next.count == keep.count { keep = next; break }
+            keep = next
+        }
+        guard keep.count >= 120,
+              Double(keep.count) >= Double(samples.count) * 0.35
+        else { return nil }
+        let finalRes = keep.map { abs($0.invZ - (a * $0.d + b)) }
+            .sorted()
+        guard finalRes[finalRes.count / 2] < 0.06 else {
+            return nil
+        }
+        return rel.map { d in
+            let inv = a * Double(d) + b
+            guard inv.isFinite, inv > 0.03 else { return 0 }
+            return Float(min(max(1 / inv, 0.1), 30))
         }
     }
 
@@ -808,7 +1059,8 @@ final class DepthEstimator {
     /// 時直接沿用、validRect 為全幅。失敗回 nil 並 os_log，
     /// 呼叫端退避，不可退回直接塞原緩衝。
     private func letterbox(_ src: CVPixelBuffer,
-                                  constraint: MLImageConstraint?)
+                                  constraint: MLImageConstraint?,
+                                  targetSize: (Int, Int)? = nil)
         -> (buffer: CVPixelBuffer, validRect: CGRect)? {
         let sw = CVPixelBufferGetWidth(src), sh = CVPixelBufferGetHeight(src)
         guard sw > 0, sh > 0 else {
@@ -818,8 +1070,12 @@ final class DepthEstimator {
         // 固定尺寸模型（bundled 640×640，validateInterface 已
         // 把關）取 constraint；彈性尺寸分支僅防禦性保留，
         // 契約模型不會走到（載入時已拒彈性尺寸）。
-        let tw = (constraint?.pixelsWide ?? 0) > 0 ? constraint!.pixelsWide : sw
-        let th = (constraint?.pixelsHigh ?? 0) > 0 ? constraint!.pixelsHigh : sh
+        let tw = targetSize?.0
+            ?? ((constraint?.pixelsWide ?? 0) > 0
+                ? constraint!.pixelsWide : sw)
+        let th = targetSize?.1
+            ?? ((constraint?.pixelsHigh ?? 0) > 0
+                ? constraint!.pixelsHigh : sh)
         // 目標格式取 constraint（RGB 模型通常 32ARGB）；只支援
         // 32-bit 四通道格式做通道重排，其餘退回 BGRA 交 CoreML 轉換。
         let wanted = constraint?.pixelFormatType ?? kCVPixelFormatType_32BGRA

@@ -559,6 +559,18 @@ final class WarningEngine: ObservableObject {
     @Published var arWallEnabled: Bool = false {
         didSet { UserDefaults.standard.set(arWallEnabled, forKey: "arWallEnabled") }
     }
+    /// 深度模型選擇（並存切換、持久化）：預設 YOLO26n-depth
+    /// （metric、含下載版）；DepthAnythingV2 為相對深度經
+    /// 地面錨定、永遠降級。偵測中切換下次啟動生效，閒置
+    /// 立即重載。舊模型不刪、隨時切回。
+    @Published var depthBackend: DepthEstimator.Backend = .yolo26Depth {
+        didSet {
+            UserDefaults.standard.set(depthBackend.rawValue,
+                                      forKey: "depthBackend")
+            guard depthBackend != oldValue, !isRunning else { return }
+            reloadModelsFromStoreIfIdle()
+        }
+    }
     @Published private(set) var arWallStatusText = "牆面輔助：關閉（不偵測牆面）"
     @Published private(set) var arWallDistanceM: Double?
     private let arWall = ARKitWallDetector()
@@ -1159,6 +1171,27 @@ final class WarningEngine: ObservableObject {
         defer { modelPairLoadLock.unlock() }
         beginModelSwap()
         defer { endModelSwap() }
+        // DepthAnythingV2 模式：bundled 偵測 + bundled
+        // DepthAnything 成對載入（下載版深度是 YOLO 深度，
+        // 不混搭）；任一失敗卸雙顆誠實未就緒，不自動切回
+        // YOLO 深度冒充使用者選擇。
+        let chosenBackend = DepthEstimator.Backend(
+            rawValue: UserDefaults.standard
+                .object(forKey: "depthBackend") as? String ?? "")
+            ?? .yolo26Depth
+        if chosenBackend == .depthAnythingV2 {
+            let detectorOK = detector.loadBundled()
+            let depthOK = depth.loadBundled(
+                backend: .depthAnythingV2)
+            guard detectorOK, depthOK else {
+                detector.unload()
+                depth.unload()
+                Self.log.error(
+                    "depth-anything paired load failed (detector=\(detectorOK, privacy: .public) depth=\(depthOK, privacy: .public)); unloaded both")
+                return (false, false)
+            }
+            return (true, true)
+        }
         // 最多試 active＋previous 兩版下載版（外加防
         // verified 回傳同版的保險上限）：每版成對試載，
         // 任一失敗隔離後重取下一版，不混搭、不留壞版。
@@ -1212,6 +1245,9 @@ final class WarningEngine: ObservableObject {
     /// none），供 UI 呈現模型來源。
     var detectorModelVersion: String { detector.modelVersion }
     var depthModelVersion: String { depth.modelVersion }
+    /// 實際載入的深度後端（與使用者選擇 depthBackend
+    /// 可能不同：偵測中切換待停止後重載）。
+    var actualDepthBackend: DepthEstimator.Backend { depth.backend }
 
     /// 模型下載完成後閒置 reload（偵測中不換模型）：
     /// 背景成對載入下載版，任一失敗卸雙顆、隔離該版
@@ -1632,6 +1668,9 @@ final class WarningEngine: ObservableObject {
         // PiP 開關預設關：無紀錄/損壞值一律關，不自動浮窗。
         pipEnabled = d.object(forKey: "pipEnabled") as? Bool ?? false
         arWallEnabled = d.object(forKey: "arWallEnabled") as? Bool ?? false
+        depthBackend = DepthEstimator.Backend(
+            rawValue: d.object(forKey: "depthBackend") as? String ?? "")
+            ?? .yolo26Depth
         refreshSettingsSnapshot()
         // 生命週期 fail-closed 觀察者在 init 就裝（不依賴
         // ContentView 掛載/scenePhase）：inactive 暫停、
@@ -1782,6 +1821,7 @@ final class WarningEngine: ObservableObject {
         // 關）didSet 不觸發，殘留 phase 在此強制清理。
         pipEnabled = false
         arWallEnabled = false
+        depthBackend = .yolo26Depth
         forceClearPiPState()
         // 清設定含撤銷校準宣稱：depthScale 本來就是 1.0 時
         // didSet 同值不撤銷，須在此明示（第3輪整合）。
@@ -2665,6 +2705,11 @@ final class WarningEngine: ObservableObject {
         updatePiPWarningBanner()   // 保留浮窗時送降級，不停舊等級
         clearDirectionLock()
         clearTrackingState(resetTrackIDs: true)
+        // 偵測中切換深度後端：停止後立即重載，下次啟動
+        // 即新後端（文案承諾）。
+        if depth.backend != depthBackend {
+            reloadModelsFromStoreIfIdle()
+        }
     }
 
     /// 清全部追蹤/深度快取狀態（stop 與相機中斷共用）。
@@ -6689,10 +6734,16 @@ final class WarningEngine: ObservableObject {
                 calibratedModelVersion: scaleCalibratedModelVersion)
             // 擷取姿態隨圖保存（第5輪整合）：poseMismatch
             // 檢查以此核對，姿態配錯的圖回 unevaluable。
+            let geo = pose.geometry
             let map = self.depth.estimate(
                 pixelBuffer: buffer, captureT: now,
                 poseTiltDeg: pose.tiltDeg,
-                poseRollDeg: pose.rollDeg)
+                poseRollDeg: pose.rollDeg,
+                groundZ: { u, v in
+                    geo.expectedGroundZ(
+                        vBottom: v, tiltDeg: pose.tiltDeg,
+                        uCenter: u, rollDeg: pose.rollDeg)
+                })
             let finishedAt = Date().timeIntervalSince1970
             self.depthLock.lock()
             // 物理返回必回收計數（無論結果是否被作廢）：

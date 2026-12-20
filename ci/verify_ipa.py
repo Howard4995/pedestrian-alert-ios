@@ -46,6 +46,7 @@ MIN_IPA_BYTES = 5_000_000
 MLMODELC_WEIGHT_MIN = {
     "YOLO26n.mlmodelc": 2_000_000,
     "YOLO26nDepth.mlmodelc": 4_000_000,
+    "DepthAnythingV2SmallF16.mlmodelc": 20_000_000,
 }
 
 # .app 頂層 allowlist（執行檔名另以 app 名加入）。*.lproj 允許
@@ -54,6 +55,7 @@ MLMODELC_WEIGHT_MIN = {
 APP_TOP_LEVEL_ALLOWED = {
     "Info.plist", "PkgInfo", "Assets.car", "PrivacyInfo.xcprivacy",
     "WebUI", "YOLO26n.mlmodelc", "YOLO26nDepth.mlmodelc",
+    "DepthAnythingV2SmallF16.mlmodelc",
     "AppIcon60x60@2x.png", "AppIcon76x76@2x~ipad.png",
 }
 WEBUI_ALLOWED = {"index.html", "style.css", "bridge.js",
@@ -234,6 +236,7 @@ def main() -> int:
         prefix + "PrivacyInfo.xcprivacy",
         prefix + "YOLO26n.mlmodelc/coremldata.bin",
         prefix + "YOLO26nDepth.mlmodelc/coremldata.bin",
+        prefix + "DepthAnythingV2SmallF16.mlmodelc/coremldata.bin",
         prefix + "WebUI/index.html",
         prefix + "WebUI/style.css",
         prefix + "WebUI/bridge.js",

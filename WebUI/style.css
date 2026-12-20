@@ -286,7 +286,7 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
 .bev-wrap canvas.bev{ position:absolute; inset:0; width:100%; height:100%;
   border:0; border-radius:0; }
 .bev-wrap canvas.bev3d{ z-index:0; }
-.bev-wrap canvas#bev{ z-index:1; pointer-events:none; }
+.bev-wrap canvas#bev{ z-index:1; pointer-events:none; background:transparent; }
 .bev-wrap.danger{ border-color:var(--danger-border);
   box-shadow:0 0 0 3px var(--danger-bg), var(--shadow-panel); }
 .bev-wrap.caution{ border-color:var(--caution-border);

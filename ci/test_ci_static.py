@@ -106,6 +106,8 @@ def build_ipa(path, exec_data=None, exec_mode=0o100755, plist=None,
     detect_wmin = verify_ipa.MLMODELC_WEIGHT_MIN["YOLO26n.mlmodelc"]
     depth_wmin = verify_ipa.MLMODELC_WEIGHT_MIN[
         "YOLO26nDepth.mlmodelc"]
+    da_wmin = verify_ipa.MLMODELC_WEIGHT_MIN[
+        "DepthAnythingV2SmallF16.mlmodelc"]
     for rel, data in [
             ("YOLO26n.mlmodelc/coremldata.bin", b"x" * 100),
             ("YOLO26n.mlmodelc/analytics/coremldata.bin", b"x" * 50),
@@ -123,7 +125,12 @@ def build_ipa(path, exec_data=None, exec_mode=0o100755, plist=None,
              b"x" * 50),
             ("YOLO26nDepth.mlmodelc/model.mil", b"mil"),
             ("YOLO26nDepth.mlmodelc/weights/weight.bin",
-             b"\x00" * (depth_wmin + 10))]:
+             b"\x00" * (depth_wmin + 10)),
+            ("DepthAnythingV2SmallF16.mlmodelc/coremldata.bin",
+             b"x" * 100),
+            ("DepthAnythingV2SmallF16.mlmodelc/model.mil", b"mil"),
+            ("DepthAnythingV2SmallF16.mlmodelc/weights/weight.bin",
+             b"\x00" * (da_wmin + 10))]:
         entries[prefix + rel] = (data, 0o100644)
     entries.update(extra or {})
     # ZIP_STORED：合成權重是零 bytes，壓縮後 IPA 會小於
@@ -291,11 +298,20 @@ class ModelShapeTests(unittest.TestCase):
             "depth", "var_1249", [1, 1, 416, 416], True))
 
     def test_io_expect_both_640(self):
-        # 偵測＋深度輸入契約同為 640x640（舊 416 偵測模型
-        # 由 image_input 斷言拒載，與 Detector.inputSide 一致）
-        for expect in verify_models.IO_EXPECT.values():
-            self.assertEqual(expect["image_input"],
-                             ("image", 640, 640))
+        # YOLO 偵測＋深度輸入契約同為 640x640；
+        # DepthAnythingV2 為 Apple 518x392 image 輸入/輸出。
+        self.assertEqual(
+            verify_models.IO_EXPECT[
+                "Models/YOLO26n.mlpackage"]["image_input"],
+            ("image", 640, 640))
+        self.assertEqual(
+            verify_models.IO_EXPECT[
+                "Models/YOLO26nDepth.mlpackage"]["image_input"],
+            ("image", 640, 640))
+        da = verify_models.IO_EXPECT[
+            "Models/DepthAnythingV2SmallF16.mlpackage"]
+        self.assertEqual(da["image_input"], ("image", 518, 392))
+        self.assertTrue(da["image_output"])
 
     def test_detect_shapes(self):
         self.assertEqual(verify_models._shape_errors(

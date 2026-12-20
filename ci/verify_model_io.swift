@@ -38,6 +38,7 @@ struct Expect {
     /// 恰一路 multiArray 輸出、名稱不限（深度模型）。
     let singleArrayOutput: Bool
     let isDepth: Bool
+    var imageOutput: Bool = false
 }
 
 let expects: [String: Expect] = [
@@ -47,6 +48,10 @@ let expects: [String: Expect] = [
     "YOLO26nDepth": Expect(imageWidth: 640, imageHeight: 640,
                            namedOutputs: [],
                            singleArrayOutput: true, isDepth: true),
+    "DepthAnythingV2SmallF16": Expect(
+        imageWidth: 518, imageHeight: 392,
+        namedOutputs: ["depth"], singleArrayOutput: false,
+        isDepth: false, imageOutput: true),
 ]
 
 /// COCO 80 類順序契約，須與 Sources/Detector.swift 的
@@ -225,6 +230,21 @@ func syntheticInference(base: String, model: MLModel, expect: Expect) {
             + "\(result.featureNames.sorted()) != declared "
             + "\(declared.keys.sorted())")
     }
+    if expect.imageOutput {
+        guard let value = result.featureValue(for: "depth"),
+              value.type == .image,
+              let buf = value.imageBufferValue else {
+            fail("\(base): prediction output 'depth' is not image")
+            return
+        }
+        let w = CVPixelBufferGetWidth(buf)
+        let h = CVPixelBufferGetHeight(buf)
+        if w != 518 || h != 392 {
+            fail("\(base): depth image is \(w)x\(h), expected 518x392")
+        }
+        print("[infer] \(base).depth: image \(w)x\(h) format=\(CVPixelBufferGetPixelFormatType(buf))")
+        return
+    }
     var actualShapes: [String: [Int]] = [:]
     for name in result.featureNames.sorted() {
         guard let value = result.featureValue(for: name),
@@ -328,7 +348,7 @@ let bases = paths.map {
     URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent
 }
 if Set(bases) != Set(expects.keys) || bases.count != expects.count {
-    fail("expected exactly one YOLO26n and one YOLO26nDepth path, "
+    fail("expected exactly YOLO26n, YOLO26nDepth and DepthAnythingV2SmallF16 paths, "
         + "got \(bases)")
 }
 
@@ -430,7 +450,7 @@ for path in paths {
                 + "\(rowCounts.sorted()) (nms output contract broken)")
         }
     }
-    if !expect.isDepth {
+    if !expect.isDepth && !expect.imageOutput {
         // classLabels 恰為 COCO 80 順序（Detector 載入契約）：
         // 缺失/非字串/數量或順序不符都在 archive 前擋下，
         // 不等真機拒載失明。深度模型不驗標籤（無此契約）。
@@ -492,7 +512,7 @@ for path in paths {
                 + "on device")
         }
     }
-    for (name, output) in check {
+    for (name, output) in check where !expect.imageOutput {
         guard output.type == .multiArray,
               let constraint = output.multiArrayConstraint else {
             fail("\(base): output '\(name)' is \(output.type), "
