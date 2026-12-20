@@ -37,8 +37,8 @@ struct PreviewOverlay: View {
     var isPaused: Bool? = nil
     var onClose: () -> Void
 
-    static let width: CGFloat = 124
-    static let height: CGFloat = 165
+    static let width: CGFloat = 104
+    static let height: CGFloat = 139
     private let cornerRadius: CGFloat = 14
     /// 暫停灰藍（對齊 bannerColor.notReady / .bev-wrap.paused）。
     private let pausedColor = Color(red: 0.49, green: 0.58, blue: 0.66)
@@ -390,7 +390,7 @@ struct PreviewOverlayModifier: ViewModifier {
     /// 從 safe area 上緣起算。預設 69 = WebUI banner(≥52)+gap(7)+pip inset(10)，
     /// 對齊 BEV 右上而非螢幕右上（不蓋狀態帶）。banner 變兩行時
     /// BEV 會下移、此值不跟隨，精確對齊需 JS 回報 bevWrap rect。
-    var topPadding: CGFloat = 69
+    var topPadding: CGFloat = 64
     /// 預設 20 = WebUI body 右 padding(10)+pip inset(10)。
     var trailingPadding: CGFloat = 20
     /// 宿主有全螢幕覆蓋（網頁設定 sheet / boot loader）時可暫時壓掉，
