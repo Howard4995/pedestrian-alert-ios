@@ -68,13 +68,13 @@ DEFAULT_DIST_REPO = "Howard4995/pedestrian-alert-dist"
 # Basic model I/O contract (sync: Detector/DepthEstimator
 # validateInterface + ci/verify_models.py IO_EXPECT). Both
 # models take exactly one required image input named "image"
-# at imgsz 640x640; detector outputs exactly coordinates +
+# detector 640x640 / depth 768x768; detector outputs coordinates +
 # confidence, depth exactly one multiArray output (any name).
 # Checked dependency-free by parsing the CoreML spec protobuf
 # (model.mlmodel field 2 = description, inputs field 1,
 # outputs field 10) so a wrong-imgsz / swapped / renamed
 # model is refused at pack/verify time, not on device.
-MODEL_INPUT_SIDE = 640
+MODEL_INPUT_SIDES = {"detector": 640, "depth": 768}
 # FeatureType oneof field numbers in the CoreML spec proto.
 _FT_DOUBLE = 2
 _FT_IMAGE = 4
@@ -276,7 +276,7 @@ def _package_manifest_errors(manifest_path: Path, label: str):
 def _model_io_errors(manifest_path: Path, mlmodel_path: Path,
                      weight_size: int, kind: str, label: str):
     """Basic I/O check: Manifest structure + spec input/output
-    names, image imgsz 640, output kinds/shapes. Returns a
+    names, image imgsz by kind, output kinds/shapes. Returns a
     list of errors (empty = ok). Full interface validation
     (class labels, NMS ranges, smoke inference) remains
     ci/verify_model_io.swift + on-device load smoke."""
@@ -307,7 +307,7 @@ def _model_io_errors(manifest_path: Path, mlmodel_path: Path,
     except Exception as exc:
         return errors + [f"{label}: model.mlmodel spec "
                          f"unparseable: {exc}"]
-    # Inputs: exactly one required image named "image" 640x640;
+    # Inputs: exactly one required image named "image" (detector 640 / depth 768);
     # detector may add optional iou/confidence thresholds only.
     image_inputs = [(name, tf) for name, tf, _o in inputs
                     if _feature_kind(tf) == _FT_IMAGE]
@@ -317,10 +317,11 @@ def _model_io_errors(manifest_path: Path, mlmodel_path: Path,
             f"'image', inputs={sorted(n for n, _t, _o in inputs)}")
     else:
         width, height = _image_size(image_inputs[0][1])
-        if (width, height) != (MODEL_INPUT_SIDE, MODEL_INPUT_SIDE):
+        side = MODEL_INPUT_SIDES[kind]
+        if (width, height) != (side, side):
             errors.append(
                 f"{label}: image input is {width}x{height}, "
-                f"expected {MODEL_INPUT_SIDE}x{MODEL_INPUT_SIDE} "
+                f"expected {side}x{side} "
                 "(wrong imgsz?)")
     allowed_optional = {"iouThreshold", "confidenceThreshold"} \
         if kind == "detector" else set()
@@ -358,12 +359,12 @@ def _model_io_errors(manifest_path: Path, mlmodel_path: Path,
         if kind == "depth" and shape:
             if not 2 <= len(shape) <= 4 or any(
                     d not in (1, -1) for d in shape[:-2]) or any(
-                    d not in (MODEL_INPUT_SIDE, -1)
+                    d not in (MODEL_INPUT_SIDES["depth"], -1)
                     for d in shape[-2:]):
                 errors.append(
                     f"{label}: depth output shape {shape}, "
-                    f"expected [.., {MODEL_INPUT_SIDE}, "
-                    f"{MODEL_INPUT_SIDE}] (wrong imgsz?)")
+                    f"expected [.., {MODEL_INPUT_SIDES['depth']}, "
+                    f"{MODEL_INPUT_SIDES['depth']}] (wrong imgsz?)")
     return errors
 
 
@@ -419,7 +420,7 @@ def cmd_pack(args) -> None:
     _check_package(detector, "detector .mlpackage")
     _check_package(depth, "depth .mlpackage")
     # Basic I/O check before signing (Manifest structure,
-    # image imgsz 640, input/output names/kinds): a swapped
+    # image imgsz by kind, input/output names/kinds): a swapped
     # or wrong-imgsz model must die here, not on device.
     io_errors = []
     for pkg, kind, label in (

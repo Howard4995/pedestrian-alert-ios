@@ -23,7 +23,7 @@ import Foundation
 ///   不可預先加 bias（會雙重套用）。maxTiltDeg 回傳的是 raw tilt 上限
 ///   （已扣 bias）。無 tilt 輸入的 API（visibleHalfWidthM / displayRange /
 ///   lateral 退回近似）不涉及 bias，文件各有註明。
-/// - imgsz 定案 640/640：正規化座標與 FOV/距離換算式不因
+/// - imgsz 偵測 640／深度 768：正規化座標與 FOV/距離換算式不因
 ///   imgsz 改變（letterbox validRect 反解同式），但偵測框底
 ///   量化/小物可見性與深度取樣解析度改變，框底分布與深度
 ///   尺度可能位移——須對 640 偵測＋深度重做捲尺校準（幾何

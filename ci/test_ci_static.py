@@ -287,18 +287,18 @@ class VerifyIpaTests(unittest.TestCase):
 class ModelShapeTests(unittest.TestCase):
     def test_depth_any_name_shape_ok(self):
         # var_1249 是 bundled 實檔輸出名；形狀規則不認名稱。
-        # 定案 imgsz 640：640 深度輸出必須通過。
+        # 官方 imgsz 768：768 深度輸出必須通過。
         self.assertEqual(
             verify_models._shape_errors(
-                "depth", "var_1249", [1, 1, 640, 640], True), [])
+                "depth", "var_1249", [1, 1, 768, 768], True), [])
 
     def test_depth_wrong_imgsz_fails(self):
-        # 舊 416 深度模型與 640 契約不相容，必須 fail-closed
+        # 舊 640 深度模型與 768 契約不相容，必須 fail-closed
         self.assertTrue(verify_models._shape_errors(
-            "depth", "var_1249", [1, 1, 416, 416], True))
+            "depth", "var_1249", [1, 1, 640, 640], True))
 
-    def test_io_expect_both_640(self):
-        # YOLO 偵測＋深度輸入契約同為 640x640；
+    def test_io_expect_detect640_depth768(self):
+        # YOLO 偵測 640x640、深度 768x768；
         # DepthAnythingV2 為 Apple 518x392 image 輸入/輸出。
         self.assertEqual(
             verify_models.IO_EXPECT[
@@ -307,7 +307,7 @@ class ModelShapeTests(unittest.TestCase):
         self.assertEqual(
             verify_models.IO_EXPECT[
                 "Models/YOLO26nDepth.mlpackage"]["image_input"],
-            ("image", 640, 640))
+            ("image", 768, 768))
         da = verify_models.IO_EXPECT[
             "Models/DepthAnythingV2SmallF16.mlpackage"]
         self.assertEqual(da["image_input"], ("image", 518, 392))
@@ -1788,7 +1788,7 @@ class DistWebuiSyncTests(unittest.TestCase):
     repo 現況必須通過（防誤殺）。"""
 
     TRIO = {
-        "index.html": "深度 640×640 輸入".encode("utf-8"),
+        "index.html": "深度 768×768 輸入".encode("utf-8"),
         "style.css": b"css{}",
         "bridge.js": (b"var STALE_STATE_MS = 1200;\n"
                       b"return live <= 1200;\n"),

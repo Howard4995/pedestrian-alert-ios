@@ -67,7 +67,7 @@
   有效值 gap+ratio 跨參數規則）、dist↔WebUI 同步（根與
   packs/<根版號>/ 三檔逐檔 sha256 等於現行 WebUI 三檔，
   內容漂移即紅；關鍵契約 bridge 圖齡 1200ms、index 深度
-  640×640 文案，兩邊一起退回 900/416 亦紅）、
+  768×768 文案，兩邊一起退回 900/640 亦紅）、
   同步常數交叉比對（hotupdate.py / HotUpdate.swift / project.yml /
   README 託管 URL 與殼版號；版號同步：py MINIMUM_PACK_VERSION
   == Swift minimumPackVersion、py BUNDLED_PACK_VERSION ==
@@ -2715,7 +2715,7 @@ def dist_layout_errors(base: Path, consts: dict,
 # - bridge.js 圖齡上限 1200ms（鏡像原生
 #   DepthEstimator.maxDepthAgeSeconds=1.2s）：STALE_STATE_MS
 #   恰一處 = 1200、depthFresh 判定 <= 1200，不得殘留 900。
-# - index.html 深度模型文案 640×640（YOLO26n-depth 640
+# - index.html 深度模型文案 768×768（YOLO26n-depth 768
 #   輸入），不得殘留 416×416 舊文案。
 # 契約值變更（原生改圖齡/換模型尺寸）須同步改這裡與
 # WebUI/dist，CI 紅是刻意的提醒，不是誤報。
@@ -2740,11 +2740,11 @@ def _webui_contract_errors(label: str, bridge: bytes,
             "'<= 1200' with no '<= 900' residue (1200ms depth-age "
             "contract)")
     index_text = index.decode("utf-8", errors="replace")
-    if "640×640" not in index_text or "416×416" in index_text:
+    if "768×768" not in index_text or "640×640" in index_text:
         errs.append(
             f"{label} index.html depth-model copy must state "
-            "640×640 with no 416×416 residue (YOLO26n-depth "
-            "640-input contract)")
+            "768×768 with no 640×640 residue (YOLO26n-depth "
+            "768-input contract)")
     return errs
 
 
@@ -3393,7 +3393,7 @@ def main() -> int:
           "privacy/icon/delegate signatures/model-verify script/"
           "hotupdate sync constants incl. minimum/bundled "
           "version sync/seed shape/dist root layout (absent = "
-          "fail)/dist-WebUI trio sync + 1200ms/640 contract/"
+          "fail)/dist-WebUI trio sync + 1200ms/768 contract/"
           "bridge contract tests + public dist repo job in "
           "workflow + hotupdate state machine harness/stub)")
     return 0

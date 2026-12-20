@@ -118,17 +118,17 @@ final class DepthEstimator {
     }
 
     /// 深度模型輸入邊長契約（ci/convert_models.py 鎖 depth
-    /// imgsz 640，定案推翻先前 416：720×1280 內容 360×640，
+    /// imgsz 768（Ultralytics 官方訓練/建議尺寸）：720×1280 內容 432×768，
     /// 細柱/落差邊緣與深度取樣解析度優先；像素量為 416 的
     /// 約 2.37 倍，排程因此降頻，見 WarningEngine
     /// scheduleDepthIfDue）。舊 416 模型與新殼不相容：
     /// validateInterface 尺寸不符即拒載（保留舊模型/誠實
     /// 降級），不得默默以錯尺寸推論或錯位還原座標。
-    static let inputSide = 640
+    static let inputSide = 768
     /// 深度圖最大可用年齡（秒），以擷取時間 captureT 判定、不用
     /// 推論完成/入庫時間。舊版 2.5s→1.2s：步行 1.4m/s 已移動
     /// 3.5m/1.7m，舊圖距離進融合/TTC 會系統性高估剩餘距離。
-    /// 640 較重，nominal 擷取間隔約 0.7s（約 1.4Hz）＋推論
+    /// 768 較重，nominal 擷取間隔約 0.7s（約 1.4Hz）＋推論
     /// 耗時，正常圖齡上限約「間隔＋推論耗時」，故定 1.2s
     /// （步行移動約 1.68m，靠圖齡步速補償與偏近融合吸收；
     /// 再放寬會讓舊圖距離系統性高估）。serious/critical
@@ -550,8 +550,8 @@ final class DepthEstimator {
 
     /// 深度圖：row-major 公尺值（已乘 scale），附寬高與擷取時間。
     /// validRect：letterbox 後原圖內容在深度圖中的正規化區域
-    /// （原點左上，0–1）。720×1280 → 640×640 時內容為中央
-    /// 360×640，validRect = x 140/640、寬 360/640、高 1；
+    /// （原點左上，0–1）。720×1280 → 768×768 時內容為中央
+    /// 432×768，validRect = x 168/768、寬 432/768、高 1；
     /// pad 區深度值無意義，座標換算必須經 validRect 還原，
     /// 不可把相機正規化座標直接索引深度圖（舊版橫向壓縮錯位）。
     struct DepthMap {
@@ -640,7 +640,7 @@ final class DepthEstimator {
 
     /// 同步推論（呼叫端降頻＋退避，跑在獨立 depth queue，見 WarningEngine）。
     /// 輸入/輸出名稱為 load 時驗證記下的那一路，不再逐幀猜。
-    /// P0：相機緩衝 720×1280 不可直接塞固定 640×640 輸入——CoreML
+    /// P0：相機緩衝 720×1280 不可直接塞固定 768×768 輸入——CoreML
     /// 對尺寸不符會 throw（或未驗證地拉伸），深度永遠失敗。先依
     /// imageConstraint 的目標尺寸 letterbox（保長寬比、灰 pad 114，
     /// 對齊 YOLO 訓練前處理），並把變換記進 DepthMap.validRect。
@@ -763,7 +763,7 @@ final class DepthEstimator {
             }
             let h = shape[shape.count - 2], w = shape[shape.count - 1]
             // 實際輸出須恰為契約尺寸（宣告 -1 彈性維度在此
-            // 把關；舊 416 圖不得入庫以 640 幾何還原）。
+            // 把關；舊尺寸圖不得入庫以 768 幾何還原）。
             guard w == Self.inputSide, h == Self.inputSide else {
                 Self.log.error("depth output dimensions invalid: \(w)x\(h)")
                 return nil
@@ -1067,7 +1067,7 @@ final class DepthEstimator {
             Self.log.error("letterbox: source buffer has zero dimension \(sw)x\(sh)")
             return nil
         }
-        // 固定尺寸模型（bundled 640×640，validateInterface 已
+        // 固定尺寸模型（bundled 768×768，validateInterface 已
         // 把關）取 constraint；彈性尺寸分支僅防禦性保留，
         // 契約模型不會走到（載入時已拒彈性尺寸）。
         let tw = targetSize?.0

@@ -24,7 +24,7 @@
     "size": 617
   },
   "Models/YOLO26nDepth.mlpackage/Data/com.apple.CoreML/model.mlmodel": {
-    "sha256": "89d040d1bd47f922991db93b78109926b920b3450afe67cbb8085d705bf151e1",
+    "sha256": "0baa9176cbad686cdc17dbfbbb85f624e298dc27d1b8bb2083d0276247fa07ef",
     "size": 163527
   },
   "Models/YOLO26nDepth.mlpackage/Data/com.apple.CoreML/weights/weight.bin": {
@@ -32,7 +32,7 @@
     "size": 10343040
   },
   "Models/YOLO26nDepth.mlpackage/Manifest.json": {
-    "sha256": "e33db6d1446b5b3c23943a565490c91e32a1d969230944019e71370d94d32c33",
+    "sha256": "d1c0dcc996691ef20cd29514e1cd38ab521e509a15879ec2c8e8c19a82791caa",
     "size": 617
   }
 }

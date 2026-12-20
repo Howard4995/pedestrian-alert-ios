@@ -5,8 +5,8 @@
 - 偵測：yolo26n.pt，imgsz 640（定案；舊 416 模型被 Swift/CI
   契約 fail-closed 拒載），nms=True 烘進模型 → Vision
   VNRecognizedObjectObservation 直接可用（Detector.swift）。
-- 深度：yolo26n-depth.pt，imgsz 640（定案，推翻先前 416：
-  有效內容 360×640、細柱/落差邊緣解析度優先；像素量為 416
+- 深度：yolo26n-depth.pt，imgsz 768（官方訓練/建議尺寸：
+  有效內容 432×768、細柱/落差邊緣解析度優先；像素量為 416
   的約 2.37 倍，排程降為 nominal 約 1.4Hz＋推論耗時自適應、
   圖齡上限 1.2s，不可維持 416 的 2.5Hz 背靠背節奏），輸出
   公尺深度圖（DepthEstimator.swift）。舊 416 深度模型同樣
@@ -267,14 +267,14 @@ def main() -> int:
     ap.add_argument("--detect-weights", default="yolo26n.pt")
     ap.add_argument("--depth-weights", default="yolo26n-depth.pt")
     ap.add_argument("--detect-imgsz", type=int, default=640)
-    ap.add_argument("--depth-imgsz", type=int, default=640)
+    ap.add_argument("--depth-imgsz", type=int, default=768)
     args = ap.parse_args()
-    # imgsz 是 Swift 端契約（Detector 640 / DepthEstimator 640），
+    # imgsz 是 Swift 端契約（Detector 640 / DepthEstimator 768），
     # 不是可調參數：改了產出的模型會被 I/O 驗證擋下、或更糟在
     # 真機上以錯尺寸推論。要改尺寸須先改 Swift 端與驗證器契約。
-    if args.detect_imgsz != 640 or args.depth_imgsz != 640:
+    if args.detect_imgsz != 640 or args.depth_imgsz != 768:
         raise SystemExit(
-            f"::error::imgsz locked to detect=640 depth=640 "
+            f"::error::imgsz locked to detect=640 depth=768 "
             f"(got {args.detect_imgsz}/{args.depth_imgsz}); change the "
             "Swift-side contract and ci/verify_models.py first")
 
@@ -301,7 +301,7 @@ def main() -> int:
         # I/O 介面斷言驗實際產出目錄（--out 非預設也驗，不跳過）。
         sys.path.insert(0, str(CI_DIR))
         import verify_models
-        errors = verify_models.verify_io(staging)
+        errors = verify_models.verify_io(staging, only={"YOLO26n.mlpackage", "YOLO26nDepth.mlpackage"})
         if errors:
             for err in errors:
                 print(f"::error::model I/O: {err}")

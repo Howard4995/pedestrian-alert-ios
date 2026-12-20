@@ -11,7 +11,7 @@
 缺席也直接失敗（不假裝驗過）。
 --require-io：以 coremltools 讀 model spec，斷言介面符合 Swift 端契約
 （Detector 640 + coordinates/confidence 兩路 multiArray；DepthEstimator
-640 + 恰一路 multiArray 輸出，名稱不限——bundled 深度模型實際輸出名為
+768 + 恰一路 multiArray 輸出，名稱不限——bundled 深度模型實際輸出名為
 var_1249，ultralytics 匯出不保證叫 depth，寫死名稱會誤殺正常模型；
 Swift 端亦以「恰一路 multiArray」辨識、不認名稱）。同時斷言恰一路
 image 輸入、無必填非 image 輸入、輸出集合不多不少、浮點型別與形狀，
@@ -32,10 +32,10 @@ MODELS = ["Models/YOLO26n.mlpackage", "Models/YOLO26nDepth.mlpackage",
 # Swift 端介面契約（Detector.swift / DepthEstimator.swift validateInterface）：
 # detect 經 Vision 吃 image、回 coordinates+confidence（nms 已烘入）；
 # depth 吃 image、回恰一路 multiArray 公尺深度圖，輸出名不限
-# （bundled 實檔輸出名 var_1249、形狀應為 [1,1,640,640]；
+# （bundled 實檔輸出名 var_1249、形狀應為 [1,1,768,768]；
 # 舊 416 偵測/深度模型在此與 Swift 端皆 fail-closed 拒載）。
 # 形狀：-1 為彈性維度（Swift 端允許），已知維度須相符；其餘維度
-# 須為正。depth 已知末兩維須為 640x640、領先維須為 1。
+# 須為正。depth 已知末兩維須為 768x768、領先維須為 1。
 # COCO 80 類順序契約，須與 Sources/Detector.swift 的
 # expectedClassLabels、ci/verify_model_io.swift 的
 # expectedClassLabels 逐字一致（三處同步，改一邊改全部）。
@@ -66,7 +66,7 @@ IO_EXPECT = {
         "class_labels": COCO_CLASS_LABELS,
     },
     "Models/YOLO26nDepth.mlpackage": {
-        "image_input": ("image", 640, 640),
+        "image_input": ("image", 768, 768),
         "named_outputs": [],
         "single_array_output": True,
         "depth_shape": True,
@@ -124,10 +124,10 @@ def _shape_errors(model: str, out_name: str, shape: list,
                         f"{model}: depth output '{out_name}' leading dims "
                         f"must be 1, shape {shape}")
             for dim in shape[-2:]:
-                if dim not in (640, -1):
+                if dim not in (768, -1):
                     errors.append(
                         f"{model}: depth output '{out_name}' spatial dims "
-                        f"must be 640, shape {shape} (wrong imgsz?)")
+                        f"must be 768, shape {shape} (wrong imgsz?)")
     elif out_name == "coordinates":
         if len(shape) != 2 or shape[-1] not in (4, -1, 0):
             errors.append(
@@ -297,7 +297,7 @@ def _effective_shape(feat) -> list:
     return out
 
 
-def verify_io(models_dir: Path = ROOT / "Models") -> list:
+def verify_io(models_dir: Path = ROOT / "Models", only=None) -> list:
     """回傳錯誤清單；coremltools 缺席時回傳一筆錯誤（呼叫端決定是否致命）。
 
     models_dir 供 convert_models.py --out 非預設佈局時驗實際產出目錄，
@@ -309,6 +309,8 @@ def verify_io(models_dir: Path = ROOT / "Models") -> list:
         return ["coremltools not installed; model I/O not verified"]
     errors = []
     for model, expect in IO_EXPECT.items():
+        if only is not None and Path(model).name not in only:
+            continue
         pkg = models_dir / Path(model).name
         if not pkg.is_dir():
             errors.append(f"{model}: package not found at {pkg}")

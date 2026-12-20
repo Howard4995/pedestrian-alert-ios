@@ -1011,7 +1011,7 @@ final class ModelStore {
 
     /// 模型 manifest 內容契約（簽章另驗）：恰 6 檔、
     /// parameters 空、size/雜湊格式/總量上限、版號與
-    /// minShell 可解析。CoreML 介面契約（640/COCO/深度
+    /// minShell 可解析。CoreML 介面契約（偵測640/COCO/深度768
     /// 形狀）由 Detector/DepthEstimator 載入 smoke 把關，
     /// 失敗保留舊模型/退 bundled，不在此重複實作。
     static func validateModelManifest(

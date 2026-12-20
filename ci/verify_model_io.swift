@@ -9,7 +9,7 @@
 //                同一契約——Detector 載入時逐一比對、不符拒載，
 //                bundled 模型標籤若錯位/缺失真機會失明，必須在
 //                archive 前先在此擋下）
-//   YOLO26nDepth image 輸入 640x640（舊 416 拒載），輸出恰為一路 multiArray，
+//   YOLO26nDepth image 輸入 768x768（舊 640 拒載），輸出恰為一路 multiArray，
 //                名稱不限（bundled 實檔輸出名為 var_1249，ultralytics
 //                匯出不保證叫 depth；DepthEstimator 亦以「恰一路
 //                multiArray」辨識、不認名稱，寫死名稱會誤殺正常模型）
@@ -45,7 +45,7 @@ let expects: [String: Expect] = [
     "YOLO26n": Expect(imageWidth: 640, imageHeight: 640,
                       namedOutputs: ["coordinates", "confidence"],
                       singleArrayOutput: false, isDepth: false),
-    "YOLO26nDepth": Expect(imageWidth: 640, imageHeight: 640,
+    "YOLO26nDepth": Expect(imageWidth: 768, imageHeight: 768,
                            namedOutputs: [],
                            singleArrayOutput: true, isDepth: true),
     "DepthAnythingV2SmallF16": Expect(
@@ -159,9 +159,9 @@ func checkShape(base: String, name: String, shape: [Int],
             fail("\(base): depth output '\(name)' leading dims must be 1, "
                 + "shape \(shape)")
         }
-        for dim in shape.suffix(2) where dim != 640 && dim != -1 {
+        for dim in shape.suffix(2) where dim != expect.imageWidth && dim != -1 {
             fail("\(base): depth output '\(name)' spatial dims must be "
-                + "640, shape \(shape) (wrong imgsz?)")
+                + "\(expect.imageWidth), shape \(shape) (wrong imgsz?)")
         }
     } else if name == "coordinates" {
         if shape.count != 2

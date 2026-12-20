@@ -123,8 +123,8 @@ push main / 手動觸發（PR 只檢查、不 upload artifact）
   把關清單本身）。PiP 浮起三情境/預覽與警告橫幅呈現/還原/
   收起即暫停/鎖屏/耗電保活尚未真機驗證（清單見 README），
   驗證前不可宣稱背景偵測可靠持續。
-- 模型：YOLO26n（imgsz 640、nms 烘入）+ YOLO26n-depth（imgsz 640）
-  （定案 640/640，舊 416 模型 CI/Swift 契約 fail-closed 拒載）
+- 模型：YOLO26n（imgsz 640、nms 烘入）+ YOLO26n-depth（imgsz 768）
+  （偵測 640／深度 768，舊 640 深度模型 CI/Swift 契約 fail-closed 拒載）
   轉 CoreML，**非 OpenCore**。bundled 模型隨 repo 提交、CI 逐檔驗
   SHA-256；僅兩顆完全缺席時才重轉，重轉釘選組合為 Python 3.12.3 /
   numpy 2.3.5 / torch 2.7.0 / torchvision 0.22.0 / coremltools 9.0 /

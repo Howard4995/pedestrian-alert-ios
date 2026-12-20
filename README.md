@@ -32,7 +32,7 @@
 > **未完成捲尺校準前永不給綠色 clear**（幾何與深度尺度任一未校準即恆降級；
 > 且校準宣稱入口尚無 UI/捲尺流程接線，見「已知限制」）。
 >
-> 釘版一覽（升版須同步程式/CI/文件）：App 版本 `MARKETING_VERSION 0.1.1`
+> 釘版一覽（升版須同步程式/CI/文件）：App 版本 `MARKETING_VERSION 0.1.2`
 > （`project.yml` 單一來源，CI 斷言與 Info.plist 一致；本機 build 預設 1，
 > CI build number = `run_number*100 + run_attempt`）、Bundle ID
 > `com.howard.pedestrian`、Deployment Target / MinimumOSVersion iOS 18.0、
@@ -54,7 +54,7 @@ pedestrian-native/
 ├── Models/                    內建 CoreML 模型（隨 repo 提交、CI 逐檔驗雜湊）
 ├── ci/                        模型轉換/驗證腳本、icon、privacy manifest、佔位 ExportOptions
 ├── hotupdate/                 熱更新打包工具 + 發版/金鑰文件（已接通本機、未部署，見下）
-├── hotupdate-dist/            熱更新通道（已部署公開 dist repo）：根 manifest.json + 三檔，packs/2026.12.20-37/ 為目前 dist 存檔；三檔與現行 WebUI 同步
+├── hotupdate-dist/            熱更新通道（已部署公開 dist repo）：根 manifest.json + 三檔，packs/2026.12.20-38/ 為目前 dist 存檔；三檔與現行 WebUI 同步
 ├── App/
 │   ├── PedestrianApp.swift    @main 入口
 │   ├── ContentView.swift      WKWebView 宿主 + 載入失敗原生備援
@@ -64,7 +64,7 @@ pedestrian-native/
 │   ├── index.html             狀態帶 / BEV / 巨字 / 三按鈕 / 設定 sheet（CSP 鎖遠端）
 │   ├── style.css              原型 CSS 原樣
 │   ├── bridge.js              只顯示 WarningState 快照、回傳按鈕/設定事件，無警告邏輯
-│   └── version.json           bundle 版號標記 2026.12.20-36（dash 格式、seq≥1；首包 2026.12.20-1 為歷史、目前 dist 2026.12.20-37 勝出）
+│   └── version.json           bundle 版號標記 2026.12.20-37（dash 格式、seq≥1；首包 2026.12.20-1 為歷史、目前 dist 2026.12.20-38 勝出）
 └── Sources/
     ├── CameraSession.swift    AVCaptureSession（1280×720）+ 影格輸出；PiP 開啟且支援多工相機時背景續跑，否則切背景停相機降級暫停
     ├── PiPController.swift    PiP 視訊預覽浮窗+警告橫幅（編入正式 build，運行時開關預設關；收起即暫停偵測）
@@ -108,9 +108,9 @@ pedestrian-native/
   退 bundled。App 呼叫端已接線（啟動試啟動檢查、偵測閘門、
   停止後切槽、UI ready 後健康確認與專屬文案，見
   `hotupdate/README.md` §5.9），但未部署、試啟動接線未真機驗證。
-  內建版標記 `WebUI/version.json` = `2026.12.20-36`
+  內建版標記 `WebUI/version.json` = `2026.12.20-37`
   （dash 格式、seq≥1），首包 `2026.12.20-1` 為歷史，目前 dist
-  `2026.12.20-37`（`parameters {}`、minShell 0.1.1）三檔與現行
+  `2026.12.20-38`（`parameters {}`、minShell 0.1.2）三檔與現行
   WebUI 同步，dist 根與 packs 存檔已跑 `verify-dist`。殼內重播下限
   `minimumPackVersion = "2026.12.20-1"`。包內容恰 WebUI 三檔
   （不齊 pack/verify 硬擋）+ 白名單參數（整組取代；包絡
@@ -184,9 +184,9 @@ pedestrian-native/
      高風險，自用側載前提，上架版須移除 voip 並停用浮窗；
      不要在本機專案單邊增刪背景模式，CI 會斷言恰 [audio, voip]）。
 4. **模型檔**：`ci/convert_models.py` 把 YOLO26n（imgsz 640、nms 烘入）與
-   YOLO26n-depth（imgsz 640）轉 CoreML（尺寸定案 640/640，
+   YOLO26n-depth（imgsz 768 官方建議）轉 CoreML（偵測 640／深度 768，
    舊 416 模型被 Swift/CI 契約 fail-closed 拒載；720×1280
-   letterbox 內容 360×640、左右各 pad 140） 放進 `Models/`（自用 AGPL；上架須換模型；
+   深度 letterbox 內容 432×768、左右各 pad 168） 放進 `Models/`（自用 AGPL；上架須換模型；
    非 OpenCore）。轉換釘選組合（`ci/requirements-coreml.txt` +
    `ci/convert_models.py` 版本檢查，勿浮動升版）：Python 3.12.3、
    numpy 2.3.5、torch 2.7.0、torchvision 0.22.0、coremltools 9.0、
@@ -227,7 +227,7 @@ pedestrian-native/
   任一未校準，狀態恆為 degraded、永不顯示綠色 clear；警告（黃/紅）照常。
   校準宣稱只能經 `markGeometryCalibrated()` / `markDepthScaleCalibrated()`
   （後者綁定校準當下深度模型內容 identity），手動改高度/FOV/深度倍率會自動撤銷宣稱。
-  尺寸定案 640/640 後須對 640 偵測＋深度重做捲尺校準：正規化座標/FOV
+  深度改 768 後須對 768 深度重做捲尺校準：正規化座標/FOV
   換算式不因 imgsz 改變，但框底量化與深度取樣解析度改變、尺度可能位移；
   640 重轉後深度模型 identity 變更，舊深度校準自動失效（幾何校準紀錄
   不綁模型 identity、不自動失效，須人工重校後才可宣稱）；
