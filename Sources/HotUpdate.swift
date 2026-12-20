@@ -2632,20 +2632,33 @@ final class HotUpdater {
         let resolvedDir = dir.resolvingSymlinksInPath()
             .standardizedFileURL
         for file in manifest.files {
+            // dest 以 resolvedDir 為基底建構，避免 dir 未解析
+            // （/var）與 dest 解析後（/private/var）不對稱。
             let dest = file.path.split(separator: "/")
-                .reduce(dir) { $0.appending(path: String($1)) }
-            guard isPath(dest, inside: resolvedDir),
-                  let values = try? dest.resourceValues(
+                .reduce(resolvedDir) { $0.appending(path: String($1)) }
+            guard isPath(dest, inside: resolvedDir) else {
+                recordVerifyFailure("VM16a-isPath:\(file.path)",
+                                    version: manifest.version)
+                return nil }
+            guard let values = try? dest.resourceValues(
                       forKeys: [.isRegularFileKey, .isSymbolicLinkKey,
                                 .fileSizeKey]),
                   values.isRegularFile == true,
-                  values.isSymbolicLink != true,
-                  values.fileSize == file.size,
-                  streamingSHA256Hex(at: dest,
+                  values.isSymbolicLink != true else {
+                recordVerifyFailure("VM16b-regular:\(file.path)",
+                                    version: manifest.version)
+                return nil }
+            guard values.fileSize == file.size else {
+                recordVerifyFailure(
+                    "VM16c-size:\(file.path)"
+                    + " actual=\(values.fileSize ?? -1)"
+                    + " expected=\(file.size)",
+                    version: manifest.version)
+                return nil }
+            guard streamingSHA256Hex(at: dest,
                                      expectedSize: file.size)
-                      == file.sha256
-            else {
-                recordVerifyFailure("VM16-fileHash:\(file.path)",
+                      == file.sha256 else {
+                recordVerifyFailure("VM16d-hash:\(file.path)",
                                     version: manifest.version)
                 return nil }
         }
@@ -2682,7 +2695,7 @@ final class HotUpdater {
                 }
             }
         }
-        let basePath = dir.standardizedFileURL.path
+        let baseParts = canonicalPathComponents(dir)
         guard let enumerator = FileManager.default.enumerator(
             at: dir,
             includingPropertiesForKeys: [.isRegularFileKey,
@@ -2696,9 +2709,12 @@ final class HotUpdater {
         var fingerprintParts = [markerHash, manifest.version]
         for case let url as URL in enumerator {
             let path = url.standardizedFileURL.path
-            guard path.hasPrefix(basePath + "/") else { return nil }
-            let relative = String(
-                path.dropFirst(basePath.count + 1))
+            let parts = canonicalPathComponents(url)
+            guard parts.count > baseParts.count,
+                  Array(parts.prefix(baseParts.count)) == baseParts
+            else { return nil }
+            let relative = parts.dropFirst(baseParts.count)
+                .joined(separator: "/")
             guard !relative.isEmpty else { return nil }
             if relative.split(separator: "/")
                 .contains(where: { $0.hasPrefix(".") }) {
@@ -2774,10 +2790,25 @@ final class HotUpdater {
 
     /// 元件級路徑包含判斷（解析 symlink 後）：字串 prefix 會被
     /// /slotA-evil 這類同前綴目錄騙過，逐元件比較不會。
-    static func isPath(_ url: URL, inside dir: URL) -> Bool {
-        let dirParts = dir.standardizedFileURL.pathComponents
-        let parts = url.resolvingSymlinksInPath()
+    /// 路徑元件正規化：兩側同等解析 symlink + standardized，
+    /// 並把 /private/var、/private/tmp、/private/etc 與
+    /// /var、/tmp、/etc 視為同一（iOS 容器路徑兩種拼法
+    /// 混用是 VM16 確定性失敗根源：dir 未解析、dest 已解析
+    /// 時元件比對永遠不等）。只剝最前一層 private 且次層
+    /// 為已知系統目錄，不放寬一般路徑。
+    static func canonicalPathComponents(_ url: URL) -> [String] {
+        var parts = url.resolvingSymlinksInPath()
             .standardizedFileURL.pathComponents
+        if parts.count > 2, parts[0] == "/", parts[1] == "private",
+           ["var", "tmp", "etc"].contains(parts[2]) {
+            parts.remove(at: 1)
+        }
+        return parts
+    }
+
+    static func isPath(_ url: URL, inside dir: URL) -> Bool {
+        let dirParts = canonicalPathComponents(dir)
+        let parts = canonicalPathComponents(url)
         return parts.count > dirParts.count
             && Array(parts.prefix(dirParts.count)) == dirParts
     }
