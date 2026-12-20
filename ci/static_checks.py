@@ -50,19 +50,29 @@
 - 熱更新接通契約：WebUI/version.json bundle 標記存在且格式
   正確（恰 {"version": "YYYY.MM.DD-<seq>"}，與包版號同格式、
   seq >= 1，標記日期不得超未來、須嚴格小於 dist 版號）、
-  workflow static gate 實際 run 行含 hotupdate 測試與 canonical
+  workflow static gate 實際 run 行含 hotupdate 測試、bridge
+  契約測試（ci/test_bridge_contract.py）與 canonical
   向量驗證（python 自檢 + Swift harness；註解裡的字串不算數）、
+  公開 dist repo 比對 job（ci/verify_dist_repo.py）存在且不放
+  PR gate（push main 後/schedule/dispatch 才跑，見 workflow
+  verify-dist-repo job）、
   repo 內無 seed/私鑰檔名且無 44 字元 base64 seed 形狀字串
-  （白名單僅殼內公鑰與已知測試公鑰）、hotupdate-dist/（若存在）
-  根佈局完整驗證（根 manifest 與 packs/<版號>/ 位元組相同、根
-  三檔 hash 相符、簽章以殼內公鑰驗證、版號 > bundle 標記且
+  （白名單僅殼內公鑰與已知測試公鑰）、hotupdate-dist/ 必須
+  存在（已宣告部署至公開 dist repo，缺席即紅，不再是未發布
+  warning）且根佈局完整驗證（根 manifest 與 packs/<版號>/
+  位元組相同、根三檔 hash 相符、簽章以殼內公鑰驗證、版號
+  > bundle 標記且
   >= minimumPackVersion、minShell <= 現行殼、參數白名單/範圍/
   有效值 gap+ratio 跨參數規則）、dist↔WebUI 同步（根與
   packs/<根版號>/ 三檔逐檔 sha256 等於現行 WebUI 三檔，
   內容漂移即紅；關鍵契約 bridge 圖齡 1200ms、index 深度
   640×640 文案，兩邊一起退回 900/416 亦紅）、
   同步常數交叉比對（hotupdate.py / HotUpdate.swift / project.yml /
-  README 託管 URL 與殼版號）、verify_ipa WebUI allowlist 含
+  README 託管 URL 與殼版號；版號同步：py MINIMUM_PACK_VERSION
+  == Swift minimumPackVersion、py BUNDLED_PACK_VERSION ==
+  WebUI/version.json——常數若改為執行期讀取（讀 version.json /
+  解析 Swift 錨點）則改驗讀取證據，兩種形狀都不得靜默漂移）、
+  verify_ipa WebUI allowlist 含
   version.json
 - verify_model_io.swift：.mlpackage 走 compileModel、含合成推論、
   偵測模型 classLabels 恰為 COCO 80 順序斷言（Detector 載入契約，
@@ -162,6 +172,8 @@ def workflow_lines(yml: str):
 _COMMAND_NEEDLES = {
     "python3 ci/static_checks.py",
     "python3 ci/test_ci_static.py",
+    "python3 ci/test_bridge_contract.py",
+    "python3 ci/verify_dist_repo.py",
     "python3 hotupdate/test_hotupdate.py",
     "python3 ci/verify_ipa.py",
     "python3 ci/shell_changed.py",
@@ -477,6 +489,10 @@ def effective_run_lines(yml: str):
 WORKFLOW_RUN_REQUIRED = [
     ("python3 ci/static_checks.py", "static checks step"),
     ("python3 ci/test_ci_static.py", "unit test step"),
+    ("python3 ci/test_bridge_contract.py",
+     "Swift-Web bridge contract tests in static gate"),
+    ("python3 ci/verify_dist_repo.py",
+     "public dist repo verify + byte-compare job"),
     ("python3 hotupdate/test_hotupdate.py",
      "hotupdate tests in static gate"),
     ("canonical_test_vectors()", "python canonical vector check"),
@@ -514,6 +530,10 @@ WORKFLOW_STRUCT_REQUIRED = [
     (r'^\s*XCODEGEN_SHA256:\s*"', "pinned XcodeGen hash"),
     (r"^\s*fetch-depth:\s*0\s*$",
      "static gate full-history checkout for change detection"),
+    (r"^\s*schedule:\s*$",
+     "scheduled public dist repo drift check"),
+    (r"^\s*repository:\s*Howard4995/pedestrian-alert-dist\s*$",
+     "public dist repo checkout for verify-dist-repo job"),
 ]
 
 
@@ -677,17 +697,57 @@ def workflow_required_errors(yml: str) -> list:
             errs.append("unsigned-ipa must need static-checks")
         # fail-closed：只有明確 'false' 才跳過 macOS build。
         # == 'true' 在輸出缺席/空值/垃圾值時會 fail-open
-        # 跳過 build，故形狀必須恰為 != 'false'。
+        # 跳過 build，故形狀必須恰為 != 'false'。schedule
+        # 觸發是公開 dist repo 漂移檢查（verify-dist-repo
+        # job），不得順便燒 macOS 分鐘重建 IPA，故另加
+        # event_name != 'schedule'；push/PR/dispatch 語意
+        # 不變。
         if not re.search(
                 r"^    if:\s*needs\.static-checks\.outputs\."
-                r"shell_changed\s*!=\s*'false'\s*$",
+                r"shell_changed\s*!=\s*'false'\s*&&\s*"
+                r"github\.event_name\s*!=\s*'schedule'\s*$",
                 text, re.M):
             errs.append(
                 "unsigned-ipa must be gated on "
-                "shell_changed != 'false' (fail-closed: only "
-                "an explicit 'false' skips the macOS build; "
-                "missing/empty/garbage output must still "
-                "build, never fail-open skip)")
+                "shell_changed != 'false' && github.event_name "
+                "!= 'schedule' (fail-closed: only an explicit "
+                "'false' skips the macOS build; missing/empty/"
+                "garbage output must still build, never "
+                "fail-open skip; the scheduled dist-drift "
+                "check must not burn macOS minutes)")
+    # 公開 dist repo 比對 job（P0-12）：裝置抓公開 repo 的
+    # hotupdate-dist，本機 static gate 驗不到那份。job 必須
+    # 存在、checkout 公開 dist repo、且不放 PR gate——PR
+    # 尚未 merge、本機 dist 還沒推公開 repo，比對必然紅，
+    # 放 PR 只會逼人繞過；post-merge（push main）/schedule/
+    # dispatch 跑，紅代表公開 repo 與 main 脫節。
+    dist_block = _job_block(structural, "verify-dist-repo")
+    if not dist_block:
+        errs.append("workflow missing verify-dist-repo job "
+                    "(public dist repo would never be compared "
+                    "against local hotupdate-dist)")
+    else:
+        text = "\n".join(dist_block)
+        if not re.search(
+                r"^    if:\s*github\.event_name\s*!=\s*"
+                r"'pull_request'\s*$", text, re.M):
+            errs.append(
+                "verify-dist-repo must be gated on "
+                "github.event_name != 'pull_request' exactly "
+                "(post-merge/schedule/dispatch only; on a PR "
+                "the local dist is not pushed yet and the "
+                "byte-compare would always fail)")
+        if not re.search(
+                r"^\s*repository:\s*"
+                r"Howard4995/pedestrian-alert-dist\s*$",
+                text, re.M):
+            errs.append(
+                "verify-dist-repo must checkout "
+                "Howard4995/pedestrian-alert-dist (the repo "
+                "devices actually fetch from)")
+        if "runs-on: ubuntu" not in text:
+            errs.append("verify-dist-repo job must run on "
+                        "ubuntu (no Xcode needed)")
     errs.extend(critical_framework_errors(yml))
     return errs
 
@@ -1778,9 +1838,15 @@ def hotupdate_dist_errors(base: Path,
                           whitelist=frozenset()) -> list:
     """hotupdate-dist/ 發布目錄不得含 seed/私鑰：檔名、內容
     標記、內容特徵、seed 形狀全掃，__pycache__/symlink
-    出現即紅。目錄不存在（尚未發版/未推送）回空清單——
-    發版推送前本機跑 static_checks 時若目錄在場則真的掃；
-    佈局/簽章驗證在 dist_layout_errors。"""
+    出現即紅。目錄不存在直接紅——dist 已宣告部署至公開
+    repo（Howard4995/pedestrian-alert-dist），缺席代表發布
+    目錄被刪/沒推，裝置抓的根佈局無從驗證，不再是未發布
+    狀態的空清單；佈局/簽章驗證在 dist_layout_errors。"""
+    if not base.is_dir():
+        return [f"hotupdate-dist absent at {base}; dist is "
+                "declared deployed to the public dist repo and "
+                "must exist in this repo (missing dist = "
+                "nothing to verify against what devices fetch)"]
     return _scan_tree_seed_errors(
         base, whitelist, "hotupdate-dist", markers=True,
         forbid_pycache=True)
@@ -1841,7 +1907,8 @@ def parse_py_constants(text: str) -> dict:
     wanted = {"PARAMETER_BOUNDS", "PARAMETER_DEFAULTS",
               "ALLOWED_EXTENSIONS", "UI_RESOURCE_PATHS",
               "CURRENT_SHELL_VERSION", "TEST_PUBLIC_KEYS",
-              "MIN_TTC_GAP_SECONDS", "MIN_CAUTION_DANGER_RATIO"}
+              "MIN_TTC_GAP_SECONDS", "MIN_CAUTION_DANGER_RATIO",
+              "MINIMUM_PACK_VERSION", "BUNDLED_PACK_VERSION"}
     out = {}
     for node in tree.body:
         if not isinstance(node, ast.Assign) or len(node.targets) != 1:
@@ -1877,8 +1944,14 @@ def seed_shape_whitelist(swift_consts, py_consts) -> frozenset:
 
 
 def sync_constant_errors(swift_text, py_text, project_text,
-                         readme_text, hotupdate_readme_text):
-    """回 (errors, consts)：consts 供 dist 佈局驗證重用。"""
+                         readme_text, hotupdate_readme_text,
+                         bundled_version=None):
+    """回 (errors, consts)：consts 供 dist 佈局驗證重用。
+
+    bundled_version 是 WebUI/version.json 的版號（呼叫端解析
+    後傳入），供 py BUNDLED_PACK_VERSION 同步比對；標記缺席/
+    格式壞時呼叫端傳 None，這裡 fail-closed 報錯，不靜默跳過
+    版號同步（標記本身的錯誤另由 bundled_marker_errors 報）。"""
     errs = []
     swift = parse_swift_constants(swift_text)
     try:
@@ -2031,6 +2104,65 @@ def sync_constant_errors(swift_text, py_text, project_text,
     if pack_version_key(swift["minimum_pack"]) is None:
         errs.append(f"HotUpdate.swift minimumPackVersion="
                     f"{swift['minimum_pack']!r} malformed")
+    # 版號同步（P0-11）：簽發端下限/標記與裝置端不一致，
+    # 以前 CI 全綠、簽出的包在裝置端才被拒（或更糟：py
+    # bundled 停在舊版，簽出 <= 實際 bundle 的包永遠贏不了
+    # bundle 卻自以為合法）。兩種形狀都認：
+    # - 常數形狀：py MINIMUM_PACK_VERSION 字面值必須 ==
+    #   Swift minimumPackVersion；py BUNDLED_PACK_VERSION
+    #   字面值必須 == WebUI/version.json。
+    # - 執行期讀取形狀（常數消失）：bundled 改讀
+    #   WebUI/version.json、minimum 改解析 Swift 錨點時，
+    #   值由來源本身決定、不可能漂移，但必須有讀取證據
+    #   ——常數被刪又沒接上讀取（下限/標記檢查被靜默拿掉）
+    #   一樣紅。證據認字面路徑構造（"WebUI" + "version.json"
+    #   或 "WebUI/version.json"）/ Swift 錨點解析呼叫；
+    #   註解或 RESERVED 名單裡的 "version.json" 不算數。
+    py_minimum = py.get("minimum_pack_version")
+    if py_minimum is not None:
+        if py_minimum != swift["minimum_pack"]:
+            errs.append(
+                f"minimum pack version drift: hotupdate.py "
+                f"MINIMUM_PACK_VERSION={py_minimum!r} != "
+                f"HotUpdate.swift minimumPackVersion="
+                f"{swift['minimum_pack']!r} (signer floor and "
+                "client replay floor must be identical)")
+    elif not re.search(
+            r"_parse_swift_constant\(\s*\"minimumPackVersion\""
+            r"|minimumPackVersion[^\n]*HotUpdate\.swift"
+            r"|HotUpdate\.swift[^\n]*minimumPackVersion",
+            py_text):
+        errs.append(
+            "hotupdate.py MINIMUM_PACK_VERSION constant missing "
+            "and no Swift minimumPackVersion anchor parse "
+            "found; the signer replay floor must either equal "
+            "the client floor or be derived from it at runtime")
+    py_bundled = py.get("bundled_pack_version")
+    if py_bundled is not None:
+        if bundled_version is None:
+            errs.append(
+                "bundled version sync unverifiable: "
+                "WebUI/version.json missing/malformed, cannot "
+                f"compare hotupdate.py BUNDLED_PACK_VERSION="
+                f"{py_bundled!r} (fail-closed)")
+        elif py_bundled != bundled_version:
+            errs.append(
+                f"bundled version drift: hotupdate.py "
+                f"BUNDLED_PACK_VERSION={py_bundled!r} != "
+                f"WebUI/version.json {bundled_version!r} "
+                "(signer would accept packs that can never "
+                "win over the actual bundled UI, or refuse "
+                "valid ones)")
+    elif not (re.search(r"\"WebUI\"\s*/\s*\"version\.json\"",
+                        py_text)
+              or "WebUI/version.json" in py_text):
+        errs.append(
+            "hotupdate.py BUNDLED_PACK_VERSION constant "
+            "missing and no WebUI/version.json read found; "
+            "the signer bundled floor must either equal "
+            "WebUI/version.json or be read from it at runtime")
+    consts["py_minimum_pack"] = py_minimum
+    consts["py_bundled_pack"] = py_bundled
     # 參數名須出現在 hotupdate/README（文件白名單同步的最低
     # 機器檢查；上下限數字格式文件寫法不一，不在此硬比）。
     for key in swift["parameter_bounds"]:
@@ -2307,11 +2439,14 @@ def _pack_dir_errors(pack_dir: Path, manifest, label: str,
 
 def dist_layout_errors(base: Path, consts: dict,
                        bundled_version=None, today=None) -> list:
-    """hotupdate-dist 根佈局全驗（目錄不存在回空清單，呼叫端
-    另行 warning；存在就必須完整——半套發布比未發布更糟）。"""
+    """hotupdate-dist 根佈局全驗（目錄不存在直接紅：dist 已
+    宣告部署，缺席不是未發布狀態；存在就必須完整——半套
+    發布比未發布更糟）。"""
     errs = []
     if not base.is_dir():
-        return errs
+        return [f"hotupdate-dist absent at {base}; dist is "
+                "declared deployed to the public dist repo and "
+                "must exist in this repo"]
     if today is None:
         today = datetime.datetime.now(datetime.timezone.utc).date()
     root_entries = {p.name for p in base.iterdir()}
@@ -2488,12 +2623,13 @@ def _webui_contract_errors(label: str, bridge: bytes,
 def dist_webui_sync_errors(dist: Path, webui: Path) -> list:
     """dist 三檔 ↔ WebUI 三檔逐檔 hash 同步 + 關鍵契約。
 
-    dist 不存在回空清單（未發布狀態由呼叫端 warning，與
-    dist_layout_errors 同語意）；dist 存在但 WebUI 三檔缺席
-    或任一檔漂移即紅。"""
+    dist 不存在直接紅（已宣告部署，與 dist_layout_errors
+    同語意）；dist 存在但 WebUI 三檔缺席或任一檔漂移即紅。"""
     errs = []
     if not dist.is_dir():
-        return errs
+        return [f"hotupdate-dist absent at {dist}; dist is "
+                "declared deployed to the public dist repo and "
+                "must exist in this repo"]
     webui_bytes = {}
     for name in DIST_WEBUI_TRIO:
         path = webui / name
@@ -2553,13 +2689,9 @@ def dist_webui_sync_errors(dist: Path, webui: Path) -> list:
 def check_hotupdate():
     swift_text = read("Sources/HotUpdate.swift")
     py_text = read("hotupdate/hotupdate.py")
-    sync_errs, consts = sync_constant_errors(
-        swift_text, py_text, read("project.yml"), read("README.md"),
-        read("hotupdate/README.md"))
-    for e in sync_errs:
-        err(e)
-    whitelist = seed_shape_whitelist(consts.get("swift"),
-                                     consts.get("py"))
+    # bundled 標記先解析：版號同步（py BUNDLED_PACK_VERSION
+    # == WebUI/version.json）在 sync_constant_errors 內比，
+    # 標記缺席/格式壞傳 None 讓它 fail-closed。
     bundled_version = None
     marker = ROOT / "WebUI" / "version.json"
     if not marker.is_file():
@@ -2576,6 +2708,14 @@ def check_hotupdate():
             bundled_version = None
         if pack_version_key(bundled_version) is None:
             bundled_version = None
+    sync_errs, consts = sync_constant_errors(
+        swift_text, py_text, read("project.yml"), read("README.md"),
+        read("hotupdate/README.md"),
+        bundled_version=bundled_version)
+    for e in sync_errs:
+        err(e)
+    whitelist = seed_shape_whitelist(consts.get("swift"),
+                                     consts.get("py"))
     # project.yml 必須以 folder reference 把整個 WebUI/（含
     # version.json）進 bundle；逐檔列舉漏了標記在此吵。
     project = read("project.yml")
@@ -2593,9 +2733,17 @@ def check_hotupdate():
     for e in repo_seed_errors(ROOT, whitelist):
         err(e)
     dist = ROOT / "hotupdate-dist"
-    for e in hotupdate_dist_errors(dist, whitelist):
-        err(e)
-    if dist.is_dir():
+    if not dist.is_dir():
+        # 已宣告部署至公開 dist repo：缺席即紅（不再是
+        # 未發布 warning）。三個 dist 檢查函式各自也對缺席
+        # 回錯，這裡只報一次、不重複洗版。
+        err("hotupdate-dist/ absent; dist is declared deployed "
+            "to Howard4995/pedestrian-alert-dist and must exist "
+            "in this repo (served root layout cannot be "
+            "verified, updates would 404 fail-closed)")
+    else:
+        for e in hotupdate_dist_errors(dist, whitelist):
+            err(e)
         for e in dist_layout_errors(dist, consts, bundled_version):
             err(e)
         # dist 自洽不夠：三檔還須等於現行 WebUI（舊包落後
@@ -2603,11 +2751,6 @@ def check_hotupdate():
         # dist_webui_sync_errors 註解）。
         for e in dist_webui_sync_errors(dist, ROOT / "WebUI"):
             err(e)
-    else:
-        warnings.append(
-            "hotupdate-dist/ absent; served root layout NOT "
-            "verified (pre-publish state). Once published it "
-            "must stay in the repo or updates 404 fail-closed.")
 
 
 def main() -> int:
@@ -2635,8 +2778,11 @@ def main() -> int:
           "entitlement gap warned if unverifiable "
           "+ AVKit critical-linked/weights/"
           "privacy/icon/delegate signatures/model-verify script/"
-          "hotupdate sync constants/seed shape/dist root layout/"
-          "dist-WebUI trio sync + 1200ms/640 contract)")
+          "hotupdate sync constants incl. minimum/bundled "
+          "version sync/seed shape/dist root layout (absent = "
+          "fail)/dist-WebUI trio sync + 1200ms/640 contract/"
+          "bridge contract tests + public dist repo job in "
+          "workflow)")
     return 0
 
 

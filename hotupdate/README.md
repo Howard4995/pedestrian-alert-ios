@@ -31,8 +31,11 @@ bundle 內建備援；託管預設公開 dist repo 的 GitHub Release 資產
 （原 repo private 資產未登入抓不到），URL 可設定。詳見
 `model_pack.py` docstring 與根 README 架構節；dist 未建前未部署。
 
-釘版事實（升版須同步程式/文件）：殼版本 `0.1.0`；bundle 標記
-`WebUI/version.json` = `2026.12.19-1`；殼內重播下限
+釘版事實（升版須同步程式/文件）：殼版本以 `../project.yml`
+`MARKETING_VERSION` 為準（工具每次交叉比對、讀不到直接失敗）；
+bundle 標記以 `WebUI/version.json` 為準（工具每次讀取該檔，
+**不硬編碼** bundled 版號，讀不到/解析失敗直接失敗，見 §3）；
+殼內重播下限
 `minimumPackVersion = "2026.12.20-1"`（低於此版的已簽包一律拒絕）；
 首包 `2026.12.20-1`（歷史）；目前 dist `2026.12.20-6`（含新
 `bridge.js`）；manifest URL（寫死在殼內）=
@@ -167,7 +170,10 @@ manifest + 三檔 + `packs/`、manifest files 恰為三檔，loader 也只
 - **版號格式統一**：`YYYY.MM.DD-<seq>`，dash 分隔、**seq ≥ 1**，
   真實日期、數值比較防降版（`-10` > `-2`，不可字串比較，與客戶端
   `packVersionKey` / 工具 `VERSION_RE` 一致）。bundle 標記
-  `WebUI/version.json` = `2026.12.19-1`，格式與包版號相同、seq
+  `WebUI/version.json`（現行值以該檔為準，工具
+  `bundled_pack_version()` 每次相對工具目錄讀
+  `../WebUI/version.json`，讀不到/解析失敗/形狀不對直接
+  die，不退回任何硬編碼值），格式與包版號相同、seq
   同樣 ≥ 1（**沒有 seq 0**，舊文件寫 seq 0 是錯的，已統一）。
   目前 dist `2026.12.20-6`（首包 `2026.12.20-1` 為歷史）數值比較
   勝出 bundle 標記才會被採用；殼升級
@@ -202,12 +208,34 @@ manifest + 三檔 + `packs/`、manifest files 恰為三檔，loader 也只
   `notes.txt` 把 seed 簽進包也會被擋。**不進 repo、不進
   `hotupdate-dist/`、不進聊天、不進 log、不進 CI secret**——口徑
   統一：seed 不進 CI，本期發版在本機 pack，不需要把 seed 交給
-  GitHub。（殘留：`keygen` 結尾訊息現仍印「keep offline / CI secret
-  only」，與本節口徑矛盾，不要照那句把 seed 放進 CI secret。）
+  GitHub。`keygen` 結尾訊息與本節同一口徑：先由 Howard 本人
+  做加密離線備份（見下，agent 無法代做），之後優先刪掉明文
+  `seed.b64`、簽發時 pipe 餵入；永不進 CI secret。
+- **簽發讀鑰（加密靜置、pipe 餵入，優先）**：seed 靜置時只
+  存密文（age/GPG 對稱加密的 `seed.b64`），簽發時把解密輸出
+  直接 pipe 進 pack，明文不落檔、不進 env/argv：
+
+  ```bash
+  age -d "$KEYDIR/seed.b64.age" | \
+  python3 hotupdate/hotupdate.py pack --src /tmp/hotupdate-staging/ \
+      --version "$VER" --min-shell 0.1.0 \
+      --seed-stdin --pubkey "$KEYDIR/public.b64" \
+      --out hotupdate-dist/packs/
+  # 或 --seed-fd N：從繼承的 fd N 讀同一份 seed.b64 base64 文字
+  ```
+
+  pipe 內容就是 `seed.b64` 的 base64 文字（不是 raw bytes）；
+  有界讀取（>4096 bytes 拒）、tty 輸入拒（打字會 echo/進
+  scrollback）、錯誤訊息永不回顯內容。pipe 模式沒有同目錄
+  `public.b64` 可綁定，**必須給 `--pubkey`**（或 env 公鑰），
+  且衍生公鑰仍須等於殼內信任錨。`--key <seed.b64>`（0600/
+  0700）保留給 Howard 選擇保留的明文檔；`--seed-stdin` /
+  `--seed-fd` / `--key` / env seed 任兩者同時給直接拒，不猜
+  用哪把鑰簽。
   env seed 預設拒絕：`HOTUPDATE_ED25519_SEED_B64` 有值且沒加
   `--allow-env-seed` 時 pack 直接失敗（env 會經 /proc、CI log、
   子程序外洩），`--allow-env-seed` 只供短命測試環境、印警告，
-  正式 seed 不可用；`--key` 與 env 同時給也拒。CI static gate 掃
+  正式 seed 不可用。CI static gate 掃
   repo 與 `hotupdate-dist/` 的 seed/私鑰檔名、44 字元 base64
   seed 形狀內容（白名單僅殼內公鑰與已知測試公鑰）與 dist 私鑰
   標記，掃到直接紅——但掃描是防呆，seed 一旦提交進 git 歷史就
@@ -216,13 +244,20 @@ manifest + 三檔 + `packs/`、manifest files 恰為三檔，loader 也只
   「整份 seed.b64 被誤複製進 repo」這一類。
 - **公鑰**已填入 `HotUpdate.swift` 的 `publicKeyBase64` 隨殼發布；
   公鑰不是秘密，可進 repo。
-- **備份（建議，尚未做）**：加密後離線備份一份——例如用 `age` 或
-  GPG 對稱加密 `seed.b64`，密文存離線媒體（USB/另一台機器），
-  通行碼與密文**分開**保管（不要同放一個地方）；備份做完要做
-  **還原演練**：在乾淨目錄解密還原，確認 (1) 還原出的 `public.b64`
-  （或由 seed 衍生的公鑰）與殼內 `publicKeyBase64` 逐字相同，
-  (2) 用還原的 seed 能 pack 一個測試包並 verify 通過。沒演練過的
-  備份不算備份。對照驗證只比公鑰，不需要把 seed 貼出來或進聊天。
+- **備份（尚未做，必須由 Howard 本人做）**：加密後離線備份
+  一份——例如用 `age` 或 GPG 對稱加密 `seed.b64`，密文存離線
+  媒體（USB/另一台機器），**通行碼由 Howard 自己設定、自己
+  保管，與密文分開**（不要同放一個地方）。**agent 無法代做
+  這份備份**：agent 不得知道或替 Howard 選擇通行碼，凡是
+  agent 能解密的備份就不是離線備份；agent 最多給指令與
+  檢查清單，加密與通行碼輸入由 Howard 本人完成，通行碼
+  不進聊天、不進 repo、不進 log。備份做完要做**還原演練**：
+  確認 (1) 由還原 seed 衍生的公鑰與殼內 `publicKeyBase64`
+  逐字相同，(2) 用解密 pipe（`--seed-stdin`，不落明文檔）
+  能 pack 一個測試包並 verify 通過。沒演練過的備份不算
+  備份。演練通過後優先刪掉明文 `seed.b64`，只留密文 +
+  `public.b64`，之後簽發一律 pipe 餵入（見上）。對照驗證
+  只比公鑰，不需要把 seed 貼出來或進聊天。
 - **seed 遺失的後果**：再也簽不出新包，包括 kill switch（§5.5）；
   已發布的包仍可被已安裝 App 驗證，不受影響。復原 = 產生新金鑰對
   → 新公鑰填入殼 → 建新 unsigned IPA → Howard 重新自簽安裝 →
@@ -273,13 +308,18 @@ cat > /tmp/hotupdate-staging/params.json <<'EOF'
 {"dangerTtcSeconds": 1.8}
 EOF
 
-# 1. 打包+簽名到 packs/<版號>/ 存檔
-#    （min-shell 超過現行殼 0.1.0 未加 --allow-future-min-shell 硬失敗）
+# 1. 打包+簽名到 packs/<版號>/ 存檔（優先 pipe 餵鑰：
+#    seed 加密靜置、解密直接 pipe 進 pack，不落明文檔；
+#    min-shell 超過現行殼（project.yml MARKETING_VERSION）
+#    未加 --allow-future-min-shell 硬失敗）
+age -d "$KEYDIR/seed.b64.age" | \
 python3 hotupdate/hotupdate.py pack --src /tmp/hotupdate-staging/ \
     --version "$VER" --min-shell 0.1.0 \
     --params /tmp/hotupdate-staging/params.json \
-    --key "$KEYDIR/seed.b64" --pubkey "$KEYDIR/public.b64" \
+    --seed-stdin --pubkey "$KEYDIR/public.b64" \
     --out hotupdate-dist/packs/
+#    明文檔替代（Howard 選擇保留 seed.b64 時）：
+#    把 --seed-stdin 換成 --key "$KEYDIR/seed.b64"（0600/0700）
 
 # 2. 驗證 packs 存檔（簽名 + 逐檔 hash + 版本目錄無多餘檔案，
 #    防 seed 誤上傳），不過不推
@@ -289,12 +329,22 @@ python3 hotupdate/hotupdate.py verify \
     --files-root "hotupdate-dist/packs/$VER"
 ```
 
-pack/verify 的硬擋（任一命中直接失敗、不是警告）：UI 三檔不齊；
-版號 `< 2026.12.20-1`（殼內重播下限 `minimumPackVersion`）或
-`≤ 2026.12.19-1`（bundle 標記，永遠贏不了內建版）；seed 檔非 0600
-或目錄非 0700；改名 seed 簽入包內檔案/`--params`（§4）；`--pubkey`
-或 seed 衍生公鑰不符殼內信任錨；參數超出 §2 包絡或跨參數規則；
-版號日期超過未來 31 天（防 9999 年版號鎖死更新）。
+pack/verify/verify-dist 的硬擋（任一命中直接失敗、不是
+警告）：UI 三檔不齊；版號 `< 2026.12.20-1`（殼內重播下限
+`minimumPackVersion`）或 `≤` bundle 標記版號（每次讀
+`WebUI/version.json`，永遠贏不了內建版；標記讀不到/解析
+失敗同樣直接失敗）；`minShellVersion` 超過現行殼
+（`project.yml` `MARKETING_VERSION`）——pack、verify、
+verify-dist 三邊都硬失敗，明加 `--allow-future-min-shell`
+才放行並印警告（只供預簽未來殼，正式發版不加）；同步來源
+讀不到直接失敗（`HotUpdate.swift` 的 `minimumPackVersion`/
+`publicKeyBase64`、`project.yml`、`WebUI/version.json`，
+`--skip-shell-anchor-check` 只跳公鑰比對、不跳這些）；
+seed 檔非 0600 或目錄非 0700、pipe 餵鑰缺 `--pubkey`
+綁定、多個 seed 來源同時給；改名 seed 簽入包內檔案/
+`--params`（§4）；`--pubkey` 或 seed 衍生公鑰不符殼內
+信任錨；參數超出 §2 包絡或跨參數規則；版號日期超過
+未來 31 天（防 9999 年版號鎖死更新）。
 verify 不給 `--files-root` 會直接拒絕——只驗簽名證明不了要託管
 的位元組；真的只要驗簽名須明加 `--signature-only`（印警告、
 檔案 hash 與多餘檔案都不查，發版流程不可用它代替步驟 2/4）。
@@ -406,11 +456,13 @@ cp "hotupdate-dist/packs/$LKG/index.html" \
    "hotupdate-dist/packs/$LKG/style.css" \
    "hotupdate-dist/packs/$LKG/bridge.js" /tmp/killswitch-staging/
 
-# 3. 以新版號重簽（必帶 --params，哪怕內容是 {}）
+# 3. 以新版號重簽（必帶 --params，哪怕內容是 {}；pipe 餵鑰，
+#    明文檔替代見 §5.1）
+age -d "$KEYDIR/seed.b64.age" | \
 python3 hotupdate/hotupdate.py pack --src /tmp/killswitch-staging/ \
     --version "$VER" --min-shell 0.1.0 \
     --params /tmp/lkg-params.json \
-    --key "$KEYDIR/seed.b64" --pubkey "$KEYDIR/public.b64" \
+    --seed-stdin --pubkey "$KEYDIR/public.b64" \
     --out hotupdate-dist/packs/
 
 # 4. 之後同 §5.1 步驟 2 verify、§5.2 複製到根 +
@@ -567,7 +619,8 @@ Swift canonical 向量；bundle/IPA 斷言 WebUI 恰四檔（含
   推送前熱更新是「接通本機、未部署」，App 每次
   啟動檢查失敗退 bundled 屬預期（§5.4）。
 - seed 在 repo 外 `~/workspace/pedestrian-hotupdate-keys/seed.b64`
-  （0600），**無離線備份**；備份 + 還原演練（§4）待做。
+  （0600），**無離線備份**；加密離線備份 + 還原演練（§4）
+  待 Howard 本人以自己的通行碼做，agent 無法代做。
 - 模型下載通道已實作（ModelStore + model_pack.py）但未部署：
   公開 dist repo/release 待建、未編譯/真機驗證；部署 = 建 dist
   repo → model_pack pack（真鑰）→ draft release 傳資產 → publish

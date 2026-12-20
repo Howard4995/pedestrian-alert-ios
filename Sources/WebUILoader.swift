@@ -233,6 +233,27 @@ enum WebUILoader {
                                         resolution.fileHashes)
     }
 
+    /// 偵測中凍結版的內容重驗（15c）：凍結 resolution 刻意
+    /// 不對應目前 state（state 可能已切新版），故不能用
+    /// isResolutionStillCurrent 把關；但熱更新快照位元組
+    /// 必須仍與驗證時 fileHashes 相符——只查三檔存在
+    /// （呼叫端 snapshotFilesExist）會放行被換檔/竄改的
+    /// 快照，凍結重載載入未驗證 UI。bundled 分支：bundle
+    /// 唯讀且無 fileHashes（空字典，snapshotContentsValid
+    /// 要求恰三檔雜湊必回 false），內容雜湊檢查不適用，
+    /// 回 true，存在性/非 symlink/非空由呼叫端把關。
+    static func frozenResolutionContentsValid(
+        _ resolution: Resolution) -> Bool {
+        switch resolution.source {
+        case .bundled:
+            return true
+        case .hotUpdate:
+            return snapshotContentsValid(
+                root: resolution.rootURL,
+                expectedHashes: resolution.fileHashes)
+        }
+    }
+
     // MARK: - 入口
 
     /// App 啟動（或停止偵測後重載 UI）時呼叫。同步、只讀本機

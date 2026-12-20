@@ -31,8 +31,11 @@ import AVFoundation
 ///   ready 回報綁定：非 nil = 該版 bridge ready、來源
 ///   .hotUpdate 且版號與 awaiting/effective 同版時，經
 ///   confirmAwaiting 把關（前景/未偵測/參數同版/state 同版）
-///   寫入 confirmHealthy——此為主要健康確認訊號；健康檢查窗
-///   （前景 6 秒未載入失敗的推論）僅為備援。(nil, nil) =
+///   寫入 confirmHealthy——健康確認只認此正向證明，不以
+///   「一段時間未失敗/曾失敗後恢復」推論確認。參數包
+///   （activePackHasUI()==false）例外：預期介面版為 nil
+///   （內建介面），成對為（UI=nil、參數=新版），健康確認
+///   接受 bundled ready + 參數同版。(nil, nil) =
 ///   目前無 ready 介面，不可據此確認。
 /// - 偵測閘門 HotUpdater.setDetectingActive(true) = 不可切槽：
 ///   偵測中或非前景一律 true，前景且未偵測才 false。閘門開啟
@@ -47,11 +50,12 @@ import AVFoundation
 ///   原因只本次抑制；結果依 DiscardOutcome 分 busy /
 ///   versionMismatch / cleanupFailed / alreadyBundled，不靠
 ///   state 猜測，版號不符時新包不被誤記失敗。
-/// - 套用後文案先「載入確認中」：bridge ready 回報同版即
-///   確認（主要訊號，含 ready 先於參數套用到達、套用後補
-///   確認）；健康檢查窗（綁版號/世代/失敗集數，只計前景
-///   時間，背景凍結不誤殺好包）為備援推論。新包套用強制
-///   一輪檢查，含 loadFailed 已為 true 的備援情境（不等
+/// - 套用後文案先「載入確認中」：bridge ready 回報同版
+///   （參數包為 bundled ready）即確認，含 ready 先於參數
+///   套用到達、套用後補確認；健康檢查窗只判持續載入失敗
+///   （綁版號/世代/失敗集數，只計前景時間，背景凍結不
+///   誤殺好包），永不推論確認。新包套用強制一輪失敗檢查，
+///   含 loadFailed 已為 true 的備援情境（不等
 ///   false→true 轉換）。偵測中/背景收到 ready 只存訊號，
 ///   停止且回前景後才寫入確認。
 @MainActor
@@ -62,16 +66,16 @@ final class HotUpdateSession: ObservableObject {
     /// 不重建（不洗 Coordinator 恢復計數/JS 狀態）。
     @Published private(set) var reloadToken = 0
 
-    private(set) var effectiveVersion: String?   // nil = 內建版一對
-    private(set) var pendingVersion: String?
-    private(set) var awaitingReadyVersion: String?
+    @Published private(set) var effectiveVersion: String?   // nil = 內建版一對
+    @Published private(set) var pendingVersion: String?
+    @Published private(set) var awaitingReadyVersion: String?
     /// bridge 最近一次 ready 回報（onLoadedVersionChange）：
     /// 非 nil = 該版介面已 ready。主要健康確認訊號；ready
     /// 可能先於參數套用到達（啟動載入），故先存下、套用後
     /// 補確認。(nil, nil) 回報或 WebView 重建（bumpReload）
     /// 即清除，舊實例的 ready 不冒充新介面就緒。
-    private var bridgeReadyVersion: String?
-    private var bridgeReadySource: WebUILoader.Source?
+    @Published private var bridgeReadyVersion: String?
+    @Published private var bridgeReadySource: WebUILoader.Source?
     private var confirmedVersion: String?
     private var requestedUIVersion: String?
     private var requestedUIKnown = false
@@ -91,7 +95,6 @@ final class HotUpdateSession: ObservableObject {
 
     private var currentPhase: ScenePhase = .inactive
     private var loadFailed = false
-    private var awaitingSawFailure = false
     private var failureStreak = 0
     private var launchConsumed = false
     private var checking = false
@@ -121,6 +124,7 @@ final class HotUpdateSession: ObservableObject {
     /// 殼版號缺失/不合法回 nil：本次不檢查不套用不 discard，
     /// 絕不用 "0.0.0" 把好包判不相容/記失敗。
     private let shellVersion: String?
+    private let shellBuild: String?
     /// bundle version.json 標記版號；缺失/損壞回 nil
     /// （fail-closed：熱更新不遮蔽無標記新殼，不 discard）。
     private let bundledMarkerVersion: String?
@@ -132,6 +136,8 @@ final class HotUpdateSession: ObservableObject {
         shellVersion = shell.flatMap {
             HotUpdater.shellVersionParts($0) != nil ? $0 : nil
         }
+        shellBuild = Bundle.main.object(
+            forInfoDictionaryKey: "CFBundleVersion") as? String
         var marker: String?
         var present = false
         for sub in ["WebUI", nil] as [String?] {
@@ -228,6 +234,67 @@ final class HotUpdateSession: ObservableObject {
         return (false, nil)
     }
 
+    /// 作用槽是否為參數包（無 UI 檔）：版號須與作用槽相符
+    /// 且 activePackHasUI()==false。參數包的成對形態是
+    /// （介面=nil 內建、參數=新版），不是 split-brain。
+    private func activePackIsParamOnly(version: String?) -> Bool {
+        guard let version,
+              HotUpdater.readState().version == version
+        else { return false }
+        return !HotUpdater.activePackHasUI()
+    }
+
+    /// 介面版/參數版成對判定：同版（含皆 nil 內建一對），
+    /// 或參數包的（UI=nil、參數=新版）。
+    private func uiParamPairMatches(uiVersion: String?,
+                                    paramVersion: String?) -> Bool {
+        if uiVersion == paramVersion { return true }
+        return uiVersion == nil
+            && activePackIsParamOnly(version: paramVersion)
+    }
+
+    /// bridge ready 正向證明：熱更新包須 .hotUpdate ready
+    /// 且版號相符；參數包接受 bundled ready（參數同版由
+    /// confirmAwaiting 另行把關）。無 ready/別版一律 false，
+    /// 不以未失敗/已恢復推論就緒。
+    private func hasReadyProof(version: String) -> Bool {
+        if bridgeReadySource == .hotUpdate {
+            return bridgeReadyVersion == version
+        }
+        return bridgeReadySource == .bundled
+            && activePackIsParamOnly(version: version)
+    }
+
+    /// 版本身分常駐文案（原生狀態條）：殼版(build)·內建
+    /// 標記·介面 loadedVersion/source·參數版·pending，
+    /// 未 ready/缺失/損壞一律明示，不以預測冒充實際載入。
+    func versionIdentityText(engine: WarningEngine) -> String {
+        let shell = shellVersion ?? "不明"
+        let build = shellBuild.map { "(\($0))" } ?? "(build不明)"
+        let marker = bundledMarkerVersion
+            ?? (bundledMarkerPresent ? "損壞" : "缺失")
+        let ui: String
+        switch bridgeReadySource {
+        case .hotUpdate:
+            ui = "\(bridgeReadyVersion ?? "版號不明")/hotUpdate"
+        case .bundled:
+            ui = "\(bridgeReadyVersion ?? "版號不明")/bundled"
+        case nil:
+            ui = "未ready"
+        }
+        let param = engine.hotParameterVersion ?? "殼預設"
+        var pending = pendingVersion ?? "無"
+        if let staged = HotUpdater.pendingStagedVersion(),
+           staged != pendingVersion {
+            pending += "；staged \(staged)"
+        }
+        if let awaitingReadyVersion {
+            pending += "；待健康確認 \(awaitingReadyVersion)"
+        }
+        return "版本：殼 \(shell)\(build) · 內建標記 \(marker)"
+            + " · 介面 \(ui) · 參數 \(param) · pending \(pending)"
+    }
+
     /// 啟動偵測閘門（原生按鈕與 JS start 共用）：介面版與
     /// 參數版不一致（啟動消費驗證中介面先載新版、discard
     /// 後參數未 reset、bridge 先退 bundled 等）一律擋下並
@@ -235,12 +302,17 @@ final class HotUpdateSession: ObservableObject {
     /// 新版但現行成對版完整者放行（偵測中不切換、停止後套）。
     /// 介面載入失敗但 requested 與參數同版者放行原生備援偵測。
     func canStartDetection(engine: WarningEngine) -> Bool {
-        if engine.isRunning { return true }
+        if engine.isRunning {
+            HotUpdater.setDetectingActive(true)
+            return true
+        }
         syncDetectingGate(engine: engine)
         let paramVersion = engine.hotParameterVersion
         var blockedReason: String?
         let ui = uiPairVersion()
-        if ui.known, ui.version != paramVersion {
+        if ui.known,
+           !uiParamPairMatches(uiVersion: ui.version,
+                               paramVersion: paramVersion) {
             blockedReason = "介面版（\(ui.version ?? "內建版")）與"
                 + "參數版（\(paramVersion ?? "殼預設")）不一致"
         } else if !ui.known,
@@ -249,7 +321,8 @@ final class HotUpdateSession: ObservableObject {
             // 參數不同版時，介面可能已先載新版，擋下等成對。
             let predicted = predictedUIVersion(
                 state: HotUpdater.readState())
-            if predicted != paramVersion {
+            if !uiParamPairMatches(uiVersion: predicted,
+                                   paramVersion: paramVersion) {
                 blockedReason = "熱更新 \(predicted ?? "內建版") "
                     + "介面/參數尚未同步成對"
             }
@@ -258,7 +331,13 @@ final class HotUpdateSession: ObservableObject {
            paramVersion != nil {
             blockedReason = "參數尚未同步退回殼預設"
         }
-        guard let blockedReason else { return true }
+        guard let blockedReason else {
+            // 成功路徑立即關閉切槽閘門，不等 isRunning 的
+            // onChange：閘門檢查與 engine.start 之間的空窗
+            // 不可讓下載切槽造成介面/參數 split。
+            HotUpdater.setDetectingActive(true)
+            return true
+        }
         splitSuspected = true
         statusText = "熱更新：\(blockedReason)，暫不啟動偵測；"
             + "同步成對後再啟動（目前參數為"
@@ -302,7 +381,9 @@ final class HotUpdateSession: ObservableObject {
 
     /// 介面版號預測（無副作用，不呼叫 resolve 重驗/寫快照）：
     /// 啟用閘門、state 非 bundled、達重播下限、非失敗版、
-    /// 且嚴格新於 bundle 標記才預測熱更新 UI，否則內建。
+    /// 嚴格新於 bundle 標記、且作用槽包含 UI 檔
+    /// （activePackHasUI）才預測熱更新 UI，否則內建；
+    /// 參數包（無 UI）預期介面版為 nil（內建介面）。
     /// 槽內容重驗由 activeParameters 與 bridge resolve 把關；
     /// 預測與參數版不一致時不套參數（防 split-brain）。
     private func predictedUIVersion(
@@ -315,7 +396,8 @@ final class HotUpdateSession: ObservableObject {
               let marker = bundledMarkerVersion,
               let stateKey = HotUpdater.packVersionKey(state.version),
               let markerKey = HotUpdater.packVersionKey(marker),
-              HotUpdater.keyCompare(stateKey, markerKey) > 0
+              HotUpdater.keyCompare(stateKey, markerKey) > 0,
+              HotUpdater.activePackHasUI()
         else { return nil }
         return state.version
     }
@@ -572,11 +654,39 @@ final class HotUpdateSession: ObservableObject {
         }
     }
 
+    /// vm 診斷碼只在版號相符時附上：lastVerifyFailure 格式
+    /// 「VMxx version=<版號>」（無版號者無法證明屬本次），
+    /// 版號與作用槽不符即為舊包殘留碼，不附、不誤導定位。
+    private func matchingVerifyFailure(
+        for version: String) -> String? {
+        let vm = HotUpdater.lastVerifyFailure
+        guard let range = vm.range(of: " version=") else {
+            return nil
+        }
+        let vmVersion = String(vm[range.upperBound...])
+        // 作用槽同版，或失敗的是比作用槽更新的新包
+        // （commit staging 失敗時 state 仍舊版）皆屬本次；
+        // 比作用槽舊的殘留碼不附。
+        if vmVersion == version
+            || HotUpdater.isStrictlyNewerVersion(
+                vmVersion, than: version) {
+            return vm
+        }
+        return nil
+    }
+
     private func handleOutcome(engine: WarningEngine,
                                outcome: HotUpdateOutcome) {
-        WebDiagnostics.shared.setHotUpdate(
-            "\(outcome) vm=\(HotUpdater.lastVerifyFailure)")
         let state = HotUpdater.readState()
+        // vm 碼只附在 slotInvalid 且版號與作用槽相符時；
+        // 其他 outcome 附舊 vm 碼會把失敗原因誤植到本次結果。
+        if case .slotInvalid = outcome,
+           let vm = matchingVerifyFailure(for: state.version) {
+            WebDiagnostics.shared.setHotUpdate(
+                "slotInvalid vm=\(vm)")
+        } else {
+            WebDiagnostics.shared.setHotUpdate("\(outcome)")
+        }
         let maintain = "維持\(effectiveText)\(pendingSuffix)"
         switch outcome {
         case .applied(let version):
@@ -669,10 +779,12 @@ final class HotUpdateSession: ObservableObject {
             statusText = "熱更新檢查失敗（下載逾時），\(maintain)"
             scheduleFailureRetry(engine: engine)
         case .slotInvalid:
-            let vm = HotUpdater.lastVerifyFailure
-            WebDiagnostics.shared.setHotUpdate(
-                "slotInvalid \(vm)")
-            statusText = "熱更新檢查失敗（更新包重驗失敗 \(vm)），\(maintain)"
+            // 同上：vm 碼版號與作用槽相符才附，否則不附舊碼。
+            if let vm = matchingVerifyFailure(for: state.version) {
+                statusText = "熱更新檢查失敗（更新包重驗失敗 \(vm)），\(maintain)"
+            } else {
+                statusText = "熱更新檢查失敗（更新包重驗失敗），\(maintain)"
+            }
             scheduleFailureRetry(engine: engine)
         case .belowReplayFloor(let version):
             statusText = HotUpdater.packVersionKey(version) != nil
@@ -1049,6 +1161,17 @@ final class HotUpdateSession: ObservableObject {
                     + "版號，未套用，使用內建版")
             return
         }
+        // 本次已抑制（transient/shellSide）或試啟動冷卻中：
+        // 參數回 bundled 是抑制/冷卻的預期結果，不是包故障，
+        // 不可 packFault 誤記永久失敗；同步退內建即可。
+        if HotUpdater.isSuppressedForSession(state.version)
+            || HotUpdater.isTrialCoolingDown(state.version) {
+            syncToBundled(
+                engine: engine, reloadUI: reloadUI,
+                text: "熱更新 \(state.version) 本次已抑制或試啟動"
+                    + "冷卻中，未套用，使用內建版（未記錄失敗版號）")
+            return
+        }
         // 槽重驗失敗：綁定此版 discard 退內建。
         // 槽重驗失敗屬包本身故障：packFault 記失敗退內建。
         attemptDiscard(engine: engine, version: state.version,
@@ -1061,8 +1184,12 @@ final class HotUpdateSession: ObservableObject {
                            state: HotUpdater.ActiveState,
                            expected: String?, reloadUI: Bool) {
         let version = params.sourceVersion
+        // 成對判定：含 UI 包預測介面版須同版；參數包預測
+        // 介面版 nil、參數新版亦為成對（內建介面+新參數）。
         guard state.version == version,
-              predictedUIVersion(state: state) == version else {
+              uiParamPairMatches(
+                  uiVersion: predictedUIVersion(state: state),
+                  paramVersion: version) else {
             // 介面預測版與參數版不一致：不套參數防 split-brain。
             if state.version != "bundled",
                state.version != effectiveVersion {
@@ -1130,22 +1257,31 @@ final class HotUpdateSession: ObservableObject {
         let mismatchNote = (expected != nil && expected != version)
             ? "（下載回報 \(expected!) 與生效候選不一致，以作用槽為準）"
             : ""
+        // 參數包預期介面版 nil（內建介面已 ready 且未失敗
+        // 即免重載）；含 UI 包預期介面版為新版。
+        let expectedUIVersion: String? =
+            activePackIsParamOnly(version: version) ? nil : version
         let needReload = reloadUI
-            && (!requestedUIKnown || requestedUIVersion != version
+            && (!requestedUIKnown
+                || requestedUIVersion != expectedUIVersion
                 || loadFailed)
         if needReload {
             bumpReload(engine: engine)
         }
-        requestedUIVersion = version
+        requestedUIVersion = expectedUIVersion
         requestedUIKnown = true
-        if alreadyConfirmed, !needReload,
-           bridgeReadySource == nil
-            || (bridgeReadySource == .hotUpdate
-                && bridgeReadyVersion == version) {
+        // 已確認版重套亦只認正向 ready 證明：bridgeReady
+        // 為 nil（無證明）不放行，落入 awaiting 等 ready
+        // 回報（參數包認 bundled ready，見 hasReadyProof）。
+        if alreadyConfirmed, !needReload, hasReadyProof(version: version),
+           let shellVersion {
             awaitingReadyVersion = nil
             // 本程序已健康確認過；再呼叫 confirmHealthy 冪等
-            // 補寫 lastKnownGood（版號綁定實際生效版）。
-            _ = HotUpdater.confirmHealthy(version: version)
+            // 補寫 lastKnownGood（版號綁定實際生效版，殼版/
+            // 內建標記一併傳入供核心複核相容性）。
+            _ = HotUpdater.confirmHealthy(
+                version: version, shellVersion: shellVersion,
+                bundledVersion: bundledMarkerVersion)
             statusText = "熱更新 \(version) 已套用，介面已確認就緒"
                 + mismatchNote + lastParamNotes
             return
@@ -1153,19 +1289,22 @@ final class HotUpdateSession: ObservableObject {
         // UI ready 前不宣稱更新完成；強制一輪健康檢查
         // （含 loadFailed 已 true 的備援情境）。
         awaitingReadyVersion = version
-        awaitingSawFailure = loadFailed
         let trialNote = (launchTrialVersion == version
             && !launchTrialAutoRollback)
             ? "；\(launchTrialText ?? "")" : ""
-        statusText = "熱更新 \(version) 介面載入確認中"
-            + "（參數已套用；等介面 ready 回報寫入健康確認，"
-            + "健康檢查窗為備援；確認前不宣稱更新完成）"
+        statusText = "熱更新 \(version) "
+            + (expectedUIVersion == nil
+                ? "參數包載入確認中（內建介面+新參數；"
+                    + "等內建介面 ready 回報寫入健康確認，"
+                : "介面載入確認中（參數已套用；"
+                    + "等介面 ready 回報寫入健康確認，")
+            + "無正向 ready 證明不確認；確認前不宣稱更新完成）"
             + trialNote + mismatchNote + lastParamNotes
         scheduleHealth(engine: engine, version: version,
                        confirmWindow: true)
         // ready 可能已先到達（啟動時介面先載、參數後套，
-        // 且未重建 WebView）：同版即以主要訊號立即確認，
-        // 不等備援健康窗；確認成功會取消健康 task。
+        // 且未重建 WebView）：正向證明齊即立即確認；
+        // 確認成功會取消健康 task。
         tryConfirmAwaitingFromReady(engine: engine)
     }
 
@@ -1426,8 +1565,12 @@ final class HotUpdateSession: ObservableObject {
         // bridge 已 ready：內建版自動重載額度歸零並取消排程。
         cancelBundledAutoReload(resetAttempts: true)
         let uiVersion: String? = source == .hotUpdate ? version : nil
-        if uiVersion != engine.hotParameterVersion
-            || uiVersion != effectiveVersion {
+        // 參數包（UI=nil、參數=新版）為成對，不判 split；
+        // 含 UI 包介面未切新版（ui nil、參數新版）仍判 split。
+        if !uiParamPairMatches(uiVersion: uiVersion,
+                               paramVersion: engine.hotParameterVersion)
+            || !uiParamPairMatches(uiVersion: uiVersion,
+                                   paramVersion: effectiveVersion) {
             // 介面版與參數版不一致（pending 期間先載新介面、
             // bridge discard 先退 bundled、參數被拒退預設）：
             // 誠實標示；未偵測且前景且無驗證進行中立即結算
@@ -1454,20 +1597,29 @@ final class HotUpdateSession: ObservableObject {
             return
         }
         if !pendingSyncToBundled { splitSuspected = false }
+        // 介面已以正向 ready 證明恢復成對：先前健康檢查排的
+        // packFault discardRetry 不得在 transient discard 成功後
+        // 再結算把好包永久封殺（競態誤升級）。
+        if let retry = discardRetry,
+           retry.version == uiVersion
+               || retry.version == effectiveVersion,
+           hasReadyProof(version: retry.version) {
+            discardRetry = nil
+            pendingDiscard = nil
+        }
         tryConfirmAwaitingFromReady(engine: engine)
     }
 
     /// 以存下的 ready 訊號確認 awaiting 版：版號須與
-    /// awaiting/effective/作用槽三者同版、來源須
-    /// .hotUpdate（bundled ready 不確認熱更新包）；其餘
-    /// 把關（前景/未偵測/參數同版/未載入失敗）全走
-    /// confirmAwaiting，不在此繞過。
+    /// awaiting/effective/作用槽三者同版，且有正向 ready
+    /// 證明（含 UI 包須 .hotUpdate ready 同版；參數包接受
+    /// bundled ready）；其餘把關（前景/未偵測/參數同版/
+    /// 未載入失敗）全走 confirmAwaiting，不在此繞過。
     private func tryConfirmAwaitingFromReady(
         engine: WarningEngine) {
         guard let awaiting = awaitingReadyVersion,
               awaiting == effectiveVersion,
-              bridgeReadyVersion == awaiting,
-              bridgeReadySource == .hotUpdate,
+              hasReadyProof(version: awaiting),
               HotUpdater.readState().version == awaiting
         else { return }
         confirmAwaiting(engine: engine, version: awaiting)
@@ -1480,7 +1632,6 @@ final class HotUpdateSession: ObservableObject {
         loadFailed = failed
         if failed {
             failureStreak += 1
-            if awaitingReadyVersion != nil { awaitingSawFailure = true }
             if pendingVersion != nil, engine.isRunning {
                 splitSuspected = true
                 statusText = "介面載入失敗；待套用新版 \(pendingVersion!)"
@@ -1507,29 +1658,24 @@ final class HotUpdateSession: ObservableObject {
                 statusText = "熱更新介面已恢復，維持\(effectiveText)"
                     + pendingSuffix
             }
-            // 主要訊號優先：ready 已存且同版即確認；否則
-            // 沿用「曾失敗後恢復」的推論確認（備援）。
+            // 健康確認只認正向 ready 證明（參數包認 bundled
+            // ready）：「曾失敗後 loadFailed 轉 false」本身
+            // 不推論確認，ready 回報到達才由
+            // noteLoadedVersion/tryConfirmAwaitingFromReady 確認。
             tryConfirmAwaitingFromReady(engine: engine)
-            if let awaiting = awaitingReadyVersion,
-               awaiting == effectiveVersion, awaitingSawFailure,
-               bridgeReadySource == nil
-                || (bridgeReadySource == .hotUpdate
-                    && bridgeReadyVersion == awaiting),
-               HotUpdater.readState().version == awaiting,
-               pendingVersion == nil {
-                confirmAwaiting(engine: engine, version: awaiting)
-            } else if pendingSyncToBundled, !engine.isRunning,
-                      isForeground {
+            if pendingSyncToBundled, !engine.isRunning,
+               isForeground {
                 _ = settlePending(engine: engine)
             }
         }
     }
 
-    /// UI ready + 參數同版 + 未載入失敗 + 前景且未偵測，
-    /// 才寫入健康確認（confirmHealthy 綁實際生效版；
-    /// bundled 不呼叫）。主要呼叫路徑是 bridge ready
-    /// 回報（tryConfirmAwaitingFromReady），健康檢查窗
-    /// 推論與失敗後恢復為備援，三者共用此把關。偵測中/
+    /// UI ready 正向證明 + 參數同版 + 未載入失敗 + 前景
+    /// 且未偵測，才寫入健康確認（confirmHealthy 綁實際
+    /// 生效版並傳殼版/內建標記複核；bundled 不呼叫）。
+    /// 唯一呼叫路徑是 bridge ready 回報
+    /// （tryConfirmAwaitingFromReady）與其忙碌重試；
+    /// 健康檢查窗/失敗後恢復永不推論確認。偵測中/
     /// 背景不寫入：保留 awaiting 並排重試，停止且回前景
     /// 由 resume 掛鉤補確認。寫入失敗（忙碌/版號已變）
     /// 不宣稱確認完成：忙碌排重試，版號已變走漂移結算。
@@ -1544,18 +1690,24 @@ final class HotUpdateSession: ObservableObject {
                 + "維持\(effectiveText)"
             return
         }
-        if let bridgeReadySource,
-           bridgeReadySource != .hotUpdate
-            || bridgeReadyVersion != version {
-            // 實際 ready 介面是別版/bundled：三者不一致，
-            // 絕不寫健康確認；標 split 並結算收斂成對。
-            splitSuspected = true
-            statusText = "熱更新 \(version) 實際介面版與參數版"
-                + "不一致，未寫入健康確認；同步成對前不宣稱"
-                + "更新完成"
-            if isForeground, !engine.isRunning {
-                checkStateDrift(engine: engine)
-                _ = settlePending(engine: engine)
+        guard hasReadyProof(version: version) else {
+            // 無正向 ready 證明（未 ready、別版 ready、或
+            // 含 UI 包卻只有 bundled ready）：絕不寫健康
+            // 確認。已有別版 ready 實證者標 split 並結算
+            // 收斂成對；尚無 ready 者只等待回報，不推論。
+            if bridgeReadySource != nil {
+                splitSuspected = true
+                statusText = "熱更新 \(version) 實際介面版與參數版"
+                    + "不一致，未寫入健康確認；同步成對前不宣稱"
+                    + "更新完成"
+                if isForeground, !engine.isRunning {
+                    checkStateDrift(engine: engine)
+                    _ = settlePending(engine: engine)
+                }
+            } else {
+                statusText = "熱更新 \(version) 等待介面 ready"
+                    + "正向證明，未寫入健康確認"
+                    + "（未確認前不算更新完成）"
             }
             return
         }
@@ -1581,9 +1733,17 @@ final class HotUpdateSession: ObservableObject {
             }
             return
         }
-        if HotUpdater.confirmHealthy(version: version) {
+        guard let shellVersion else {
+            // 殼版號不合法不以假版號確認；awaiting 保留，
+            // 文案明示未寫入（正常路徑套用前已把關殼版）。
+            statusText = "熱更新 \(version) 殼版號缺失或不合法，"
+                + "未寫入健康確認（未記錄任何失敗版號）"
+            return
+        }
+        if HotUpdater.confirmHealthy(
+            version: version, shellVersion: shellVersion,
+            bundledVersion: bundledMarkerVersion) {
             awaitingReadyVersion = nil
-            awaitingSawFailure = false
             confirmedVersion = version
             confirmRetryTask?.cancel(); confirmRetryTask = nil
             healthGeneration += 1
@@ -1642,11 +1802,10 @@ final class HotUpdateSession: ObservableObject {
 
     /// 單一健康 task（新排程取消舊的）：綁版號+世代+失敗集數，
     /// 只累計前景時間（背景凍結不計、不 discard 好包）；
-    /// 持續失敗 5 秒前景時間才判死。確認窗為備援推論：
-    /// bridge ready 回報（主要訊號）未到時，6 秒前景時間
-    /// 未失敗才確認就緒（bridge ready 逾時 4 秒，未就緒必
-    /// 已切備援 loadFailed=true）；ready 先到者已確認並
-    /// 取消本 task，不等窗滿。
+    /// 持續失敗 5 秒前景時間才判死。確認窗只做失敗判定與
+    /// 退內建後的成對核對，永不以「6 秒未失敗」推論健康
+    /// 確認——確認只認 bridge ready 正向證明（參數包認
+    /// bundled ready），ready 到達即確認並取消本 task。
     private func scheduleHealth(engine: WarningEngine,
                                 version: String?,
                                 confirmWindow: Bool) {
@@ -1677,8 +1836,18 @@ final class HotUpdateSession: ObservableObject {
                     if confirmWindow, activeSeconds >= 6 {
                         if let version,
                            self.awaitingReadyVersion == version {
-                            self.confirmAwaiting(engine: engine,
-                                                 version: version)
+                            // 無正向 ready 證明不確認：awaiting
+                            // 保留等 ready 回報（試啟動計數
+                            // 仍在），只誠實呈現等待狀態；
+                            // ready 已到者早已確認並取消本
+                            // task，不會走到此處。
+                            if !self.hasReadyProof(version: version) {
+                                self.statusText = "熱更新 \(version) "
+                                    + "尚未收到介面 ready 正向證明，"
+                                    + "未寫入健康確認；未確認前"
+                                    + "不算更新完成，試啟動次數"
+                                    + "耗盡後下次啟動將自動回退"
+                            }
                         } else if version == nil {
                             if self.bridgeReadySource == .bundled {
                                 self.splitSuspected = false
@@ -1699,7 +1868,7 @@ final class HotUpdateSession: ObservableObject {
                                 }
                             }
                             // bridgeReady 未回報且未載入失敗：
-                            // 推論就緒但不清除 split 標示，
+                            // 不推論就緒、不清除 split 標示，
                             // ready 回報到達才確認成對。
                         }
                         return
@@ -1716,6 +1885,17 @@ final class HotUpdateSession: ObservableObject {
         guard let version else {
             statusText = "內建介面載入失敗，維持原生備援"
                 + "（無熱更新包可退回）"
+            return
+        }
+        // 本次已抑制或試啟動冷卻中：不 packFault 誤記永久
+        // 失敗，同步退內建（重載內建介面）即可。
+        if HotUpdater.isSuppressedForSession(version)
+            || HotUpdater.isTrialCoolingDown(version) {
+            syncToBundled(
+                engine: engine, reloadUI: true,
+                text: "熱更新 \(version) 本次已抑制或試啟動冷卻中，"
+                    + "介面連續載入失敗，未套用，使用內建版"
+                    + "（未記錄失敗版號）")
             return
         }
         // UI 連續載入失敗 = 包本身故障（packFault）。
@@ -1769,7 +1949,8 @@ final class HotUpdateSession: ObservableObject {
         requestedUIVersion = predictedUIVersion(
             state: HotUpdater.readState())
         requestedUIKnown = true
-        if requestedUIVersion != effectiveVersion {
+        if !uiParamPairMatches(uiVersion: requestedUIVersion,
+                               paramVersion: effectiveVersion) {
             splitSuspected = true
             statusText = "介面重新載入中；載入版預測為"
                 + "\(requestedUIVersion ?? "內建版")，參數仍為"
@@ -2070,6 +2251,9 @@ struct ContentView: View {
     /// 偵測中 PiP 原生面板（左上 pill 開啟）：WebUI 設定 sheet
     /// 無 PiP 開關，偵測中正常畫面靠此入口切換，不必先停止。
     @State private var pipSheetOpen = false
+    /// 未偵測時原生狀態條的「診斷 log」sheet（介面正常時
+    /// 亦可開，不必等備援/遮罩畫面才看得到 log）。
+    @State private var diagSheetOpen = false
     /// 回前景宣讀用：記住最近非 idle phase（active/failed/
     /// dismissed），PedestrianApp 可能先於本檔收窗把 phase
     /// 洗回 idle，宣讀仍能講浮窗結果。
@@ -2185,6 +2369,32 @@ struct ContentView: View {
                         || scenePhase != .active)
         .sheet(isPresented: $pipSheetOpen) {
             pipControlSheet
+        }
+        .sheet(isPresented: $diagSheetOpen) {
+            // 既有診斷面板（死因/ready/ack/log/複製/分享）
+            // 原樣呈現；只在未偵測時由狀態條開啟，sheet
+            // 不會蓋住偵測中停止鈕。
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(hot.versionIdentityText(engine: engine))
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(PedNativeTheme.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                    webDiagnosticsPanel
+                    Button {
+                        diagSheetOpen = false
+                    } label: {
+                        Text("完成")
+                            .font(.system(size: 17, weight: .semibold))
+                            .frame(maxWidth: .infinity, minHeight: 50)
+                    }
+                    .foregroundStyle(PedNativeTheme.ink)
+                    .pedNativeCapsule(fill: PedNativeTheme.well)
+                }
+                .padding(20)
+            }
+            .background(PedNativeTheme.canvas)
+            .presentationDetents([.medium, .large])
         }
         .preferredColorScheme(.light)
         .tint(PedNativeTheme.amber)
@@ -2765,10 +2975,13 @@ struct ContentView: View {
     /// 偵測中狀態條 VO：降級文案 + PiP 失敗結果（單一真相
     /// pipStatusText，不另造矛盾文案）。
     private var runningStripAccessibilityLabel: String {
+        var label = nativeStatusText
         if engine.pipEnabled, engine.pipPhase == .failed {
-            return nativeStatusText + "。" + engine.pipStatusText
+            label += "。" + engine.pipStatusText
         }
-        return nativeStatusText
+        // 版本身分常駐：VO label 亦含，不只視覺文字。
+        label += "。" + hot.versionIdentityText(engine: engine)
+        return label
     }
 
     private var nativeStatusStripCard: some View {
@@ -2789,9 +3002,28 @@ struct ContentView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+            // 版本身分常駐顯示（殼版(build)·內建標記·介面
+            // loadedVersion/source·參數版·pending），偵測中
+            // 與未偵測皆顯示，不藏進診斷 sheet 才看得到。
+            Text(hot.versionIdentityText(engine: engine))
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(PedNativeTheme.ink2)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
             if !engine.isRunning {
                 Divider()
                     .background(PedNativeTheme.hairline)
+                Button {
+                    diagSheetOpen = true
+                } label: {
+                    Text("診斷 log")
+                        .font(.system(size: 16, weight: .semibold))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .foregroundStyle(PedNativeTheme.ink)
+                .pedNativeCapsule(fill: PedNativeTheme.well)
+                .accessibilityHint("開啟診斷 log，可複製或分享回報")
                 pipToggleRow
             }
         }
@@ -3219,6 +3451,9 @@ struct ContentView: View {
                 .font(.system(size: 14))
                 .fixedSize(horizontal: false, vertical: true)
             Text(hot.statusText)
+                .font(.system(size: 14))
+                .fixedSize(horizontal: false, vertical: true)
+            Text(hot.versionIdentityText(engine: engine))
                 .font(.system(size: 14))
                 .fixedSize(horizontal: false, vertical: true)
             Text(cameraAuthText)

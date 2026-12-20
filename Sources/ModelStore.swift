@@ -33,14 +33,18 @@ import os
 /// > 預設；設定值不合 HotUpdater.isAllowedManifestURL
 /// 一律 fail-closed 不下載，不偷偷退回預設來源。
 ///
-/// 防降版：最高已見版號（簽章/殼相容/下限全過即記錄，
-/// 下載失敗也算見過）+ 已裝版號，舊版 manifest 重播
-/// 一律拒絕；同版同 canonical 雜湊且本機檔案損壞時
-/// 允許重下修復，同版異內容拒絕（須升版號）。安裝保留
-/// 目前版 + 上一版兩份，active 損壞時先退上一版下載版，
-/// 再退 bundled。最高已見記錄損壞/遺失（已有已裝指標
-/// 卻無高水位）一律 fail-closed：離線不選下載版、
-/// 線上不下載，不把損壞當「從未見過」洗白舊包。
+/// 防降版：重播下限（floor）= max（最高已見、active、
+/// previous、failed 最大值、pending、Models/ 下版號目錄），
+/// 低於 floor 的 manifest 重播一律拒絕；等於 floor 只在
+/// canonical 雜湊有既有綁定（最高已見/active/previous
+/// 雜湊）且相符時允許同版修復，同版異內容拒絕（須升
+/// 版號）。最高已見在簽章/殼相容/下限全過即記錄，下載
+/// 失敗也算見過。安裝保留目前版 + 上一版兩份，active
+/// 損壞時先退上一版下載版，再退 bundled。最高已見記錄
+/// 損壞，或遺失但仍有任一歷史證據（active/previous/
+/// pending/failed 非空、或 Models/ 下有版號目錄）一律
+/// fail-closed：離線不選下載版、線上不下載（連 manifest
+/// 都不抓）不寫高水位，不把遺失當「從未見過」洗白舊包。
 ///
 /// 健康確認（P0）：雜湊/簽章只證明檔案完整，不證明
 /// CoreML 介面可用。切換 active 前可由呼叫端以
@@ -72,7 +76,10 @@ enum ModelDownloadOutcome: Equatable {
     /// 切換前 healthCheck 成對載入失敗：該版已隔離、
     /// active 指標未動。
     case healthCheckFailed(String)
-    /// 最高已見記錄損壞：fail-closed 不下載、不洗白。
+    /// 最高已見記錄損壞，或遺失但仍有歷史證據（active/
+    /// previous/pending/failed 非空、Models/ 下有版號
+    /// 目錄），或該等狀態記錄損壞無法算 floor：
+    /// fail-closed 不下載、不寫高水位、不洗白。
     case highestSeenCorrupt
     case busy
     case disabled
@@ -718,6 +725,114 @@ final class ModelStore {
         return highestSeenRecord(defaults: defaults) == nil
     }
 
+    /// 線上重播下限的狀態快照。floor = max（最高已見、
+    /// active、previous、failed 最大值、pending、Models/
+    /// 下版號目錄）；hasHistoryEvidence = 最高已見以外
+    /// 任一歷史證據存在（active/previous/pending/failed
+    /// 非空、其雜湊鍵殘留、或 Models/ 下有版號目錄）。
+    /// corrupt = 任一狀態記錄存在但無法解析（最高已見/
+    /// failed/pending 損壞、active/previous 非版號、版號
+    /// 名稱的非目錄/symlink 條目、Models/ 無法列舉）：
+    /// floor 無從可信計算，一律 fail-closed。
+    private struct ReplayFloorState {
+        var seen: (version: String, hash: String?)?
+        var floorVersion: String?
+        var hasHistoryEvidence: Bool
+        var corrupt: Bool
+    }
+
+    private static func replayFloorState(
+        defaults: UserDefaults) -> ReplayFloorState {
+        var corrupt = highestSeenCorrupt(defaults: defaults)
+            || failedRecordCorrupt(defaults: defaults)
+            || pendingHealthCorrupt(defaults: defaults)
+        var evidence = false
+        var versions: [String] = []
+        let seen = highestSeenRecord(defaults: defaults)
+        if let seen { versions.append(seen.version) }
+        if defaults.object(forKey: activeVersionKey) != nil {
+            evidence = true
+            if let active = activeVersion(defaults: defaults) {
+                versions.append(active)
+            } else {
+                corrupt = true
+            }
+        }
+        if defaults.object(forKey: previousVersionKey) != nil {
+            evidence = true
+            if let previous = defaults.string(
+                    forKey: previousVersionKey),
+               HotUpdater.packVersionKey(previous) != nil {
+                versions.append(previous)
+            } else {
+                corrupt = true
+            }
+        }
+        if defaults.object(forKey: pendingHealthKey) != nil {
+            evidence = true
+            if let pending = pendingHealth(defaults: defaults) {
+                versions.append(pending.version)
+            } else {
+                corrupt = true
+            }
+        }
+        if defaults.object(forKey: failedVersionsKey) != nil {
+            if let failed = defaults.stringArray(
+                    forKey: failedVersionsKey) {
+                if !failed.isEmpty { evidence = true }
+                for version in failed {
+                    if HotUpdater.packVersionKey(version) != nil {
+                        versions.append(version)
+                    } else {
+                        corrupt = true
+                    }
+                }
+            } else {
+                corrupt = true
+            }
+        }
+        // 版號指標已清但雜湊鍵殘留同樣是安裝歷史證據
+        // （正常流程兩者同清；殘留 = 狀態被部分還原/竄改）。
+        if defaults.object(forKey: activeHashKey) != nil
+            || defaults.object(forKey: previousHashKey) != nil {
+            evidence = true
+        }
+        do {
+            let base = try modelsBaseDirectory()
+            if FileManager.default.fileExists(atPath: base.path) {
+                let entries = try FileManager.default
+                    .contentsOfDirectory(atPath: base.path)
+                for entry in entries
+                where HotUpdater.packVersionKey(entry) != nil {
+                    evidence = true
+                    let url = base.appending(
+                        path: entry, directoryHint: .isDirectory)
+                    let values = try? url.resourceValues(
+                        forKeys: [.isDirectoryKey,
+                                  .isSymbolicLinkKey])
+                    if values?.isDirectory == true,
+                       values?.isSymbolicLink != true {
+                        versions.append(entry)
+                    } else {
+                        // 版號名稱的檔案/symlink 不是合法
+                        // 安裝目錄：證據損壞，fail-closed。
+                        corrupt = true
+                    }
+                }
+            }
+        } catch {
+            corrupt = true
+        }
+        let floor = versions.max {
+            HotUpdater.keyCompare(
+                HotUpdater.packVersionKey($0) ?? [],
+                HotUpdater.packVersionKey($1) ?? []) < 0
+        }
+        return ReplayFloorState(
+            seen: seen, floorVersion: floor,
+            hasHistoryEvidence: evidence, corrupt: corrupt)
+    }
+
     private static func recordHighestSeen(
         version: String, canonicalHash: String,
         defaults: UserDefaults) {
@@ -727,6 +842,19 @@ final class ModelStore {
         storeLock.lock(); defer { storeLock.unlock() }
         if highestSeenCorrupt(defaults: defaults) {
             return   // 損壞記錄不覆寫、不洗白
+        }
+        // 最後防線（checkAndDownload 已先擋，防狀態在檢查
+        // 後被併發改動）：高水位遺失但有歷史證據時拒寫，
+        // 不把遺失洗白成「從未見過」；新版低於 floor
+        // （含 active/previous/failed/pending/磁碟目錄）
+        // 同樣拒寫，後續重驗自然 fail-closed。
+        let state = replayFloorState(defaults: defaults)
+        if state.corrupt { return }
+        if state.seen == nil, state.hasHistoryEvidence { return }
+        if let floor = state.floorVersion,
+           let floorKey = HotUpdater.packVersionKey(floor),
+           HotUpdater.keyCompare(newKey, floorKey) < 0 {
+            return
         }
         if let existing = highestSeenRecord(defaults: defaults),
            let existingKey = HotUpdater.packVersionKey(existing.version) {
@@ -796,6 +924,20 @@ final class ModelStore {
             currentGuard = nil
             stateLock.unlock()
         }
+        // 線上入口先查歷史證據（連 manifest 都不抓）：
+        // 最高已見遺失但 active/previous/pending/failed
+        // 非空或 Models/ 下有版號目錄 = 高水位證據遺失，
+        // fail-closed 回 corrupt/missing，不下載、不寫
+        // 高水位；狀態記錄損壞無法算 floor 同樣拒絕。
+        // 真正首次安裝（無任何證據）才放行往下抓。
+        let preState = replayFloorState(defaults: defaults)
+        guard !preState.corrupt,
+              !(preState.seen == nil
+                && preState.hasHistoryEvidence)
+        else {
+            log.error("model store highest-seen missing/corrupt with history evidence; refusing online check")
+            return finish(.highestSeenCorrupt)
+        }
         let deadline = Date().addingTimeInterval(
             overallDeadlineSeconds)
         let guard_ = RedirectGuard(
@@ -848,14 +990,21 @@ final class ModelStore {
             }
             let canonicalHash = HotUpdater.sha256Hex(
                 HotUpdater.canonicalData(manifest))
-            // 狀態記錄損壞 fail-closed：最高已見損壞不得
-            // 當從未見過放行/洗白；failed 集合損壞不得
-            // 放行已隔離版重裝。
-            guard !highestSeenCorrupt(defaults: defaults) else {
+            // 狀態記錄損壞/高水位遺失 fail-closed（抓
+            // manifest 期間狀態可能被併發改動，重新算）：
+            // 最高已見損壞、或遺失但有任一歷史證據
+            // （active/previous/pending/failed 非空、
+            // Models/ 下版號目錄），不得當從未見過放行/
+            // 洗白；failed/pending/active/previous 記錄
+            // 損壞無法算 floor 同樣拒絕。不下載模型檔、
+            // 不寫高水位。
+            let state = replayFloorState(defaults: defaults)
+            guard !state.corrupt,
+                  !(state.seen == nil
+                    && state.hasHistoryEvidence)
+            else {
+                log.error("model store highest-seen missing/corrupt with history evidence; refusing download")
                 return finish(.highestSeenCorrupt)
-            }
-            guard !failedRecordCorrupt(defaults: defaults) else {
-                return finish(.verificationFailed)
             }
             // 已隔離版永不重裝（含同版同內容修復）：健康
             // 確認失敗證明該內容不可用，修復必須升版號。
@@ -882,31 +1031,55 @@ final class ModelStore {
                         .failedVersionBlocked(manifest.version))
                 }
             }
-            // 防降版/重播：低於曾見最高或已裝版一律拒；
-            // 同版異內容拒；同版同內容且本機完好且已確認
-            // 健康 = 已最新，本機損壞則允許重下修復。
+            // 防降版/重播：floor = max（最高已見、active、
+            // previous、failed 最大值、pending、Models/ 下
+            // 版號目錄），低於 floor 一律拒（不只比最高
+            // 已見/active：previous/failed/pending/磁碟
+            // 目錄較新時，舊包不得靠高水位較低重播）。
+            // 等於 floor 只在 canonical 雜湊有既有綁定且
+            // 全部相符時允許同版修復/已最新（綁定來源：
+            // 最高已見雜湊、active 雜湊、previous 雜湊；
+            // floor 僅來自 failed/pending/磁碟目錄而無
+            // 雜湊綁定者，同版異內容無從分辨，一律拒）；
+            // 高於 floor 才算新版。
             let active = activeVersion(defaults: defaults)
-            if let seen = highestSeenRecord(defaults: defaults),
-               let seenKey = HotUpdater.packVersionKey(seen.version),
+            if let floor = state.floorVersion,
+               let floorKey = HotUpdater.packVersionKey(floor),
                let newKey = HotUpdater.packVersionKey(manifest.version) {
-                let order = HotUpdater.keyCompare(newKey, seenKey)
+                let order = HotUpdater.keyCompare(newKey, floorKey)
                 if order < 0 {
                     return finish(.replayBlocked(
                         version: manifest.version,
-                        highestSeen: seen.version))
+                        highestSeen: floor))
                 }
-                if order == 0, seen.hash != canonicalHash {
-                    return finish(.replayBlocked(
-                        version: manifest.version,
-                        highestSeen: seen.version))
+                if order == 0 {
+                    var bindings: [String] = []
+                    if let seen = state.seen,
+                       seen.version == floor,
+                       let seenHash = seen.hash {
+                        bindings.append(seenHash)
+                    }
+                    if active == floor,
+                       let activeHash = defaults.string(
+                           forKey: activeHashKey),
+                       HotUpdater.isLowercaseHex64(activeHash) {
+                        bindings.append(activeHash)
+                    }
+                    if defaults.string(
+                           forKey: previousVersionKey) == floor,
+                       let previousHash = defaults.string(
+                           forKey: previousHashKey),
+                       HotUpdater.isLowercaseHex64(previousHash) {
+                        bindings.append(previousHash)
+                    }
+                    if bindings.isEmpty
+                        || bindings.contains(
+                            where: { $0 != canonicalHash }) {
+                        return finish(.replayBlocked(
+                            version: manifest.version,
+                            highestSeen: floor))
+                    }
                 }
-            }
-            if let active,
-               let activeKey = HotUpdater.packVersionKey(active),
-               let newKey = HotUpdater.packVersionKey(manifest.version),
-               HotUpdater.keyCompare(newKey, activeKey) < 0 {
-                return finish(.replayBlocked(
-                    version: manifest.version, highestSeen: active))
             }
             if active == manifest.version,
                defaults.string(forKey: activeHashKey) == canonicalHash,

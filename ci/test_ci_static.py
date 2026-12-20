@@ -12,7 +12,11 @@ contains 蒙混（背景模式恰 [audio, voip]，多一個 location
 缺失/格式壞、hotupdate-dist seed/私鑰掃描、簽名資產混入；以及正常 IPA 必須通過（防驗證器誤殺）。
 另測 verify_models 形狀規則（depth 輸出名 var_1249 任意名）、
 weights lock / requirements 釘版格式，以及熱更新 CI 把關：
-workflow mutation（註解掉執行行必紅）、seed 形狀掃描（改名
+workflow mutation（註解掉執行行必紅，含 bridge 契約測試與
+公開 dist repo 比對 job）、版號同步（py minimum==Swift
+minimum、bundled==WebUI/version.json，常數改執行期讀取亦
+相容）、dist 缺席必紅（已宣告部署）、verify_dist_repo 逐
+byte 比對、seed 形狀掃描（改名
 backup.b64 必紅、hash/長 base64 不誤紅）、dist 根佈局（根三檔
 過期/manifest 不一致/簽錯鑰/版號關係/參數違規必紅）、dist↔
 WebUI 三檔同步（舊包 900ms/416 落後 WebUI 1200ms/640 必紅、
@@ -35,6 +39,7 @@ sys.path.insert(0, str(CI_DIR))
 
 import shell_changed  # noqa: E402
 import static_checks  # noqa: E402
+import verify_dist_repo  # noqa: E402
 import verify_ipa  # noqa: E402
 import verify_models  # noqa: E402
 
@@ -357,9 +362,10 @@ class HotupdateStaticTests(unittest.TestCase):
                 ("-----BEGIN OPENSSH ", "PRIVATE KEY-----")))
             self.assertTrue(
                 static_checks.hotupdate_dist_errors(dist))
-        # 目錄不存在 = 尚未發版，不誤殺
-        self.assertEqual(static_checks.hotupdate_dist_errors(
-            Path("/nonexistent-hotupdate-dist")), [])
+        # 目錄不存在 = 已宣告部署卻缺席，必須紅（不再是
+        # 未發布放行）
+        self.assertTrue(static_checks.hotupdate_dist_errors(
+            Path("/nonexistent-hotupdate-dist")))
 
     def test_bundled_marker_future_date_fails(self):
         # P1-7：2099 年標記會擋掉所有真包，必須紅；容許時區 1 天
@@ -784,6 +790,50 @@ class WorkflowMutationTests(unittest.TestCase):
         self.assertTrue(
             static_checks.workflow_required_errors(mutated))
 
+    def test_commented_out_bridge_contract_fails(self):
+        # P0-11：bridge 契約測試只剩 py_compile/註解提及，
+        # 註解掉 run 行必須紅（py_compile 不算執行把關）
+        mutated = self.yml.replace(
+            "          python3 ci/test_bridge_contract.py\n",
+            "          # python3 ci/test_bridge_contract.py\n", 1)
+        self.assertNotEqual(mutated, self.yml)
+        self.assertTrue(
+            static_checks.workflow_required_errors(mutated))
+        # echo 印出同樣不算執行
+        mutated = self.yml.replace(
+            "          python3 ci/test_bridge_contract.py\n",
+            '          echo "python3 '
+            'ci/test_bridge_contract.py"\n', 1)
+        self.assertTrue(
+            static_checks.workflow_required_errors(mutated))
+
+    def test_commented_out_verify_dist_repo_fails(self):
+        # P0-12：公開 dist repo 比對 run 行註解掉必須紅
+        mutated = self.yml.replace(
+            "          python3 ci/verify_dist_repo.py dist-repo\n",
+            "          # python3 ci/verify_dist_repo.py "
+            "dist-repo\n", 1)
+        self.assertNotEqual(mutated, self.yml)
+        self.assertTrue(
+            static_checks.workflow_required_errors(mutated))
+
+    def test_verify_dist_repo_pr_gate_fails(self):
+        # verify-dist-repo 拿掉 != pull_request 閘門 = 放進
+        # PR gate（PR 時本機 dist 未推公開 repo、必然紅逼人
+        # 繞過），必須紅；schedule 觸發拿掉同樣紅
+        mutated = self.yml.replace(
+            "  verify-dist-repo:\n"
+            "    if: github.event_name != 'pull_request'\n",
+            "  verify-dist-repo:\n", 1)
+        self.assertNotEqual(mutated, self.yml)
+        self.assertTrue(
+            static_checks.workflow_required_errors(mutated))
+        mutated = self.yml.replace(
+            "  schedule:\n", "  # schedule removed\n", 1)
+        self.assertNotEqual(mutated, self.yml)
+        self.assertTrue(
+            static_checks.workflow_required_errors(mutated))
+
     def test_paths_filter_on_trigger_fails(self):
         # paths filter 會讓 dist-only push 連 static gate 都跳過
         mutated = self.yml.replace(
@@ -797,7 +847,8 @@ class WorkflowMutationTests(unittest.TestCase):
     def test_removing_shell_changed_gate_fails(self):
         mutated = self.yml.replace(
             "    if: needs.static-checks.outputs.shell_changed "
-            "!= 'false'\n", "", 1)
+            "!= 'false' && github.event_name != 'schedule'\n",
+            "", 1)
         self.assertNotEqual(mutated, self.yml)
         self.assertTrue(
             static_checks.workflow_required_errors(mutated))
@@ -1429,6 +1480,8 @@ PARAMETER_DEFAULTS = {{"vehicleNightThreshold": 0.55,
 ALLOWED_EXTENSIONS = {{".zip", ".json"}}
 UI_RESOURCE_PATHS = {{"index.html", "style.css", "bridge.js"}}
 CURRENT_SHELL_VERSION = "0.1.0"
+MINIMUM_PACK_VERSION = "2026.12.20-1"
+BUNDLED_PACK_VERSION = "2026.12.19-1"
 TEST_PUBLIC_KEYS = {{bytes.fromhex("{self.test_pub_hex}")}}
 '''
         self.project = '    MARKETING_VERSION: "0.1.0"\n'
@@ -1441,7 +1494,8 @@ TEST_PUBLIC_KEYS = {{bytes.fromhex("{self.test_pub_hex}")}}
         args = dict(swift_text=self.swift, py_text=self.py,
                     project_text=self.project,
                     readme_text=self.readme,
-                    hotupdate_readme_text=self.hu_readme)
+                    hotupdate_readme_text=self.hu_readme,
+                    bundled_version="2026.12.19-1")
         args.update(overrides)
         errs, _ = static_checks.sync_constant_errors(**args)
         return errs
@@ -1509,6 +1563,67 @@ TEST_PUBLIC_KEYS = {{bytes.fromhex("{self.test_pub_hex}")}}
     def test_url_drift_fails(self):
         self.assertTrue(self.run_sync(
             readme_text=self.readme.replace("example", "other")))
+
+    def test_minimum_version_drift_fails(self):
+        # P0-11：py 下限 != Swift minimumPackVersion 必須紅
+        # （任一邊單獨改版都紅）
+        self.assertTrue(any(
+            "minimum pack version drift" in e
+            for e in self.run_sync(
+                py_text=self.py.replace(
+                    'MINIMUM_PACK_VERSION = "2026.12.20-1"',
+                    'MINIMUM_PACK_VERSION = "2026.12.20-2"'))))
+        self.assertTrue(any(
+            "minimum pack version drift" in e
+            for e in self.run_sync(
+                swift_text=self.swift.replace(
+                    'minimumPackVersion = "2026.12.20-1"',
+                    'minimumPackVersion = "2026.12.20-2"'))))
+
+    def test_bundled_version_drift_fails(self):
+        # py bundled != WebUI/version.json 必須紅；標記
+        # 缺席（bundled_version=None）fail-closed 同樣紅
+        self.assertTrue(any(
+            "bundled version drift" in e
+            for e in self.run_sync(
+                bundled_version="2026.12.20-21")))
+        self.assertTrue(any(
+            "bundled version drift" in e
+            for e in self.run_sync(
+                py_text=self.py.replace(
+                    'BUNDLED_PACK_VERSION = "2026.12.19-1"',
+                    'BUNDLED_PACK_VERSION = "2026.12.18-1"'))))
+        self.assertTrue(any(
+            "unverifiable" in e
+            for e in self.run_sync(bundled_version=None)))
+
+    def test_version_constants_runtime_read_shape_passes(self):
+        # 常數改執行期讀取（bundled 讀 WebUI/version.json、
+        # minimum 解析 Swift 錨點）：值由來源決定，通過
+        py = self.py.replace(
+            'MINIMUM_PACK_VERSION = "2026.12.20-1"\n'
+            'BUNDLED_PACK_VERSION = "2026.12.19-1"\n',
+            'MINIMUM_PACK_VERSION = _parse_swift_constant('
+            '"minimumPackVersion")\n'
+            'BUNDLED_PACK_VERSION = json.loads((REPO_DIR / '
+            '"WebUI" / "version.json").read_text())'
+            '["version"]\n')
+        self.assertEqual(self.run_sync(py_text=py), [])
+
+    def test_version_constants_deleted_without_reader_fails(self):
+        # 常數被刪又沒接上讀取（下限/標記檢查被靜默拿掉）
+        # 必須紅；註解/保留名單裡的 version.json 不算證據
+        py = self.py.replace(
+            'MINIMUM_PACK_VERSION = "2026.12.20-1"\n', "")
+        self.assertTrue(any(
+            "MINIMUM_PACK_VERSION" in e
+            for e in self.run_sync(py_text=py)))
+        py = self.py.replace(
+            'BUNDLED_PACK_VERSION = "2026.12.19-1"\n',
+            'RESERVED = {"version.json"}\n')
+        self.assertTrue(any(
+            "BUNDLED_PACK_VERSION" in e
+            for e in self.run_sync(py_text=py)))
 
     def test_test_public_key_as_shell_key_fails(self):
         import base64
@@ -1601,13 +1716,16 @@ class DistWebuiSyncTests(unittest.TestCase):
             self.assertTrue(errs)
             self.assertFalse(any("sha256" in e for e in errs), errs)
 
-    def test_missing_dist_is_not_an_error(self):
-        # 未發布狀態與 dist_layout_errors 同語意（呼叫端 warning）
+    def test_missing_dist_is_an_error(self):
+        # 已宣告部署：dist 缺席與 dist_layout_errors 同語意，
+        # 直接紅（不再是未發布 warning）
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
-            self.assertEqual(
+            self.assertTrue(
                 static_checks.dist_webui_sync_errors(
-                    base / "hotupdate-dist", base / "WebUI"), [])
+                    base / "hotupdate-dist", base / "WebUI"))
+            self.assertTrue(static_checks.dist_layout_errors(
+                base / "hotupdate-dist", {}))
 
     def test_real_repo_dist_matches_webui(self):
         # 現行 dist（2026.12.20-3）必須與現行 WebUI 同步；
@@ -1615,6 +1733,101 @@ class DistWebuiSyncTests(unittest.TestCase):
         self.assertEqual(
             static_checks.dist_webui_sync_errors(
                 ROOT / "hotupdate-dist", ROOT / "WebUI"), [])
+
+
+class VerifyDistRepoTests(unittest.TestCase):
+    """P0-12：公開 dist repo 定位 + 逐 byte 比對（合成樹，
+    不跑 verify-dist 子程序——簽章驗證由 DistLayoutTests 與
+    hotupdate 測試覆蓋）。"""
+
+    def build(self, base, files):
+        for rel, data in files.items():
+            path = base / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        return base
+
+    TRIO = {"manifest.json": b"{}",
+            "index.html": b"<html/>",
+            "packs/2026.12.20-1/manifest.json": b"{}"}
+
+    def test_resolve_repo_root_and_dist_dir(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            self.build(repo / "hotupdate-dist", self.TRIO)
+            (repo / "README.md").write_text("dist")
+            served, err = verify_dist_repo.resolve_served_dist(
+                repo)
+            self.assertIsNone(err)
+            self.assertEqual(served, repo / "hotupdate-dist")
+            served, err = verify_dist_repo.resolve_served_dist(
+                repo / "hotupdate-dist")
+            self.assertIsNone(err)
+            self.assertEqual(served, repo / "hotupdate-dist")
+
+    def test_resolve_ambiguous_and_wrong_path_fail(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            self.build(repo / "hotupdate-dist", self.TRIO)
+            (repo / "manifest.json").write_text("{}")
+            served, err = verify_dist_repo.resolve_served_dist(
+                repo)
+            self.assertIsNone(served)
+            self.assertTrue(err)
+        with tempfile.TemporaryDirectory() as td:
+            served, err = verify_dist_repo.resolve_served_dist(
+                Path(td) / "nope")
+            self.assertIsNone(served)
+            self.assertTrue(err)
+            served, err = verify_dist_repo.resolve_served_dist(
+                Path(td))
+            self.assertIsNone(served)
+            self.assertTrue(err)
+
+    def test_identical_trees_pass(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            served = self.build(base / "served", self.TRIO)
+            local = self.build(base / "local", self.TRIO)
+            self.assertEqual(
+                verify_dist_repo.compare_trees(served, local),
+                [])
+
+    def test_byte_diff_missing_extra_fail(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            served = self.build(base / "served", self.TRIO)
+            local = self.build(base / "local", self.TRIO)
+            (served / "index.html").write_bytes(b"<html>old")
+            errs = verify_dist_repo.compare_trees(served, local)
+            self.assertTrue(any("index.html" in e
+                                and "byte" in e for e in errs),
+                            errs)
+            (served / "index.html").write_bytes(b"<html/>")
+            (served / "packs/2026.12.20-1/manifest.json") \
+                .unlink()
+            errs = verify_dist_repo.compare_trees(served, local)
+            self.assertTrue(any("missing" in e for e in errs),
+                            errs)
+            (served / "stale.txt").write_text("old")
+            errs = verify_dist_repo.compare_trees(served, local)
+            self.assertTrue(any("extra" in e for e in errs),
+                            errs)
+
+    def test_symlink_and_absent_local_fail(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            served = self.build(base / "served", self.TRIO)
+            local = self.build(base / "local", self.TRIO)
+            try:
+                (served / "link.html").symlink_to(
+                    served / "index.html")
+            except OSError:
+                self.skipTest("symlink unsupported")
+            self.assertTrue(
+                verify_dist_repo.compare_trees(served, local))
+            self.assertTrue(verify_dist_repo.compare_trees(
+                served, base / "absent-local"))
 
 
 if __name__ == "__main__":

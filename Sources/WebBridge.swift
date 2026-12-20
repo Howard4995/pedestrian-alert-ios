@@ -1311,7 +1311,13 @@ struct WebUIView: UIViewRepresentable {
                 if wouldSwitch || isPendingVersion {
                     if let previous = loadedResolution,
                        invalidatedLoadedVersion != previous.version,
-                       snapshotFilesExist(previous) {
+                       snapshotFilesExist(previous),
+                       // 凍結選版同 stillValid 標準（15c）：
+                       // 熱更新快照內容雜湊不符即不可凍結，
+                       // 不先選入再等編譯窗口後 stale 迴圈；
+                       // bundled 該檢查回 true。
+                       WebUILoader.frozenResolutionContentsValid(
+                           previous) {
                         resolution = previous
                         frozenForDetecting = true
                     } else if resolution.source == .bundled,
@@ -1319,7 +1325,10 @@ struct WebUIView: UIViewRepresentable {
                                 || !engine.isRunning,
                               invalidatedLoadedVersion != nil
                                 || loadedResolution.map(
-                                    { !snapshotFilesExist($0) }) == true {
+                                    { !snapshotFilesExist($0)
+                                        || !WebUILoader
+                                            .frozenResolutionContentsValid($0)
+                                    }) == true {
                         // 退 bundled 放行：參數已是殼預設（成對）
                         // 或未偵測（回前景/停止後 session 同步
                         // 參數、啟動閘門擋 split 偵測）。偵測中
@@ -1423,12 +1432,17 @@ struct WebUIView: UIViewRepresentable {
                 // state 已變（discard/切槽/抑制/快照消失）就不載
                 // 過期 resolution，重新 resolve（有界次數，超限
                 // 停備援等手動重試）。偵測中凍結版刻意不對應目前
-                // state，改重查快照三檔仍在且未失效；偵測已停止
-                // 則重新 resolve 載目前 active 版，不再凍結。
+                // state，改重查快照三檔仍在、未失效，且熱更新版
+                // 內容雜湊仍與驗證時相符（15c：只查存在會放行
+                // 被換檔快照；bundled 無 fileHashes，該檢查在
+                // loader 內回 true，存在性由此處把關）；偵測已
+                // 停止則重新 resolve 載目前 active 版，不再凍結。
                 let stillValid = frozenForDetecting
                     ? ((HotUpdater.isDetectingActive
                         || self.engine.isRunning)
                         && self.snapshotFilesExist(resolutionToLoad)
+                        && WebUILoader.frozenResolutionContentsValid(
+                            resolutionToLoad)
                         && self.invalidatedLoadedVersion
                             != resolutionToLoad.version)
                     : WebUILoader.isResolutionStillCurrent(
@@ -1490,7 +1504,7 @@ struct WebUIView: UIViewRepresentable {
                     // 子資源探針：分辨 bridge.js 被擋/未載入與 JS 自身壞。
                     let probeGen = generation
                     self.webView?.evaluateJavaScript(
-                        "typeof window.PedestrianUI+'|'+document.readyState+'|css='+document.styleSheets.length+'|res='+performance.getEntriesByType('resource').map(r=>r.name.split('/').pop()+':'+Math.round(r.transferSize)).join(',')+'|'+location.href"
+                        "typeof window.PedestrianUI+'|'+document.readyState+'|css='+document.styleSheets.length+'|res='+performance.getEntriesByType('resource').map(r=>r.name.split('/').pop()+':'+Math.round(r.transferSize)).join(',')+'|gen='+window.__pedestrianLoadGeneration+'|'+location.href"
                     ) { result, error in
                         MainActor.assumeIsolated {
                             WebDiagnostics.shared.log(
@@ -1631,15 +1645,43 @@ struct WebUIView: UIViewRepresentable {
                     rootFragments.append(fragment)
                 }
             }
+            // rootURL 字面 absoluteString 形式亦列為變體：
+            // Foundation 對 sub-delims 的 percent-encode 取捨
+            // 可能寬/嚴兩式皆不符（部分編碼、部分字面），
+            // document URL 與相對子資源正是沿此字面形式解析，
+            // 缺此變體時自家規則會擋下自家三檔。僅 ASCII
+            // 可見字元才產出（非 ASCII 進規則會整份編譯失敗；
+            // absoluteString 本應已 percent-encode）。
+            if root.absoluteString.hasPrefix("file://") {
+                var remainder = String(
+                    root.absoluteString.dropFirst("file://".count))
+                while remainder.count > 1 && remainder.hasSuffix("/") {
+                    remainder.removeLast()
+                }
+                if remainder == "/" { remainder = "" }
+                if remainder.utf8.allSatisfy(
+                    { $0 >= 0x21 && $0 <= 0x7E }) {
+                    var fragment = ""
+                    for character in remainder {
+                        fragment += escapedLiteral(character)
+                    }
+                    if !rootFragments.contains(fragment) {
+                        rootFragments.append(fragment)
+                    }
+                }
+            }
             var ruleObjects: [[String: Any]] = [
                 ["trigger": ["url-filter": ".*"],
                  "action": ["type": "block"]],
             ]
+            var allowPatternsByFile: [String: [String]] = [:]
             for fileName in ["index.html", "style.css", "bridge.js"] {
                 let escaped = fileName.replacingOccurrences(
                     of: ".", with: "\\.")
                 for fragment in rootFragments {
                     let pattern = "^file://\(fragment)/\(escaped)$"
+                    allowPatternsByFile[fileName, default: []]
+                        .append(pattern)
                     ruleObjects.append(
                         ["trigger": ["url-filter": pattern,
                                      "url-filter-is-case-sensitive": true]
@@ -1656,6 +1698,48 @@ struct WebUIView: UIViewRepresentable {
             }
             WebDiagnostics.shared.log(
                 "contentRule patterns=\(rootFragments.count * 3)x ^file://<root變體>/檔名$ 綁 root（含 /private 與 percent 變體）+ block query/fragment root=\(root.absoluteString)")
+            // 實際 fragments 逐條記（log 單行截 400 字，合併
+            // 一行會被截掉後段變體，真機回報看不到全貌）。
+            for (index, fragment) in rootFragments.enumerated() {
+                WebDiagnostics.shared.log(
+                    "contentRule fragment[\(index)]=\(fragment)")
+            }
+            // 載入前 runtime 自檢（15b）：產出的 allow pattern
+            // 至少一條須全字串命中 rootURL 三檔的 literal
+            // absoluteString。pattern 產製/跳脫若有 bug，自家
+            // 規則會擋下自家 bridge.js/style.css，舊路徑要等
+            // readyTimeout 才以 transient 誤判包的問題；自檢
+            // 不符在此即 completion(false)，呼叫端走
+            // contentRuleFailure（shellSide，不封殺好包），
+            // 且不 loadFileURL、不等逾時。NSRegularExpression
+            // 只作本機比對工具，pattern 本身仍限 content
+            // blocker 子集（見上）；單條 pattern 在 ICU 無法
+            // 編譯視為不命中，不掩蓋其他變體的命中。
+            let selfCheckFailedFile =
+                ["index.html", "style.css", "bridge.js"].first {
+                    fileName in
+                    let urlString = root.appending(path: fileName)
+                        .absoluteString
+                    let fullRange = NSRange(
+                        urlString.startIndex..., in: urlString)
+                    return !(allowPatternsByFile[fileName] ?? [])
+                        .contains { pattern in
+                            guard let regex = try? NSRegularExpression(
+                                    pattern: pattern)
+                            else { return false }
+                            return regex.firstMatch(
+                                in: urlString, range: fullRange)?.range
+                                == fullRange
+                        }
+                }
+            if let selfCheckFailedFile {
+                WebDiagnostics.shared.setContentRuleError(
+                    "runtime self-check 失敗 file=\(selfCheckFailedFile) url=\(root.appending(path: selfCheckFailedFile).absoluteString) 無 allow pattern 命中")
+                completion(false)
+                return
+            }
+            WebDiagnostics.shared.log(
+                "contentRule runtime self-check 通過 root=\(root.absoluteString)")
             // JSONSerialization 產生規則字串，不手寫跳脫（反斜線/
             // 引號跳脫錯誤會讓編譯必失敗、介面永遠進備援）。
             guard let rulesData = try? JSONSerialization.data(
@@ -1779,6 +1863,29 @@ struct WebUIView: UIViewRepresentable {
             recoveryTimestamps.append(now)
             if loadedSource == .hotUpdate, let deadVersion = loadedVersion {
                 let graded = discardReason(for: cause, version: deadVersion)
+                if engine.isRunning {
+                    // 偵測中不直接 discard（8）：discard 退
+                    // bundled 介面而參數仍熱更新版即 split，
+                    // 與 scheduleDiscardRetry/
+                    // attemptPendingDiscardThenLoad 同規則——
+                    // 記 pendingDiscard + 延後補載、停原生
+                    // 備援（上方已切）後 return，停止偵測後
+                    // timer/appDidBecomeActive 補載時經 load()
+                    // 的 pendingDiscard 擋載走 discard 結算，
+                    // 再載成對版。invalidated 同步標記，延後
+                    // 期間任何 load() 不得把死版當凍結版復活。
+                    pendingDiscard = (version: deadVersion,
+                                      reason: graded.reason,
+                                      recordFreezeDeath:
+                                        graded.recordFreezeDeath)
+                    invalidatedLoadedVersion = deadVersion
+                    loadDeferredForDetecting = true
+                    onLoadFailed?(true)
+                    onLoadedVersionChange?(nil, nil)
+                    WebDiagnostics.shared.log(
+                        "偵測中死亡延後 discard version=\(deadVersion) cause=\(cause.rawValue) 停備援待停止後結算")
+                    return
+                }
                 let outcome = WebUILoader.discardHotUpdate(
                     expectedVersion: deadVersion, reason: graded.reason)
                 switch outcome {
@@ -2269,9 +2376,71 @@ struct WebUIView: UIViewRepresentable {
         /// bridge.js 未跑/已跑皆可：未跑時變數先到、送出時讀；
         /// 已跑時 300ms ready 重送每輪重讀。didFinish 再注入
         /// 一次，涵蓋 commit 時 eval 與文件建立競態遺失。
-        private func deliverReadyGenerationToken(to webView: WKWebView) {
+        ///
+        /// 15a：eval 賦值後讀回驗證（completion handler 收
+        /// 回傳值比對世代），error/不符寫 WebDiagnostics 並
+        /// 有界重試 3 次、間隔 300ms——舊 fire-and-forget
+        /// 注入若遺失，bridge.js ready 帶 undefined 被 gate
+        /// 丟棄，只能等 readyTimeout 誤判包壞。重試只在
+        /// 世代與 phase 皆未變時進行：phase 已推進
+        /// （didFinish 會另行注入）或世代已換（新載入自有
+        /// 注入）時舊重試不得把舊世代值寫進新頁。
+        private func deliverReadyGenerationToken(
+            to webView: WKWebView, attempt: Int = 0,
+            completion: ((Bool) -> Void)? = nil) {
+            let generation = loadGeneration
+            let phase = loadPhase
             webView.evaluateJavaScript(
-                "window.__pedestrianLoadGeneration = \(loadGeneration);")
+                "(function(){window.__pedestrianLoadGeneration = \(generation);"
+                + "return window.__pedestrianLoadGeneration;})()")
+            { [weak self, weak webView] result, error in
+                MainActor.assumeIsolated {
+                    guard let self, !self.detached else {
+                        completion?(false)
+                        return
+                    }
+                    let readBack = (result as? NSNumber)?.intValue
+                    if error == nil, readBack == generation {
+                        WebDiagnostics.shared.log(
+                            "ready token 注入驗證通過 gen=\(generation) attempt=\(attempt)")
+                        completion?(true)
+                        return
+                    }
+                    let nsError = error as NSError?
+                    WebDiagnostics.shared.log(
+                        "ready token 注入失敗 gen=\(generation) attempt=\(attempt) readBack=\(String(describing: readBack)) error=\(nsError.map { "\($0.domain) code=\($0.code) \($0.localizedDescription)" } ?? "nil")")
+                    // 世代/phase 已變或已 ready：不再重試，
+                    // 新 phase/世代的注入（或已成立的 ready）
+                    // 自行涵蓋，舊值不得寫進新頁。
+                    guard self.loadGeneration == generation,
+                          self.loadPhase == phase,
+                          !self.jsReady,
+                          let webView,
+                          self.webView === webView,
+                          attempt < 3
+                    else {
+                        completion?(false)
+                        return
+                    }
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + 0.3) { [weak self] in
+                        MainActor.assumeIsolated {
+                            guard let self, !self.detached,
+                                  self.loadGeneration == generation,
+                                  self.loadPhase == phase,
+                                  !self.jsReady,
+                                  self.webView === webView
+                            else {
+                                completion?(false)
+                                return
+                            }
+                            self.deliverReadyGenerationToken(
+                                to: webView, attempt: attempt + 1,
+                                completion: completion)
+                        }
+                    }
+                }
+            }
         }
 
         func webView(_ webView: WKWebView,

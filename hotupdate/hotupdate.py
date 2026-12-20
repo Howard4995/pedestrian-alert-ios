@@ -9,8 +9,23 @@ JSONEncoder byte output).
 
 Usage:
   hotupdate.py keygen --out ~/pedestrian-hotupdate-keys/  # once, OUTSIDE
-      # the repo tree; keep seed offline (0600 file in a 0700 dir)
-  hotupdate.py pack --src pack/ --version 2026.12.20-1 \
+      # the repo tree; then encrypt the seed offline with Howard's
+      # own passphrase (see README §4 -- an agent cannot do that
+      # backup for him) and prefer pipe-fed signing below so no
+      # plaintext seed file rests on disk
+  # Preferred signing: seed encrypted at rest, decrypted only
+  # into a pipe at signing time (no plaintext file, no env, no
+  # argv). The pipe carries the seed.b64 base64 text:
+  age -d ~/pedestrian-hotupdate-keys/seed.b64.age | \
+  hotupdate.py pack --src pack/ --version <newer-than-bundled> \
+      --min-shell 0.1.0 --params params.json \
+      --seed-stdin \
+      --pubkey ~/pedestrian-hotupdate-keys/public.b64 \
+      --out hotupdate-dist/packs/
+  # (--seed-fd N reads the same base64 text from an inherited
+  # fd instead of stdin. --key <seed.b64> 0600-in-0700 remains
+  # for a plaintext file Howard chooses to keep; never CI/chat.)
+  hotupdate.py pack --src pack/ --version <newer-than-bundled> \
       --min-shell 0.1.0 --params params.json \
       --key ~/pedestrian-hotupdate-keys/seed.b64 \
       --pubkey ~/pedestrian-hotupdate-keys/public.b64 \
@@ -132,22 +147,27 @@ MAX_COMPONENT_CHARS = 128
 # this constant with every shell release; pack/verify cross-check
 # it against ../project.yml so drift fails loudly.
 CURRENT_SHELL_VERSION = "0.1.1"
-# Replay floor + bundled marker. Sync points (client):
-# HotUpdater.minimumPackVersion in ../Sources/HotUpdate.swift
-# (pack/verify parse it and die on drift) and the bundle
-# version.json marker. The client refuses packs below
-# MINIMUM_PACK_VERSION (belowReplayFloor) and packs <= the
-# bundled version can never win over the bundle; signing either
-# is a release-day trap, so pack AND verify hard-refuse both.
-MINIMUM_PACK_VERSION = "2026.12.20-1"
-BUNDLED_PACK_VERSION = "2026.12.19-1"
-# Tool location anchors: the shell source / project file are
-# resolved relative to THIS script (../Sources/HotUpdate.swift,
-# ../project.yml), never the caller's cwd.
+# Tool location anchors: the shell source / project file /
+# bundled marker are resolved relative to THIS script
+# (../Sources/HotUpdate.swift, ../project.yml,
+# ../WebUI/version.json), never the caller's cwd.
 TOOL_DIR = Path(__file__).resolve().parent
 REPO_DIR = TOOL_DIR.parent
 SHELL_SWIFT = REPO_DIR / "Sources" / "HotUpdate.swift"
 PROJECT_YML = REPO_DIR / "project.yml"
+BUNDLED_VERSION_JSON = REPO_DIR / "WebUI" / "version.json"
+# Replay floor + bundled marker. Sync points (client):
+# HotUpdater.minimumPackVersion in ../Sources/HotUpdate.swift
+# (pack/verify parse it and die on drift or if unreadable) and
+# the bundle version.json marker. The client refuses packs
+# below MINIMUM_PACK_VERSION (belowReplayFloor) and packs
+# <= the bundled version can never win over the bundle;
+# signing either is a release-day trap, so pack AND verify
+# hard-refuse both. The bundled version is READ from
+# ../WebUI/version.json at every check (bundled_pack_version)
+# -- never hardcode it here: a stale copy silently lets the
+# signer mint packs the current bundle already beats.
+MINIMUM_PACK_VERSION = "2026.12.20-1"
 # Known test keys (test_hotupdate.py / RFC 8032). The client trust
 # anchor rejects these outright; the tool only warns, because the
 # self-test signs with the test key. Never ship a shell whose
@@ -223,9 +243,52 @@ def shell_at_least(a, b) -> bool:
     return ka + (0,) * (n - len(ka)) >= kb + (0,) * (n - len(kb))
 
 
-def check_version_floor(version: str) -> None:
+def bundled_pack_version() -> str:
+    """Bundled pack version from ../WebUI/version.json
+    (relative to TOOL_DIR, never cwd). Fail-closed: unreadable,
+    unparseable, wrong shape, or invalid version all die --
+    without the real bundled marker the signer cannot know
+    whether a pack can ever beat the bundle, and guessing a
+    stale hardcoded value is exactly the trap this replaces."""
+    try:
+        with open(BUNDLED_VERSION_JSON, "rb") as f:
+            raw = f.read(64 * 1024 + 1)
+    except OSError as e:
+        die(f"cannot read bundled version marker "
+            f"{BUNDLED_VERSION_JSON}: {e}; refusing to sign/accept "
+            "without knowing the bundled version")
+    if len(raw) > 64 * 1024:
+        die(f"bundled version marker too large: "
+            f"{BUNDLED_VERSION_JSON}")
+    if b"\\" in raw:
+        # The marker is plain ASCII JSON; an escape only serves
+        # parser-differential tricks (same rule as manifests).
+        die(f"bundled version marker contains backslash escapes; "
+            f"refusing: {BUNDLED_VERSION_JSON}")
+    try:
+        marker = json.loads(raw.decode("utf-8"),
+                            object_pairs_hook=_reject_duplicate_keys)
+    except SystemExit:
+        raise
+    except Exception as e:
+        die(f"bundled version marker is not valid JSON "
+            f"({BUNDLED_VERSION_JSON}): {e}; refusing to "
+            "sign/accept")
+    if not isinstance(marker, dict) \
+            or set(marker) != {"version"} \
+            or not valid_version(marker.get("version")):
+        die(f"bundled version marker must be exactly "
+            f'{{"version": "YYYY.MM.DD-<seq>"}} with a valid '
+            f"version: {BUNDLED_VERSION_JSON}; refusing to "
+            "sign/accept")
+    return marker["version"]
+
+
+def check_version_floor(version: str, ui_pack: bool = True) -> None:
     """Hard replay-floor gate for pack/verify (client:
-    belowReplayFloor + bundled-version comparison)."""
+    belowReplayFloor + bundled-version comparison). Model packs
+    have their own version line: only the replay floor applies,
+    not the bundled UI marker."""
     key = version_key(version)
     if key is None:
         die(f"invalid version: {version!r}")
@@ -233,10 +296,13 @@ def check_version_floor(version: str) -> None:
         die(f"version {version} is below the replay floor "
             f"{MINIMUM_PACK_VERSION} (client minimumPackVersion); "
             "every shell would refuse it -- refusing to sign/accept")
-    if key <= version_key(BUNDLED_PACK_VERSION):
+    if not ui_pack:
+        return
+    bundled = bundled_pack_version()
+    if key <= version_key(bundled):
         die(f"version {version} is <= the bundled version "
-            f"{BUNDLED_PACK_VERSION}; it can never replace the "
-            "bundle -- refusing to sign/accept")
+            f"{bundled} (WebUI/version.json); it can never "
+            "replace the bundle -- refusing to sign/accept")
 
 
 def check_ui_trio(paths, where: str) -> None:
@@ -282,29 +348,38 @@ def check_client_sync(skip_anchor: bool, expected_pub=None) -> None:
     publicKeyBase64 (trust anchor), minimumPackVersion (replay
     floor), project.yml MARKETING_VERSION (current shell).
     --skip-shell-anchor-check skips ONLY the anchor comparison
-    (test-key/offline work) and prints a loud warning; floor and
-    shell-version drift still hard-fail when the files are readable."""
+    (test-key/offline work) and prints a loud warning. Floor,
+    shell-version and bundled-marker checks are fail-closed:
+    unreadable/unparseable sources die, never silently skip --
+    a signer that cannot see the shell it signs for must not
+    mint packs on assumptions."""
     floor = _parse_swift_constant("minimumPackVersion")
-    if floor is not None and floor != MINIMUM_PACK_VERSION:
+    if floor is None:
+        die(f"cannot read minimumPackVersion from {SHELL_SWIFT}; "
+            "refusing to proceed without the client replay floor "
+            "(--skip-shell-anchor-check does not skip this)")
+    if floor != MINIMUM_PACK_VERSION:
         die(f"replay-floor drift: HotUpdate.swift "
             f"minimumPackVersion={floor} but tool "
             f"MINIMUM_PACK_VERSION={MINIMUM_PACK_VERSION}; "
             "update both together")
     try:
         yml = PROJECT_YML.read_text(encoding="utf-8")
-    except OSError:
-        yml = None
-    if yml is not None:
-        versions = re.findall(
-            r'^\s*MARKETING_VERSION:\s*"?([^"\s#]+)"?', yml, re.M)
-        if len(versions) != 1:
-            die(f"project.yml must define MARKETING_VERSION "
-                f"exactly once, found {len(versions)}")
-        if versions[0] != CURRENT_SHELL_VERSION:
-            die(f"shell-version drift: project.yml "
-                f"MARKETING_VERSION={versions[0]} but tool "
-                f"CURRENT_SHELL_VERSION={CURRENT_SHELL_VERSION}; "
-                "update both together")
+    except OSError as e:
+        die(f"cannot read {PROJECT_YML}: {e}; refusing to "
+            "proceed without the current shell version "
+            "(--skip-shell-anchor-check does not skip this)")
+    versions = re.findall(
+        r'^\s*MARKETING_VERSION:\s*"?([^"\s#]+)"?', yml, re.M)
+    if len(versions) != 1:
+        die(f"project.yml must define MARKETING_VERSION "
+            f"exactly once, found {len(versions)}")
+    if versions[0] != CURRENT_SHELL_VERSION:
+        die(f"shell-version drift: project.yml "
+            f"MARKETING_VERSION={versions[0]} but tool "
+            f"CURRENT_SHELL_VERSION={CURRENT_SHELL_VERSION}; "
+            "update both together")
+    bundled_pack_version()   # marker must exist and parse
     if skip_anchor:
         print("WARNING: --skip-shell-anchor-check: NOT comparing "
               "against the shell trust anchor in "
@@ -916,10 +991,22 @@ def cmd_keygen(args):
     _atomic_write(seed_path, base64.b64encode(seed) + b"\n", 0o600)
     _atomic_write(pub_path, base64.b64encode(pub) + b"\n", 0o644)
     print(f"seed (PRIVATE): {seed_path}")
-    print("Keep the seed ONLY in this local directory outside "
-          "the repo, with an encrypted offline backup. NEVER "
-          "put it in a CI secret, the repo, or chat -- signing "
-          "is a local, offline operation.")
+    print("Next, Howard himself must make an ENCRYPTED offline "
+          "backup (age/GPG symmetric encryption with HIS OWN "
+          "passphrase, ciphertext and passphrase stored apart, "
+          "plus a restore drill -- README §4). An agent cannot "
+          "do that backup for him: it must not know or choose "
+          "the passphrase, and a backup it could decrypt would "
+          "not be offline. Once the encrypted backup is "
+          "verified, prefer deleting this plaintext seed.b64 "
+          "and signing by piping the decryption straight into "
+          "pack --seed-stdin (or --seed-fd N), so the seed "
+          "rests encrypted and never lands in a plaintext "
+          "file. If the plaintext file is kept, it stays ONLY "
+          "in this 0700 directory outside the repo (0600). "
+          "NEVER put the seed in a CI secret, the repo, env, "
+          "argv, or chat -- signing is a local, offline "
+          "operation (README §4).")
     print("public key (paste into HotUpdate.swift publicKeyBase64):")
     print(base64.b64encode(pub).decode())
 
@@ -982,13 +1069,69 @@ def _require_test_key_flags(args, what: str) -> None:
           "install on a real shell", file=sys.stderr)
 
 
+def _read_seed_from_fd(fd: int, what: str) -> bytes:
+    """Read seed.b64 base64 text from an inherited fd / stdin
+    pipe, bounded. This is the encrypted-at-rest signing path:
+    `age -d seed.b64.age | hotupdate.py pack --seed-stdin ...`
+    decrypts straight into the pipe, so no plaintext seed file
+    ever rests on disk. A tty is refused (typed seed would
+    echo / land in scrollback); the fd is not closed (caller
+    owns it). Content is never echoed in errors."""
+    if not isinstance(fd, int) or isinstance(fd, bool) or fd < 0:
+        die(f"{what}: invalid fd {fd!r}")
+    try:
+        if os.isatty(fd):
+            die(f"{what} is a terminal; refusing to read a seed "
+                "typed at a tty (echo/scrollback). Pipe the "
+                "decryption in instead, e.g. "
+                "age -d seed.b64.age | hotupdate.py pack "
+                "--seed-stdin ...")
+    except OSError as e:
+        die(f"{what}: cannot inspect fd {fd}: {e}")
+    chunks = []
+    total = 0
+    try:
+        while True:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > 4096:
+                die(f"{what} too large (> 4096 bytes); expected "
+                    "the seed.b64 base64 text only")
+            chunks.append(chunk)
+    except OSError as e:
+        die(f"{what}: read failed: {e}")
+    try:
+        text = b"".join(chunks).decode("utf-8")
+    except UnicodeDecodeError:
+        die(f"{what} is not UTF-8 base64 text (pipe the "
+            "seed.b64 contents, not raw seed bytes)")
+    return _b64decode_strict(text, what)
+
+
 def _load_seed(args) -> bytes:
     path = getattr(args, "key", None)
+    seed_fd = getattr(args, "seed_fd", None)
+    seed_stdin = bool(getattr(args, "seed_stdin", False))
     raw = os.environ.get("HOTUPDATE_ED25519_SEED_B64")
-    if raw and path:
-        die("both --key and env HOTUPDATE_ED25519_SEED_B64 set; "
-            "refusing to guess which key signs")
-    if raw:
+    sources = [name for name, present in (
+        ("--key", bool(path)),
+        ("--seed-fd", seed_fd is not None),
+        ("--seed-stdin", seed_stdin),
+        ("env HOTUPDATE_ED25519_SEED_B64", bool(raw)),
+    ) if present]
+    if len(sources) > 1:
+        die(f"multiple seed sources set ({', '.join(sources)}); "
+            "refusing to guess which key signs -- pass exactly "
+            "one of --seed-stdin / --seed-fd N (preferred, "
+            "pipe-fed from encrypted-at-rest) or --key "
+            "<seed.b64>")
+    if seed_stdin:
+        seed = _read_seed_from_fd(0, "--seed-stdin")
+    elif seed_fd is not None:
+        seed = _read_seed_from_fd(seed_fd, "--seed-fd")
+    elif raw:
         # Env seeds leak via /proc, crash dumps, CI logs and child
         # processes, and contradict the "seed never enters CI
         # secrets" rule. Default-refuse; explicit flag + warning
@@ -997,9 +1140,11 @@ def _load_seed(args) -> bytes:
             die("env HOTUPDATE_ED25519_SEED_B64 is set but env "
                 "seeds are refused by default (leak surface: "
                 "/proc, CI logs, child processes; the seed must "
-                "not enter CI secrets). Use --key <seed.b64> "
-                "(0600 in a 0700 dir), or pass --allow-env-seed "
-                "to acknowledge the risk for an ephemeral rig")
+                "not enter CI secrets). Pipe the decryption in "
+                "with --seed-stdin / --seed-fd N (preferred) or "
+                "use --key <seed.b64> (0600 in a 0700 dir), or "
+                "pass --allow-env-seed to acknowledge the risk "
+                "for an ephemeral rig")
         print("WARNING: seed taken from environment "
               "(--allow-env-seed); it is visible to child "
               "processes and may land in logs/crash dumps. "
@@ -1036,7 +1181,11 @@ def _load_seed(args) -> bytes:
             _read_bounded(seed_file, 4096, "seed file").decode(),
             "seed file")
     else:
-        die("provide --key <seed.b64> (0600 in a 0700 directory)")
+        die("provide a seed source: --seed-stdin or --seed-fd N "
+            "(preferred: pipe the seed.b64 base64 text from "
+            "decrypting the encrypted-at-rest backup, no "
+            "plaintext file), or --key <seed.b64> (0600 in a "
+            "0700 directory)")
     if len(seed) != 32:
         die("seed must decode to 32 bytes")
     if len(set(seed)) == 1:
@@ -1051,7 +1200,8 @@ def _check_pubkey_binding(args, derived_pub: bytes) -> None:
     Every available binding source must agree with the derived
     key, and at least one source is required: --pubkey, env
     HOTUPDATE_ED25519_PUB_B64, or public.b64 beside the seed file
-    (keygen layout)."""
+    (keygen layout; pipe-fed --seed-stdin/--seed-fd has no
+    sibling file, so it requires --pubkey or the env pubkey)."""
     candidates = {}
     if getattr(args, "pubkey", None):
         if Path(args.pubkey).is_symlink():
@@ -1073,9 +1223,10 @@ def _check_pubkey_binding(args, derived_pub: bytes) -> None:
                     "public.b64")
     if not candidates:
         die("pack requires a public-key binding (wrong-seed "
-            "guard): pass --pubkey <public.b64>, set env "
-            "HOTUPDATE_ED25519_PUB_B64, or keep public.b64 beside "
-            "the seed file")
+            "guard): pass --pubkey <public.b64> (required with "
+            "--seed-stdin/--seed-fd, which have no sibling "
+            "public.b64), set env HOTUPDATE_ED25519_PUB_B64, or "
+            "keep public.b64 beside the --key seed file")
     for source, pub in candidates.items():
         validate_public_key(
             pub, source,
@@ -1219,10 +1370,16 @@ def cmd_pack(args):
     print("publish order: upload files first, manifest pointer last (README §5)")
 
 
-def _validate_manifest(manifest, allow_model: bool) -> None:
+def _validate_manifest(manifest, allow_model: bool,
+                       allow_future_min_shell: bool = False) -> None:
     """Structural + client-contract validation shared by verify
-    and verify-dist: fields, version floor, UI trio, paths,
-    model gate, sizes, parameters."""
+    and verify-dist (and model_pack verify, which passes no
+    future-min-shell allowance): fields, version floor, UI
+    trio, paths, model gate, sizes, parameters. A minShell
+    above the current shell hard-fails unless the caller
+    explicitly acknowledged a future-shell pack with
+    --allow-future-min-shell -- a warning-only pass here is
+    how an uninstallable pack gets published as "verified"."""
     if not isinstance(manifest, dict):
         die("manifest must be a JSON object")
     for field in ("version", "minShellVersion", "files", "parameters",
@@ -1239,15 +1396,23 @@ def _validate_manifest(manifest, allow_model: bool) -> None:
     if not sane_version(manifest["version"]):
         die(f"implausible version date (anti-lockout cap): "
             f"{manifest['version']!r}")
-    check_version_floor(manifest["version"])
+    check_version_floor(manifest["version"], ui_pack=not allow_model)
     if not isinstance(manifest["minShellVersion"], str) \
             or not valid_shell(manifest["minShellVersion"]):
         die(f"invalid minShellVersion: {manifest['minShellVersion']!r}")
     if not shell_at_least(CURRENT_SHELL_VERSION,
                           manifest["minShellVersion"]):
-        print(f"warning: minShellVersion "
-              f"{manifest['minShellVersion']} exceeds current shell "
-              f"{CURRENT_SHELL_VERSION}; current shells will "
+        if not allow_future_min_shell:
+            die(f"minShellVersion {manifest['minShellVersion']} "
+                f"exceeds current shell {CURRENT_SHELL_VERSION}; "
+                "no currently installed shell can apply this "
+                "pack -- refusing to call it verified. Pass "
+                "--allow-future-min-shell only to acknowledge "
+                "a pack pre-signed for a future shell.")
+        print(f"WARNING: minShellVersion "
+              f"{manifest['minShellVersion']} exceeds current "
+              f"shell {CURRENT_SHELL_VERSION} "
+              "(--allow-future-min-shell); current shells will "
               "refuse this pack", file=sys.stderr)
     if not isinstance(manifest["parameters"], dict):
         die("parameters must be an object")
@@ -1403,7 +1568,10 @@ def cmd_verify(args):
             "acknowledge checking the signature alone")
     manifest = _load_json_bounded(args.manifest, MAX_MANIFEST_BYTES,
                                   "manifest")
-    _validate_manifest(manifest, args.allow_model)
+    _validate_manifest(
+        manifest, args.allow_model,
+        allow_future_min_shell=getattr(
+            args, "allow_future_min_shell", False))
     pub = _load_pubkey_arg(args)
     _verify_signature(manifest, pub)
     if args.files_root:
@@ -1445,7 +1613,10 @@ def cmd_verify_dist(args):
         die(f"root manifest missing: {root_manifest}")
     manifest = _load_json_bounded(root_manifest, MAX_MANIFEST_BYTES,
                                   "manifest")
-    _validate_manifest(manifest, args.allow_model)
+    _validate_manifest(
+        manifest, args.allow_model,
+        allow_future_min_shell=getattr(
+            args, "allow_future_min_shell", False))
     version = manifest["version"]
     if args.pubkey:
         pub = _load_pubkey_arg(args)
@@ -1542,11 +1713,22 @@ def main():
 
     p = sub.add_parser("pack", help="build + sign a hot-update pack")
     p.add_argument("--src", required=True, help="pack source directory")
-    p.add_argument("--version", required=True, help="e.g. 2026.12.20-1")
+    p.add_argument("--version", required=True,
+                   help="YYYY.MM.DD-<seq>, must exceed the bundled "
+                        "version in ../WebUI/version.json")
     p.add_argument("--min-shell", required=True, help="e.g. 0.1.0")
     p.add_argument("--params", help="JSON object of whitelisted parameters")
     p.add_argument("--key", help="seed.b64 path (0600 file in a "
                                  "0700 directory, outside the repo)")
+    p.add_argument("--seed-stdin", action="store_true",
+                   help="read seed.b64 base64 text from stdin "
+                        "(preferred: pipe the decryption of the "
+                        "encrypted-at-rest seed straight in, no "
+                        "plaintext file; requires --pubkey)")
+    p.add_argument("--seed-fd", type=int, metavar="N",
+                   help="read seed.b64 base64 text from inherited "
+                        "fd N (same pipe-fed mode as --seed-stdin; "
+                        "requires --pubkey)")
     p.add_argument("--allow-env-seed", action="store_true",
                    help="take seed from env HOTUPDATE_ED25519_SEED_B64 "
                         "(refused by default; leak surface, "
@@ -1574,6 +1756,11 @@ def main():
     p.add_argument("--signature-only", action="store_true",
                    help="check signature alone (loud warning; "
                         "file bytes NOT verified)")
+    p.add_argument("--allow-future-min-shell", action="store_true",
+                   help="acknowledge a pack pre-signed for a shell "
+                        "newer than " + CURRENT_SHELL_VERSION
+                        + " (default: minShell above the current "
+                        "shell hard-fails verification)")
     _add_dangerous_flags(p, verify_side=True)
     p.set_defaults(fn=cmd_verify)
 
@@ -1588,6 +1775,11 @@ def main():
                         "from Sources/HotUpdate.swift; must match "
                         "the anchor unless "
                         "--skip-shell-anchor-check)")
+    p.add_argument("--allow-future-min-shell", action="store_true",
+                   help="acknowledge a pack pre-signed for a shell "
+                        "newer than " + CURRENT_SHELL_VERSION
+                        + " (default: minShell above the current "
+                        "shell hard-fails verification)")
     _add_dangerous_flags(p, verify_side=True)
     p.set_defaults(fn=cmd_verify_dist)
 

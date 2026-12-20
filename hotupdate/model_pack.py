@@ -402,7 +402,7 @@ def cmd_pack(args) -> None:
         die("version must look like 2026.12.20-1 (real date, seq >= 1)")
     if not hotupdate.sane_version(args.version):
         die("version date is implausible (>31 days future or pre-2020)")
-    hotupdate.check_version_floor(args.version)
+    hotupdate.check_version_floor(args.version, ui_pack=False)
     if not hotupdate.valid_shell(args.min_shell):
         die("min-shell must look like 0.1.0 (1-4 numeric parts)")
     if not hotupdate.shell_at_least(
@@ -597,6 +597,11 @@ def _add_key_flags(p, verify_side: bool = False) -> None:
     if not verify_side:
         p.add_argument("--key", help="seed.b64 path (0600 in a "
                                      "0700 directory, outside repo)")
+        p.add_argument("--seed-stdin", action="store_true",
+                       help="read seed.b64 base64 from stdin pipe "
+                            "(encrypted-at-rest workflow)")
+        p.add_argument("--seed-fd", type=int, default=None,
+                       help="read seed.b64 base64 from inherited fd N")
         p.add_argument("--allow-env-seed", action="store_true",
                        help="take seed from env (refused by "
                             "default; ephemeral rigs only)")

@@ -66,9 +66,13 @@ import Foundation
 /// rollback/discard/試啟動回退後，遠端重播同版或中間版一律
 /// 拒絕（outcome=.replayBlocked），修復只能發更高版號；
 /// 本地 rollback 到 lastKnownGood 不經安裝閘門，仍可用。
-/// 唯一同版例外：版號恰等於 highestSeen 且 canonical 內容
-/// 雜湊相同、且未曾安裝——那是同一包下載失敗後重試；同版
-/// 號重簽不同內容（雜湊不同）一律拒絕，須升版號。
+/// 同版例外僅二：(a) 版號恰等於 highestSeen 且 canonical
+/// 內容雜湊相同、且未曾安裝——同一包下載失敗後重試；
+/// (b) 試啟動第一次耗盡、冷卻已結束、未被判失敗，且
+/// canonical 雜湊與 highestInstalled/highestSeen 恰相同
+/// ——同一包冷卻後重裝再試（第二次耗盡即永久封殺，見
+/// isTrialReinstallAllowed）。同版號重簽不同內容（雜湊
+/// 不同）一律拒絕，須升版號；低於最高版號一律拒絕。
 /// 凍結殘留：manifest 無簽發時間/到期欄位，本期不改格式
 /// （首包 2026.12.20-1 相容不變）。曾見新版的裝置，伺服器
 /// 換回舊包會被 highestSeen 擋下並回 .replayBlocked（凍結/
@@ -287,6 +291,20 @@ final class HotUpdater {
         return detectedBundledVersion(bundle: bundle)
     }
 
+    /// 有效殼版號：呼叫端明傳者優先（明傳不合法即 nil，
+    /// 不偷偷改用 bundle 值）；未傳（nil）讀 bundle
+    /// CFBundleShortVersionString。讀不到/格式不合法回
+    /// nil，呼叫端 fail-closed（minShell 檢查不猜版號）。
+    private static func resolvedShellVersion(
+        _ provided: String?, bundle: Bundle = .main) -> String? {
+        let shell = provided ?? bundle.object(
+            forInfoDictionaryKey: "CFBundleShortVersionString")
+            as? String
+        guard let shell, shellVersionParts(shell) != nil
+        else { return nil }
+        return shell
+    }
+
     /// 重播下限（版號+日期下限）：低於此版號的已簽包一律拒絕，
     /// 即使簽章有效、即使目前是 bundled。首包版號必須
     /// >= "2026.12.20-1"；日後發生金鑰/包外洩事件，升殼時
@@ -296,19 +314,54 @@ final class HotUpdater {
     /// VM 診斷代碼：verifiedManifest/verifiedSlotManifest 每道
     /// guard 失敗時記錄代碼（VM01…），供 statusText 與診斷 log
     /// 面板顯示，定位真機重驗失敗是哪道 guard。只記代碼與版號，
-    /// 不記路徑/內容。
+    /// 不記路徑/內容。成功（VM00-ok）只更新 lastVerifyResult，
+    /// 不覆寫 lastVerifyFailure——否則後續任一成功重驗就洗掉
+    /// 真正的失敗死因，slotInvalid 時無從定位。
     private static let diagLock = NSLock()
     private static var _lastVerifyFailure = "（尚無）"
+    private static var _lastVerifyResult = "（尚無）"
     static var lastVerifyFailure: String {
         diagLock.lock(); defer { diagLock.unlock() }
         return _lastVerifyFailure
     }
+    /// 最近一次重驗結果（含 VM00-ok 成功）；與
+    /// lastVerifyFailure 分開保存，成功不洗掉失敗記錄。
+    static var lastVerifyResult: String {
+        diagLock.lock(); defer { diagLock.unlock() }
+        return _lastVerifyResult
+    }
     static func recordVerifyFailure(_ code: String,
                                     version: String? = nil) {
+        let text = version.map { "\(code) version=\($0)" } ?? code
         diagLock.lock()
-        _lastVerifyFailure = version.map { "\(code) version=\($0)" }
-            ?? code
+        // 結果未變不重複寫 log：VM00-ok 在每次重驗都
+        // 觸發，逐筆寫會刷爆 200 行診斷 log 洗掉死因；
+        // 代碼/版號任一變化（成功<->失敗、換 guard）才寫。
+        let shouldLog = text != _lastVerifyResult
+        _lastVerifyResult = text
+        if code != "VM00-ok" {
+            _lastVerifyFailure = text
+        }
         diagLock.unlock()
+        guard shouldLog else { return }
+        // 同步寫進 WebDiagnostics 診斷 log（同 module）：
+        // 真機複製/分享 log 時看得到 VM 代碼序列，不只
+        // statusText 的最後一筆。WebDiagnostics 為
+        // @MainActor：主執行緒直接寫（assumeIsolated），
+        // 背景執行緒丟回主佇列寫，不阻塞重驗、不死鎖；
+        // 連續重複行由 WebDiagnostics 去重。
+        let line = "HotUpdate verify \(text)"
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                WebDiagnostics.shared.log(line)
+            }
+        } else {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    WebDiagnostics.shared.log(line)
+                }
+            }
+        }
     }
 
     // 上限與 hotupdate.py 同步（64MB/128MB/64 檔/manifest 1MB）。
@@ -492,6 +545,30 @@ final class HotUpdater {
         return params
     }
 
+    /// active 包是否含 UI 三檔（index.html/style.css/
+    /// bridge.js）：以 verifiedSlotManifest 已驗證 manifest
+    /// 判斷（簽章/逐檔雜湊/出處/抑制/冷卻/高水位全過），
+    /// 參數型包（無 UI 檔）回 false 供呼叫端分辨成對形態。
+    /// 無 active（bundled）、殼/bundle 版號讀不到、槽重驗
+    /// 不過、版號與 state 不符，一律回 false（無法驗證
+    /// 不宣稱有 UI）。殼版號讀 bundle、bundle 版號讀
+    /// version.json 標記，皆 fail-closed。
+    public static func activePackHasUI(
+        defaults: UserDefaults = .standard) -> Bool {
+        let state = readState(defaults: defaults)
+        guard state.version != "bundled",
+              let shell = resolvedShellVersion(nil),
+              let bundled = effectiveBundledVersion(nil),
+              let manifest = verifiedSlotManifest(
+                  slot: state.slot, shellVersion: shell,
+                  bundledVersion: bundled, defaults: defaults),
+              manifest.version == state.version,
+              readState(defaults: defaults) == state
+        else { return false }
+        return uiResourcePaths.isSubset(
+            of: Set(manifest.files.map(\.path)))
+    }
+
     /// 版號是否達重播下限（數值比較，含下限本身）。
     static func isAtOrAboveReplayFloor(_ version: String) -> Bool {
         guard let key = packVersionKey(version),
@@ -600,7 +677,9 @@ final class HotUpdater {
     /// 記錄，之後舊版 manifest 一律拒絕（凍結/重播防護）。
     static let highestSeenKey = "hotUpdate.highestSeenVersion"
     /// 最高已裝版號（同格式）：切槽前單調記錄，rollback/
-    /// discard/試啟動回退後同版與中間版遠端重裝一律拒絕。
+    /// discard/試啟動回退後同版與中間版遠端重裝一律拒絕
+    /// （唯一例外：第一次試啟動耗盡、冷卻結束後同內容
+    /// 重裝，見 isTrialReinstallAllowed）。
     static let highestInstalledKey = "hotUpdate.highestInstalledVersion"
     /// 切槽時被換下槽的保留備份記錄
     /// （"slot|version|dirName|forVersion"）：新包
@@ -707,17 +786,68 @@ final class HotUpdater {
         return failedVersionMax(defaults: defaults) == version
     }
 
-    /// 安裝高水位（版號層級，不含內容雜湊判準；雜湊層級見
-    /// installGate）：新裝版號必須嚴格大於全部歷史證據下限
+    /// 試啟動第一次耗盡、冷卻結束後的同版重裝精確例外：
+    /// 第一次耗盡只冷卻不永久封殺（冷啟逾時等暫時原因不
+    /// 得殺好包），但耗盡版本身已是 highestInstalled/
+    /// evidenceFloor，冷卻結束後同版重裝會被高水位擋下、
+    /// 第二次耗盡永遠到不了——冷卻成死碼。例外條件全部
+    /// 精確成立才放行：耗盡次數恰 1、冷卻已結束、未被
+    /// 判失敗、本次未抑制、canonical 雜湊與
+    /// highestInstalled 及 highestSeen 記錄恰相同（同版
+    /// 異內容仍擋）、證據下限不高於本版（見過/裝過更高
+    /// 版時低版重裝仍擋）、槽/備份內同版已簽內容雜湊
+    /// 一致、目前 active 與 pending 都不是本版（試啟動
+    /// 進行中不重裝）。重裝後第二次耗盡即記 packFault
+    /// 永久封殺；健康確認則清除耗盡記錄。
+    static func isTrialReinstallAllowed(
+        version: String, canonicalHash: String,
+        defaults: UserDefaults = .standard) -> Bool {
+        guard packVersionKey(version) != nil,
+              isLowercaseHex64(canonicalHash),
+              trialExhaustionCount(version, defaults: defaults) == 1,
+              !isTrialCoolingDown(version, defaults: defaults),
+              !isFailedVersion(version, defaults: defaults),
+              !isSuppressedForSession(version),
+              !highestRecordCorrupt(defaults: defaults),
+              let seen = highestSeenRecord(defaults: defaults),
+              seen.version == version,
+              seen.canonicalHash == canonicalHash,
+              let installed = highestInstalledRecord(
+                  defaults: defaults),
+              installed.version == version,
+              installed.canonicalHash == canonicalHash,
+              readState(defaults: defaults).version != version,
+              pendingTrial(defaults: defaults)?.version != version
+        else { return false }
+        if let floor = evidenceFloor(defaults: defaults,
+                                     includeHighestSeen: false),
+           let floorKey = packVersionKey(floor),
+           let key = packVersionKey(version),
+           keyCompare(floorKey, key) > 0 {
+            return false
+        }
+        for evidence in signedSlotEvidence()
+        where evidence.version == version
+            && evidence.canonicalHash != canonicalHash {
+            return false
+        }
+        return true
+    }
+
+    /// 安裝高水位：新裝版號必須嚴格大於全部歷史證據下限
     /// （active/legacy/LKG/ever/失敗/耗盡/pending/雙槽已簽
     /// manifest/最高已裝），且不得低於最高已見版號。恰等於
     /// 最高已見但未曾安裝者不在此封鎖（同內容重試由
     /// installGate 以雜湊把關）。本次抑制、試啟動耗盡
     /// >=2 次亦封鎖。本地 rollback 到 lastKnownGood 不經
     /// 此判準（用 isFailedVersion 精確判準），不受影響。
-    /// 修復包必須發新版號。高水位記錄損壞 fail-closed 封鎖。
+    /// 修復包必須發新版號；唯一同版例外是第一次試啟動
+    /// 耗盡冷卻結束後的同內容重裝，須傳 canonicalHash
+    /// 才判定（未傳雜湊 fail-closed 不放行例外，見
+    /// isTrialReinstallAllowed）。高水位記錄損壞封鎖。
     static func isBlockedForInstall(
         _ version: String,
+        canonicalHash: String? = nil,
         defaults: UserDefaults = .standard) -> Bool {
         guard let key = packVersionKey(version) else { return true }
         if isFailedVersion(version, defaults: defaults) { return true }
@@ -735,6 +865,15 @@ final class HotUpdater {
                                      includeHighestSeen: false),
            let floorKey = packVersionKey(floor),
            keyCompare(key, floorKey) <= 0 {
+            // 恰等於下限且為第一次耗盡冷卻後的同內容
+            // 重裝才放行；低於下限（key < floor）恆擋。
+            if keyCompare(key, floorKey) == 0,
+               let canonicalHash,
+               isTrialReinstallAllowed(
+                   version: version, canonicalHash: canonicalHash,
+                   defaults: defaults) {
+                return false
+            }
             return true
         }
         return false
@@ -1015,6 +1154,10 @@ final class HotUpdater {
     ///   （同版號重簽不同內容必須升版號）。
     /// - 恰等於 active 且與已見/已裝/槽內同版雜湊全一致
     ///   → notNewer；任一同版雜湊不一致 → replayBlocked。
+    /// - 第一次試啟動耗盡、冷卻結束、未失敗且雜湊與
+    ///   highestInstalled/highestSeen 恰相同 → allowed
+    ///   （同版重裝再試，見 isTrialReinstallAllowed）；
+    ///   低於最高版號者不適用此例外，仍 replayBlocked。
     /// - 高水位記錄損壞 → replayBlocked（fail-closed）。
     static func installGate(
         version: String, canonicalHash: String,
@@ -1053,6 +1196,11 @@ final class HotUpdater {
                 }
             }
             return .notNewer
+        }
+        if isTrialReinstallAllowed(
+            version: version, canonicalHash: canonicalHash,
+            defaults: defaults) {
+            return .allowed
         }
         if let floor = evidenceFloor(defaults: defaults,
                                      includeHighestSeen: false),
@@ -1248,22 +1396,113 @@ final class HotUpdater {
         return manifest.version
     }
 
-    /// 把備份目錄移回槽位（現有槽內容移開後刪除——呼叫端
-    /// 已判定該內容是試啟動壞包/錯誤內容；還原失敗則把
-    /// 原內容移回，不讓槽位落空）。
+    /// 把備份目錄移回槽位。保護規則（P0）：
+    /// - 覆寫前先以 verifiedManifest 全量驗備份（簽章/
+    ///   逐檔雜湊/目錄精確集/minShell/比 bundle 新/非
+    ///   失敗版），版號須恰等於 expectedVersion；驗不過
+    ///   不動槽位、保留備份。
+    /// - 保護 active/LKG/pending 槽內容不被覆寫：槽內
+    ///   現有內容恰為 active 版、LKG 版或 pending 版
+    ///   （且與備份不同版）時拒絕還原。唯一例外：
+    ///   displaced 恰為回退中的試啟動版
+    ///   （rollbackTrialVersion，含其半套殘留：manifest
+    ///   不明但 state/pending 指向該版佔用此槽）——試
+    ///   啟動已結束、備份才是應回槽的內容。LKG 副本
+    ///   不適用此例外，永不被不同版備份覆寫。
+    /// - 槽內內容不明（manifest 缺/損）且此槽為
+    ///   active/LKG/pending 槽時，只有備份恰為該受保護
+    ///   版才修復覆寫，否則保留現況不猜。
+    /// - 同版捷徑：槽內已是同版時先驗目標槽完整
+    ///   （verifiedManifest 全量）且 canonical 雜湊與
+    ///   備份一致，才刪備份副本；目標完整但內容不同
+    ///   兩份都保留；目標同版但不完整才以已驗備份修復。
+    /// - 還原後重驗通過前不刪 displaced；重驗不過把
+    ///   備份移回原處、displaced 移回槽位，兩份都保留。
     private static func restoreBackupDirectory(
-        _ backup: URL, toSlot slot: String) -> Bool {
+        _ backup: URL, toSlot slot: String,
+        expectedVersion: String,
+        rollbackTrialVersion: String?,
+        shellVersion: String, bundledVersion: String,
+        defaults: UserDefaults) -> Bool {
         guard let target = try? slotDirectory(slot),
-              let base = try? hotUpdateBaseDirectory()
+              let base = try? hotUpdateBaseDirectory(),
+              backup.lastPathComponent.hasPrefix(".backup-"),
+              backup.deletingLastPathComponent()
+                  .standardizedFileURL.path
+                  == base.standardizedFileURL.path
         else { return false }
-        if slotManifestVersion(at: target)
-            == slotManifestVersion(at: backup) {
-            // 槽內已是同版內容：備份只是副本，可清。
-            try? FileManager.default.removeItem(at: backup)
-            return true
+        guard let backupManifest = verifiedManifest(
+                in: backup, shellVersion: shellVersion,
+                bundledVersion: bundledVersion,
+                defaults: defaults),
+              backupManifest.version == expectedVersion
+        else { return false }
+        let backupHash = sha256Hex(canonicalData(backupManifest))
+        let targetExists = FileManager.default
+            .fileExists(atPath: target.path)
+        let displacedVersion = targetExists
+            ? slotManifestVersion(at: target) : nil
+        if targetExists, displacedVersion == expectedVersion {
+            if let targetManifest = verifiedManifest(
+                    in: target, shellVersion: shellVersion,
+                    bundledVersion: bundledVersion,
+                    defaults: defaults),
+               targetManifest.version == expectedVersion {
+                guard sha256Hex(canonicalData(targetManifest))
+                        == backupHash
+                else { return false }
+                try? FileManager.default.removeItem(at: backup)
+                invalidateVerifiedCache()
+                return !FileManager.default
+                    .fileExists(atPath: backup.path)
+            }
+            // 目標同版但不完整/驗不過：以下以已驗備份修復。
+        } else if targetExists {
+            let state = readState(defaults: defaults)
+            let good = lastKnownGood(defaults: defaults)
+            let pending = pendingTrial(defaults: defaults)
+            if let good, good.slot == slot,
+               displacedVersion == good.version {
+                return false
+            }
+            let isRollbackTrialDisplaced =
+                rollbackTrialVersion != nil
+                && (displacedVersion == rollbackTrialVersion
+                    || (displacedVersion == nil
+                        && ((state.slot == slot
+                             && state.version
+                                 == rollbackTrialVersion)
+                            || (pending?.slot == slot
+                                && pending?.version
+                                    == rollbackTrialVersion))))
+            if !isRollbackTrialDisplaced {
+                if let displacedVersion {
+                    if state.slot == slot,
+                       state.version == displacedVersion {
+                        return false
+                    }
+                    if pending?.slot == slot,
+                       pending?.version == displacedVersion {
+                        return false
+                    }
+                } else {
+                    let protectedVersions: [String] = [
+                        state.slot == slot
+                            && state.version != "bundled"
+                            ? state.version : nil,
+                        good?.slot == slot ? good?.version : nil,
+                        pending?.slot == slot
+                            ? pending?.version : nil,
+                    ].compactMap { $0 }
+                    if protectedVersions.contains(
+                        where: { $0 != expectedVersion }) {
+                        return false
+                    }
+                }
+            }
         }
         var displaced: URL?
-        if FileManager.default.fileExists(atPath: target.path) {
+        if targetExists {
             let aside = base.appending(
                 path: ".displaced-\(UUID().uuidString)",
                 directoryHint: .isDirectory)
@@ -1282,10 +1521,27 @@ final class HotUpdater {
             return false
         }
         invalidateVerifiedCache()
-        if let displaced {
-            try? FileManager.default.removeItem(at: displaced)
+        if let restored = verifiedManifest(
+                in: target, shellVersion: shellVersion,
+                bundledVersion: bundledVersion,
+                defaults: defaults),
+           restored.version == expectedVersion,
+           sha256Hex(canonicalData(restored)) == backupHash {
+            if let displaced {
+                try? FileManager.default.removeItem(at: displaced)
+            }
+            return true
         }
-        return true
+        // 還原重驗不過：備份移回原處、displaced 移回
+        // 槽位；任一步失敗也不刪 displaced（保留待查）。
+        if (try? FileManager.default.moveItem(
+                at: target, to: backup)) != nil,
+           let displaced {
+            try? FileManager.default.moveItem(at: displaced,
+                                              to: target)
+        }
+        invalidateVerifiedCache()
+        return false
     }
 
     /// 還原保留備份（呼叫時須持有操作 token）。
@@ -1294,15 +1550,28 @@ final class HotUpdater {
     ///   時，備份才是應在槽內的內容（崩潰在切槽中途）；
     ///   試啟動進行中（state/pending 指向 forVersion）不動，
     ///   備份留作 rollback 退路。另掃描 .backup-*：LKG 槽
-    ///   缺失/內容不符且備份為已驗簽 LKG 版時還原（舊版
+    ///   缺失/內容不符且備份全量驗證為 LKG 版時還原（舊版
     ///   切槽覆寫 LKG 槽的崩潰殘留），但不奪走試啟動槽。
     /// - force=true（rollback/試啟動耗盡/discard packFault，
     ///   試啟動已結束）：一律優先還原備份而非刪除，之後
     ///   rollback 候選判定才看得到完整 LKG。
+    /// shellVersion/bundledVersion 省略時分別讀 bundle
+    /// CFBundleShortVersionString 與 version.json 標記；
+    /// 任一讀不到 fail-closed 不還原（備份保留不刪），
+    /// 不以未驗證備份覆寫槽位。rollbackTrialVersion 為
+    /// 正在回退的試啟動版（LKG 掃描還原時 displaced
+    /// 恰為該版才可覆寫）；記錄備份還原自動以其
+    /// forVersion 為準。
     @discardableResult
     static func restorePreservedBackupIfNeeded(
         defaults: UserDefaults = .standard,
-        force: Bool = false) -> Bool {
+        force: Bool = false,
+        shellVersion: String? = nil,
+        bundledVersion: String? = nil,
+        rollbackTrialVersion: String? = nil) -> Bool {
+        guard let shell = resolvedShellVersion(shellVersion),
+              let bundled = effectiveBundledVersion(bundledVersion)
+        else { return false }
         var restored = false
         let state = readState(defaults: defaults)
         if let record = preservedBackup(defaults: defaults),
@@ -1315,7 +1584,13 @@ final class HotUpdater {
             if force || !trialAlive {
                 if FileManager.default.fileExists(atPath: dir.path),
                    slotManifestVersion(at: dir) == record.version,
-                   restoreBackupDirectory(dir, toSlot: record.slot) {
+                   restoreBackupDirectory(
+                       dir, toSlot: record.slot,
+                       expectedVersion: record.version,
+                       rollbackTrialVersion: record.forVersion,
+                       shellVersion: shell,
+                       bundledVersion: bundled,
+                       defaults: defaults) {
                     restored = true
                     clearPreservedBackupRecord(defaults: defaults)
                 } else if !FileManager.default
@@ -1323,9 +1598,12 @@ final class HotUpdater {
                     // 備份已不在（已還原/已清）：記錄失效。
                     clearPreservedBackupRecord(defaults: defaults)
                 }
+                // 還原被保護規則/驗證擋下：記錄與備份都
+                // 保留，待試啟動結束或狀態一致後再還原。
             }
         }
-        // LKG 唯一副本掃描還原（含無記錄的舊 .backup-*）。
+        // LKG 唯一副本掃描還原（含無記錄的舊 .backup-*）；
+        // 全量驗證在 restoreBackupDirectory 內做。
         if let good = lastKnownGood(defaults: defaults),
            let goodDir = try? slotDirectory(good.slot),
            slotManifestVersion(at: goodDir) != good.version {
@@ -1337,32 +1615,42 @@ final class HotUpdater {
             if !trialOccupiesGoodSlot {
                 for dir in backupDirectories()
                 where slotManifestVersion(at: dir) == good.version {
-                    guard let data = readRegularFile(
-                            at: dir.appending(path: "manifest.json"),
-                            cap: maxManifestBytes),
-                          let manifest = try? parseManifest(data),
-                          (try? verifySignatureAndContents(
-                              manifest)) != nil
-                    else { continue }
-                    if restoreBackupDirectory(dir,
-                                              toSlot: good.slot) {
+                    if restoreBackupDirectory(
+                        dir, toSlot: good.slot,
+                        expectedVersion: good.version,
+                        rollbackTrialVersion: rollbackTrialVersion,
+                        shellVersion: shell,
+                        bundledVersion: bundled,
+                        defaults: defaults) {
                         restored = true
+                        break
                     }
-                    break
+                    // 此備份驗不過/被保護規則擋下：保留它，
+                    // 續試其他同版備份，不刪任何一份。
                 }
             }
         }
         return restored
     }
 
-    /// confirmHealthy 成功後才可清全部保留備份：新版已是
-    /// lastKnownGood，舊備份不再是唯一退路。
+    /// confirmHealthy 成功後只清「為該版而保留」的記錄
+    /// 備份（forVersion == 已確認版）：新版已是
+    /// lastKnownGood，該備份不再是唯一退路。其他版的
+    /// 記錄備份與無記錄 .backup-* 一律保留——可能是
+    /// 唯一 LKG 副本，清全部會銷毀 rollback 退路。
+    /// 刪除失敗保留記錄待下次確認重試。
     private static func discardPreservedBackups(
-        defaults: UserDefaults) {
-        for dir in backupDirectories() {
-            try? FileManager.default.removeItem(at: dir)
+        forVersion version: String, defaults: UserDefaults) {
+        guard let record = preservedBackup(defaults: defaults),
+              record.forVersion == version,
+              let base = try? hotUpdateBaseDirectory()
+        else { return }
+        let dir = base.appending(path: record.dirName,
+                                 directoryHint: .isDirectory)
+        try? FileManager.default.removeItem(at: dir)
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            clearPreservedBackupRecord(defaults: defaults)
         }
-        clearPreservedBackupRecord(defaults: defaults)
         invalidateVerifiedCache()
     }
 
@@ -1386,7 +1674,8 @@ final class HotUpdater {
         invalidateVerifiedCache()
     }
 
-    static func isSuppressedForSession(_ version: String) -> Bool {
+    public static func isSuppressedForSession(
+        _ version: String) -> Bool {
         sessionLock.lock(); defer { sessionLock.unlock() }
         return suppressedVersions.contains(version)
     }
@@ -1396,11 +1685,20 @@ final class HotUpdater {
     /// pendingTrial 精確命中（正常試啟動）、已是
     /// lastKnownGood、或無 pending/LKG 記錄的 legacy active
     /// 且不低於歷史證據下限。state 被拼湊指向舊槽時不得
-    /// 藉確認洗成 lastKnownGood。成功後記為 lastKnownGood
-    /// + 曾啟用、清試啟動與該版耗盡記錄、回填最高已裝。
+    /// 藉確認洗成 lastKnownGood。寫入前先以
+    /// verifiedSlotManifest 重驗作用槽（簽章/逐檔雜湊/
+    /// 出處/抑制/冷卻/高水位全過、版號相符）；重驗不過
+    /// 回 false 且保留 pending 與保留備份，不寫
+    /// lastKnownGood、不清耗盡記錄。bundledVersion 傳
+    /// nil 時讀 bundle 標記，讀不到/不合法同樣回 false
+    /// 保留 pending/備份（fail-closed）。成功後記為
+    /// lastKnownGood + 曾啟用、清試啟動與該版耗盡記錄、
+    /// 回填最高已裝，並只清為該版保留的備份。
     /// 回傳是否確認成功。
     @discardableResult
     static func confirmHealthy(version: String,
+                               shellVersion: String,
+                               bundledVersion: String?,
                                defaults: UserDefaults = .standard)
         -> Bool {
         guard let token = tryAcquireOperationToken(kind: "confirm")
@@ -1415,6 +1713,17 @@ final class HotUpdater {
               hasInstallProvenance(slot: state.slot,
                                    version: version,
                                    defaults: defaults)
+        else { return false }
+        guard let bundled = effectiveBundledVersion(
+                bundledVersion),
+              let manifest = verifiedSlotManifest(
+                slot: state.slot, shellVersion: shellVersion,
+                bundledVersion: bundled,
+                defaults: defaults),
+              manifest.version == version,
+              readState(defaults: defaults) == state,
+              !isFailedVersion(version, defaults: defaults),
+              !isSuppressedForSession(version)
         else { return false }
         defaults.set("\(state.slot)|\(state.version)",
                      forKey: lastKnownGoodKey)
@@ -1436,21 +1745,26 @@ final class HotUpdater {
         _ = defaults.synchronize()
         recordHighestInstalled(
             version: version,
-            canonicalHash: slotEvidenceHash(version: version),
+            canonicalHash: sha256Hex(canonicalData(manifest)),
             defaults: defaults)
-        // 新版已確認健康成為 lastKnownGood：切槽保留備份
-        // 此時才可刪除（確認前可能是唯一 rollback 副本）。
-        discardPreservedBackups(defaults: defaults)
+        // 新版已確認健康成為 lastKnownGood：只清為該版
+        // 保留的切槽備份（確認前可能是唯一 rollback
+        // 副本；其他版備份保留，見 discardPreservedBackups）。
+        discardPreservedBackups(forVersion: version,
+                                defaults: defaults)
         return true
     }
 
     /// 確認目前 active 版健康（confirmHealthy 的便利版）。
     @discardableResult
     static func confirmCurrentHealthy(
+        shellVersion: String, bundledVersion: String?,
         defaults: UserDefaults = .standard) -> Bool {
         let state = readState(defaults: defaults)
         guard state.version != "bundled" else { return false }
         return confirmHealthy(version: state.version,
+                              shellVersion: shellVersion,
+                              bundledVersion: bundledVersion,
                               defaults: defaults)
     }
 
@@ -1481,10 +1795,11 @@ final class HotUpdater {
     /// 記錄損壞、或耗盡 >=2 次，一律視為冷卻中（永久封鎖
     /// 另由 isBlockedForInstall 把關）；epoch 在未來（時鐘
     /// 回撥）差值為負仍在冷卻內。時鐘前跳可縮短冷卻，但
-    /// 最高已裝高水位仍擋同版/中間版重裝，冷卻非唯一防線。
-    static func isTrialCoolingDown(_ version: String,
-                                   defaults: UserDefaults = .standard)
-        -> Bool {
+    /// 同版重裝另受 isTrialReinstallAllowed 精確條件把關
+    /// （雜湊須與最高已裝/已見恰相同），低版仍被高水位擋。
+    public static func isTrialCoolingDown(
+        _ version: String,
+        defaults: UserDefaults = .standard) -> Bool {
         if trialExhaustionCount(version, defaults: defaults) >= 2 {
             return true
         }
@@ -1527,7 +1842,9 @@ final class HotUpdater {
         sessionLock.unlock()
         // 切槽中途崩潰（state/pending 未指向新版）：優先
         // 還原保留備份，不刪除；試啟動進行中則不動備份。
-        restorePreservedBackupIfNeeded(defaults: defaults)
+        restorePreservedBackupIfNeeded(
+            defaults: defaults, shellVersion: shellVersion,
+            bundledVersion: bundledVersion)
         guard let pending = pendingTrial(defaults: defaults)
         else { return .noPending }
         let state = readState(defaults: defaults)
@@ -1544,8 +1861,11 @@ final class HotUpdater {
             clearPendingTrial(defaults: defaults)
             // 切槽未完成：還原保留備份回原槽（優先還原，
             // 不刪除），state 指向的舊版才有完整內容。
-            restorePreservedBackupIfNeeded(defaults: defaults,
-                                           force: true)
+            restorePreservedBackupIfNeeded(
+                defaults: defaults, force: true,
+                shellVersion: shellVersion,
+                bundledVersion: bundledVersion,
+                rollbackTrialVersion: pending.version)
             return .noPending
         }
         // 試啟動版必曾切槽安裝：回填高水位（舊記錄相容）。
@@ -1565,8 +1885,9 @@ final class HotUpdater {
             return .trial(version: pending.version, attempt: attempt)
         }
         // 超限或已被判失敗：自動回退，不讓壞包開機迴圈。
-        // 回退後同版/中間版重裝由最高已裝高水位擋下，
-        // 不只靠冷卻期（冷卻可被時鐘前跳縮短）。
+        // 第一次耗盡冷卻結束後同內容可重裝再試（精確
+        // 例外見 isTrialReinstallAllowed）；中間版/低版與
+        // 同版異內容仍由最高已裝高水位擋下，不只靠冷卻。
         var exhaustions = trialExhaustions(defaults: defaults)
         let prior = min(
             trialExhaustionCount(pending.version,
@@ -1582,8 +1903,11 @@ final class HotUpdater {
         }
         // 試啟動已結束：先還原保留備份（可能含唯一 LKG
         // 副本）再判 rollback 候選，不得直接刪除備份。
-        restorePreservedBackupIfNeeded(defaults: defaults,
-                                       force: true)
+        restorePreservedBackupIfNeeded(
+            defaults: defaults, force: true,
+            shellVersion: shellVersion,
+            bundledVersion: bundledVersion,
+            rollbackTrialVersion: pending.version)
         let bundled = effectiveBundledVersion(bundledVersion)
         if let target = rollbackTargetLocked(
             current: state, shellVersion: shellVersion,
@@ -1973,14 +2297,21 @@ final class HotUpdater {
             try verifyForInstall(manifest, bundledVersion: bundled)
             // 最高已見已在 verifyForInstall 內於下載檔案前
             // 單調記錄：下載失敗/暫存未裝後中間版重播被擋。
-            let base = try Self.hotUpdateBaseDirectory()
+            // 切槽前重查偵測閘門：入口檢查後使用者可能已啟動
+        // 偵測，偵測中絕不搬槽/切 state（競態封口）。
+        guard !Self.isDetectingActive else {
+            throw HotUpdateError.busy
+        }
+        let base = try Self.hotUpdateBaseDirectory()
             try FileManager.default.createDirectory(
                 at: base, withIntermediateDirectories: true)
             // 清理崩潰殘留 staging，保留待切換暫存。
             // .backup-* 絕不盲刪：可能是唯一 lastKnownGood
             // 副本；先嘗試還原（切槽未完成者），其餘保留到
             // confirmHealthy/rollback 時處理。
-            Self.restorePreservedBackupIfNeeded()
+            Self.restorePreservedBackupIfNeeded(
+                shellVersion: shellVersion,
+                bundledVersion: bundled)
             let keepStaging = Self.peekPendingStaged()?
                 .stagingDir.lastPathComponent
             if let entries = try? FileManager.default
@@ -2220,7 +2551,8 @@ final class HotUpdater {
                 version: version, highestSeen: highest)
             throw HotUpdateError.replayBlocked(version, highest)
         }
-        guard !Self.isBlockedForInstall(version) else {
+        guard !Self.isBlockedForInstall(
+                version, canonicalHash: canonicalHash) else {
             lastOutcome = .failedVersion(version)
             throw HotUpdateError.failedVersion
         }
@@ -2232,7 +2564,8 @@ final class HotUpdater {
             // （可能是唯一 rollback 副本）：記錄先落檔再
             // 移動，崩潰在任一步都能辨識並優先還原。
             // 舊保留備份目錄不刪（可能是唯一 LKG 副本，
-            // restore 掃描仍找得到），confirm 時一併清。
+            // restore 掃描仍找得到），confirm 該版時
+            // 只清為該版保留的記錄備份。
             let backupVersion = Self.slotManifestVersion(
                 at: targetURL)
                 ?? (stateBefore.slot == targetSlot
@@ -2265,8 +2598,13 @@ final class HotUpdater {
                   Self.readState() == stateBefore,
                   !Self.isFailedVersion(version),
                   !Self.isSuppressedForSession(version),
-                  !Self.isTrialCoolingDown(version)
-            else { throw HotUpdateError.slotInvalid }
+                  !Self.isTrialCoolingDown(version),
+                  !Self.isDetectingActive
+            else {
+                throw Self.isDetectingActive
+                    ? HotUpdateError.busy
+                    : HotUpdateError.slotInvalid
+            }
         } catch {
             try? FileManager.default.removeItem(at: targetURL)
             if let backupDir,
@@ -2299,7 +2637,7 @@ final class HotUpdater {
                                     version: version))
         // 保留備份不刪：新包 confirmHealthy 前，備份（與
         // 未被覆寫的 LKG 槽）是唯一 rollback 退路；確認
-        // 健康時 discardPreservedBackups 才清理，試啟動
+        // 健康時只清為該版保留的記錄備份，試啟動
         // 失敗/rollback 時優先還原。
         _ = backupDir
         lastOutcome = .appliedPendingConfirmation(version)
@@ -2400,10 +2738,15 @@ final class HotUpdater {
         // .backup-* 內，刪除或跳過都會銷毀唯一 rollback。
         // 僅試啟動版 rollback 時強制還原其備份；已確認版
         // rollback 只做 LKG 缺失掃描，不奪走現行槽。
+        let isTrialRollback =
+            pendingTrial(defaults: defaults)?.version
+                == state.version
         restorePreservedBackupIfNeeded(
-            defaults: defaults,
-            force: pendingTrial(defaults: defaults)?.version
-                == state.version)
+            defaults: defaults, force: isTrialRollback,
+            shellVersion: shellVersion,
+            bundledVersion: bundled,
+            rollbackTrialVersion: isTrialRollback
+                ? state.version : nil)
         // 先找候選再記錄失敗：候選以精確失敗集合把關，記錄
         // 現行版（較新）不會封殺較舊 lastKnownGood。
         let target = rollbackTargetLocked(
@@ -2499,22 +2842,36 @@ final class HotUpdater {
         defaults: UserDefaults = .standard,
         requireProvenance: Bool = true)
         -> HotUpdateManifest? {
-        guard let dir = try? slotDirectory(slot),
-              let manifest = verifiedManifest(
-                  in: dir, shellVersion: shellVersion,
-                  bundledVersion: bundledVersion,
-                  defaults: defaults)
+        guard let dir = try? slotDirectory(slot) else {
+            recordVerifyFailure("VM22-slotDirectory")
+            return nil
+        }
+        // verifiedManifest 失敗已記 VM01–VM16 代碼，
+        // 此處不覆寫，保留真正的死因。
+        guard let manifest = verifiedManifest(
+                in: dir, shellVersion: shellVersion,
+                bundledVersion: bundledVersion,
+                defaults: defaults)
         else { return nil }
-        guard !isSuppressedForSession(manifest.version),
-              !isTrialCoolingDown(manifest.version,
-                                  defaults: defaults)
-        else { return nil }
+        guard !isSuppressedForSession(manifest.version) else {
+            recordVerifyFailure("VM18-suppressed",
+                                version: manifest.version)
+            return nil
+        }
+        guard !isTrialCoolingDown(manifest.version,
+                                  defaults: defaults) else {
+            recordVerifyFailure("VM19-cooling",
+                                version: manifest.version)
+            return nil
+        }
         let canonicalHash = sha256Hex(canonicalData(manifest))
         for record in [highestSeenRecord(defaults: defaults),
                        highestInstalledRecord(defaults: defaults)] {
             if let record, record.version == manifest.version,
                let recordedHash = record.canonicalHash,
                recordedHash != canonicalHash {
+                recordVerifyFailure("VM21-highWaterHash",
+                                    version: manifest.version)
                 return nil
             }
         }
@@ -2522,7 +2879,11 @@ final class HotUpdater {
             guard hasInstallProvenance(
                     slot: slot, version: manifest.version,
                     defaults: defaults)
-            else { return nil }
+            else {
+                recordVerifyFailure("VM20-provenance",
+                                    version: manifest.version)
+                return nil
+            }
             // 低於最高已裝者只有 lastKnownGood 本地回退可
             // 消費；pending/legacy 出處的舊槽屬拼湊/還原
             // 降級。僅低於最高已見（見過未裝）不擋消費。
@@ -2535,6 +2896,9 @@ final class HotUpdater {
                    defaults: defaults),
                let highestKey = packVersionKey(highest),
                keyCompare(key, highestKey) < 0 {
+                recordVerifyFailure(
+                    "VM21-belowHighestInstalled",
+                    version: manifest.version)
                 return nil
             }
         }
@@ -2866,6 +3230,10 @@ final class HotUpdater {
     /// 串流雜湊（不把整檔讀進記憶體），大小須恰好等於預期。
     /// finalize 以逐位元組 hex（與下載路徑相同寫法，不經
     /// Data(Digest) 轉換）；讀取前 seek 0、256KB 分塊。
+    /// FileHandle.read 回 nil 是 EOF（非錯誤）：照
+    /// DepthEstimator 寫法 do/catch 區分——EOF/空塊 break，
+    /// 只有真正讀取錯誤才 return nil。舊寫法 try? 把
+    /// EOF nil 與錯誤一併吞成 guard 失敗，永遠回 nil。
     static func streamingSHA256Hex(at url: URL,
                                    expectedSize: Int) -> String? {
         guard let handle = try? FileHandle(forReadingFrom: url)
@@ -2875,9 +3243,13 @@ final class HotUpdater {
         var hasher = SHA256()
         var total = 0
         while true {
-            guard let chunk = try? handle.read(upToCount: 1 << 18)
-            else { return nil }
-            if chunk.isEmpty { break }
+            let chunk: Data
+            do {
+                guard let data = try handle.read(
+                        upToCount: 1 << 18),
+                      !data.isEmpty else { break }
+                chunk = data
+            } catch { return nil }
             total += chunk.count
             if total > expectedSize { return nil }
             hasher.update(data: chunk)
@@ -3365,7 +3737,8 @@ final class HotUpdater {
         }
         Self.recordHighestSeen(version: manifest.version,
                                canonicalHash: canonicalHash)
-        if Self.isBlockedForInstall(manifest.version) {
+        if Self.isBlockedForInstall(
+            manifest.version, canonicalHash: canonicalHash) {
             lastOutcome = .failedVersion(manifest.version)
             throw HotUpdateError.failedVersion
         }
