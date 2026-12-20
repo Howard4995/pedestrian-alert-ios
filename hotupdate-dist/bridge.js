@@ -651,7 +651,8 @@
         prev = pt;
       }
     });
-    /* 障礙物：真 3D 正方體，邊長 = bbox 反推實測寬度 widthM */
+    /* 障礙物：辨識到路人（superClass=person）用 3D 路人模型，
+       其他用真 3D 正方體；尺寸 = bbox 反推實測寬度 widthM */
     var obstacles = p.isRunning ? (p.obstacles || []) : [];
     var target = pickDisplayTarget(p);
     var labelPts = [];
@@ -679,25 +680,43 @@
              [lat+size*0.62,0.035,-dist-size*0.62],
              [lat-size*0.62,0.035,-dist-size*0.62],
              rgba("#3A4652", 0.28));
-      g.cube(lat, -dist, size, rgba(hex, 1));
+      var height = size;
+      if (o.superClass === "person") {
+        /* 3D 路人模型：雙腿 + 軀幹 + 頭，寬度依實測 widthM */
+        var pw = clamp(size, 0.3, 0.9), ps = pw / 0.45;
+        height = 1.7 * ps;
+        g.box(lat - 0.11 * ps, 0, -dist, 0.15 * ps, 0.8 * ps, 0.18 * ps, rgba(hex, 1));
+        g.box(lat + 0.11 * ps, 0, -dist, 0.15 * ps, 0.8 * ps, 0.18 * ps, rgba(hex, 1));
+        g.box(lat, 0.8 * ps, -dist, pw, 0.6 * ps, 0.24 * ps, rgba(hex, 1));
+        g.box(lat, 1.42 * ps, -dist, 0.26 * ps, 0.28 * ps, 0.26 * ps, rgba(hex, 1));
+      } else {
+        g.cube(lat, -dist, size, rgba(hex, 1));
+      }
       if (o === target && p.gateReady) {
         var e = size / 2 + 0.03;
         [[-e,-e],[e,-e],[e,e],[-e,e]].forEach(function (c, idx, arr) {
           var n = arr[(idx + 1) % 4];
-          lines.quad([lat+c[0],size+0.02,-dist+c[1]],
-                     [lat+n[0],size+0.02,-dist+n[1]],
-                     [lat+n[0],size+0.07,-dist+n[1]],
-                     [lat+c[0],size+0.07,-dist+c[1]], rgba("#111113", 1));
+          lines.quad([lat+c[0],height+0.02,-dist+c[1]],
+                     [lat+n[0],height+0.02,-dist+n[1]],
+                     [lat+n[0],height+0.07,-dist+n[1]],
+                     [lat+c[0],height+0.07,-dist+c[1]], rgba("#111113", 1));
         });
       }
-      var top = project(lat, size, -dist);
+      var top = project(lat, height, -dist);
       o._bevX = top ? top[0] : w / 2;
       o._bevY = top ? top[1] : h / 2;
-      labelPts.push({ o: o, lat: lat, dist: dist, size: size });
+      labelPts.push({ o: o, lat: lat, dist: dist, size: height });
     });
-    /* 自己：下方 3D 行人（身體+頭）朝前 */
-    g.box(0, 0, 0, 0.38, 0.95, 0.24, rgba("#2B2F36", 1));
-    g.box(0, 1.0, 0, 0.26, 0.3, 0.26, rgba("#2B2F36", 1));
+    /* 自己：平面原點標記（貼地面圓點，無 3D 行人） */
+    [[0.22, "#FFFFFF", 0.04], [0.15, "#2B2F36", 0.05]].forEach(function (disc) {
+      var r = disc[0], col = rgba(disc[1], 1), y = disc[2];
+      for (var k = 0; k < 24; k++) {
+        var a0 = k / 24 * 2 * Math.PI, a1 = (k + 1) / 24 * 2 * Math.PI;
+        g.tri([0, y, 0],
+              [Math.cos(a0) * r, y, Math.sin(a0) * r],
+              [Math.cos(a1) * r, y, Math.sin(a1) * r], col);
+      }
+    });
     /* 渲染 */
     var bg = hexRGB("#E9EBEE");
     gl.clearColor(bg[0], bg[1], bg[2], 1);
@@ -972,6 +991,24 @@
       return (typeof o.widthM === "number" && isFinite(o.widthM))
         ? clamp(o.widthM, 0.15, 4.0) : 0.3;
     }
+    function drawObstacle2D(cx, cy, o, isTarget) {
+      if (o.superClass !== "person") { drawCube(cx, cy, cubeSizeM(o), o.level, isTarget); return; }
+      /* 2D 備援路人圖示：頭 + 軀幹 + 雙腿 */
+      var col = !p.gateReady ? "#BFC6CD" : o.level === "danger" ? "#C2452D" :
+        o.level === "caution" ? "#D99A2B" : ds.green ? "#2E9E57" : "#8A939E";
+      var u = clamp(cubeSizeM(o) * scale * 0.55, 14, 34);
+      ctx.fillStyle = "rgba(40,50,60,.22)";
+      ctx.beginPath(); ctx.ellipse(cx, cy + 4, u * 0.7, u * 0.16, 0, 0, 2 * Math.PI); ctx.fill();
+      ctx.fillStyle = col;
+      ctx.fillRect(cx - u * 0.42, cy - u * 1.05, u * 0.3, u * 1.05);
+      ctx.fillRect(cx + u * 0.12, cy - u * 1.05, u * 0.3, u * 1.05);
+      ctx.fillRect(cx - u * 0.55, cy - u * 1.85, u * 1.1, u * 0.85);
+      ctx.beginPath(); ctx.arc(cx, cy - u * 2.12, u * 0.34, 0, 2 * Math.PI); ctx.fill();
+      if (isTarget && p.gateReady) {
+        ctx.strokeStyle = "#111113"; ctx.lineWidth = 2;
+        ctx.strokeRect(cx - u * 0.62, cy - u * 2.52, u * 1.24, u * 2.52);
+      }
+    }
     var obstacles = p.isRunning ? (p.obstacles || []) : [];
     var target = pickDisplayTarget(p);
     obstacles.slice().sort(function (a, b) { if ((a===target)!==(b===target)) return a===target?1:-1; return (b.dist == null ? 99 : b.dist) - (a.dist == null ? 99 : a.dist); }).forEach(function (o) {
@@ -988,22 +1025,22 @@
         ctx.arc(egoX, egoY, Math.max(20, scale * 1.1),
           -Math.PI / 2 + brad - 0.22, -Math.PI / 2 + brad + 0.22);
         ctx.closePath(); ctx.fill();
-        drawCube(x, y, cubeSizeM(o), o.level, isTarget);
+        drawObstacle2D(x, y, o, isTarget);
       } else if (o.dist == null) {
         var a2 = clamp((o.bearing || 0) * Math.PI / 180, -1.05, 1.05);
         x = egoX + Math.sin(a2) * (R - 14); y = egoY - Math.cos(a2) * (R - 14);
-        drawCube(x, y, cubeSizeM(o), o.level, isTarget);
+        drawObstacle2D(x, y, o, isTarget);
         ctx.fillStyle = "#333"; ctx.font = "700 15px sans-serif"; ctx.textAlign = "center";
         ctx.textBaseline = "middle"; ctx.fillText("距離未知", x, y + 28);
         ctx.textAlign = "left";
       } else if (o.dist > rangeM) {
         x = clamp(egoX + (o.lat == null ? Math.sin(clamp(o.bearing||0,-60,60)*Math.PI/180)*rangeM : o.lat) * scale, 44, w - 44); y = 64;
-        drawCube(x, y, cubeSizeM(o), o.level, isTarget);
+        drawObstacle2D(x, y, o, isTarget);
         ctx.fillStyle="#333"; ctx.font="700 11px sans-serif"; ctx.textAlign="center"; ctx.fillText(">" + rangeM + "m ↑", x, y - 34); ctx.textAlign="left";
       } else {
         var rawX = egoX + (o.lat == null ? Math.sin(clamp(o.bearing||0,-60,60)*Math.PI/180)*o.dist : o.lat) * scale;
         x = clamp(rawX, 44, w - 44); y = clamp(egoY - o.dist * scale, 44, h - 44);
-drawCube(x, y, cubeSizeM(o), o.level, isTarget);
+drawObstacle2D(x, y, o, isTarget);
         /* 目前地面可見區外的標記（深度/coasting 位置）加虛線圈，
            不讓人以為該處正被鏡頭看著 */
         if (visPoly && !pointInPolygon(x, y, visPoly)) {
@@ -1038,15 +1075,11 @@ drawCube(x, y, cubeSizeM(o), o.level, isTarget);
       ctx.textBaseline = "middle"; ctx.fillText(text, px + pw / 2, py + ph / 2 + 0.5);
       ctx.textAlign = "left";
     }
-    /* 自己：下方行人（頭+身體），朝上 */
-    ctx.fillStyle = "#2B2F36";
-    ctx.beginPath(); ctx.moveTo(egoX, egoY - 34); ctx.lineTo(egoX - 7, egoY - 22); ctx.lineTo(egoX + 7, egoY - 22); ctx.closePath(); ctx.fill();
-    ctx.beginPath(); ctx.arc(egoX, egoY - 15, 7, 0, 2 * Math.PI); ctx.fill();
-    ctx.beginPath();
-    if (ctx.roundRect) ctx.roundRect(egoX - 8, egoY - 7, 16, 22, 8);
-    else ctx.rect(egoX - 8, egoY - 7, 16, 22);
-    ctx.fill();
-    ctx.strokeStyle = "rgba(255,255,255,.9)"; ctx.lineWidth = 1.6; ctx.stroke();
+    /* 自己：平面原點標記（圓點，無行人圖示） */
+    ctx.beginPath(); ctx.arc(egoX, egoY, 9, 0, 2 * Math.PI);
+    ctx.fillStyle = "#FFFFFF"; ctx.fill();
+    ctx.beginPath(); ctx.arc(egoX, egoY, 6, 0, 2 * Math.PI);
+    ctx.fillStyle = "#2B2F36"; ctx.fill();
   }
 
   /* ---------- 巨字自適應縮字（移植 fitNearestText） ---------- */

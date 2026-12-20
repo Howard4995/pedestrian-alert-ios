@@ -34,6 +34,7 @@ merge、本機 dist 還沒推送到公開 repo，比對必然紅，放 PR 只會
 """
 import argparse
 import hashlib
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -132,6 +133,34 @@ def compare_trees(served: Path, local: Path) -> list:
     return errs
 
 
+def _manifest_version(dist: Path):
+    """根 manifest 版號（讀不到回 None，不猜）。"""
+    try:
+        v = json.loads((dist / "manifest.json").read_bytes())
+        return v.get("version") if isinstance(v, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def version_drift_errors(served: Path, local: Path) -> list:
+    """三邊版號明示：公開 dist vs 本機 dist 版號不等即紅，
+    訊息直接點名兩邊版號（byte 比對只說檔案不同，看不出
+    哪邊落後幾版）。主 repo 遠端是第三邊，由 push 同步，
+    本腳本在 CI 對 checkout 跑、驗不到遠端，靠 post-merge
+    job 紅燈暴露。"""
+    sv, lv = _manifest_version(served), _manifest_version(local)
+    if sv is None or lv is None:
+        return [f"dist version unreadable: public={sv!r} "
+                f"local={lv!r} (manifest missing/corrupt on "
+                "one side)"]
+    if sv != lv:
+        return [f"dist version drift: public dist repo serves "
+                f"{sv} but local hotupdate-dist is {lv} "
+                "(push the newer hotupdate-dist to the lagging "
+                "side; devices fetch the public copy)"]
+    return []
+
+
 def run_verify_dist(served: Path) -> list:
     """以本 repo 的 hotupdate.py 對被服務目錄跑 verify-dist。"""
     if not HOTUPDATE_PY.is_file():
@@ -167,6 +196,7 @@ def main(argv=None) -> int:
         print(f"::error::verify_dist_repo: {error}")
         return 1
     errs = run_verify_dist(served)
+    errs += version_drift_errors(served, Path(args.local))
     errs += compare_trees(served, Path(args.local))
     for e in errs:
         print(f"::error::verify_dist_repo: {e}")
@@ -174,8 +204,10 @@ def main(argv=None) -> int:
         print(f"Public dist verification FAILED "
               f"({len(errs)} problem(s))")
         return 1
-    print(f"Public dist OK: {served} passes verify-dist and is "
-          f"byte-identical to local {args.local}")
+    print(f"Public dist OK: version "
+          f"{_manifest_version(served)} at {served} passes "
+          f"verify-dist and is byte-identical to local "
+          f"{args.local}")
     return 0
 
 

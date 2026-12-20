@@ -1,18 +1,20 @@
 # 熱更新：打包工具、發版流程與金鑰保管
 
-狀態：**已接通本機、尚未部署、尚未推送**。客戶端（`../Sources/HotUpdate.swift`、
+狀態：**已部署至公開 dist repo**（2026-12-20 查證：本機與公開
+`Howard4995/pedestrian-alert-dist` 皆目前 dist `2026.12.20-25`；
+主 repo `pedestrian-alert-ios` 遠端當時落後為 -23，待 push 同步，
+三邊版號須一致才算同步完成）。客戶端（`../Sources/HotUpdate.swift`、
 `../Sources/WebUILoader.swift`）已實作啟動檢查、Ed25519 驗簽、逐檔雜湊、
 A/B 槽切換、試啟動確認、discard 分級與 rollback 只認 lastKnownGood
 （§5.9）；打包工具 `hotupdate.py` 有 `keygen` / `pack` / `verify` /
 `verify-dist` 四個指令，CI static gate 驗 dist 根佈局、同步常數與
-seed 形狀（§6）。目前 dist `2026.12.20-6`（含新
-`bridge.js`）已在本機打好：`hotupdate-dist/` 根目錄放 manifest + 三檔，
-`hotupdate-dist/packs/2026.12.20-6/` 為同版存檔；三檔與現行 WebUI
-逐位元組相同、`parameters` 為 `{}`。首包 `2026.12.20-1` 為歷史，
-已存檔至 repo 外 `~/workspace/pedestrian-hotupdate-archive/2026.12.20-1/`。但**尚未推送、託管前提未滿足**
-（§1），所以不可宣稱已部署或已可免重簽更新。部署之前，App 每次啟動
-檢查都會抓不到 manifest、顯示檢查失敗並誠實退回 bundled 內建版——
-這是**預期行為**，不是 App 壞掉（判斷方式見 §5.4）。
+seed 形狀（§6）。目前 dist `2026.12.20-25`：`hotupdate-dist/`
+根目錄放 manifest + 三檔，`hotupdate-dist/packs/2026.12.20-25/`
+為同版存檔（packs 恰一版）；三檔與現行 WebUI 逐位元組相同、
+`parameters` 為 `{}`。首包 `2026.12.20-1` 為歷史。公開 dist repo
+已推送同版（裝置實際抓的那份）；主 repo 遠端與本機 workflow
+尚未同步（§7），真機是否已成功套用仍以裝置回報為準，不可僅憑
+推送宣稱免重簽更新已在真機驗證。
 
 > App 呼叫端已接線（`../App/ContentView.swift`）：啟動儘早
 > `beginLaunchTrialCheck`、偵測/前景狀態同步 `setDetectingActive`、
@@ -37,14 +39,13 @@ bundle 標記以 `WebUI/version.json` 為準（工具每次讀取該檔，
 **不硬編碼** bundled 版號，讀不到/解析失敗直接失敗，見 §3）；
 殼內重播下限
 `minimumPackVersion = "2026.12.20-1"`（低於此版的已簽包一律拒絕）；
-首包 `2026.12.20-1`（歷史）；目前 dist `2026.12.20-6`（含新
-`bridge.js`）；manifest URL（寫死在殼內）=
+首包 `2026.12.20-1`（歷史）；目前 dist `2026.12.20-25`；manifest URL（寫死在殼內）=
 `https://raw.githubusercontent.com/Howard4995/pedestrian-alert-dist/main/hotupdate-dist/manifest.json`；
 公鑰已寫入殼；seed 在 repo 外
 `~/workspace/pedestrian-hotupdate-keys/seed.b64`（權限 0600、**無離線
 備份**，遺失後果見 §4）。
 
-## 1. 架構與託管決策（未拍板前不部署）
+## 1. 架構與託管決策（已採 (b) 公開 dist repo）
 
 ```
 打包端（本機，seed 在 repo 外）
@@ -56,7 +57,7 @@ bundle 標記以 `WebUI/version.json` 為準（工具每次讀取該檔，
     ├── index.html
     ├── style.css
     ├── bridge.js
-    └── packs/<版號>/     ← 各版存檔（manifest + 三檔），LKG 來源
+    └── packs/<版號>/     ← 恰目前版存檔（manifest + 三檔）；舊版移出 dist
 App（原生殼）
   啟動/停止偵測時抓 manifest → 驗簽 → 逐檔 hash → 寫入閒置
   A/B 槽 → 切換指標並進入試啟動（pending-trial，健康確認後才記
@@ -67,10 +68,11 @@ App（原生殼）
 
 - 三檔與 manifest 同目錄，客戶端以 manifest 所在目錄解析相對路徑。
   換託管位置 = 改 URL = 發新殼重新自簽。
-- **部署前提（未滿足前抓不到，屬預期）**：raw.githubusercontent.com
-  未登入存取要求 repo 公開；repo 目前 **private** 且 `hotupdate-dist/`
-  尚未推送，未登入抓不到、App 誠實退 bundled 並顯示檢查失敗。
-- **託管三選項，決策需 Howard 拍板，未拍板前不部署、不推送：**
+- **部署現況**：已採 (b)：公開 repo
+  `Howard4995/pedestrian-alert-dist` 託管 `hotupdate-dist/`，
+  主 repo 維持 private。2026-12-20 查證公開與本機皆
+  目前 dist `2026.12.20-25`，主 repo 遠端落後（-23）待同步。
+- **託管三選項（歷史決策記錄，現行採 (b)）：**
 
   **(a) 公開整個 repo**（現行 URL 不變，殼不用改）。後果必須先講清：
   公開的是**整個 git 歷史，含已刪除的檔案**，不是只有目前的檔案；
@@ -175,7 +177,7 @@ manifest + 三檔 + `packs/`、manifest files 恰為三檔，loader 也只
   `../WebUI/version.json`，讀不到/解析失敗/形狀不對直接
   die，不退回任何硬編碼值），格式與包版號相同、seq
   同樣 ≥ 1（**沒有 seq 0**，舊文件寫 seq 0 是錯的，已統一）。
-  目前 dist `2026.12.20-6`（首包 `2026.12.20-1` 為歷史）數值比較
+  目前 dist `2026.12.20-25`（首包 `2026.12.20-1` 為歷史）數值比較
   勝出 bundle 標記才會被採用；殼升級
   內建了更新的 UI 時，舊熱更新包不得遮蔽新內建版。低於殼內重播下限
   `minimumPackVersion = "2026.12.20-1"` 的已簽包一律拒絕。
@@ -287,9 +289,9 @@ manifest + 三檔 + `packs/`、manifest files 恰為三檔，loader 也只
 
 ## 5. 發版流程（pack → verify → 複製到根 → verify-dist → push → curl 驗 → App 確認）
 
-前提：託管選項已由 Howard 拍板並就緒（§1）。未拍板前以下流程只在
-本機演練、**不推送**。範例版號用變數表示：`2026.12.20-1` 已被首包、
-`2026.12.20-2` 至 `2026.12.20-5` 已被先前 dist、`2026.12.20-6` 已被目前 dist 用掉，範例不可
+前提：託管已採 (b) 公開 dist repo（§1），發版須同步推送本機、
+公開 dist repo、主 repo 三邊，版號一致。範例版號用變數表示：
+`2026.12.20-1` 至目前 dist `2026.12.20-25` 皆已用掉，範例不可
 原樣重跑——每次發版先選一個**未用過、且大於裝置已安裝版號**的新版號（真實日期 + seq ≥ 1）。
 
 ### 5.1 打包與驗證 packs 存檔
@@ -423,7 +425,7 @@ git push origin main
 
 ### 5.4 部署前 App 顯示檢查失敗屬預期（如何判斷託管前提）
 
-部署完成前（repo private、未推送、託管未拍板），App **每次啟動**
+託管不可達時（公開 dist repo 抓不到/版號漂移），App **每次啟動**
 顯示檢查失敗並退 bundled 是預期行為，不要當 bug 查。判斷託管前提
 滿足沒，用兩個證據：(1) 未登入 curl 抓 manifest URL（§5.3）——
 抓不到就是前提未滿足；(2) App 狀態文案已細分（`ContentView` 的
@@ -488,8 +490,8 @@ python3 hotupdate/hotupdate.py pack --src /tmp/killswitch-staging/ \
 ### 5.6 首包 smoke 強度與第二包建議
 
 首包 `2026.12.20-1`（歷史）三檔與當時內建逐位元組相同、
-`parameters {}`；目前 dist `2026.12.20-6` 含相對首包的新
-`bridge.js`，但三檔與現行 WebUI 逐位元組相同、`parameters {}`，
+`parameters {}`；目前 dist `2026.12.20-25` 三檔與現行 WebUI
+逐位元組相同、`parameters {}`，
 smoke 強度同理。部署
 驗證**只能證明「抓得到、驗得過、切得過去」**，證明不了換 UI 或換
 參數真的生效（畫面與內建版無差異、參數無變化，看不出切換）。
@@ -503,9 +505,8 @@ smoke 強度同理。部署
 **之外**：發新版時把舊版 `packs/<舊版>/` 整目錄移到本機存檔區
 （建議至少最近 3 版、永遠保留最後已知良好版），kill switch
 （§5.5）從該存檔或 git 歷史取 LKG 三檔與參數，不要指望 dist
-裡還留著舊版。CI static gate 本身容許多版 packs（逐版驗四檔與
-版號一致），但發版流程以 verify-dist 為準，dist 內多版就過不了
-步驟 4。注意：託管公開後，舊包在公開期間任何人可下載；之後從
+裡還留著舊版。CI static gate 與 `verify-dist` 現同規則：
+packs 恰根版一版，多版兩邊都紅（舊矛盾已消除）。注意：託管公開後，舊包在公開期間任何人可下載；之後從
 repo 刪掉也收不回已下載副本與 git 歷史中的內容——發出去的包
 視同永久公開，不要把不該公開的東西放進包裡。
 
@@ -605,25 +606,33 @@ Swift canonical 向量；bundle/IPA 斷言 WebUI 恰四檔（含
 `version.json`）逐檔雜湊。CI 不持有 seed、不發熱更新包，發版是
 本機 pack 後推送。
 
-## 7. 尚未部署 / 待 Howard 決定
+## 7. 同步狀態 / 待處理（2026-12-20 查證）
 
-- **託管三選項未拍板**（§1）：(a) 公開整個 repo、(b) 另開只放
-  manifest + 三檔的公開託管（推薦，原始碼維持 private，殼未正式
-  安裝前改 URL 幾乎零成本）、(c) VPS 靜態託管。未拍板前不部署、
-  不推送。
-- `hotupdate-dist/` 尚未推送；目前 dist `2026.12.20-6`（含新
-  `bridge.js`）已在本機打包（根 manifest + 三檔、
-  `packs/2026.12.20-6/` 存檔、三檔同現行 WebUI、`parameters {}`）；
-  首包 `2026.12.20-1` 為歷史、存檔在 repo 外
-  `~/workspace/pedestrian-hotupdate-archive/2026.12.20-1/`。
-  推送前熱更新是「接通本機、未部署」，App 每次
-  啟動檢查失敗退 bundled 屬預期（§5.4）。
+- **三邊 dist 版號**：本機目前 dist `2026.12.20-25`、公開
+  `Howard4995/pedestrian-alert-dist` 同為 -25、主 repo
+  `pedestrian-alert-ios` 遠端為 -23（落後，待 push 本機
+  `hotupdate-dist/` 同步；push 後三邊皆 -25 才算一致）。
+  公開 dist 的 packs/ 另殘留歷史版 -20/-21/-22（根版 -25
+  與本機逐位元組相同，但 packs 恰一版規則下 verify-dist
+  紅；待推送刪除該三版目錄才算三邊完全一致）。
+  `ci/verify_dist_repo.py` 明示公開 vs 本機版號漂移；
+  `ci/static_checks.py` 另驗本文件「目前 dist」標記與
+  manifest 一致，文件漂移即紅。
+- **workflow 未部署**：本機 `.github/workflows/ios.yml`
+  （含 static-checks / verify-dist-repo job）尚未推上主 repo
+  遠端——遠端仍是舊版 workflow（約 2KB、無 static gate），
+  本機約 58KB。原因：本機 `gh` token scopes 只有
+  `gist, read:org, repo`，**無 `workflow` scope**，推送
+  workflow 檔會被 GitHub 拒。解法需 Howard 本人
+  `gh auth refresh -s workflow` 後再推，或在 GitHub 網頁
+  手動貼上。未部署前 CI static gate / verify-dist-repo
+  不會在遠端自動跑，不可宣稱遠端 CI 已把關。
+- 託管已採 (b) 公開 dist repo（§1），主 repo 維持 private。
 - seed 在 repo 外 `~/workspace/pedestrian-hotupdate-keys/seed.b64`
   （0600），**無離線備份**；加密離線備份 + 還原演練（§4）
   待 Howard 本人以自己的通行碼做，agent 無法代做。
-- 模型下載通道已實作（ModelStore + model_pack.py）但未部署：
-  公開 dist repo/release 待建、未編譯/真機驗證；部署 = 建 dist
-  repo → model_pack pack（真鑰）→ draft release 傳資產 → publish
-  → 未登入 curl 驗 latest/download URL → App 確認下載版載入。
+- 模型下載通道：公開 dist repo 已有 release
+  `models-2026.12.20-1`（2026-12-20 查證存在）；資產內容與
+  真機載入仍以裝置驗證為準。
 - App 呼叫端已接線試啟動確認/偵測閘門/暫存切槽與專屬文案，
-  但尚未編譯/真機驗證；部署前先過 CI 與真機 smoke（§5.6）。
+  但尚未編譯/真機驗證；先過 CI 與真機 smoke（§5.6）。

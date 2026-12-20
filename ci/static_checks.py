@@ -59,7 +59,8 @@
   repo 內無 seed/私鑰檔名且無 44 字元 base64 seed 形狀字串
   （白名單僅殼內公鑰與已知測試公鑰）、hotupdate-dist/ 必須
   存在（已宣告部署至公開 dist repo，缺席即紅，不再是未發布
-  warning）且根佈局完整驗證（根 manifest 與 packs/<版號>/
+  warning）且根佈局完整驗證（packs/ 恰一版 = 根版號，與
+  hotupdate.py verify-dist 同規則；根 manifest 與 packs/<版號>/
   位元組相同、根三檔 hash 相符、簽章以殼內公鑰驗證、版號
   > bundle 標記且
   >= minimumPackVersion、minShell <= 現行殼、參數白名單/範圍/
@@ -2504,7 +2505,8 @@ def dist_layout_errors(base: Path, consts: dict,
     # 根三檔 hash/size 與 manifest 相符（被服務的那份）。
     errs += _pack_dir_errors(base, manifest, "hotupdate-dist root",
                              expected=expected_root)
-    # packs/ 存檔：每版恰四檔、manifest 版號與目錄名一致、實檔
+    # packs/ 存檔：恰根版一版（見下）、該版恰四檔、manifest
+    # 版號與目錄名一致、實檔
     # hash 相符；根 manifest 必須與 packs/<根版號>/ 位元組相同，
     # 根三檔與該 pack 三檔位元組相同（漏複製/複製到一半在此紅）。
     # 舊 pack 簽章不重驗（金鑰輪換後舊包本就被 minimumPackVersion
@@ -2512,6 +2514,18 @@ def dist_layout_errors(base: Path, consts: dict,
     packs_dir = base / "packs"
     if packs_dir.is_dir():
         pack_names = sorted(p.name for p in packs_dir.iterdir())
+        # packs 恰一版（與 hotupdate.py verify-dist 同規則，
+        # 消除舊矛盾：static gate 曾容許多版歷史包、verify-dist
+        # 硬擋，同一棵樹一邊綠一邊紅）。舊版存檔移出 dist 到
+        # 本機存檔區（hotupdate/README §5.7），dist 內只留根版。
+        root_version = manifest["version"]
+        if pack_names != [root_version]:
+            errs.append(
+                f"hotupdate-dist/packs must contain exactly the "
+                f"root version {root_version!r}, found "
+                f"{pack_names} (same rule as hotupdate.py "
+                "verify-dist; move old packs out of dist to the "
+                "local archive, do not keep history in dist)")
         for name in pack_names:
             pack_dir = packs_dir / name
             if not pack_dir.is_dir() or \
@@ -2686,6 +2700,24 @@ def dist_webui_sync_errors(dist: Path, webui: Path) -> list:
     return errs
 
 
+def dist_readme_version_errors(readme_text: str,
+                               dist_version) -> list:
+    """hotupdate/README「目前 dist `X`」須全等根 manifest 版號。
+
+    文件版號曾漂移（README 停在 -6、本機/公開 dist 已 -25），
+    讀文件的人會以為未部署/舊版。至少一處、且每處都等於
+    dist_version 才過；升版重打包須同步改 README。"""
+    found = re.findall(r"目前 dist `([^`]+)`", readme_text)
+    if not found:
+        return ["hotupdate/README.md has no 目前 dist `<version>` "
+                "marker; current dist version must be documented "
+                "and kept in sync with hotupdate-dist/manifest.json"]
+    return [f"hotupdate/README.md 目前 dist {v!r} != "
+            f"hotupdate-dist version {dist_version!r} "
+            "(doc drift: update README on every repack)"
+            for v in found if v != dist_version]
+
+
 def check_hotupdate():
     swift_text = read("Sources/HotUpdate.swift")
     py_text = read("hotupdate/hotupdate.py")
@@ -2750,6 +2782,15 @@ def check_hotupdate():
         # WebUI 時 dist_layout 全綠、裝置套舊 UI，見
         # dist_webui_sync_errors 註解）。
         for e in dist_webui_sync_errors(dist, ROOT / "WebUI"):
+            err(e)
+        # 文件版號同步：README 目前 dist == 根 manifest 版號。
+        try:
+            dist_version = json.loads(
+                (dist / "manifest.json").read_bytes()).get("version")
+        except (OSError, ValueError):
+            dist_version = None
+        for e in dist_readme_version_errors(
+                read("hotupdate/README.md"), dist_version):
             err(e)
 
 

@@ -1248,6 +1248,35 @@ class DistLayoutTests(unittest.TestCase):
                 base, parameters={"vehicleNightThreshold": 0.50})
             self.assertEqual(self.errors(base), [])
 
+    def test_extra_historical_pack_fails(self):
+        # packs 恰一版：與 hotupdate.py verify-dist 同規則。
+        # 舊版歷史包留在 dist 內，static gate 曾放行、
+        # verify-dist 硬擋（同一棵樹一綠一紅）；現兩邊都紅。
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            self.build_dist(base, version="2026.12.20-2")
+            old = base / "packs/2026.12.20-1"
+            old.mkdir()
+            for name in ("index.html", "style.css", "bridge.js",
+                         "manifest.json"):
+                (old / name).write_bytes(
+                    (base / "packs/2026.12.20-2" / name).read_bytes())
+            errs = self.errors(base)
+            self.assertTrue(any("packs must contain exactly" in e
+                                for e in errs), errs)
+
+    def test_readme_dist_version_sync(self):
+        f = static_checks.dist_readme_version_errors
+        self.assertEqual(
+            f("目前 dist `2026.12.20-25`", "2026.12.20-25"), [])
+        self.assertTrue(
+            f("目前 dist `2026.12.20-6`", "2026.12.20-25"))
+        self.assertTrue(f("no marker", "2026.12.20-25"))
+        # 多處標記有一處漂移即紅
+        self.assertTrue(f(
+            "目前 dist `2026.12.20-25` 目前 dist `2026.12.20-6`",
+            "2026.12.20-25"))
+
     def test_stale_root_file_fails(self):
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
@@ -1728,7 +1757,7 @@ class DistWebuiSyncTests(unittest.TestCase):
                 base / "hotupdate-dist", {}))
 
     def test_real_repo_dist_matches_webui(self):
-        # 現行 dist（2026.12.20-3）必須與現行 WebUI 同步；
+        # 現行 dist（版號以 manifest 為準）必須與現行 WebUI 同步；
         # 日後改 WebUI 未重打包，這條與 static_checks 一起紅
         self.assertEqual(
             static_checks.dist_webui_sync_errors(
@@ -1792,6 +1821,24 @@ class VerifyDistRepoTests(unittest.TestCase):
             self.assertEqual(
                 verify_dist_repo.compare_trees(served, local),
                 [])
+
+    def test_version_drift_names_both_versions(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            served = self.build(base / "served", {
+                "manifest.json":
+                    b'{"version": "2026.12.20-23"}'})
+            local = self.build(base / "local", {
+                "manifest.json":
+                    b'{"version": "2026.12.20-25"}'})
+            errs = verify_dist_repo.version_drift_errors(
+                served, local)
+            self.assertTrue(any("2026.12.20-23" in e
+                                and "2026.12.20-25" in e
+                                for e in errs), errs)
+            self.assertEqual(
+                verify_dist_repo.version_drift_errors(
+                    local, local), [])
 
     def test_byte_diff_missing_extra_fail(self):
         with tempfile.TemporaryDirectory() as td:
