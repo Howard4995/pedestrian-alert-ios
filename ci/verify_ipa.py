@@ -190,6 +190,7 @@ def mlmodelc_errors(infos: dict, base: str, weight_min: int) -> list:
 # coremldata 以外多餘檔案（植入腳本/第二份權重）一律拒。
 MLMODELC_ALLOWED_PATTERNS = [
     re.compile(r"^coremldata\.bin$"),
+    re.compile(r"^metadata\.json$"),  # Xcode CoreML 編譯標準輸出（模型 metadata）
     re.compile(r"^model\.mil$"),
     re.compile(r"^weights/[^/]+\.bin$"),
     re.compile(r"^model0/model\.mil$"),
