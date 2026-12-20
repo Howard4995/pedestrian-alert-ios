@@ -569,6 +569,19 @@ extension WarningEngine {
                        gateReady: state.gateReady,
                        visiblePolygon: visiblePolygon),
             obstacles: obstacleDTOs,
+            roadAhead: .init(
+                status: roadAheadState.status,
+                displayRangeM: roadAheadState.displayRangeM,
+                nearestRoadM: clampOpt(
+                    roadAheadState.nearestRoadM, 0, 30, 1),
+                accuracyM: clampOpt(roadAheadState.accuracyM, 0, 100, 0),
+                statusText: trunc(roadAheadState.statusText, 100),
+                segments: (isRunning ? roadAheadState.segments : [])
+                    .prefix(24).map { seg in
+                        seg.polygon.map {
+                            [fin($0.lat, 1), fin($0.fwd, 1)]
+                        }
+                    }),
             sideWalls: .init(
                 left: .init(
                     hasWall: sideWalls.left.hasWall,
@@ -585,20 +598,7 @@ extension WarningEngine {
                     confidence: clampFin(
                         sideWalls.right.confidence, 0, 1, 3)),
                 attitudeStatus: sideWalls.attitudeStatus.rawValue,
-                imuDelayMs: sideWalls.imuDelayMs),
-            roadAhead: .init(
-                status: roadAheadState.status,
-                displayRangeM: roadAheadState.displayRangeM,
-                nearestRoadM: clampOpt(
-                    roadAheadState.nearestRoadM, 0, 30, 1),
-                accuracyM: clampOpt(roadAheadState.accuracyM, 0, 100, 0),
-                statusText: trunc(roadAheadState.statusText, 100),
-                segments: (isRunning ? roadAheadState.segments : [])
-                    .prefix(24).map { seg in
-                        seg.polygon.map {
-                            [fin($0.lat, 1), fin($0.fwd, 1)]
-                        }
-                    }))
+                imuDelayMs: sideWalls.imuDelayMs)))
     }
 
 }
