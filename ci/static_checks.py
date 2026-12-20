@@ -3012,7 +3012,7 @@ def check_side_wall_ransac_contract() -> None:
          "傾斜上限參數必須集中 45 度"),
         (detector, "var imuMaxPairingSec: Double = 0.10",
          "IMU 配對容許誤差參數必須集中"),
-        (detector, "rotateCameraPoint",
+        (detector, "eff.prepared()",
          "側牆點雲必須經 pitch/roll 旋轉轉世界座標"),
         (imu, "func rotateCameraPoint",
          "IMU 旋轉矩陣必須定義在 IMUAttitude"),
