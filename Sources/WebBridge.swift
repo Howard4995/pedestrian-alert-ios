@@ -97,6 +97,7 @@ struct WebUIPayload: Encodable {
         var dist: Double?
         var lat: Double?
         var bearing: Double
+        var widthM: Double?
         var level: String          // clear / caution / danger
         var levelRaw: Int          // WarningLevel.rawValue（2/3/4）
         var inCorridor: Bool
@@ -247,7 +248,7 @@ extension WebUIPayload.BEV {
 
 extension WebUIPayload.ObstacleDTO {
     private enum CodingKeys: String, CodingKey {
-        case id, label, superClass, dist, lat, bearing, level, levelRaw
+        case id, label, superClass, dist, lat, bearing, widthM, level, levelRaw
         case inCorridor, tooClose, depthUnknown
         case distText, distRangeText, ttcText, srcText, color
     }
@@ -261,6 +262,7 @@ extension WebUIPayload.ObstacleDTO {
         try c.encode(dist, forKey: .dist)   // Optional overload：nil -> null
         try c.encode(lat, forKey: .lat)
         try c.encode(bearing, forKey: .bearing)
+        try c.encode(widthM, forKey: .widthM)
         try c.encode(level, forKey: .level)
         try c.encode(levelRaw, forKey: .levelRaw)
         try c.encode(inCorridor, forKey: .inCorridor)
@@ -365,6 +367,7 @@ extension WarningEngine {
                     dist: clampOpt(o.dist, 0, 50, 3),
                     lat: clampOpt(o.lat, -20, 20, 3),
                     bearing: clampFin(o.bearing, -180, 180, 1),
+                    widthM: clampOpt(o.widthM, 0.05, 12, 3),
                     level: levelName(obstacleLevel),
                     levelRaw: obstacleLevel.rawValue,
                     inCorridor: o.inCorridor,

@@ -39,6 +39,8 @@ struct Obstacle: Identifiable {
     /// 與走廊 [−0.6, 0.6] 是否重疊，不只看中心點——寬車中心在走廊外、
     /// 車身已侵入走廊時不可漏。未知障礙無寬度資訊，給保守預設。
     var halfWidth: Double = 0.35
+    /// 實測物理寬度（公尺）：bbox 左右緣 lat 跨度（已知）或深度區塊跨度（未知），不含不確定性餘裕。nil=無法反推。
+    var widthM: Double? = nil
     /// 數值 TTC（秒）：實測接近速率算出者優先；無實測時以
     /// dist/walkSpeed 先驗供目標挑選排序（不進等級判定、不顯示文字，
     /// 避免把假設冒充實測倒數）。
@@ -4928,6 +4930,7 @@ final class WarningEngine: ObservableObject {
                             cand.dist, tooClose: cand.det.tooClose),
                         ttcText: "", srcText: "新障礙確認中",
                         halfWidth: hw,
+                        widthM: cand.dist.flatMap { d in geo.lateralIfEvaluable(uCenter: Double(cand.det.bbox.maxX), distanceM: d, v: cand.contactV ?? Double(cand.det.bbox.maxY), tiltDeg: snap.tilt, rollDeg: snap.roll).flatMap { r in geo.lateralIfEvaluable(uCenter: Double(cand.det.bbox.minX), distanceM: d, v: cand.contactV ?? Double(cand.det.bbox.maxY), tiltDeg: snap.tilt, rollDeg: snap.roll).map { l in min(max(abs(r-l),0.05),12.0) } } },
                         ttc: cand.dist.map { $0 / max(snap.walk, 0.6) },
                         ttcIsMeasured: false,
                         widthTruncated: cand.det.widthTruncated,
@@ -5626,6 +5629,7 @@ final class WarningEngine: ObservableObject {
                        : cand.src + "；新目標，距離估計中")
                     : cand.src,
                 halfWidth: halfWidth,
+                widthM: dist.map { _ in min(max(span, 0.05), 12.0) },
                 // 數值 TTC：實測優先；新 track 首幀可為 provisional
                 // 先驗（進等級至 caution、不顯示、不冒充實測）；
                 // 皆無時以 dist/walkSpeed 先驗供目標挑選。
@@ -6307,6 +6311,7 @@ final class WarningEngine: ObservableObject {
                             ? "深度未知障礙層，轉向後橫向位置無法確認，不給閃避方向"
                             : "深度未知障礙層（圖齡已補償）",
                         halfWidth: halfWidth,
+                        widthM: min(max(halfWidth*2,0.05),12.0),
                         ttc: distNow / max(abs(cached.rate), 0.6),
                         ttcIsMeasured: cached.rate > 0.3,
                         widthTruncated: cached.widthTruncated,
@@ -6357,6 +6362,7 @@ final class WarningEngine: ObservableObject {
             let duplicated = latNow.map {
                 mergeCoveredUnknown(latNow: $0,
                                     halfWidth: coastHalfWidth,
+                widthM: min(max(coast.halfWidth*2,0.05),12.0),
                                     distNow: distNow)
             } ?? false
             guard !duplicated else { continue }

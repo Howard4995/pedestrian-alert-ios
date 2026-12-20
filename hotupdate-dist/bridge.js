@@ -579,16 +579,17 @@
     }
     if (!p.isRunning) { ctx.fillStyle="rgba(60,70,80,.95)"; ctx.font="700 13px 'PingFang TC',sans-serif"; ctx.textAlign="center"; ctx.fillText("未偵測 · 前方未知", egoX, 24); ctx.textAlign="left"; }
     /* FSD 風格立方體：以大概物理體積畫正方體框，不顯示類別。
-       payload 無尺寸欄位，依 superClass 概估邊長（公尺）。 */
+       邊長 = 原生以 bbox 左右緣跨度反推的實測寬度 widthM。 */
     function drawCube(cx, cy, sizeM, level, isTarget) {
-      var side = clamp(sizeM * scale, 14, 90);
+      var side = clamp(sizeM * scale * 1.15, 32, 84);
       var dx = side * 0.32, dy = -side * 0.32;
-      var x0 = cx - side / 2 - dx / 2, y0 = cy - side / 2 - dy / 2;
+      var x0 = cx - side / 2 - dx / 2, y0 = cy - side - dy / 2;
       var faces = level === "danger" ? ["#E8A49A", "#D97B6C", "#C2452D"] :
         level === "caution" ? ["#F2D492", "#E9B45C", "#B4791F"] :
         ds.green ? ["#9FE8B4", "#5FD68A", "#2E9E57"] : ["#C9CED4", "#AEB6BF", "#8A939E"];
       if (!p.gateReady) faces = ["#E4E7EA", "#D4D9DE", "#BFC6CD"];
       ctx.lineJoin = "round";
+      ctx.fillStyle="rgba(40,50,60,.22)"; ctx.beginPath(); ctx.ellipse(cx,cy+4,side*0.62,side*0.14,0,0,2*Math.PI); ctx.fill();
       // top face
       ctx.beginPath();
       ctx.moveTo(x0, y0); ctx.lineTo(x0 + dx, y0 + dy);
@@ -613,9 +614,10 @@
       ctx.beginPath(); ctx.moveTo(x0 + side, y0); ctx.lineTo(x0 + side + dx, y0 + dy); ctx.stroke();
     }
     function cubeSizeM(o) {
-      return o.superClass === "vehicle" ? 1.8 :
-        o.superClass === "person" ? 0.6 :
-        o.superClass === "static" ? 0.8 : 1.0;
+      // bbox 寬度+距離反推的實測物理寬度（原生 widthM），不用類別概估；
+      // 無 widthM 時退回最小可見尺寸，不假造體積。
+      return (typeof o.widthM === "number" && isFinite(o.widthM))
+        ? clamp(o.widthM, 0.15, 4.0) : 0.3;
     }
     var obstacles = p.isRunning ? (p.obstacles || []) : [];
     var target = pickDisplayTarget(p);
@@ -648,14 +650,7 @@
       } else {
         var rawX = egoX + (o.lat == null ? Math.sin(clamp(o.bearing||0,-60,60)*Math.PI/180)*o.dist : o.lat) * scale;
         x = clamp(rawX, 44, w - 44); y = clamp(egoY - o.dist * scale, 44, h - 44);
-        if (rawX < 0 || rawX > w) {
-          var dir = rawX < 0 ? -1 : 1;
-          ctx.fillStyle = col; ctx.beginPath();
-          ctx.moveTo(x + dir * 10, y); ctx.lineTo(x - dir * 6, y - 8);
-          ctx.lineTo(x - dir * 6, y + 8); ctx.closePath(); ctx.fill();
-        } else {
-          drawCube(x, y, cubeSizeM(o), o.level, isTarget);
-        }
+drawCube(x, y, cubeSizeM(o), o.level, isTarget);
         /* 目前地面可見區外的標記（深度/coasting 位置）加虛線圈，
            不讓人以為該處正被鏡頭看著 */
         if (visPoly && !pointInPolygon(x, y, visPoly)) {
@@ -1261,6 +1256,7 @@
       if (!(o.lat == null || (isNum(o.lat) && o.lat >= -20 && o.lat <= 20)))
         return false;
       if (!isNum(o.bearing) || o.bearing < -180 || o.bearing > 180) return false;
+      if (!(o.widthM == null || (isNum(o.widthM) && o.widthM >= 0.05 && o.widthM <= 12))) return false;
       if (["clear", "caution", "danger"].indexOf(o.level) < 0) return false;
       if (o.levelRaw !== rawByLevel[o.level]) return false;
       if (!isBool(o.inCorridor) || !isBool(o.tooClose) || !isBool(o.depthUnknown))

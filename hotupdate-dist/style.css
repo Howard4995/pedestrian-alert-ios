@@ -200,7 +200,7 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
   font-size:clamp(18px,5.2vw,22px); font-weight:700; line-height:1.32;
   overflow-wrap:anywhere; pointer-events:none;
   color:var(--caution-ink); background:var(--caution-bg);
-  border:1.5px solid var(--caution-border);
+  border:1.5px solid var(--rim);
   box-shadow:var(--shadow-panel);
   backdrop-filter:blur(16px); -webkit-backdrop-filter:blur(16px); }
 .banner.show{ display:flex; }
@@ -215,7 +215,7 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
   border-radius:var(--radius-tile); text-align:center; pointer-events:none;
   font-size:17px; font-weight:700; line-height:1.35;
   color:var(--caution-ink); background:var(--caution-bg);
-  border:1.5px solid var(--caution-border);
+  border:1.5px solid var(--rim);
   box-shadow:var(--shadow-panel);
   backdrop-filter:blur(16px); -webkit-backdrop-filter:blur(16px); }
 .global-banner.red{ color:var(--danger-ink); background:var(--danger-bg);
@@ -310,7 +310,7 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
   left:8px; top:8px; width:max-content;
   padding:2px 8px;
   border-radius:999px; text-align:center; white-space:nowrap;
-  background:var(--glass-opaque); border:1.5px solid var(--caution-border);
+  background:var(--glass-opaque); border:1.5px solid var(--rim);
   color:var(--ink); font-size:15px; font-weight:600; line-height:1.3;
   box-shadow:var(--shadow-panel); pointer-events:none;
   backdrop-filter:blur(var(--glass-blur));
@@ -416,7 +416,7 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
 
 /* ---------- 主畫面下載同意卡 ---------- */
 .consent-card{ flex:none; display:none;
-  border:1.5px solid var(--caution-border);
+  border:1.5px solid var(--rim);
   border-radius:var(--radius-tile); padding:12px 16px;
   background:var(--caution-bg); color:var(--ink);
   font-size:14.5px; line-height:1.55; box-shadow:var(--shadow-panel); }
@@ -656,7 +656,7 @@ canvas.bev{ flex:1 1 auto; min-height:0; width:100%; display:block;
 .model-actions button:disabled{ opacity:.45; }
 .model-actions button:active:not(:disabled){
   transform:scale(var(--press-scale)); opacity:var(--press-opacity); }
-.consent-box{ border:1.5px solid var(--caution-border);
+.consent-box{ border:1.5px solid var(--rim);
   border-radius:var(--radius-tile); padding:12px 16px; margin-bottom:12px;
   font-size:14px; line-height:1.6; background:var(--caution-bg);
   color:var(--ink); }

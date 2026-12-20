@@ -579,7 +579,7 @@
     }
     if (!p.isRunning) { ctx.fillStyle="rgba(60,70,80,.95)"; ctx.font="700 13px 'PingFang TC',sans-serif"; ctx.textAlign="center"; ctx.fillText("未偵測 · 前方未知", egoX, 24); ctx.textAlign="left"; }
     /* FSD 風格立方體：以大概物理體積畫正方體框，不顯示類別。
-       payload 無尺寸欄位，依 superClass 概估邊長（公尺）。 */
+       邊長 = 原生以 bbox 左右緣跨度反推的實測寬度 widthM。 */
     function drawCube(cx, cy, sizeM, level, isTarget) {
       var side = clamp(sizeM * scale * 1.15, 32, 84);
       var dx = side * 0.32, dy = -side * 0.32;
@@ -614,9 +614,10 @@
       ctx.beginPath(); ctx.moveTo(x0 + side, y0); ctx.lineTo(x0 + side + dx, y0 + dy); ctx.stroke();
     }
     function cubeSizeM(o) {
-      return o.superClass === "vehicle" ? 1.8 :
-        o.superClass === "person" ? 0.6 :
-        o.superClass === "static" ? 0.8 : 1.0;
+      // bbox 寬度+距離反推的實測物理寬度（原生 widthM），不用類別概估；
+      // 無 widthM 時退回最小可見尺寸，不假造體積。
+      return (typeof o.widthM === "number" && isFinite(o.widthM))
+        ? clamp(o.widthM, 0.15, 4.0) : 0.3;
     }
     var obstacles = p.isRunning ? (p.obstacles || []) : [];
     var target = pickDisplayTarget(p);
@@ -1255,6 +1256,7 @@ drawCube(x, y, cubeSizeM(o), o.level, isTarget);
       if (!(o.lat == null || (isNum(o.lat) && o.lat >= -20 && o.lat <= 20)))
         return false;
       if (!isNum(o.bearing) || o.bearing < -180 || o.bearing > 180) return false;
+      if (!(o.widthM == null || (isNum(o.widthM) && o.widthM >= 0.05 && o.widthM <= 12))) return false;
       if (["clear", "caution", "danger"].indexOf(o.level) < 0) return false;
       if (o.levelRaw !== rawByLevel[o.level]) return false;
       if (!isBool(o.inCorridor) || !isBool(o.tooClose) || !isBool(o.depthUnknown))
