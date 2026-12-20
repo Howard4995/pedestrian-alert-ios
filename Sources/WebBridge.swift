@@ -103,6 +103,15 @@ struct WebUIPayload: Encodable {
         var attitudeStatus: String = "missing"
         var imuDelayMs: Int? = nil
     }
+    struct RoadAheadDTO: Encodable {
+        var status: String
+        var displayRangeM: Double
+        var nearestRoadM: Double?
+        var accuracyM: Double?
+        var statusText: String
+        var segments: [[[Double]]]  // polygon [lat,fwd]
+        var attribution: String = "© OpenStreetMap contributors"
+    }
     struct Settings: Encodable {
         var phoneHeightM: Double
         var longEdgeFovDeg: Double
@@ -210,6 +219,9 @@ struct WebUIPayload: Encodable {
     var settings: Settings
     var bev: BEV
     var obstacles: [ObstacleDTO]
+    var roadAhead: RoadAheadDTO = .init(
+        status: "off", displayRangeM: 6, nearestRoadM: nil,
+        accuracyM: nil, statusText: "", segments: [])
     var sideWalls: SideWallsDTO = .init(
         left: .init(hasWall: false, distanceM: nil, confidence: 0),
         right: .init(hasWall: false, distanceM: nil, confidence: 0))
@@ -226,7 +238,7 @@ extension WebUIPayload {
         case warnTargetId, nearestId, depthFresh, depthAgeMs
         case wakeLockHeld, geometryCalibrated, depthScaleCalibrated
         case walkSpeedMps, walkSpeedSource, effectiveWalkSpeedMps
-        case settings, bev, obstacles, sideWalls
+        case settings, bev, obstacles, sideWalls, roadAhead
     }
     /// Optional 欄位輸出明確 null（合成 Encodable 會省略 key）：
     /// null = 未知/無目標，JS 維持誠實降級顯示（近似挑目標、
@@ -279,6 +291,7 @@ extension WebUIPayload {
         try c.encode(bev, forKey: .bev)
         try c.encode(obstacles, forKey: .obstacles)
         try c.encode(sideWalls, forKey: .sideWalls)
+        try c.encode(roadAhead, forKey: .roadAhead)
     }
 }
 
@@ -548,7 +561,9 @@ extension WarningEngine {
                             walkSpeed: clampFin(walkSpeed, 0.6, 2.2, 2),
                             previewOn: previewOn, soundOn: soundOn,
                             vibrationOn: vibrationOn, depthOn: depthOn),
-            bev: .init(corridorHalfM: GroundGeometry.corridorHalfWidthM,
+            bev: .init(rangeM: isRunning
+                           ? roadAheadState.displayRangeM : 6.0,
+                       corridorHalfM: GroundGeometry.corridorHalfWidthM,
                        hfovDeg: clampFin(hfovDeg, 10, 180, 1),
                        blindZoneM: clampFin(blindZoneM, 0, 99, 2),
                        gateReady: state.gateReady,
@@ -570,7 +585,20 @@ extension WarningEngine {
                     confidence: clampFin(
                         sideWalls.right.confidence, 0, 1, 3)),
                 attitudeStatus: sideWalls.attitudeStatus.rawValue,
-                imuDelayMs: sideWalls.imuDelayMs))
+                imuDelayMs: sideWalls.imuDelayMs),
+            roadAhead: .init(
+                status: roadAheadState.status,
+                displayRangeM: roadAheadState.displayRangeM,
+                nearestRoadM: clampOpt(
+                    roadAheadState.nearestRoadM, 0, 30, 1),
+                accuracyM: clampOpt(roadAheadState.accuracyM, 0, 100, 0),
+                statusText: trunc(roadAheadState.statusText, 100),
+                segments: (isRunning ? roadAheadState.segments : [])
+                    .prefix(24).map { seg in
+                        seg.polygon.map {
+                            [fin($0.lat, 1), fin($0.fwd, 1)]
+                        }
+                    }))
     }
 
 }
