@@ -3650,16 +3650,22 @@ def check_corridor_60cm_contract() -> None:
 
 
 def check_road_filter_contract() -> None:
-    """前方車路過濾契約（Howard 2026-12-21）：機車不能走的
-    不顯示（motorway 全刪、motorcycle=no、motorroad=yes），
-    行人專用不顯示（白名單外），vehicle/motor_vehicle=no
-    不顯示且不為 bus=yes 開例外。QL 與 accept 同步。"""
+    """前方車路過濾契約（Howard 2026-12-21＋第19項矩陣）：
+    機車不能走的不顯示（motorway 全刪、motorroad=yes），
+    行人專用不顯示（白名單外），不為 bus=yes 開例外。
+    access 階層最特定者決定有效機車權限、條件標籤限制型
+    排除、橋隧變體與 layer/level 非地面排除、正規化後
+    判定；QL 查 relation 路面與帶限制的父 relation，
+    regex 不分大小寫。QL 與 accept 同步。"""
     road = read("Sources/RoadAhead.swift")
     if "motorway" in road:
         err("RoadAhead 不得含 motorway（高速公路不顯示）")
-    for needle in ('val("motorcycle")', 'val("motorroad")',
-                   'val("vehicle") == "no"',
-                   'val("motor_vehicle") == "no"'):
+    for needle in ('"access", "vehicle", "motor_vehicle", "motorcycle"',
+                   "motorcycleGeneral", "conditionalEntries",
+                   "groundLevel", "normalizedTags",
+                   "mergeFilterTags", "relationIsRoad",
+                   'rel(bw.roads)', '"\\(roadRe)",i',
+                   "living[ _-]street"):
         if needle not in road:
             err(f"RoadAhead accept 缺排除 {needle}")
     for ped in ("pedestrian", "footway", "path", "cycleway", "steps"):
@@ -3667,14 +3673,17 @@ def check_road_filter_contract() -> None:
             err(f"RoadAhead 白名單/QL 不得含行人專用 {ped}")
     if 'tags["bus"]' in road:
         err("RoadAhead 不得為 bus=yes 開例外")
-    if '"highway"~"^(trunk|trunk_link|' not in road:
+    if '"^ *(trunk|trunk_link|' not in road:
         err("RoadAhead QL 必須含 trunk/trunk_link 且不含 motorway")
 
 
 def check_road_width_contract() -> None:
     """前方車路預設路寬契約（Howard 2026-12-21）：原預設與
     法規下限推估取最大值；lanes×法規車道寬與預設取大；
-    width 真值優先。數值漂移即紅。"""
+    width 真值優先。數值漂移即紅。第12項：單位解析＋
+    1.8–60m 範圍驗證取代 clamp 25、est_width 同量級
+    驗證、oneway/分隔單向車道面預設取半、來源欄位
+    （State/DTO/log/文案）不得消失。"""
     road = read("Sources/RoadAhead.swift")
     for needle in ('case "trunk": return 13',
                    'case "primary": return 12',
@@ -3688,9 +3697,30 @@ def check_road_width_contract() -> None:
                    'case "secondary_link": return 5',
                    'case "tertiary_link": return 4.5',
                    'case "trunk", "trunk_link": return 3.25',
-                   'max(byLanes, fallback)'):
+                   'max(byLanes, fallback)',
+                   'static func parseLengthM',
+                   'static func isSingleCarriageway',
+                   'singleCarriageway: Bool',
+                   'widthEstimateWithSource',
+                   'reference * 0.25', 'reference * 3.5',
+                   'maxPlausibleWidthM = 60.0',
+                   'minPlausibleWidthM = 1.8',
+                   'maxPlausibleLanes = 16',
+                   'enum WidthSource',
+                   'var widthSource: String?',
+                   'widthSourceSummary'):
         if needle not in road:
             err(f"RoadAhead 路寬契約缺 {needle}")
+    # clamp 25 靜默低估寬路不得回歸（註解提及除外，
+    # 只查實際 clamp 形狀）
+    for bad in ('min(max(w, 2), 25)', 'max(byLanes, fallback), 2.5), 25'):
+        if bad in road:
+            err(f"RoadAhead 路寬 clamp25 回歸 {bad!r}")
+    bridge = read("Sources/WebBridge.swift")
+    for needle in ('var widthSource: String?',
+                   'var nearestWidthM: Double?'):
+        if needle not in bridge:
+            err(f"WebBridge 路寬來源欄位缺 {needle}")
 
 
 def main() -> int:

@@ -56,11 +56,11 @@ push main / 手動觸發（PR 只檢查、不 upload artifact）
 - CI **不持有任何簽名 secret**（含熱更新 seed，seed 只在 repo 外本機
   保管、CI 不發熱更新包），沒有 signed / Ad Hoc / TestFlight job，
   也沒有自動發布或「點更新」；殼每次更新都要 Howard 重新自簽。
-  介面/參數熱更新**已部署至公開 dist repo**（目前 dist `2026.12.21-43`、bundle 標記 `2026.12.21-42`、殼 0.1.3；真機套用待裝置回報）：App 啟動檢查
+  介面/參數熱更新**已部署至公開 dist repo**（目前 dist `2026.12.21-44`、bundle 標記 `2026.12.21-42`、殼 0.1.3；真機套用待裝置回報）：App 啟動檢查
   `https://raw.githubusercontent.com/Howard4995/pedestrian-alert-ios/main/hotupdate-dist/manifest.json`
   （Ed25519 驗簽、A/B 槽、失敗退回內建版；內建標記
   `WebUI/version.json` = `2026.12.21-42`、首包 `2026.12.20-1` 為歷史、
-  目前 dist `2026.12.21-43` 勝出），
+  目前 dist `2026.12.21-44` 勝出），
   但 `hotupdate-dist/` 尚未推送且 raw 未登入存取要求 repo 公開
   （目前 private）——託管三選項待 Howard 拍板：(a) 公開整個 repo
   （整個 git 歷史含已刪檔案公開、fork/clone 後轉 private 收不回、
@@ -71,7 +71,7 @@ push main / 手動觸發（PR 只檢查、不 upload artifact）
   （網域/TLS 到期、主機被入侵可扣留更新或重播舊包、需可用性監控）。
   未拍板前不部署；部署前 App 每次啟動檢查失敗退 bundled 屬預期，
   不可宣稱已部署。殼內重播下限 `minimumPackVersion = "2026.12.20-1"`，
-  目前 dist `2026.12.21-43` 三檔與現行 WebUI 逐位元組
+  目前 dist `2026.12.21-44` 三檔與現行 WebUI 逐位元組
   相同、`parameters {}`（首包 `2026.12.20-1` 為歷史、已存檔至 repo 外）；seed 在 repo 外
   `~/workspace/pedestrian-hotupdate-keys/seed.b64`（0600、無離線備份，
   遺失只能新鑰 + 重簽殼），公鑰已寫入殼。模型熱更新未啟用
@@ -438,7 +438,7 @@ CI 對熱更新只做把關（見現況段）。完整流程、金鑰保管與�
   裝置退回）。
 - **版號**：格式統一 `YYYY.MM.DD-<seq>`、dash 分隔、seq ≥ 1（無
   seq 0）；內建標記 `WebUI/version.json` = `2026.12.21-42`，首包
-  `2026.12.20-1` 為歷史，目前 dist `2026.12.21-43`（
+  `2026.12.20-1` 為歷史，目前 dist `2026.12.21-44`（
   三檔同現行 WebUI、`parameters {}`），殼內重播下限
   `minimumPackVersion = "2026.12.20-1"`，數值比較、防降版與重播
   下限由客戶端強制。
@@ -545,7 +545,7 @@ CI 對熱更新只做把關（見現況段）。完整流程、金鑰保管與�
    驗證與 App 呼叫端接線皆已施工，模型下載通道已實作未部署，未編譯/真機驗證）；
    剩下的是部署：Howard
    拍板託管三選項（公開整個 repo / 另開公開靜態託管（推薦）/ VPS
-   託管，見 §4），推送 `hotupdate-dist/` 目前 dist `2026.12.21-43` 後
+   託管，見 §4），推送 `hotupdate-dist/` 目前 dist `2026.12.21-44` 後
    未登入 curl 驗 URL + 真機驗啟動檢查全鏈。未拍板前不部署，在此
    之前不可宣稱已部署。
 7. 需要時加 TestFlight 通道；設到期提醒（憑證/profile/會員/TestFlight 90 天）。

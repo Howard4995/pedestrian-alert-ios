@@ -2014,9 +2014,12 @@ final class WarningEngine: ObservableObject {
             let nearBucket = s.nearestRoadM.map { Int($0) } ?? -1
             let prevBucket = prev.nearestRoadM.map { Int($0) } ?? -1
             if s.status != prev.status || nearBucket != prevBucket
+                || s.onRoad != prev.onRoad
+                || s.widthSource != prev.widthSource
                 || s.queryStatus != prev.queryStatus {
                 WebDiagnostics.shared.log(
-                    "map status=\(s.status) nearestEdgeM="
+                    "map status=\(s.status) onRoad=\(s.onRoad)"
+                    + " nearestEdgeM="
                     + (s.nearestRoadM.map {
                         String(format: "%.1f", $0) } ?? "-")
                     + " accM=" + (s.accuracyM.map {
@@ -2025,6 +2028,9 @@ final class WarningEngine: ObservableObject {
                         String(format: "%.0f", $0) } ?? "-")
                     + " headingAccDeg=" + (s.headingAccuracyDeg.map {
                         String(format: "%.0f", $0) } ?? "-")
+                    + " widthSrc=\(s.widthSource ?? "-")"
+                    + " widthM=" + (s.nearestWidthM.map {
+                        String(format: "%.1f", $0) } ?? "-")
                     + " query=\(s.queryStatus)"
                     + " rangeM=\(s.displayRangeM)")
             }
@@ -3650,10 +3656,12 @@ final class WarningEngine: ObservableObject {
                 ? sideWalls.right.distanceM : nil,
             sideWallAttitudeStatus: sideWalls.attitudeStatus,
             roadRangeM: (ProcessInfo.processInfo.systemUptime
-                - roadAheadState.updatedUptime <= 6)
+                - roadAheadState.updatedUptime
+                <= RoadAhead.Parameters.freshnessWindowS)
                 ? roadAheadState.displayRangeM : 6.0,
             roadSegments: ((ProcessInfo.processInfo.systemUptime
-                - roadAheadState.updatedUptime <= 6)
+                - roadAheadState.updatedUptime
+                <= RoadAhead.Parameters.freshnessWindowS)
                 ? roadAheadState.segments : []).prefix(24).map {
                 $0.polygon.map { [$0.lat, $0.fwd] }
             }))

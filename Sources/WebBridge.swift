@@ -107,7 +107,18 @@ struct WebUIPayload: Encodable {
         var status: String
         var displayRangeM: Double
         var nearestRoadM: Double?
+        /// 已在車道內（地圖估計）：與 nearestRoadM=0 分離，
+        /// 路緣貼腳/走廊側邊重疊同為 0 但 onRoad=false。
+        /// 舊殼缺欄，JS 視為未判定（false），文案仍由
+        /// statusText 區分。
+        var onRoad: Bool = false
         var accuracyM: Double?
+        /// 最近車路路寬來源（width:carriageway/width/
+        /// est_width/lanes/default/area）與採用寬度；
+        /// 推估不冒充實測，文案 statusText 同步標示。
+        /// 舊殼缺欄，JS 視為來源不明。
+        var widthSource: String? = nil
+        var nearestWidthM: Double? = nil
         var statusText: String
         var segments: [[[Double]]]  // polygon [lat,fwd]
         var attribution: String = "© OpenStreetMap contributors"
@@ -581,7 +592,8 @@ extension WarningEngine {
                             vibrationOn: vibrationOn, depthOn: depthOn),
             bev: .init(rangeM: (isRunning
                            && ProcessInfo.processInfo.systemUptime
-                               - roadAheadState.updatedUptime <= 6)
+                               - roadAheadState.updatedUptime
+                               <= RoadAhead.Parameters.freshnessWindowS)
                            ? roadAheadState.displayRangeM : 6.0,
                        corridorHalfM: GroundGeometry.corridorHalfWidthM,
                        hfovDeg: clampFin(hfovDeg, 10, 180, 1),
@@ -592,15 +604,35 @@ extension WarningEngine {
             roadAhead: .init(
                 status: roadAheadState.status,
                 displayRangeM: (ProcessInfo.processInfo.systemUptime
-                    - roadAheadState.updatedUptime <= 6)
+                    - roadAheadState.updatedUptime
+                    <= RoadAhead.Parameters.freshnessWindowS)
                     ? roadAheadState.displayRangeM : 6.0,
+                // 整數公尺：GPS/朝向誤差下 0.1m 是假精確
                 nearestRoadM: clampOpt(
-                    roadAheadState.nearestRoadM, 0, 30, 1),
+                    roadAheadState.nearestRoadM, 0, 30, 0),
+                onRoad: isRunning
+                    && ProcessInfo.processInfo.systemUptime
+                        - roadAheadState.updatedUptime
+                        <= RoadAhead.Parameters.freshnessWindowS
+                    && roadAheadState.onRoad,
                 accuracyM: clampOpt(roadAheadState.accuracyM, 0, 100, 0),
+                widthSource: (isRunning
+                    && ProcessInfo.processInfo.systemUptime
+                        - roadAheadState.updatedUptime
+                    <= RoadAhead.Parameters.freshnessWindowS)
+                    ? roadAheadState.widthSource : nil,
+                nearestWidthM: clampOpt(
+                    (isRunning
+                        && ProcessInfo.processInfo.systemUptime
+                            - roadAheadState.updatedUptime
+                        <= RoadAhead.Parameters.freshnessWindowS)
+                        ? roadAheadState.nearestWidthM : nil,
+                    0, 60, 1),
                 statusText: trunc(roadAheadState.statusText, 100),
                 segments: ((isRunning
                     && ProcessInfo.processInfo.systemUptime
-                        - roadAheadState.updatedUptime <= 6)
+                        - roadAheadState.updatedUptime
+                        <= RoadAhead.Parameters.freshnessWindowS)
                     ? roadAheadState.segments : [])
                     .prefix(24).map { seg in
                         seg.polygon.map {
