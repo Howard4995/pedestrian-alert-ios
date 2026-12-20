@@ -86,6 +86,14 @@
 
   /* ---------- BEV 鳥瞰圖（移植網頁版 drawBev，資料來自原生） ---------- */
   var BEV_RANGE = 6;
+  /* 前方車路（Overpass）：display-only，6-10m 未偵測留空，
+     障礙永不畫到 6m 外；舊殼缺欄視為 off。 */
+  function roadAheadOf(p) {
+    var r = p && p.roadAhead;
+    if (!r || typeof r !== "object" || !Array.isArray(r.segments))
+      return null;
+    return r;
+  }
   /* 走廊總寬 60cm（Howard 2026-12-20）：半寬 0.3m。舊殼
      payload 仍送 ±0.6，熱更新先把藍帶封頂 60cm；原生提示
      判定同步改 ±0.3 須簽 v1.28，舊殼期間提示仍較早觸發，
@@ -689,6 +697,29 @@
     if (ring) g.quad([-corridorHalf,0.025,0],[corridorHalf,0.025,0],
       [corridorHalf,0.025,-rangeM],[-corridorHalf,0.025,-rangeM],
       rgba("#9CC4E8", 0.55));
+    /* 車行路面多邊形（障礙層之下）：瀝青色半透明，
+       6m 外淡化；朝向轉動由原生逐幀重投影座標即時跟隨。 */
+    var road = roadAheadOf(p);
+    if (p.isRunning && road && rangeM > 6) {
+      road.segments.slice(0, 24).forEach(function (poly) {
+        if (!Array.isArray(poly) || poly.length < 3) return;
+        for (var i = 1; i + 1 < poly.length; i++) {
+          var pts = [poly[0], poly[i], poly[i + 1]];
+          if (!pts.every(function (q) {
+            return Array.isArray(q) && isNum(q[0]) && isNum(q[1]);
+          })) continue;
+          var far = pts.some(function (q) { return q[1] > 6; });
+          g.tri([pts[0][0],0.018,-pts[0][1]],
+                [pts[1][0],0.018,-pts[1][1]],
+                [pts[2][0],0.018,-pts[2][1]],
+                rgba("#4A5058", far ? 0.38 : 0.62));
+        }
+      });
+      /* 6m 視覺上限琥珀線 */
+      lines.quad([-3.4,0.04,-6],[3.4,0.04,-6],
+                 [3.4,0.06,-6],[-3.4,0.06,-6],
+                 rgba("#D99A2B", 0.95));
+    }
     /* 距離圈 3/6m：3D 地面圓弧線 */
     [3, 6].forEach(function (d) {
       if (d > rangeM || !ring) return;
@@ -716,16 +747,16 @@
          dist/lat，不走 tooClose 的 0.9m 近似。 */
       var isWall = isNum(o.heightM);
       if (isWall && o.dist != null) {
-        dist = clamp(o.dist, 0.3, rangeM);
+        dist = clamp(o.dist, 0.3, 6);
         lat = clamp(o.lat == null ? 0 : o.lat, -3.4, 3.4);
       } else if (o.tooClose) {
         var br = clamp(o.bearing || 0, -60, 60) * Math.PI / 180;
         lat = Math.sin(br) * 0.9; dist = Math.cos(br) * 0.9;
       } else if (o.dist == null) {
         var a2 = clamp((o.bearing || 0) * Math.PI / 180, -1.05, 1.05);
-        lat = Math.sin(a2) * rangeM; dist = Math.cos(a2) * rangeM;
+        lat = Math.sin(a2) * 6; dist = Math.cos(a2) * 6;
       } else {
-        dist = Math.min(o.dist, rangeM);
+        dist = Math.min(o.dist, 6);
         lat = o.lat == null ?
           Math.sin(clamp(o.bearing||0,-60,60)*Math.PI/180) * o.dist : o.lat;
         lat = clamp(lat, -3.4, 3.4);
@@ -846,6 +877,23 @@
           ctx.fillStyle = "rgba(50,62,74,.95)";
           ctx.fillText(d + "m", pt[0], pt[1]); }
       });
+      if (roadAheadOf(p) && rangeM > 6) {
+        var rp = project(0, 0, -6);
+        if (rp) { ctx.font = "700 11px 'PingFang TC',sans-serif";
+          ctx.fillStyle = "rgba(140,90,10,.98)"; ctx.textAlign = "center";
+          ctx.fillText("視覺偵測上限 6m · 6–10m 未偵測，不代表安全",
+                       w / 2, Math.max(46, rp[1] - 8));
+          ctx.textAlign = "left"; }
+        var ra = roadAheadOf(p);
+        if (ra.statusText) {
+          ctx.font = "700 12px 'PingFang TC',sans-serif";
+          ctx.fillStyle = "rgba(255,255,255,.88)";
+          var rw = Math.min(ctx.measureText(ra.statusText).width + 16, w - 16);
+          ctx.fillRect(8, 44, rw, 22);
+          ctx.fillStyle = "#333A44";
+          ctx.fillText(ra.statusText, 16, 55.5);
+        }
+      }
       if (ring && vis.nearD > 0.3 && isNum(p.blindZoneM)) {
         var bp = project(0.55, 0, -Math.max(0.4, vis.nearD));
         if (bp) { ctx.font = "700 11.5px 'PingFang TC',sans-serif";
@@ -1039,6 +1087,33 @@
       ctx.stroke();
     });
     ctx.restore();
+    var road2 = roadAheadOf(p);
+    if (p.isRunning && road2 && rangeM > 6) {
+      road2.segments.slice(0, 24).forEach(function (poly) {
+        if (!Array.isArray(poly) || poly.length < 3) return;
+        ctx.beginPath();
+        poly.forEach(function (q, i) {
+          if (!Array.isArray(q) || !isNum(q[0]) || !isNum(q[1])) return;
+          var xy = toXY(clamp(q[0], -3.8, 3.8), q[1]);
+          if (i === 0) ctx.moveTo(xy[0], xy[1]);
+          else ctx.lineTo(xy[0], xy[1]);
+        });
+        ctx.closePath();
+        ctx.fillStyle = "rgba(74,80,88,.45)"; ctx.fill();
+        ctx.strokeStyle = "rgba(74,80,88,.8)";
+        ctx.setLineDash([5, 4]); ctx.stroke(); ctx.setLineDash([]);
+      });
+      ctx.strokeStyle = "#D99A2B"; ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(egoX - 3.4 * scale, egoY - 6 * scale);
+      ctx.lineTo(egoX + 3.4 * scale, egoY - 6 * scale); ctx.stroke();
+      ctx.fillStyle = "rgba(140,90,10,.98)";
+      ctx.font = "700 11px 'PingFang TC',sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText("視覺偵測上限 6m · 6–10m 未偵測",
+                   egoX, egoY - 6 * scale - 8);
+      ctx.textAlign = "left";
+    }
     if (p.isRunning) {
       ctx.fillStyle = "rgba(50,62,74,.95)";
       ctx.font = "12px 'PingFang TC',sans-serif";
@@ -1724,6 +1799,27 @@ drawObstacle2D(x, y, o, isTarget);
         !(isNum(p.effectiveWalkSpeedMps) &&
           p.effectiveWalkSpeedMps >= 0.6 &&
           p.effectiveWalkSpeedMps <= 2.6)) return false;
+    if ("roadAhead" in p && p.roadAhead != null) {
+      var raV = p.roadAhead;
+      if (!raV || typeof raV !== "object" || Array.isArray(raV) ||
+          !isStr(raV.status) || raV.status.length > 32 ||
+          !isNum(raV.displayRangeM) ||
+          (raV.displayRangeM !== 6 && raV.displayRangeM !== 10) ||
+          !Array.isArray(raV.segments) || raV.segments.length > 24)
+        return false;
+      for (var ri = 0; ri < raV.segments.length; ri++) {
+        var polyV = raV.segments[ri];
+        if (!Array.isArray(polyV) || polyV.length < 3 ||
+            polyV.length > 8) return false;
+        for (var rj = 0; rj < polyV.length; rj++) {
+          var qv = polyV[rj];
+          if (!Array.isArray(qv) || qv.length !== 2 ||
+              !isNum(qv[0]) || qv[0] < -10 || qv[0] > 10 ||
+              !isNum(qv[1]) || qv[1] < -0.5 || qv[1] > 10)
+            return false;
+        }
+      }
+    }
     if ("warnTargetId" in p && !(p.warnTargetId == null ||
         (isStr(p.warnTargetId) && p.warnTargetId &&
          p.warnTargetId.length <= 128))) return false;
