@@ -1358,8 +1358,9 @@ private final class PiPAnchorLabel: UILabel {
 }
 
 /// PiP 窗內容 VC：視訊通話型（AVPictureInPictureVideoCall
-/// ViewController 子類），直式 9:16（720×1280 比例，
-/// preferredContentSize 以 360×640pt 表達同一比例）。
+/// ViewController 子類），大尺寸橫式 16:9（Howard 指定如
+/// 影片 PiP 滿寬橫窗，preferredContentSize 640×360pt；
+/// 系統仍可縮放窗體，比例以此為準）。
 /// view 內全屏 AVCaptureVideoPreviewLayer（由
 /// PiPController 持有、傳入共用，resizeAspectFill），
 /// 其上疊頂部警告橫幅（大字、等級顏色）。只在主執行緒
@@ -1382,7 +1383,7 @@ private final class PiPVideoCallViewController:
     init(previewLayer: AVCaptureVideoPreviewLayer) {
         self.previewLayer = previewLayer
         super.init(nibName: nil, bundle: nil)
-        preferredContentSize = CGSize(width: 360, height: 640)
+        preferredContentSize = CGSize(width: 640, height: 360)
     }
 
     @available(*, unavailable)
@@ -1423,17 +1424,19 @@ private final class PiPVideoCallViewController:
         bannerView.isUserInteractionEnabled = false
         view.addSubview(bannerView)
 
-        bannerLabel.numberOfLines = 2
+        // 字體提示在上方小一點（Howard 指定）：單行小字
+        // 橫幅，不佔雷達畫面；長文自動縮字不截斷。
+        bannerLabel.numberOfLines = 1
         bannerLabel.textAlignment = .center
-        bannerLabel.font = .systemFont(ofSize: 36, weight: .heavy)
+        bannerLabel.font = .systemFont(ofSize: 24, weight: .heavy)
         bannerLabel.adjustsFontSizeToFitWidth = true
-        bannerLabel.minimumScaleFactor = 0.45
+        bannerLabel.minimumScaleFactor = 0.5
         bannerLabel.translatesAutoresizingMaskIntoConstraints = false
         bannerView.addSubview(bannerLabel)
 
         // 橫幅貼頂全寬（PiP 窗無 safe area 顧慮，貼
-        // view 頂緣）；高度由文字撐開、至少 64pt，
-        // 縮到 PiP 窗尺寸仍可讀。
+        // view 頂緣）；小字橫幅高度至少 40pt（640 寬
+        // 座標系，縮到實際窗寬仍可讀）。
         NSLayoutConstraint.activate([
             bannerView.leadingAnchor
                 .constraint(equalTo: view.leadingAnchor),
@@ -1441,7 +1444,7 @@ private final class PiPVideoCallViewController:
                 .constraint(equalTo: view.trailingAnchor),
             bannerView.topAnchor.constraint(equalTo: view.topAnchor),
             bannerView.heightAnchor
-                .constraint(greaterThanOrEqualToConstant: 64),
+                .constraint(greaterThanOrEqualToConstant: 40),
             bannerLabel.leadingAnchor
                 .constraint(equalTo: bannerView.leadingAnchor,
                             constant: 12),
@@ -1450,10 +1453,10 @@ private final class PiPVideoCallViewController:
                             constant: -12),
             bannerLabel.topAnchor
                 .constraint(equalTo: bannerView.topAnchor,
-                            constant: 8),
+                            constant: 5),
             bannerLabel.bottomAnchor
                 .constraint(equalTo: bannerView.bottomAnchor,
-                            constant: -8),
+                            constant: -5),
         ])
 
         applyWarning(text: pendingText, level: pendingLevel)
@@ -1525,8 +1528,10 @@ private final class PiPRadarView: UIView {
         let w = bounds.width, h = bounds.height
         guard w > 40, h > 40 else { return }
         let rangeM = 6.0
-        let egoX = w / 2, egoY = h - 34
-        let scale = min(w / 7.6, max(0, h - 120) / (rangeM + 0.6))
+        let egoX = w / 2, egoY = h - 28
+        // 橫式窗：上方小字橫幅約 40pt，遠端正方體需
+        // 向上留頭部空間，比例以高度為準不溢出橫幅。
+        let scale = min(w / 10.5, max(0, h - 150) / rangeM)
         guard scale > 0 else { return }
         // 淺色底
         ctx.setFillColor(UIColor(red: 0.914, green: 0.922, blue: 0.933, alpha: 1).cgColor)
@@ -1548,11 +1553,11 @@ private final class PiPRadarView: UIView {
         }
         // 角度左上角數字（橫幅下方）
         let tiltText = state.tiltDeg.map { "\(Int($0.rounded()))°" } ?? "—°"
-        drawText(tiltText, at: CGPoint(x: 10, y: 76), size: 22, bold: true,
+        drawText(tiltText, at: CGPoint(x: 10, y: 48), size: 18, bold: true,
                  color: UIColor(red: 0.1, green: 0.12, blue: 0.15, alpha: 1))
         if !live {
             drawText(state.isRunning ? "結果已過期" : "未偵測 · 前方未知",
-                     at: CGPoint(x: egoX, y: 110), size: 17, bold: true,
+                     at: CGPoint(x: egoX, y: 54), size: 15, bold: true,
                      color: UIColor(red: 0.35, green: 0.35, blue: 0.38, alpha: 1),
                      centered: true)
         }
@@ -1571,7 +1576,7 @@ private final class PiPRadarView: UIView {
                 } else if let dist = o.distM {
                     let lat = o.latM ?? sin(min(max(o.bearingDeg, -60), 60) * .pi / 180) * dist
                     x = min(max(egoX + lat * scale, 44), w - 44)
-                    y = min(max(egoY - min(dist, rangeM) * scale, 110), h - 44)
+                    y = min(max(egoY - min(dist, rangeM) * scale, 96), h - 40)
                 } else {
                     let a = min(max(o.bearingDeg * .pi / 180, -1.05), 1.05)
                     x = egoX + sin(a) * (rangeM * scale - 14)
@@ -1594,17 +1599,14 @@ private final class PiPRadarView: UIView {
                 }
             }
         }
-        // 自己：下方行人朝上
-        ctx.setFillColor(UIColor(red: 0.17, green: 0.18, blue: 0.21, alpha: 1).cgColor)
-        ctx.beginPath()
-        ctx.move(to: CGPoint(x: egoX, y: egoY - 36))
-        ctx.addLine(to: CGPoint(x: egoX - 8, y: egoY - 23))
-        ctx.addLine(to: CGPoint(x: egoX + 8, y: egoY - 23))
-        ctx.closePath(); ctx.fillPath()
-        ctx.fillEllipse(in: CGRect(x: egoX - 8, y: egoY - 24, width: 16, height: 16))
-        let body = UIBezierPath(roundedRect: CGRect(x: egoX - 9, y: egoY - 7, width: 18, height: 24),
-                                cornerRadius: 9)
-        body.fill()
+        // 自己：下方平面原點（與主雷達一致，白外圈＋深色內點）
+        ctx.setFillColor(UIColor.white.cgColor)
+        ctx.fillEllipse(in: CGRect(x: egoX - 10, y: egoY - 10, width: 20, height: 20))
+        ctx.setStrokeColor(UIColor(red: 0.45, green: 0.48, blue: 0.52, alpha: 1).cgColor)
+        ctx.setLineWidth(1.5)
+        ctx.strokeEllipse(in: CGRect(x: egoX - 10, y: egoY - 10, width: 20, height: 20))
+        ctx.setFillColor(UIColor(red: 0.12, green: 0.13, blue: 0.16, alpha: 1).cgColor)
+        ctx.fillEllipse(in: CGRect(x: egoX - 6, y: egoY - 6, width: 12, height: 12))
     }
 
     /// 牆面薄板：寬/高 = planeExtent 實測公尺 × 雷達比例。
@@ -1613,7 +1615,7 @@ private final class PiPRadarView: UIView {
                           scale: CGFloat, level: PiPWarningLevel,
                           isTarget: Bool) {
         let wpx = min(max(widthM * scale * 1.15, 32), bounds.width - 16)
-        let hpx = min(max(heightM * scale * 1.15, 24), bounds.height * 0.6)
+        let hpx = min(max(heightM * scale * 1.15, 24), bounds.height * 0.45)
         let dx = min(hpx * 0.18, 18), dy = -min(hpx * 0.18, 18)
         let x0 = cx - wpx / 2 - dx / 2, y0 = cy - hpx - dy / 2
         let faces: [UIColor]
@@ -1668,7 +1670,7 @@ private final class PiPRadarView: UIView {
     private func drawCube(_ ctx: CGContext, cx: CGFloat, cy: CGFloat,
                           sizeM: Double, scale: CGFloat,
                           level: PiPWarningLevel, isTarget: Bool) {
-        let side = min(max(sizeM * scale * 1.15, 32), 84)
+        let side = min(max(sizeM * scale * 1.15, 28), 72)
         let dx = side * 0.32, dy = -side * 0.32
         let x0 = cx - side / 2 - dx / 2, y0 = cy - side - dy / 2
         let faces: [UIColor]

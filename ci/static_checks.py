@@ -2955,6 +2955,26 @@ def check_arkit_cover_contract():
 
 
 
+
+def check_pip_landscape_contract() -> None:
+    """PiP 大尺寸橫式契約（Howard 指定如影片 PiP 滿寬
+    橫窗）：preferredContentSize 恰 640×360、上方字體
+    提示小字單行（24pt、橫幅至少 40pt），不得退回
+    直式 360×640 / 大字 36pt 橫幅。"""
+    pip = read("Sources/PiPController.swift")
+    for needle, msg in [
+        ("preferredContentSize = CGSize(width: 640, height: 360)",
+         "PiP 必須大尺寸橫式 640×360"),
+        ("bannerLabel.font = .systemFont(ofSize: 24, weight: .heavy)",
+         "PiP 上方提示必須小字 24pt"),
+        ("bannerLabel.numberOfLines = 1",
+         "PiP 上方提示必須單行"),
+    ]:
+        if needle not in pip:
+            err(f"PiP landscape contract: {msg}（缺 {needle!r}）")
+    if "CGSize(width: 360, height: 640)" in pip:
+        err("PiP landscape contract: 不得退回直式 360×640")
+
 def main() -> int:
     check_workflow()
     check_project()
@@ -2968,6 +2988,7 @@ def main() -> int:
     check_hotupdate_state_harness()
     check_hotupdate()
     check_arkit_cover_contract()
+    check_pip_landscape_contract()
     for w in warnings:
         print(f"::warning::static checks: {w}")
     for e in errors:
