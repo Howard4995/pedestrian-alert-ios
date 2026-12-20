@@ -832,6 +832,15 @@
       }
       ctx.textAlign = "left";
     });
+    /* IMU 姿態狀態標註：corrected 實線；unstable/uncorrected/
+       missing（或舊殼缺欄）虛線+第二行小字，不假裝已修正。 */
+    function sideWallAttitude(p) {
+      var st = p.sideWalls && p.sideWalls.attitudeStatus;
+      if (st === "corrected") return { dashed: false, note: "" };
+      if (st === "unstable") return { dashed: true, note: "姿態不穩" };
+      if (st === "uncorrected") return { dashed: true, note: "未修正" };
+      return { dashed: true, note: "姿態未確認" };
+    }
     /* 左右側牆細線（深度 RANSAC）：只有有牆那側畫，
        無牆側什麼都不畫；距離為參考值。 */
     if (p.isRunning && p.sideWalls) {
@@ -842,10 +851,13 @@
         var aPt = project(latW, 0.03, -0.2);
         var bPt = project(latW, 0.03, -Math.min(rangeM, 3.2));
         if (!aPt || !bPt) return;
+        var att3 = sideWallAttitude(p);
         ctx.strokeStyle = "rgba(43,94,140,.95)";
         ctx.lineWidth = 2;
+        ctx.setLineDash(att3.dashed ? [6, 5] : []);
         ctx.beginPath(); ctx.moveTo(aPt[0], aPt[1]);
         ctx.lineTo(bPt[0], bPt[1]); ctx.stroke();
+        ctx.setLineDash([]);
         var midPt = project(latW, 0.03, -1.6);
         if (midPt) {
           ctx.font = "700 11.5px 'PingFang TC',sans-serif";
@@ -853,6 +865,11 @@
           ctx.fillStyle = "rgba(43,94,140,.98)";
           ctx.fillText(cfg[2] + " " + sd.distanceM.toFixed(1) + "m 參考",
                        midPt[0] + (cfg[1] < 0 ? -4 : 4), midPt[1]);
+          if (att3.note) {
+            ctx.font = "700 10px 'PingFang TC',sans-serif";
+            ctx.fillText(att3.note,
+                         midPt[0] + (cfg[1] < 0 ? -4 : 4), midPt[1] + 13);
+          }
           ctx.textAlign = "left";
         }
       });
@@ -1153,14 +1170,22 @@ drawObstacle2D(x, y, o, isTarget);
         var sd = p.sideWalls[cfg[0]];
         if (!sd || !sd.hasWall || !isNum(sd.distanceM)) return;
         var xw = egoX + cfg[1] * clamp(sd.distanceM, 0.1, 3.4) * scale;
+        var att2 = sideWallAttitude(p);
         ctx.strokeStyle = "rgba(43,94,140,.95)"; ctx.lineWidth = 2;
+        ctx.setLineDash(att2.dashed ? [6, 5] : []);
         ctx.beginPath(); ctx.moveTo(xw, egoY - 0.2 * scale);
         ctx.lineTo(xw, egoY - Math.min(rangeM, 3.2) * scale); ctx.stroke();
+        ctx.setLineDash([]);
         ctx.font = "700 11.5px 'PingFang TC',sans-serif";
         ctx.textAlign = cfg[1] < 0 ? "right" : "left";
         ctx.fillStyle = "rgba(43,94,140,.98)";
         ctx.fillText(cfg[2] + " " + sd.distanceM.toFixed(1) + "m 參考",
                      xw + (cfg[1] < 0 ? -4 : 4), egoY - 1.6 * scale);
+        if (att2.note) {
+          ctx.font = "700 10px 'PingFang TC',sans-serif";
+          ctx.fillText(att2.note,
+                       xw + (cfg[1] < 0 ? -4 : 4), egoY - 1.6 * scale + 13);
+        }
         ctx.textAlign = "left";
       });
     }
@@ -1756,6 +1781,12 @@ drawObstacle2D(x, y, o, isTarget);
         if (!isNum(sd.confidence) || sd.confidence < 0 ||
             sd.confidence > 1) return false;
       }
+      /* attitudeStatus 新欄：缺欄（舊殼）放行標未確認；
+         未知值降級標註不整包打回；型別錯才拒。 */
+      if ("attitudeStatus" in sw && sw.attitudeStatus != null &&
+          typeof sw.attitudeStatus !== "string") return false;
+      if ("imuDelayMs" in sw && sw.imuDelayMs != null &&
+          !(isNum(sw.imuDelayMs) && sw.imuDelayMs >= 0)) return false;
     }
     return true;
   }

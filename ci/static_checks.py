@@ -2983,6 +2983,7 @@ def check_side_wall_ransac_contract() -> None:
     bridge_swift = read("Sources/WebBridge.swift")
     bridge_js = read("WebUI/bridge.js")
     geometry = read("Sources/Geometry.swift")
+    imu = read("Sources/IMUAttitude.swift")
     for text, needle, msg in [
         (detector, "var groundClearanceM: Double = 0.15",
          "離地門檻必須集中參數 0.15m"),
@@ -3004,6 +3005,29 @@ def check_side_wall_ransac_contract() -> None:
         (bridge_js, '"左牆"', "雷達必須標左牆"),
         (bridge_js, '"右牆"', "雷達必須標右牆"),
         (bridge_js, "m 參考", "側牆距離必須標參考值"),
+        # IMU 姿態修正契約
+        (detector, "var imuUpdateHz: Double = 30",
+         "IMU 更新率參數必須集中且 >=30Hz"),
+        (detector, "var imuMaxTiltDeg: Double = 45",
+         "傾斜上限參數必須集中 45 度"),
+        (detector, "var imuMaxPairingSec: Double = 0.10",
+         "IMU 配對容許誤差參數必須集中"),
+        (detector, "rotateCameraPoint",
+         "側牆點雲必須經 pitch/roll 旋轉轉世界座標"),
+        (imu, "func rotateCameraPoint",
+         "IMU 旋轉矩陣必須定義在 IMUAttitude"),
+        (imu, "enum CaptureOrientation",
+         "相機/IMU 軸向必須可設定轉換"),
+        (geometry, "func cameraPoint(",
+         "幾何必須提供相機系原始點出口"),
+        (engine, "AttitudeCorrection.pair(",
+         "engine 必須做 IMU 時間戳配對/內插"),
+        (engine, "imuUpdateHz",
+         "motion 更新率必須讀集中參數"),
+        (bridge_swift, "var attitudeStatus: String",
+         "bridge DTO 必須輸出姿態狀態標註"),
+        (bridge_js, "姿態不穩", "畫面必須標姿態不穩"),
+        (bridge_js, "未修正", "畫面必須標未修正"),
     ]:
         if needle not in text:
             err(f"side-wall RANSAC contract: {msg}（缺 {needle!r}）")

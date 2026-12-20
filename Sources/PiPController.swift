@@ -131,6 +131,8 @@ struct PiPRadarState: Sendable, Equatable {
     /// 左右側牆參考距離（深度 RANSAC）：nil = 無牆不畫線。
     var leftWallM: Double? = nil
     var rightWallM: Double? = nil
+    /// IMU 姿態狀態（非 corrected 時牆線虛線+標註）。
+    var sideWallAttitudeStatus: AttitudeStatus = .missing
 }
 
 /// PiP 視訊通話型浮窗（運行時開關、預設關，見
@@ -1612,12 +1614,24 @@ private final class PiPRadarView: UIView {
                 ctx.setStrokeColor(UIColor(
                     red: 0.17, green: 0.37, blue: 0.55, alpha: 0.95).cgColor)
                 ctx.setLineWidth(2.4)
+                if state.sideWallAttitudeStatus != .corrected {
+                    ctx.setLineDash(phase: 0, lengths: [6, 5])
+                }
                 ctx.beginPath()
                 ctx.move(to: CGPoint(x: xw, y: egoY - 0.2 * scale))
                 ctx.addLine(to: CGPoint(
                     x: xw, y: egoY - min(rangeM, 3.2) * scale))
                 ctx.strokePath()
-                drawText(String(format: "%@ %.1fm 參考", label, distM),
+                ctx.setLineDash(phase: 0, lengths: [])
+                let suffix: String
+                switch state.sideWallAttitudeStatus {
+                case .corrected: suffix = ""
+                case .unstable: suffix = " 姿態不穩"
+                case .uncorrected: suffix = " 未修正"
+                case .missing: suffix = " 姿態未確認"
+                }
+                drawText(String(format: "%@ %.1fm 參考%@",
+                                label, distM, suffix),
                          at: CGPoint(x: sign < 0 ? xw - 118 : xw + 6,
                                      y: egoY - 1.6 * scale - 8),
                          size: 14, bold: true,

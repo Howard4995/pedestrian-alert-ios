@@ -4,10 +4,10 @@ import Foundation
 /// 左右側牆偵測（深度點雲 RANSAC）。
 ///
 /// 規格（Howard 2026-12-20）：
-/// 1. 深度圖反投影成 3D 點雲（相機座標系：forward 前、lat 右正左負、
-///    height 離地高）。深度值為光軸 z（與 DepthEstimator /
-///    GroundGeometry.expectedGroundZ 同定義），經
-///    GroundGeometry.backProject 還原，不另算一套焦距。
+/// 1. 深度圖反投影成 3D 點雲（相機座標系 X 右/Y 下/Z 光軸，
+///    再轉世界座標 forward 前、lat 右正左負、height 離地高）。
+///    深度值為光軸 z（與 DepthEstimator 同定義），焦距單一
+///    來源在 GroundGeometry，不另算一套。
 /// 2. 先濾地板：擬合地面平面，移除離地面 < 0.15m 的點。
 /// 3. 左、右各取一條垂直窄帶，兩邊獨立處理，不假設兩牆平行
 ///    （各自 RANSAC、各自判定、各自平滑；一側有牆不會推論另一側）。
@@ -20,8 +20,12 @@ import Foundation
 ///    （FOV 盲區/素面/玻璃都可能漏），結果不支撐綠燈與閃避方向。
 /// 8. 時間平滑：5 幀中位數（距離）＋多數決（有/無牆），防閃爍。
 ///
-/// 先不處理：玻璃/反光磚深度跳動、手機傾斜 IMU 校正
-/// （tilt/roll 已由 backProject 的擷取姿態帶入，但不做額外校正）。
+/// IMU 姿態修正（2026-12-20 規格）：點雲先在相機座標系
+/// （Geometry.cameraPoint），以 AttitudeCorrection 的
+/// pitch/roll 旋轉矩陣轉到重力世界座標（Y 上）再濾地板/
+/// 切窄帶/RANSAC；yaw 不修正。不可與 backProject 疊加
+/// （backProject 已含同一旋轉，疊加即重複修正）。
+/// 先不處理：玻璃/反光磚深度跳動。
 /// 距離一律參考值（深度尺度未捲尺校準時偏差可達 46%）。
 enum SideWallDetector {
 
@@ -69,6 +73,39 @@ enum SideWallDetector {
         var depthMaxM: Double = 8.0
         /// 時間平滑窗（幀）。
         var smoothingWindow: Int = 5
+        /// 內點高度延伸下限（p95-p5）：單一高度層板邊緣
+        /// 不可冒充垂直牆面。
+        var minHeightExtentM: Double = 0.25
+        // MARK: IMU 姿態修正參數（集中於此，禁止散落寫死）
+        /// CoreMotion 更新率（Hz，規格 >= 30）。
+        var imuUpdateHz: Double = 30
+        /// 傾斜上限（度）：傾斜量 sqrt(pitch²+roll²) 超過
+        /// 回報「姿態不穩」並壓低信心。
+        var imuMaxTiltDeg: Double = 45
+        /// IMU 配對容許誤差（秒）：最近樣本距幀 PTS 超過
+        /// 此值退回未修正（未內插）模式並標註。
+        var imuMaxPairingSec: Double = 0.10
+        /// 時間內插容許的樣本間隔上限（秒）。
+        var imuMaxInterpolationBracketSec: Double = 0.15
+        /// 姿態不穩信心乘數。
+        var imuUnstableConfidenceScale: Double = 0.5
+        /// 未修正（IMU 延遲）信心乘數。
+        var imuUncorrectedConfidenceScale: Double = 0.6
+        /// 相機/IMU 軸向轉換（現行擷取固定 portrait）。
+        var captureOrientation: CaptureOrientation = .portrait
+
+        var imuPairingParameters: IMUPairingParameters {
+            IMUPairingParameters(
+                maxPairingSec: imuMaxPairingSec,
+                maxInterpolationBracketSec:
+                    imuMaxInterpolationBracketSec,
+                maxTiltDeg: imuMaxTiltDeg,
+                unstableConfidenceScale:
+                    imuUnstableConfidenceScale,
+                uncorrectedConfidenceScale:
+                    imuUncorrectedConfidenceScale,
+                orientation: captureOrientation)
+        }
     }
 
     static let parameters = Parameters()
@@ -90,22 +127,43 @@ enum SideWallDetector {
         /// 診斷：內點數/延伸（無牆時為最佳候選值，供 log/測試）。
         var inlierCount: Int = 0
         var forwardExtentM: Double = 0
+        /// 診斷：採用平面法向量分量（世界座標；垂直牆
+        /// height 分量應近 0、forward 分量近 0）。無牆 nil。
+        var normalForwardComponent: Double? = nil
+        var normalHeightComponent: Double? = nil
     }
 
     struct Pair: Equatable {
         var left = SideResult()
         var right = SideResult()
+        /// IMU 姿態狀態標註（預設 missing：重置/無資料時
+        /// 誠實標未確認，不可預設 corrected）。
+        var attitudeStatus: AttitudeStatus = .missing
+        /// IMU 配對延遲（毫秒，nil = 無樣本）。
+        var imuDelayMs: Int? = nil
     }
 
     // MARK: - 深度圖 → 點雲
 
-    /// 深度圖反投影（降採樣）。姿態/幾何須用擷取當下者
-    /// （DepthCapturePose.geometry），與未知障礙掃描同原則。
+    /// 深度圖反投影（降採樣）：相機座標系原始點 →
+    /// AttitudeCorrection pitch/roll 旋轉 → 重力世界座標
+    /// （forward 前、lat 右正、height 離地高，Y 上）。
+    /// 姿態/幾何須用擷取當下者（DepthCapturePose），與
+    /// 未知障礙掃描同原則。correction 為 nil（IMU 缺失）
+    /// 或有效傾角出幾何接受域/|roll|>45 → 空點雲（無牆），
+    /// 不以假姿態補點。tiltBias 只在此扣一次（pitch_eff =
+    /// pitch_raw − bias，與 backProject 的 tilt_eff 等價）。
     static func pointCloud(from map: DepthEstimator.DepthMap,
                            geometry: GroundGeometry,
-                           tiltDeg: Double, rollDeg: Double,
+                           correction: AttitudeCorrection?,
                            params: Parameters = parameters) -> [Point3] {
-        guard map.isStructurallySane else { return [] }
+        guard map.isStructurallySane, let correction else { return [] }
+        var eff = correction
+        eff.pitchDeg -= geometry.tiltBiasDeg
+        guard GroundGeometry.acceptedTiltRangeDeg
+                .contains(eff.tiltDeg),
+              abs(eff.rollDeg) <= GroundGeometry.maxRollDegForRay
+        else { return [] }
         let xLo = max(0, min(map.width,
                              Int(Double(map.validRect.minX)
                                  * Double(map.width))))
@@ -132,14 +190,18 @@ enum SideWallDetector {
                    z >= params.depthMinM, z <= params.depthMaxM {
                     let cam = map.cameraPoint(px: px, py: py)
                     if cam.u >= 0, cam.u <= 1, cam.v >= 0, cam.v <= 1,
-                       let p = geometry.backProject(
-                           u: cam.u, v: cam.v, depthZ: z,
-                           tiltDeg: tiltDeg, rollDeg: rollDeg),
-                       p.forward.isFinite, p.lat.isFinite,
-                       p.heightAboveGround.isFinite {
-                        points.append(Point3(
-                            forward: p.forward, lat: p.lat,
-                            height: p.heightAboveGround))
+                       let cp = geometry.cameraPoint(
+                           u: cam.u, v: cam.v, depthZ: z) {
+                        let w = eff.rotateCameraPoint(
+                            x: cp.x, y: cp.y, z: cp.z)
+                        let height = geometry.phoneHeightM
+                            + w.heightRel
+                        if w.forward.isFinite, w.lat.isFinite,
+                           height.isFinite {
+                            points.append(Point3(
+                                forward: w.forward, lat: w.lat,
+                                height: height))
+                        }
                     }
                 }
                 px += step
@@ -340,10 +402,14 @@ enum SideWallDetector {
         let forwards = inliers.map(\.forward).sorted()
         let extent = forwards.isEmpty ? 0
             : percentile(forwards, 0.95) - percentile(forwards, 0.05)
+        let heights = inliers.map(\.height).sorted()
+        let heightExtent = heights.isEmpty ? 0
+            : percentile(heights, 0.95) - percentile(heights, 0.05)
         let ratio = Double(inliers.count) / Double(band.count)
         guard inliers.count >= params.minInliers,
               ratio >= params.minInlierRatio,
-              extent >= params.minForwardExtentM
+              extent >= params.minForwardExtentM,
+              heightExtent >= params.minHeightExtentM
         else {
             return SideResult(hasWall: false, distanceM: nil,
                               confidence: 0,
@@ -374,7 +440,9 @@ enum SideWallDetector {
         return SideResult(hasWall: true, distanceM: distance,
                           confidence: confidence,
                           inlierCount: inliers.count,
-                          forwardExtentM: extent)
+                          forwardExtentM: extent,
+                          normalForwardComponent: plane.nf,
+                          normalHeightComponent: plane.nh)
     }
 
     /// PCA 平面重擬合：共變異矩陣最小特徵向量為法向量
@@ -447,25 +515,38 @@ enum SideWallDetector {
         return sorted[idx]
     }
 
-    /// 完整單幀：點雲 → 地面擬合 → 左右獨立偵測。
+    /// 完整單幀：世界座標點雲 → 地面擬合（高度 <0.15m
+    /// 濾地板）→ 左右獨立窄帶 RANSAC。correction 帶入
+    /// 姿態狀態標註與信心乘數（不穩/未修正壓低）。
     static func detect(points: [Point3],
+                       correction: AttitudeCorrection? = nil,
                        params: Parameters = parameters) -> Pair {
         let ground = fitGroundPlane(points: points, params: params)
-        return Pair(
+        var pair = Pair(
             left: detectSide(points: points, sideSign: -1,
                              ground: ground, params: params),
             right: detectSide(points: points, sideSign: 1,
                               ground: ground, params: params))
+        if let correction {
+            pair.attitudeStatus = correction.status
+            pair.imuDelayMs = Int(
+                (correction.pairingDeltaSec * 1000).rounded())
+            if correction.confidenceScale < 1 {
+                pair.left.confidence *= correction.confidenceScale
+                pair.right.confidence *= correction.confidenceScale
+            }
+        }
+        return pair
     }
 
     static func detect(map: DepthEstimator.DepthMap,
                        geometry: GroundGeometry,
-                       tiltDeg: Double, rollDeg: Double,
+                       correction: AttitudeCorrection?,
                        params: Parameters = parameters) -> Pair {
         detect(points: pointCloud(from: map, geometry: geometry,
-                                  tiltDeg: tiltDeg, rollDeg: rollDeg,
+                                  correction: correction,
                                   params: params),
-               params: params)
+               correction: correction, params: params)
     }
 }
 
@@ -494,9 +575,13 @@ struct SideWallTracker {
         if rightHistory.count > window {
             rightHistory.removeFirst(rightHistory.count - window)
         }
-        return SideWallDetector.Pair(
+        var pair = SideWallDetector.Pair(
             left: Self.smooth(leftHistory),
             right: Self.smooth(rightHistory))
+        // 狀態標註以最新幀為準（姿態是當下量，不取歷史中位）。
+        pair.attitudeStatus = raw.attitudeStatus
+        pair.imuDelayMs = raw.imuDelayMs
+        return pair
     }
 
     private static func smooth(

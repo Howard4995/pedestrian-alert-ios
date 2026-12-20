@@ -707,6 +707,33 @@ struct GroundGeometry {
         return (forward, lat, height)
     }
 
+    /// 相機座標系原始點（IMU 側牆修正用）：X 右、Y 下、
+    /// Z 光軸向前，點 = depthZ·(a, b, 1)，a/b 為焦距正規化
+    /// 影像座標。未套任何姿態旋轉——呼叫端以
+    /// AttitudeCorrection.rotateCameraPoint 單次轉世界座標，
+    /// 不可再疊 backProject（會重複修正 pitch/roll）。
+    /// 設定/串流/FOV 不可評估、u/v 出畫面、z 無效回 nil。
+    func cameraPoint(u: Double, v: Double, depthZ: Double)
+        -> (x: Double, y: Double, z: Double)? {
+        guard isEvaluable, depthZ.isFinite, depthZ > 0,
+              u.isFinite, (0...1).contains(u),
+              v.isFinite, (0...1).contains(v)
+        else { return nil }
+        let a = (u - 0.5) * safeStreamWidth / focalPx
+        let b = (v - 0.5) * safeStreamHeight / focalPx
+        let p = (x: a * depthZ, y: b * depthZ, z: depthZ)
+        guard p.x.isFinite, p.y.isFinite else { return nil }
+        return p
+    }
+
+    /// 手機高度（使用者輸入，世界座標 height 的原點偏移）。
+    var phoneHeightM: Double { config.safePhoneHeightM }
+
+    /// 有效傾角 bias（IMU pitch 須扣同一 bias：pitch_eff =
+    /// pitch_raw − bias，與 ray 的 tilt_eff = tilt_raw + bias
+    /// 等價，禁止兩處各加一次）。
+    var tiltBiasDeg: Double { config.safeTiltBiasDeg }
+
     /// 光軸 z → 前進水平距離倍率 = 射線 forward 分量。
     func depthZToHorizontalFactor(v: Double, tiltDeg: Double,
                                   uCenter: Double = 0.5,

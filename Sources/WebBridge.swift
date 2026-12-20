@@ -98,6 +98,10 @@ struct WebUIPayload: Encodable {
     struct SideWallsDTO: Encodable {
         var left: SideWallDTO
         var right: SideWallDTO
+        /// IMU 姿態狀態標註（corrected/unstable/uncorrected/
+        /// missing）；舊包忽略新欄，缺欄 JS 標未確認。
+        var attitudeStatus: String
+        var imuDelayMs: Int?
     }
     struct Settings: Encodable {
         var phoneHeightM: Double
@@ -531,7 +535,9 @@ extension WarningEngine {
                         ? clampOpt(sideWalls.right.distanceM, 0, 20, 2)
                         : nil,
                     confidence: clampFin(
-                        sideWalls.right.confidence, 0, 1, 3))))
+                        sideWalls.right.confidence, 0, 1, 3)),
+                attitudeStatus: sideWalls.attitudeStatus.rawValue,
+                imuDelayMs: sideWalls.imuDelayMs))
     }
 
 }

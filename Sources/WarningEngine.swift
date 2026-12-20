@@ -103,6 +103,9 @@ private struct DepthCapturePose {
     /// 未知快取 lat 是擷取座標系，發出時須以 heading 差
     /// 旋轉補償轉向，不可原樣當當下 lat（第5輪P1）。
     var yawDeg: Double? = nil
+    /// 擷取當下 IMU 姿態修正（pitch/roll/狀態/配對延遲）：
+    /// 側牆點雲以此轉世界座標，不可用偵測當下即時 IMU。
+    var correction: AttitudeCorrection? = nil
     var tiltBiasDeg: Double = 0
     /// 擷取當下 FOV 知識/校準紀錄（第5輪整合）：舊圖換算
     /// 不可用後來才確認的 FOV 狀態洗白。
@@ -1658,9 +1661,7 @@ final class WarningEngine: ObservableObject {
     /// 傾角樣本環（主執行緒寫、推論讀）：以幀 PTS 取最近樣本，
     /// 傾角與幀同步（P0-12），不用推論開始時的最新值冒充幀時刻。
     nonisolated private let motionLock = NSLock()
-    nonisolated(unsafe) private var motionSamples:
-        [(t: TimeInterval, tilt: Double, roll: Double,
-          yaw: Double?)] = []
+    nonisolated(unsafe) private var motionSamples: [IMUSample] = []
     /// 待確認新目標（進場時間累積，P0-13）：inferenceQueue 存取。
     nonisolated(unsafe) private var pendingEntries:
         [(superClass: SuperClass, bbox: CGRect, count: Int,
@@ -3369,7 +3370,8 @@ final class WarningEngine: ObservableObject {
             leftWallM: sideWalls.left.hasWall
                 ? sideWalls.left.distanceM : nil,
             rightWallM: sideWalls.right.hasWall
-                ? sideWalls.right.distanceM : nil))
+                ? sideWalls.right.distanceM : nil,
+            sideWallAttitudeStatus: sideWalls.attitudeStatus))
         let level: PiPController.WarningLevel
         switch state.level {
         case .danger: level = .danger
@@ -4127,7 +4129,8 @@ final class WarningEngine: ObservableObject {
     private func startMotion() {
         guard motion.isDeviceMotionAvailable else { return }
         motion.stopDeviceMotionUpdates()
-        motion.deviceMotionUpdateInterval = 1.0 / 15
+        motion.deviceMotionUpdateInterval =
+            1.0 / SideWallDetector.parameters.imuUpdateHz
         motionLock.lock()
         motionSessionGeneration += 1
         let motionGeneration = motionSessionGeneration
@@ -4168,14 +4171,18 @@ final class WarningEngine: ObservableObject {
             }
             // 樣本環以 data.timestamp 蓋章（host clock，
             // 與幀 PTS 同基準），每筆都記不受節流。
-            self.motionSamples.append(
-                (t: data.timestamp.isFinite && data.timestamp > 0
+            self.motionSamples.append(IMUSample(
+                t: data.timestamp.isFinite && data.timestamp > 0
                     ? data.timestamp : uptime,
-                 tilt: tilt, roll: roll,
-                 yaw: yaw.isFinite ? yaw : nil))
-            if self.motionSamples.count > 40 {
+                gravityX: gravity.x, gravityY: gravity.y,
+                gravityZ: gravity.z,
+                yawDeg: yaw.isFinite ? yaw : nil,
+                attitudePitchDeg: data.attitude.pitch * 180 / .pi,
+                attitudeRollDeg: data.attitude.roll * 180 / .pi))
+            // 30Hz 下保留 90 筆 ≈ 3 秒（覆蓋幀齡+內插 bracket）。
+            if self.motionSamples.count > 90 {
                 self.motionSamples.removeFirst(
-                    self.motionSamples.count - 40)
+                    self.motionSamples.count - 90)
             }
             // Published 節流判定在 lock 內：10Hz 上限，
             // 傾角快速變化（≥2°）立即發布，首筆必發布。
@@ -4421,13 +4428,16 @@ final class WarningEngine: ObservableObject {
         let motionRefT = frame.ptsSeconds.isFinite
             && frame.ptsSeconds > 0
             ? frame.ptsSeconds : frame.receivedUptime
-        let motionSample = motionSamples.min {
-            abs($0.t - motionRefT) < abs($1.t - motionRefT)
-        }
+        // IMU 配對：PTS 前後樣本夾住且間隔夠小 → gravity
+        // 內插；否則最近樣本，延遲超門檻標 uncorrected。
+        let paired = AttitudeCorrection.pair(
+            samples: motionSamples, atPTS: motionRefT,
+            params: SideWallDetector.parameters
+                .imuPairingParameters)
         let yawRateSnapshot = motionYawRateDegPerSec
         motionLock.unlock()
-        guard let motionSample,
-              abs(motionSample.t - motionRefT) <= 0.3 else {
+        guard let paired,
+              paired.correction.pairingDeltaSec <= 0.3 else {
             Task { @MainActor in
                 guard self.currentGeneration() == frame.generation,
                       self.isRunning else { return }
@@ -4442,7 +4452,9 @@ final class WarningEngine: ObservableObject {
         let snap = (running: settings.running,
             interrupted: settings.interrupted,
             generation: currentGeneration(),
-            tilt: motionSample.tilt, roll: motionSample.roll,
+            tilt: paired.correction.tiltDeg,
+            roll: paired.correction.rollDeg,
+            correction: paired.correction,
             height: settings.height, fov: settings.fov,
             scale: settings.scale,
             scaleCalibrated: settings.scaleCalibrated,
@@ -4450,7 +4462,7 @@ final class WarningEngine: ObservableObject {
                 settings.scaleCalibratedModelVersion,
             geometryCalibrated: settings.geometryCalibrated,
             tiltBias: settings.tiltBias,
-            yaw: motionSample.yaw, yawRate: yawRateSnapshot,
+            yaw: paired.yawDeg, yawRate: yawRateSnapshot,
             walk: settings.walk, depthOn: settings.depthOn,
             hot: settings.hot,
             fovKnowledge: settings.fovKnowledge,
@@ -4585,7 +4597,8 @@ final class WarningEngine: ObservableObject {
                     phoneHeightM: snap.height,
                     longEdgeFovDeg: snap.fov,
                     streamWidth: w, streamHeight: h,
-                    yawDeg: snap.yaw, tiltBiasDeg: snap.tiltBias,
+                    yawDeg: snap.yaw, correction: snap.correction,
+                    tiltBiasDeg: snap.tiltBias,
                     fovKnowledge: snap.fovKnowledge,
                     calibration: snap.calibration,
                     geometryCalibrated: snap.geometryCalibrated,
@@ -6252,12 +6265,21 @@ final class WarningEngine: ObservableObject {
                 // 同姿態，只在新圖可評估時更新平滑窗；結果只供
                 // 顯示，不進等級/走廊/方向判定。
                 if scan.evaluable {
-                    let rawSideWalls = SideWallDetector.detect(
-                        map: depthMap, geometry: depthGeo,
-                        tiltDeg: depthPose.tiltDeg,
-                        rollDeg: depthPose.rollDeg)
-                    sideWallSmoothed = sideWallTracker.update(
-                        rawSideWalls)
+                    // 姿態閘門外（roll>25/tilt 出接受域）不進
+                    // 平滑窗並重置，扶正後不復活側傾期間牆線。
+                    if abs(snap.roll)
+                        > GroundGeometry.maxRollDegForWarning
+                        || !depthGeo.isTiltAccepted(
+                            rawTiltDeg: snap.tilt) {
+                        sideWallTracker.reset()
+                        sideWallSmoothed = SideWallDetector.Pair()
+                    } else {
+                        let rawSideWalls = SideWallDetector.detect(
+                            map: depthMap, geometry: depthGeo,
+                            correction: depthPose.correction)
+                        sideWallSmoothed = sideWallTracker.update(
+                            rawSideWalls)
+                    }
                 }
                 if !scan.evaluable {
                     // 內部判定 unevaluable（覆蓋率/姿態不符
