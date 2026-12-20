@@ -617,6 +617,26 @@ final class WarningEngine: ObservableObject {
             }
         }
     }
+    /// 前方車路（Overpass 線上查詢，預設關、持久化）：
+    /// 開啟當下才請求定位授權；偵測中查周圍30m車行道路，
+    /// 前方有車路雷達延伸10m（6-10m未偵測留空），無則6m。
+    /// display-only，不影響警告/綠燈。座標四捨五入送
+    /// Overpass（OSM），關閉清快取。
+    @Published var roadAheadEnabled: Bool = false {
+        didSet {
+            UserDefaults.standard.set(roadAheadEnabled,
+                                      forKey: "roadAheadEnabled")
+            guard roadAheadEnabled != oldValue else { return }
+            if roadAheadEnabled {
+                roadAheadService.requestAuthorizationIfNeeded()
+                if isRunning { roadAheadService.start() }
+            } else {
+                roadAheadService.stop()
+            }
+        }
+    }
+    @Published private(set) var roadAheadState = RoadAhead.State.off
+    private let roadAheadService = RoadAheadService()
     @Published private(set) var speedStatusText =
         "自動步速：關閉（使用設定步速）"
     @Published private(set) var measuredSpeedMps: Double?
@@ -1840,6 +1860,13 @@ final class WarningEngine: ObservableObject {
             ?? .yolo26Depth
         autoSpeedEnabled = d.object(forKey: "autoSpeedEnabled")
             as? Bool ?? false
+        roadAheadEnabled = d.object(forKey: "roadAheadEnabled")
+            as? Bool ?? false
+        roadAheadService.onState = { [weak self] s in
+            guard let self else { return }
+            self.roadAheadState = s
+            self.refreshSettingsSnapshot()
+        }
         speedFusion.onEstimate = { [weak self] estimate in
             guard let self else { return }
             self.measuredSpeedMps = estimate?.speedMps
@@ -2533,6 +2560,7 @@ final class WarningEngine: ObservableObject {
                              gateReady: false, modeLabel: "啟動中")
         startMotion()
         if autoSpeedEnabled { speedFusion.start() }
+        if roadAheadEnabled { roadAheadService.start() }
         // PiP 開啟時在 camera.start() 前先送多工相機啟用
         // （camera queue 串行，旗標在 startRunning 前套用，
         // 無運行中切換的串流重啟空窗）；completion 回報
@@ -2839,6 +2867,7 @@ final class WarningEngine: ObservableObject {
         // failed/dismissed 文案保留。
         guard isRunning else {
             speedFusion.stop()
+            roadAheadService.stop()
             // 未在跑重複 stop 亦清姿態：殘留樣本/tilt 不可
             // 在下次快速 start 冒充新姿態（start 另再清一次）。
             pipBackgroundContinuationActive = false
@@ -2858,6 +2887,7 @@ final class WarningEngine: ObservableObject {
         abandonInferenceForSessionChange()   // 在途推論放棄換新 queue
         pipBackgroundContinuationActive = false
         speedFusion.stop()
+        roadAheadService.stop()
         arWall.stop()
         arWallDistanceM = nil
         arWallDangerActive = false
@@ -3452,7 +3482,11 @@ final class WarningEngine: ObservableObject {
                 ? sideWalls.left.distanceM : nil,
             rightWallM: sideWalls.right.hasWall
                 ? sideWalls.right.distanceM : nil,
-            sideWallAttitudeStatus: sideWalls.attitudeStatus))
+            sideWallAttitudeStatus: sideWalls.attitudeStatus,
+            roadRangeM: roadAheadState.displayRangeM,
+            roadSegments: roadAheadState.segments.prefix(24).map {
+                $0.polygon.map { [$0.lat, $0.fwd] }
+            }))
         let level: PiPController.WarningLevel
         switch state.level {
         case .danger: level = .danger
