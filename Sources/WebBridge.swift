@@ -561,7 +561,9 @@ extension WarningEngine {
                             walkSpeed: clampFin(walkSpeed, 0.6, 2.2, 2),
                             previewOn: previewOn, soundOn: soundOn,
                             vibrationOn: vibrationOn, depthOn: depthOn),
-            bev: .init(rangeM: isRunning
+            bev: .init(rangeM: (isRunning
+                           && ProcessInfo.processInfo.systemUptime
+                               - roadAheadState.updatedUptime <= 6)
                            ? roadAheadState.displayRangeM : 6.0,
                        corridorHalfM: GroundGeometry.corridorHalfWidthM,
                        hfovDeg: clampFin(hfovDeg, 10, 180, 1),
@@ -571,12 +573,17 @@ extension WarningEngine {
             obstacles: obstacleDTOs,
             roadAhead: .init(
                 status: roadAheadState.status,
-                displayRangeM: roadAheadState.displayRangeM,
+                displayRangeM: (ProcessInfo.processInfo.systemUptime
+                    - roadAheadState.updatedUptime <= 6)
+                    ? roadAheadState.displayRangeM : 6.0,
                 nearestRoadM: clampOpt(
                     roadAheadState.nearestRoadM, 0, 30, 1),
                 accuracyM: clampOpt(roadAheadState.accuracyM, 0, 100, 0),
                 statusText: trunc(roadAheadState.statusText, 100),
-                segments: (isRunning ? roadAheadState.segments : [])
+                segments: ((isRunning
+                    && ProcessInfo.processInfo.systemUptime
+                        - roadAheadState.updatedUptime <= 6)
+                    ? roadAheadState.segments : [])
                     .prefix(24).map { seg in
                         seg.polygon.map {
                             [fin($0.lat, 1), fin($0.fwd, 1)]

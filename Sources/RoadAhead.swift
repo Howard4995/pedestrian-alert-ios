@@ -18,8 +18,14 @@ enum RoadAhead {
         static let corridorHalfM = 0.9
         static let parallelMaxDeg = 35.0
         static let crossMinDeg = 55.0
-        static let gpsExtendMaxAccuracyM = 10.0
+        // 精度門檻與幾何尺度匹配：走廊半寬0.9m、顯示10m，
+        // GPS誤差>5m或朝向誤差>15°時多邊形位置不可信，
+        // 只給方向性提示、不畫精確多邊形、不報整數公尺。
+        static let gpsExtendMaxAccuracyM = 5.0
+        static let headingExtendMaxAccuracyDeg = 15.0
         static let gpsQueryMaxAccuracyM = 20.0
+        static let locExpiryS = 5.0
+        static let headingExpiryS = 5.0
         static let cacheTTLNoRoadS = 120.0
         static let staleLimitS = 60.0
         static let maxSegments = 24
@@ -36,6 +42,10 @@ enum RoadAhead {
         var segments: [Segment] = []
         var nearestRoadM: Double? = nil
         var accuracyM: Double? = nil
+        var headingDeg: Double? = nil
+        var headingAccuracyDeg: Double? = nil
+        var queryStatus: String = "idle"
+        var updatedUptime: TimeInterval = 0
         var statusText: String = "前方車路：關閉"
         static let off = State()
     }
@@ -45,32 +55,64 @@ enum RoadAhead {
         var highway: String
         var widthM: Double
         var enu: [(e: Double, n: Double)]  // 相對查詢中心公尺
+        var isArea: Bool = false  // area:highway 路面多邊形真寬度
+    }
+
+    /// 路寬：優先 OSM 實測標籤 width/est_width（可帶 "m"），
+    /// 次 lanes 總數或 lanes:forward+backward ×3.2m，
+    /// 都沒有才依等級預設（巷弄窄，不用6m提早觸發）；
+    /// 預設值是估計，文案/log 誠實標示。
+    static func widthEstimate(tags: [String: String]) -> Double {
+        func num(_ v: String?) -> Double? {
+            guard let v else { return nil }
+            let t = v.trimmingCharacters(in: .whitespaces)
+                .replacingOccurrences(of: "m", with: "")
+                .trimmingCharacters(in: .whitespaces)
+            return Double(t)
+        }
+        for key in ["width:carriageway", "width", "est_width"] {
+            if let w = num(tags[key]), w.isFinite, w > 0 {
+                return min(max(w, 2), 25)
+            }
+        }
+        var lanes = num(tags["lanes"]) ?? 0
+        if lanes <= 0 {
+            lanes = (num(tags["lanes:forward"]) ?? 0)
+                + (num(tags["lanes:backward"]) ?? 0)
+                + (num(tags["lanes:both_ways"]) ?? 0)
+        }
+        if lanes > 0, lanes.isFinite {
+            return min(max(lanes * 3.2, 2.5), 25)
+        }
+        switch tags["highway"] ?? "" {
+        case "motorway", "trunk": return 10
+        case "primary": return 9
+        case "secondary": return 8
+        case "tertiary": return 7
+        case "unclassified": return 5
+        case "residential": return 4.5
+        case "living_street": return 4
+        case "service": return 3.5
+        default: return 4.5
+        }
     }
 
     static let carHighways: Set<String> = [
         "motorway","motorway_link","trunk","trunk_link","primary",
         "primary_link","secondary","secondary_link","tertiary",
-        "tertiary_link","unclassified","residential"]
-
-    static func widthEstimate(tags: [String: String]) -> Double {
-        if let w = tags["width"].flatMap(Double.init), w.isFinite {
-            return min(max(w, 3), 25)
-        }
-        if let lanes = tags["lanes"].flatMap(Double.init),
-           lanes.isFinite, lanes > 0 {
-            return min(max(lanes * 3.2, 3), 25)
-        }
-        switch tags["highway"] ?? "" {
-        case "motorway","trunk","primary": return 10
-        case "secondary": return 8
-        case "tertiary": return 7
-        default: return 6
-        }
-    }
+        "tertiary_link","unclassified","residential",
+        "living_street","service"]
 
     static func accept(tags: [String: String]) -> Bool {
-        guard let h = tags["highway"], carHighways.contains(h)
-        else { return false }
+        let h = tags["highway"] ?? tags["area:highway"] ?? ""
+        guard carHighways.contains(h) else { return false }
+        // service 只收一般巷道/社區道路，停車場內部不顯示
+        if h == "service",
+           ["parking_aisle", "driveway", "emergency_access",
+            "drive-through"].contains(tags["service"] ?? "") {
+            return false
+        }
+        if tags["amenity"] == "parking" { return false }
         if tags["tunnel"] == "yes" || tags["covered"] == "yes"
             || tags["bridge"] == "yes" { return false }
         if let layer = tags["layer"].flatMap(Double.init),
@@ -89,13 +131,66 @@ enum RoadAhead {
                   fwd: e * sin(h) + n * cos(h))
     }
 
+    /// Sutherland–Hodgman：多邊形裁剪到 lat ∈ [lo, hi]。
+    static func clipLat(_ poly: [Pt], lo: Double, hi: Double) -> [Pt] {
+        func clip(_ pts: [Pt], keepLE: Bool, bound: Double) -> [Pt] {
+            guard !pts.isEmpty else { return [] }
+            var out: [Pt] = []
+            for i in pts.indices {
+                let cur = pts[i], prev = pts[(i + pts.count - 1) % pts.count]
+                let curIn = keepLE ? cur.lat <= bound : cur.lat >= bound
+                let prevIn = keepLE ? prev.lat <= bound : prev.lat >= bound
+                if curIn != prevIn {
+                    let t = (bound - prev.lat) / (cur.lat - prev.lat)
+                    out.append(Pt(lat: bound,
+                                  fwd: prev.fwd + t * (cur.fwd - prev.fwd)))
+                }
+                if curIn { out.append(cur) }
+            }
+            return out
+        }
+        return clip(clip(poly, keepLE: false, bound: lo),
+                    keepLE: true, bound: hi)
+    }
+
     /// 依朝向即時重算：轉身只重投影快取幾何，不重查網路。
     static func evaluate(ways: [Way], userE: Double, userN: Double,
                          headingDeg: Double)
         -> (segments: [Segment], nearest: Double?) {
         var out: [Segment] = []
         var nearest: Double? = nil
-        for way in ways {
+        // area:highway 路面多邊形優先：真寬度/最近邊，
+        // 有多邊形命中就不用中心線估計寬度重複畫。
+        for way in ways where way.isArea {
+            let poly = way.enu.map {
+                toUser(e: $0.e - userE, n: $0.n - userN,
+                       headingDeg: headingDeg)
+            }
+            let clippedCorridor = Self.clipLat(
+                poly, lo: -Parameters.corridorHalfM,
+                hi: Parameters.corridorHalfM)
+            guard let nearFwd = clippedCorridor.map(\.fwd).min(),
+                  clippedCorridor.map(\.fwd).max() ?? -1 >= 0
+            else { continue }
+            let near = max(0, nearFwd)
+            guard near <= Parameters.displayRoadM else { continue }
+            nearest = min(nearest ?? .infinity, near)
+            if out.count < Parameters.maxSegments {
+                // JS 契約每段 ≤8 點：多邊形均勻抽稀，
+                // 超限會整包驗證失敗打死警告顯示。
+                let step = max(1, Int(ceil(Double(poly.count) / 8.0)))
+                let sampled = stride(from: 0, to: poly.count,
+                                     by: step).map { poly[$0] }
+                out.append(Segment(
+                    polygon: sampled.map {
+                        Pt(lat: min(max($0.lat, -10), 10),
+                           fwd: min(max($0.fwd, -0.5),
+                                    Parameters.displayRoadM))
+                    }, nearestM: near))
+            }
+        }
+        if nearest != nil { return (out, nearest) }
+        for way in ways where !way.isArea {
             guard way.enu.count >= 2 else { continue }
             for i in 0..<(way.enu.count - 1) {
                 let a = toUser(e: way.enu[i].e - userE,
@@ -115,20 +210,25 @@ enum RoadAhead {
                             Pt(lat: b.lat + nx, fwd: b.fwd + ny),
                             Pt(lat: b.lat - nx, fwd: b.fwd - ny),
                             Pt(lat: a.lat - nx, fwd: a.fwd - ny)]
-                // 前方走廊相交：多邊形 lat 跨 ±0.9 且 fwd 落 0–10.5
-                let lats = poly.map(\.lat), fwds = poly.map(\.fwd)
-                guard let latLo = lats.min(), let latHi = lats.max(),
-                      let fwdLo = fwds.min(), let fwdHi = fwds.max(),
-                      latLo <= Parameters.corridorHalfM,
-                      latHi >= -Parameters.corridorHalfM,
-                      fwdHi >= 0, fwdLo <= Parameters.roadExitM
-                else { continue }
                 // 平行道路（沿路走）不觸發；斜交須橫跨走廊
+                let lats = poly.map(\.lat)
+                guard let latLo = lats.min(), let latHi = lats.max()
+                else { continue }
                 if angle < Parameters.parallelMaxDeg { continue }
                 if angle < Parameters.crossMinDeg,
                    !(latLo < -Parameters.corridorHalfM
                      && latHi > Parameters.corridorHalfM) { continue }
-                let near = max(0, fwdLo)
+                // 最近邊：多邊形裁剪到前方走廊 ±0.9m，
+                // 取裁剪後最小 fwd（離使用者最近的路面邊），
+                // 不用包圍盒/全域最近點（斜交會誤報）。
+                let clippedCorridor = Self.clipLat(
+                    poly, lo: -Parameters.corridorHalfM,
+                    hi: Parameters.corridorHalfM)
+                guard let nearFwd = clippedCorridor.map(\.fwd).min(),
+                      clippedCorridor.map(\.fwd).max() ?? -1 >= 0
+                else { continue }
+                let near = max(0, nearFwd)
+                guard near <= Parameters.displayRoadM else { continue }
                 nearest = min(nearest ?? .infinity, near)
                 // 裁剪顯示範圍 |lat|<=10、fwd -0.5–10
                 let clipped = poly.map {
@@ -136,9 +236,9 @@ enum RoadAhead {
                        fwd: min(max($0.fwd, -0.5),
                                 Parameters.displayRoadM))
                 }
-                out.append(Segment(polygon: clipped, nearestM: near))
-                if out.count >= Parameters.maxSegments {
-                    return (out, nearest)
+                // 顯示段數封頂，但 nearest 須掃完全部路段
+                if out.count < Parameters.maxSegments {
+                    out.append(Segment(polygon: clipped, nearestM: near))
                 }
             }
         }
@@ -162,7 +262,14 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
     private var failStreak = 0
     private var task: URLSessionDataTask?
     private var lastLoc: CLLocation?
+    private var lastLocAt: TimeInterval = -1e9
     private var headingDeg: Double?
+    private var headingAccuracyDeg: Double?
+    private var headingAt: TimeInterval = -1e9
+    private var useCourse = false
+    private var expiryTimer: Timer?
+    private var pendingState: RoadAhead.State?
+    private var queryStatus = "idle"
     private var extendedSince: TimeInterval?
     private var absentSince: TimeInterval?
     private var lastEmitAt: TimeInterval = 0
@@ -181,7 +288,7 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         let m = CLLocationManager()
         m.delegate = self
         m.desiredAccuracy = kCLLocationAccuracyBest
-        m.distanceFilter = 2
+        m.distanceFilter = kCLDistanceFilterNone
         m.headingFilter = 3
         m.pausesLocationUpdatesAutomatically = false
         m.allowsBackgroundLocationUpdates = false
@@ -200,17 +307,38 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
             }
         }
         emit(status: "waiting", text: "前方車路：定位中…")
+        // 過期計時器：靜止/GPS斷訊/羅盤停更/背景PiP時
+        // 道路層過期縮回6m，不凍結冒充即時。
+        expiryTimer?.invalidate()
+        let t = Timer(timeInterval: 1.0, repeats: true) {
+            [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.running else { return }
+                self.flushPending()
+                self.recompute()
+            }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        expiryTimer = t
     }
     func stop() {
         guard running else {
             state = .off; onState?(state); return
         }
         running = false; generation += 1
+        expiryTimer?.invalidate(); expiryTimer = nil
+        pendingState = nil
         task?.cancel(); task = nil
+        lastQueryAt = -1e9; lastSuccessAt = -1e9
+        lastQueryCoord = nil; backoffUntil = 0; failStreak = 0
+        queryStatus = "idle"
         manager?.stopUpdatingLocation()
         manager?.stopUpdatingHeading()
         ways = []; queryCenter = nil; lastLoc = nil
-        headingDeg = nil; extendedSince = nil; absentSince = nil
+        lastLocAt = -1e9; headingDeg = nil
+        headingAccuracyDeg = nil; headingAt = -1e9
+        useCourse = false
+        extendedSince = nil; absentSince = nil
         state = .off; onState?(state)
     }
 
@@ -220,6 +348,7 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         Task { @MainActor [weak self] in
             guard let self, self.running else { return }
             self.lastLoc = loc
+            self.lastLocAt = self.now
             self.maybeQuery(loc)
             self.recompute()
         }
@@ -229,12 +358,23 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         let deg = h.trueHeading >= 0 ? h.trueHeading : h.magneticHeading
         let acc = h.headingAccuracy
         Task { @MainActor [weak self] in
-            guard let self, self.running, deg >= 0, acc >= 0,
-                  acc <= 35 else { return }
-            // 行走中 course 優先（recompute 內判斷），羅盤備援；
+            guard let self, self.running, deg >= 0, acc >= 0
+            else { return }
+            // 羅盤精度一併記錄（延伸門檻15°，recompute把關）；
             // 轉身即時重投影，不重查。
             self.headingDeg = deg
+            self.headingAccuracyDeg = acc
+            self.headingAt = self.now
             self.recompute()
+        }
+    }
+    nonisolated func locationManager(
+        _ m: CLLocationManager, didFailWithError error: Error) {
+        Task { @MainActor [weak self] in
+            guard let self, self.running else { return }
+            self.queryStatus = "locationError"
+            self.emit(status: "poorGPS",
+                      text: "前方車路：定位失敗，道路層已縮回 6 公尺")
         }
     }
     nonisolated func locationManagerDidChangeAuthorization(
@@ -269,13 +409,16 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
             }
         }
         lastQueryAt = now
+        queryStatus = "querying"
         lastQueryCoord = loc.coordinate
         let lat = (loc.coordinate.latitude * 1e5).rounded() / 1e5
         let lon = (loc.coordinate.longitude * 1e5).rounded() / 1e5
         let q = """
         [out:json][timeout:5][maxsize:2097152];\
         (way(around:30,\(lat),\(lon))\
-        ["highway"~"^(motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link|unclassified|residential)$"];);\
+        ["highway"~"^(motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link|unclassified|residential|living_street|service)$"];\
+        way(around:30,\(lat),\(lon))\
+        ["area:highway"~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service)$"];);\
         out geom qt;
         """
         var req = URLRequest(
@@ -310,12 +453,14 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
                     let wait = code == 429
                         ? max(retry ?? 60, 60)
                         : [5.0, 15, 30][min(self.failStreak - 1, 2)]
+                    self.queryStatus = "error\(code)"
                     self.backoffUntil = self.now + wait
                     // 舊資料沿用上限60s，逾限 recompute 縮回6m
                     self.recompute()
                     return
                 }
                 self.failStreak = 0
+                self.queryStatus = "ok ways=\(parsed.count)"
                 self.lastSuccessAt = self.now
                 self.ways = parsed
                 self.queryCenter = center
@@ -350,39 +495,56 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
             guard enu.count >= 2 else { continue }
             out.append(.init(
                 id: (el["id"] as? NSNumber)?.int64Value ?? 0,
-                highway: tags["highway"] ?? "",
+                highway: tags["highway"] ?? tags["area:highway"] ?? "",
                 widthM: RoadAhead.widthEstimate(tags: tags),
-                enu: enu))
+                enu: enu,
+                isArea: tags["area:highway"] != nil))
         }
         return out
     }
 
     private func recompute() {
-        guard running, let loc = lastLoc else { return }
-        let acc = loc.horizontalAccuracy
-        let age = Date().timeIntervalSince(loc.timestamp)
-        // 朝向：行走 course 優先，否則羅盤
-        var heading: Double? = headingDeg
-        if loc.speed >= 1.0, loc.course >= 0,
-           loc.courseAccuracy >= 0, loc.courseAccuracy <= 35 {
-            heading = loc.course
+        guard running else { return }
+        guard let loc = lastLoc else {
+            emit(status: "waiting", text: "前方車路：定位中…")
+            return
         }
-        guard acc >= 0, age <= 5 else {
-            emit(status: "poorGPS", text: "前方車路：定位不佳",
+        let acc = loc.horizontalAccuracy
+        // 過期：定位回呼停更>5s（靜止/GPS斷/背景）縮回6m
+        guard acc >= 0, now - lastLocAt <= RoadAhead.Parameters.locExpiryS
+        else {
+            extendedSince = nil; absentSince = nil
+            emit(status: "poorGPS",
+                 text: "前方車路：定位過期，道路層已縮回 6 公尺",
                  accuracy: acc >= 0 ? acc : nil)
             return
         }
+        // 朝向：course↔羅盤遲滯（進1.2/退0.7 m/s），
+        // 羅盤舊值>5s過期不用。
+        if loc.speed >= 1.2 { useCourse = true }
+        if loc.speed < 0.7 { useCourse = false }
+        var heading: Double? = nil
+        var headingAcc: Double? = nil
+        if useCourse, loc.course >= 0, loc.courseAccuracy >= 0 {
+            heading = loc.course; headingAcc = loc.courseAccuracy
+        } else if now - headingAt <= RoadAhead.Parameters.headingExpiryS {
+            heading = headingDeg; headingAcc = headingAccuracyDeg
+        }
         guard let heading else {
+            extendedSince = nil; absentSince = nil
             emit(status: "headingUnknown",
-                 text: "前方車路：朝向不明，不畫道路",
+                 text: "前方車路：朝向不明或過期，不畫道路",
                  accuracy: acc)
             return
         }
         guard let center = queryCenter,
               now - lastSuccessAt <= RoadAhead.Parameters.staleLimitS
         else {
-            emit(status: "waiting", text: "前方車路：查詢中…",
-                 accuracy: acc)
+            extendedSince = nil; absentSince = nil
+            emit(status: "waiting",
+                 text: "前方車路：地圖資料過期或查詢中，維持 6 公尺",
+                 accuracy: acc, heading: heading,
+                 headingAcc: headingAcc)
             return
         }
         let cosLat = cos(center.latitude * .pi / 180)
@@ -392,58 +554,79 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         let (segs, nearest) = RoadAhead.evaluate(
             ways: ways, userE: userE, userN: userN,
             headingDeg: heading)
+        // 顯示條件：最近邊 ≤10m（Howard 定案）
         let hasRoad = nearest != nil
-            && nearest! <= RoadAhead.Parameters.roadEnterM
-        // 遲滯：進入9.5、退出10.5且消失3秒；精度>10不延伸
-        let canExtend = acc <= RoadAhead.Parameters.gpsExtendMaxAccuracyM
-        if hasRoad && canExtend {
+            && nearest! <= RoadAhead.Parameters.displayRoadM
+        // 精度分級：GPS≤5m且朝向誤差≤15°才畫精確多邊形
+        // 並報最近邊距離；誤差大只提示附近有車路。
+        let precise = acc <= RoadAhead.Parameters.gpsExtendMaxAccuracyM
+            && (headingAcc ?? .infinity)
+                <= RoadAhead.Parameters.headingExtendMaxAccuracyDeg
+        if hasRoad && precise {
             absentSince = nil
             if extendedSince == nil { extendedSince = now }
         } else if extendedSince != nil {
             if absentSince == nil { absentSince = now }
-            if !canExtend || now - (absentSince ?? now) >= 3
+            if !precise || now - (absentSince ?? now) >= 3
                 || (nearest ?? .infinity)
                     > RoadAhead.Parameters.roadExitM {
                 extendedSince = nil; absentSince = nil
             }
         }
-        let extended = extendedSince != nil
+        let extended = extendedSince != nil && precise && hasRoad
         var s = RoadAhead.State()
-        s.status = hasRoad ? "ok" : "noRoad"
+        s.status = hasRoad ? (precise ? "ok" : "poorGPS") : "noRoad"
         s.displayRangeM = extended
             ? RoadAhead.Parameters.displayRoadM
             : RoadAhead.Parameters.visionRangeM
         s.segments = extended ? segs : []
-        s.nearestRoadM = nearest
+        s.nearestRoadM = precise ? nearest : nil
         s.accuracyM = acc
+        s.headingDeg = heading
+        s.headingAccuracyDeg = headingAcc
+        s.queryStatus = queryStatus
         s.statusText = hasRoad
-            ? String(format: "前方約 %.0f 公尺有車道，請留意",
-                     max(nearest ?? 0, 0))
+            ? (precise
+                ? String(format:
+                    "前方車路最近邊約 %.1f 公尺，請留意",
+                    max(nearest ?? 0, 0))
+                : "附近有車路（定位或朝向誤差較大，距離僅供參考）")
             : "前方車路：未提示不代表無路口"
-        if !canExtend && hasRoad {
-            s.status = "poorGPS"
-            s.statusText = "附近可能有車道（定位精度不足）"
-            s.segments = []
-            s.displayRangeM = RoadAhead.Parameters.visionRangeM
-        }
         publish(s)
     }
 
     private func emit(status: String, text: String,
-                      accuracy: Double? = nil) {
+                      accuracy: Double? = nil,
+                      heading: Double? = nil,
+                      headingAcc: Double? = nil) {
         var s = RoadAhead.State()
         s.status = status; s.statusText = text
         s.accuracyM = accuracy
+        s.headingDeg = heading
+        s.headingAccuracyDeg = headingAcc
+        s.queryStatus = queryStatus
         publish(s, force: true)
+    }
+    private func flushPending() {
+        guard let pendingState else { return }
+        self.pendingState = nil
+        lastEmitAt = now
+        var s = pendingState; s.updatedUptime = now
+        state = s; onState?(s)
     }
     private func publish(_ s: RoadAhead.State, force: Bool = false) {
         // 節流發布（朝向更新頻繁），狀態變化即時
         if !force, s == state { return }
         if !force, now - lastEmitAt < 0.2,
            s.displayRangeM == state.displayRangeM,
-           s.status == state.status { state = s; return }
+           s.status == state.status {
+            // 節流不吞最後一筆：存 pending，計時器補送
+            pendingState = s; return
+        }
+        pendingState = nil
         lastEmitAt = now
-        state = s
-        onState?(s)
+        var out = s; out.updatedUptime = now
+        state = out
+        onState?(out)
     }
 }

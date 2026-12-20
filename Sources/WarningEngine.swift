@@ -1864,7 +1864,27 @@ final class WarningEngine: ObservableObject {
             as? Bool ?? false
         roadAheadService.onState = { [weak self] s in
             guard let self else { return }
+            let prev = self.roadAheadState
             self.roadAheadState = s
+            // map 診斷 log：狀態/最近邊/精度/朝向/查詢結果，
+            // 不記精確座標軌跡；變化才記不刷屏。
+            let nearBucket = s.nearestRoadM.map { Int($0) } ?? -1
+            let prevBucket = prev.nearestRoadM.map { Int($0) } ?? -1
+            if s.status != prev.status || nearBucket != prevBucket
+                || s.queryStatus != prev.queryStatus {
+                WebDiagnostics.shared.log(
+                    "map status=\(s.status) nearestEdgeM="
+                    + (s.nearestRoadM.map {
+                        String(format: "%.1f", $0) } ?? "-")
+                    + " accM=" + (s.accuracyM.map {
+                        String(format: "%.0f", $0) } ?? "-")
+                    + " headingDeg=" + (s.headingDeg.map {
+                        String(format: "%.0f", $0) } ?? "-")
+                    + " headingAccDeg=" + (s.headingAccuracyDeg.map {
+                        String(format: "%.0f", $0) } ?? "-")
+                    + " query=\(s.queryStatus)"
+                    + " rangeM=\(s.displayRangeM)")
+            }
             self.refreshSettingsSnapshot()
         }
         speedFusion.onEstimate = { [weak self] estimate in
@@ -2036,6 +2056,7 @@ final class WarningEngine: ObservableObject {
         pipEnabled = false
         arWallEnabled = false
         autoSpeedEnabled = false
+        roadAheadEnabled = false
         depthBackend = .yolo26Depth
         forceClearPiPState()
         // 清設定含撤銷校準宣稱：depthScale 本來就是 1.0 時
@@ -3483,8 +3504,12 @@ final class WarningEngine: ObservableObject {
             rightWallM: sideWalls.right.hasWall
                 ? sideWalls.right.distanceM : nil,
             sideWallAttitudeStatus: sideWalls.attitudeStatus,
-            roadRangeM: roadAheadState.displayRangeM,
-            roadSegments: roadAheadState.segments.prefix(24).map {
+            roadRangeM: (ProcessInfo.processInfo.systemUptime
+                - roadAheadState.updatedUptime <= 6)
+                ? roadAheadState.displayRangeM : 6.0,
+            roadSegments: ((ProcessInfo.processInfo.systemUptime
+                - roadAheadState.updatedUptime <= 6)
+                ? roadAheadState.segments : []).prefix(24).map {
                 $0.polygon.map { [$0.lat, $0.fwd] }
             }))
         let level: PiPController.WarningLevel

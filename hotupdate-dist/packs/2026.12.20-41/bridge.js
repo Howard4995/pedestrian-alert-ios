@@ -86,6 +86,11 @@
 
   /* ---------- BEV 鳥瞰圖（移植網頁版 drawBev，資料來自原生） ---------- */
   var BEV_RANGE = 6;
+  /* 視覺偵測封頂（P0 假覆蓋）：bev.rangeM 可為 10 只供前方
+     車路淡化顯示與比例尺；可見地面、藍色走廊、障礙位置
+     三路徑（3D/2D）一律封頂 6m，6-10m 只畫淡化道路 +
+     未偵測標籤，不得暗示該區已被偵測覆蓋。 */
+  var DETECT_CAP_M = 6;
   /* 前方車路（Overpass）：display-only，6-10m 未偵測留空，
      障礙永不畫到 6m 外；舊殼缺欄視為 off。 */
   function roadAheadOf(p) {
@@ -363,6 +368,7 @@
     var coef = Math.sqrt(aMax * aMax + bMax * bMax * sinRoll * sinRoll);
     var rows = poly.length / 2, prevDist = null;
     var nearD = null, nearLeft = null, nearRight = null;
+    var rowData = [];
     for (var i = 0; i < rows; i++) {
       var lp = poly[i], rp = poly[poly.length - 1 - i];
       if (!Array.isArray(lp) || lp.length !== 2 ||
@@ -384,6 +390,7 @@
           Math.abs(rp[0]) > 1.45 * coef * reach + 0.05 ||
           rp[0] - lp[0] > 2.3 * coef * reach + 0.05) return invalid;
       if (i === 0) { nearD = dist; nearLeft = lp[0]; nearRight = rp[0]; }
+      rowData.push({ dist: dist, left: lp[0], right: rp[0] });
       prevDist = dist;
     }
     /* 面積與繞向：左近→遠＋右遠→近的鞋帶和恆負；面積近零
@@ -405,11 +412,45 @@
     if (nearD < p.blindZoneM - 0.35 || nearD > p.blindZoneM + 0.45 ||
         nearRight < -corridorHalf || nearLeft > corridorHalf)
       return invalid;
-    return { ring: poly, nearD: nearD,
+    /* 封頂截斷：原生多邊形可延伸到 rangeM=10（車路顯示
+       範圍），但可見地面宣稱只到 DETECT_CAP_M。逐列保留
+       ≤封頂列，跨封頂處線性插值左右緣在封頂距離的值，
+       不整區 invalid（保留 6m 內真覆蓋），也不把亮區
+       畫進 6-10m 未偵測區。封頂內不足 2 列＝無可宣稱
+       覆蓋，invalid。 */
+    var capM = Math.min(rangeM, DETECT_CAP_M);
+    var cappedRows = [];
+    for (var ci = 0; ci < rowData.length; ci++) {
+      var row = rowData[ci];
+      if (row.dist <= capM + 0.001) {
+        cappedRows.push({ dist: Math.min(row.dist, capM),
+                          left: row.left, right: row.right });
+      } else {
+        var prevRow = rowData[ci - 1];
+        if (prevRow && prevRow.dist < capM) {
+          var t = (capM - prevRow.dist) / (row.dist - prevRow.dist);
+          cappedRows.push({
+            dist: capM,
+            left: prevRow.left + (row.left - prevRow.left) * t,
+            right: prevRow.right + (row.right - prevRow.right) * t
+          });
+        }
+        break;
+      }
+    }
+    if (cappedRows.length < 2) return invalid;
+    var cappedRing = cappedRows.map(function (r) {
+      return [r.left, r.dist];
+    }).concat(cappedRows.slice().reverse().map(function (r) {
+      return [r.right, r.dist];
+    }));
+    return { ring: cappedRing, nearD: nearD,
              left: [{ lat: nearLeft, dist: nearD }],
              right: [{ lat: nearRight, dist: nearD }] };
   }
   function groundVisiblePolygon(p, rangeM) {
+    /* 保守重建同封頂：rangeM=10 不得重建出 6m 外可見地面 */
+    rangeM = Math.min(rangeM, DETECT_CAP_M);
     if (!p.isRunning || !p.gateReady) return null;
     var tilt = p.tiltDeg, roll = p.rollDeg;
     if (!(tilt >= 50 && tilt <= 90) || Math.abs(roll) > 25) return null;
@@ -654,6 +695,9 @@
     var s = fitCanvas(cv), w = s.w, h = s.h;
     gl.viewport(0, 0, cv.width, cv.height);
     var rangeM = (p.bev && isNum(p.bev.rangeM)) ? p.bev.rangeM : BEV_RANGE;
+    /* rangeM=10 只擴車路顯示；偵測宣稱（可見地面/藍帶/
+       障礙）封頂 detectM=6m */
+    var detectM = Math.min(rangeM, DETECT_CAP_M);
     var corridorHalf = corridorHalfOf(p);  // 總寬 60cm 藍帶
     var ds = displayState(p);
     /* 相機：自己後上方 10m，俯視前方 3D 空間 */
@@ -673,10 +717,12 @@
     /* 地面：淺色底大平面（未覆蓋區） */
     g.quad([-14,0,3],[14,0,3],[14,0,-rangeM-14],[-14,0,-rangeM-14],
            rgba("#D6DADE", 1));
-    /* 可見地面多邊形（原生幾何）亮區 */
+    /* 可見地面多邊形（原生幾何）亮區：原生環在
+       nativeVisiblePolygon 內截斷至 6m，重建直接以
+       detectM 封頂 */
     var nativeVis = nativeVisiblePolygon(p, rangeM);
     var vis = nativeVis && !nativeVis.invalid ? nativeVis :
-      nativeVis ? null : groundVisiblePolygon(p, rangeM);
+      nativeVis ? null : groundVisiblePolygon(p, detectM);
     var ring = null;
     if (vis && vis.ring) ring = vis.ring;
     else if (vis) ring = vis.left.map(function (pt) { return [pt.lat, pt.dist]; })
@@ -693,9 +739,10 @@
               [vis.right[0].lat,0.02,-vis.right[0].dist],
               rgba("#E8D9B0", 0.85));
     }
-    /* 通道帶 */
+    /* 通道帶（藍色走廊）：封頂 detectM，不跟 rangeM
+       延伸進 6-10m 未偵測區 */
     if (ring) g.quad([-corridorHalf,0.025,0],[corridorHalf,0.025,0],
-      [corridorHalf,0.025,-rangeM],[-corridorHalf,0.025,-rangeM],
+      [corridorHalf,0.025,-detectM],[-corridorHalf,0.025,-detectM],
       rgba("#9CC4E8", 0.55));
     /* 車行路面多邊形（障礙層之下）：瀝青色半透明，
        6m 外淡化；朝向轉動由原生逐幀重投影座標即時跟隨。 */
@@ -720,9 +767,9 @@
                  [3.4,0.06,-6],[-3.4,0.06,-6],
                  rgba("#D99A2B", 0.95));
     }
-    /* 距離圈 3/6m：3D 地面圓弧線 */
+    /* 距離圈 3/6m：3D 地面圓弧線（不超封頂） */
     [3, 6].forEach(function (d) {
-      if (d > rangeM || !ring) return;
+      if (d > detectM || !ring) return;
       var prev = null;
       for (var a = -70; a <= 70; a += 5) {
         var rad = a * Math.PI / 180;
@@ -746,19 +793,23 @@
          （高封頂 3m），同空間比例畫薄板；位置用實際
          dist/lat，不走 tooClose 的 0.9m 近似。 */
       var isWall = isNum(o.heightM);
+      /* 障礙封頂 detectM（≤6m）：>6m 只在封頂邊緣作
+         標記（標籤「>6m ↑」），不推到實際 9.4m 等位置；
+         lat 由 bearing 推算時用封頂後 dist，不用原始
+         o.dist 放大橫向位置。 */
       if (isWall && o.dist != null) {
-        dist = clamp(o.dist, 0.3, 6);
+        dist = clamp(o.dist, 0.3, detectM);
         lat = clamp(o.lat == null ? 0 : o.lat, -3.4, 3.4);
       } else if (o.tooClose) {
         var br = clamp(o.bearing || 0, -60, 60) * Math.PI / 180;
         lat = Math.sin(br) * 0.9; dist = Math.cos(br) * 0.9;
       } else if (o.dist == null) {
         var a2 = clamp((o.bearing || 0) * Math.PI / 180, -1.05, 1.05);
-        lat = Math.sin(a2) * 6; dist = Math.cos(a2) * 6;
+        lat = Math.sin(a2) * detectM; dist = Math.cos(a2) * detectM;
       } else {
-        dist = Math.min(o.dist, 6);
+        dist = Math.min(o.dist, detectM);
         lat = o.lat == null ?
-          Math.sin(clamp(o.bearing||0,-60,60)*Math.PI/180) * o.dist : o.lat;
+          Math.sin(clamp(o.bearing||0,-60,60)*Math.PI/180) * dist : o.lat;
         lat = clamp(lat, -3.4, 3.4);
       }
       var hex = !p.gateReady ? "#BFC6CD" :
@@ -766,8 +817,17 @@
         o.level === "caution" ? "#D99A2B" :
         ds.green ? "#2E9E57" : "#8A939E";
       /* 近面錨定：盒中心前移 d/2，近面落在 dist 平面
-         （dist 是近面距離，不是盒中心）。 */
-      var centerDist = dist + dims.d / 2;
+         （dist 是近面距離，不是盒中心）。封頂邊緣標記
+         （dist 未知或 >detectM）另把盒遠面與地面帶遠緣
+         收在 detectM 內，不讓盒深伸進未偵測區；≤detectM
+         的真障礙維持近面錨定不移位。 */
+      var edgeMarker = !o.tooClose &&
+        (o.dist == null || o.dist > detectM);
+      var centerDist = edgeMarker ?
+        Math.min(dist + dims.d / 2, detectM - dims.d / 2) :
+        dist + dims.d / 2;
+      var bandFar = edgeMarker ?
+        Math.min(dist + dims.d, detectM) : dist + dims.d;
       /* 地面半透明不確定帶：半寬 safetyHalf（安全
          半寬），無安全資訊退盒寬一半；widthTruncated
          時透明度更低（真寬超出帶外未知）。 */
@@ -775,8 +835,8 @@
         dims.safetyHalf : dims.w / 2;
       g.quad([lat-bandHalf,0.035,-dist],
              [lat+bandHalf,0.035,-dist],
-             [lat+bandHalf,0.035,-dist-dims.d],
-             [lat-bandHalf,0.035,-dist-dims.d],
+             [lat+bandHalf,0.035,-bandFar],
+             [lat-bandHalf,0.035,-bandFar],
              rgba("#3A4652", o.widthTruncated ? 0.14 : 0.28));
       var height = dims.h;
       if (o.superClass === "person" && !isWall) {
@@ -871,7 +931,7 @@
       ctx.fillStyle = "rgba(60,70,80,.95)";
       ctx.fillText(legend, w - lw, 18.5);
       if (ring) [3, 6].forEach(function (d) {
-        if (d > rangeM) return;
+        if (d > detectM) return;
         var pt = project(0.15, 0, -d);
         if (pt) { ctx.font = "12px 'PingFang TC',sans-serif";
           ctx.fillStyle = "rgba(50,62,74,.95)";
@@ -915,9 +975,11 @@
       if (o.dist == null) {
         ctx.fillStyle = "#333"; ctx.font = "700 13px sans-serif";
         ctx.fillText("距離未知", pt[0], pt[1] - 14);
-      } else if (o.dist > rangeM) {
+      } else if (o.dist > detectM) {
+        /* rangeM=10 時標籤仍是 >6m（封頂邊緣標記），
+           不是 >10m、也不把障礙推到實際遠距位置 */
         ctx.fillStyle = "#333"; ctx.font = "700 11px sans-serif";
-        ctx.fillText(">" + rangeM + "m ↑", pt[0], pt[1] - 14);
+        ctx.fillText(">" + detectM + "m ↑", pt[0], pt[1] - 14);
       }
       if (o.lat == null && o.dist != null) {
         ctx.fillStyle = "#333"; ctx.font = "700 11px sans-serif";
@@ -1001,20 +1063,24 @@
     ctx.setTransform(s.dpr, 0, 0, s.dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
     var rangeM = (p.bev && isNum(p.bev.rangeM)) ? p.bev.rangeM : BEV_RANGE;
+    /* 同 3D：rangeM=10 只供車路比例尺，偵測宣稱封頂
+       detectM=6m（可見地面/藍帶/障礙） */
+    var detectM = Math.min(rangeM, DETECT_CAP_M);
     var corridorHalf = corridorHalfOf(p);  // 總寬 60cm 藍帶
     var egoX = w / 2, egoY = h - 30;
     var scale = Math.min(w / 7.6, Math.max(0, h - 56) / (rangeM + 0.6));
     if (!(scale > 0) || !isFinite(scale)) scale = 0.01;
-    var R = rangeM * scale;
+    var R = detectM * scale;  // 封頂半徑，勿用 rangeM
     var ds = displayState(p);
     function toXY(lat, dist) {
       return [egoX + lat * scale, egoY - dist * scale];
     }
-    /* 實際地面可見多邊形：原生優先、保守重建次之；
+    /* 實際地面可見多邊形：原生優先（環內截斷至 6m）、
+       保守重建次之（以 detectM 封頂）；
        算不出/閘門關/原生資料衝突 = 全暗不宣稱 */
     var nativeVis = nativeVisiblePolygon(p, rangeM);
     var vis = nativeVis && !nativeVis.invalid ? nativeVis :
-      nativeVis ? null : groundVisiblePolygon(p, rangeM);
+      nativeVis ? null : groundVisiblePolygon(p, detectM);
     var visPoly = null;
     if (vis && vis.ring) {
       visPoly = vis.ring.map(function (pt) { return toXY(pt[0], pt[1]); });
@@ -1081,7 +1147,7 @@
     });
     ctx.setLineDash([]);
     [3, 6].forEach(function (d) {
-      if (d > rangeM) return;
+      if (d > detectM) return;
       ctx.strokeStyle = "rgba(80,95,110,.70)"; ctx.lineWidth = 1.4;
       ctx.beginPath(); ctx.arc(egoX, egoY, d * scale, Math.PI, 2 * Math.PI);
       ctx.stroke();
@@ -1119,7 +1185,7 @@
       ctx.font = "12px 'PingFang TC',sans-serif";
       ctx.textAlign = "left"; ctx.textBaseline = "middle";
       if (visPoly) [3, 6].forEach(function (d) {
-        if (d <= rangeM) ctx.fillText(d + "m", egoX + 6, egoY - d * scale);
+        if (d <= detectM) ctx.fillText(d + "m", egoX + 6, egoY - d * scale);
       });
       /* 圖例：亮/黃/暗語意誠實標示，保守估計不冒充精確覆蓋 */
       ctx.font = "11px 'PingFang TC',sans-serif";
@@ -1226,16 +1292,22 @@
         ctx.closePath(); ctx.fill();
         drawObstacle2D(x, y, o, isTarget);
       } else if (o.dist == null) {
+        /* 距離未知：封頂半徑 R=detectM*scale 邊緣標記，
+           不跟 rangeM=10 推到近 10m 處 */
         var a2 = clamp((o.bearing || 0) * Math.PI / 180, -1.05, 1.05);
         x = egoX + Math.sin(a2) * (R - 14); y = egoY - Math.cos(a2) * (R - 14);
         drawObstacle2D(x, y, o, isTarget);
         ctx.fillStyle = "#333"; ctx.font = "700 15px sans-serif"; ctx.textAlign = "center";
         ctx.textBaseline = "middle"; ctx.fillText("距離未知", x, y + 28);
         ctx.textAlign = "left";
-      } else if (o.dist > rangeM) {
-        x = clamp(egoX + (o.lat == null ? Math.sin(clamp(o.bearing||0,-60,60)*Math.PI/180)*rangeM : o.lat) * scale, 44, w - 44); y = 64;
+      } else if (o.dist > detectM) {
+        /* >6m（rangeM=10 時）：封頂邊緣 y=egoY-6m*scale
+           標記 + 「>6m ↑」，不畫到實際 9.4m 位置、
+           不推到畫面頂部冒充遠距定位 */
+        x = clamp(egoX + (o.lat == null ? Math.sin(clamp(o.bearing||0,-60,60)*Math.PI/180)*detectM : o.lat) * scale, 44, w - 44);
+        y = egoY - R;
         drawObstacle2D(x, y, o, isTarget);
-        ctx.fillStyle="#333"; ctx.font="700 11px sans-serif"; ctx.textAlign="center"; ctx.fillText(">" + rangeM + "m ↑", x, y - 34); ctx.textAlign="left";
+        ctx.fillStyle="#333"; ctx.font="700 11px sans-serif"; ctx.textAlign="center"; ctx.fillText(">" + detectM + "m ↑", x, y - 34); ctx.textAlign="left";
       } else {
         var rawX = egoX + (o.lat == null ? Math.sin(clamp(o.bearing||0,-60,60)*Math.PI/180)*o.dist : o.lat) * scale;
         x = clamp(rawX, 44, w - 44); y = clamp(egoY - o.dist * scale, 44, h - 44);
@@ -1805,19 +1877,22 @@ drawObstacle2D(x, y, o, isTarget);
           !isStr(raV.status) || raV.status.length > 32 ||
           !isNum(raV.displayRangeM) ||
           (raV.displayRangeM !== 6 && raV.displayRangeM !== 10) ||
-          !Array.isArray(raV.segments) || raV.segments.length > 24)
-        return false;
+          !Array.isArray(raV.segments) || raV.segments.length > 24) {
+        p.roadAhead = null;  // display-only 畸形只降級道路層
+      } else {
       for (var ri = 0; ri < raV.segments.length; ri++) {
         var polyV = raV.segments[ri];
         if (!Array.isArray(polyV) || polyV.length < 3 ||
-            polyV.length > 8) return false;
+            polyV.length > 8) { p.roadAhead = null; break; }
         for (var rj = 0; rj < polyV.length; rj++) {
           var qv = polyV[rj];
           if (!Array.isArray(qv) || qv.length !== 2 ||
               !isNum(qv[0]) || qv[0] < -10 || qv[0] > 10 ||
-              !isNum(qv[1]) || qv[1] < -0.5 || qv[1] > 10)
-            return false;
+              !isNum(qv[1]) || qv[1] < -0.5 || qv[1] > 10) {
+              p.roadAhead = null; break;
+            }
         }
+      }
       }
     }
     if ("warnTargetId" in p && !(p.warnTargetId == null ||

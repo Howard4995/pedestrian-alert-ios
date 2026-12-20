@@ -1544,6 +1544,11 @@ private final class PiPRadarView: UIView {
         let w = bounds.width, h = bounds.height
         guard w > 40, h > 40 else { return }
         let rangeM = state.roadRangeM == 10 ? 10.0 : 6.0
+        // 視覺偵測上限 6m（P0 假覆蓋）：rangeM=10 只為
+        // 容納 6–10m 道路地圖淡化層；藍色走廊與未知
+        // 距離障礙一律封頂 detectedRangeM，不得暗示
+        // 6m 以外已偵測/安全。
+        let detectedRangeM = min(rangeM, 6.0)
         let egoX = w / 2, egoY = h - 28
         // 橫式窗：上方小字橫幅約 40pt，遠端正方體需
         // 向上留頭部空間，比例以高度為準不溢出橫幅。
@@ -1553,12 +1558,13 @@ private final class PiPRadarView: UIView {
         ctx.setFillColor(UIColor(red: 0.914, green: 0.922, blue: 0.933, alpha: 1).cgColor)
         ctx.fill(bounds)
         let live = state.isRunning && !state.stale
-        // 通道帶
+        // 通道帶（封頂 6m：6–10m 只有後繪道路淡化層
+        // 與「未偵測」標籤，不畫藍色已偵測走廊）
         ctx.setFillColor(UIColor(red: 0.43, green: 0.67, blue: 0.88, alpha: live ? 0.30 : 0.12).cgColor)
         ctx.fill(CGRect(x: egoX - GroundGeometry.corridorHalfWidthM * scale,
-                        y: egoY - rangeM * scale,
+                        y: egoY - detectedRangeM * scale,
                         width: GroundGeometry.corridorWidthM * scale,
-                        height: rangeM * scale))
+                        height: detectedRangeM * scale))
         // 車行路面（障礙下層）；6-10m 未偵測留空
         if live, rangeM > 6 {
             for poly in state.roadSegments.prefix(24)
@@ -1629,9 +1635,12 @@ private final class PiPRadarView: UIView {
                     x = min(max(egoX + lat * scale, 44), w - 44)
                     y = min(max(egoY - min(dist, 6.0) * scale, 96), h - 40)
                 } else {
+                    // 未知距離：只知方位，封頂在 6m 偵測
+                    // 邊界內側，不得推到 rangeM（10m）冒充
+                    // 已定位在未偵測區。
                     let a = min(max(o.bearingDeg * .pi / 180, -1.05), 1.05)
-                    x = egoX + sin(a) * (rangeM * scale - 14)
-                    y = egoY - cos(a) * (rangeM * scale - 14)
+                    x = egoX + sin(a) * (detectedRangeM * scale - 14)
+                    y = egoY - cos(a) * (detectedRangeM * scale - 14)
                 }
                 // 三軸薄盒（右牆維修 B，與主雷達同表）：
                 // unknown w=clamp(widthM,.15,4) nil->0.45、

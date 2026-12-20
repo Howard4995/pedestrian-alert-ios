@@ -32,6 +32,11 @@
   sdist 並記錄 pip freeze；見該檔註解，不要假裝已鎖全）
 - ci/ExportOptions-*.plist：維持空佔位（簽名管線未啟用）
 - ci/PrivacyInfo.xcprivacy 與 AppIcon 1024 PNG 存在且內容正確
+  （PrivacyInfo：不追蹤、無 tracking domains；蒐集宣告恰一筆
+  PreciseLocation，linked=false、tracking=false、purpose 恰
+  [AppFunctionality]——前方車路開啟時座標四捨五入小數 5 位送
+  Overpass、不附帳號/裝置 ID；刪宣告/改 linked/tracking/
+  purpose/多蒐集一類都紅，不得回退成「不蒐集」假宣告）
 - Sources/App 唯讀檢查（不改 Sources/App）：無
   #if/#elseif FEATURE_PIP 閘門殘留（PiP 由運行時開關控制）、
   pipEnabled 型別/預設值/載入預設恰 false（翻預設即紅）、
@@ -1405,25 +1410,71 @@ def check_export_options():
                 "placeholder for com.howard.pedestrian")
 
 
+# 蒐集宣告恰一筆精確位置（前方車路 RoadAhead：開關預設關，
+# 開啟且偵測中座標四捨五入小數 5 位約 1.1m 送 Overpass，
+# 不附帳號/裝置 ID、不存軌跡）。Apple 格式：每筆 dict 含
+# NSPrivacyCollectedDataType / ...Linked（bool）/
+# ...Tracking（bool）/ ...Purposes（字串陣列）。
+# linked=false：不與身分連結；tracking=false：非跨 App 追蹤；
+# purpose 恰 AppFunctionality。整筆逐值相等才綠——刪宣告
+# 回退「不蒐集」、linked/tracking 翻 true、多加 purpose 或
+# 多蒐集一類（欄位增減亦然）都紅。
+EXPECTED_COLLECTED_DATA_TYPES = [{
+    "NSPrivacyCollectedDataType":
+        "NSPrivacyCollectedDataTypePreciseLocation",
+    "NSPrivacyCollectedDataTypeLinked": False,
+    "NSPrivacyCollectedDataTypeTracking": False,
+    "NSPrivacyCollectedDataTypePurposes": [
+        "NSPrivacyCollectedDataTypePurposeAppFunctionality"],
+}]
+
+
+def privacy_manifest_errors(d: dict) -> list:
+    """PrivacyInfo 內容檢查（mutation 可測）。"""
+    errs = []
+    if d.get("NSPrivacyTracking") is not False:
+        errs.append("PrivacyInfo NSPrivacyTracking must be false")
+    if d.get("NSPrivacyTrackingDomains") != []:
+        errs.append(
+            "PrivacyInfo NSPrivacyTrackingDomains must be [] "
+            f"(got {d.get('NSPrivacyTrackingDomains')!r}; "
+            "no tracking, Overpass is app functionality, "
+            "not a tracking domain)")
+    collected = d.get("NSPrivacyCollectedDataTypes")
+    if collected != EXPECTED_COLLECTED_DATA_TYPES:
+        errs.append(
+            f"PrivacyInfo collected data types={collected!r} "
+            f"!= {EXPECTED_COLLECTED_DATA_TYPES!r} (exactly "
+            "one PreciseLocation entry, linked=false, "
+            "tracking=false, purposes=[AppFunctionality]; "
+            "road-ahead sends 5-decimal coordinates to "
+            "Overpass when enabled, so an empty declaration "
+            "would be false)")
+    accessed = {
+        e.get("NSPrivacyAccessedAPIType"): sorted(
+            e.get("NSPrivacyAccessedAPITypeReasons") or [])
+        for e in d.get("NSPrivacyAccessedAPITypes") or []}
+    expected = {
+        "NSPrivacyAccessedAPICategoryUserDefaults": ["CA92.1"],
+        "NSPrivacyAccessedAPICategorySystemBootTime": ["35F9.1"]}
+    if accessed != expected:
+        errs.append(
+            f"PrivacyInfo accessed APIs={accessed} != {expected}")
+    return errs
+
+
 def check_privacy_and_icon():
     p = ROOT / "ci/PrivacyInfo.xcprivacy"
     if not p.is_file():
         err("missing ci/PrivacyInfo.xcprivacy")
     else:
-        d = plistlib.loads(p.read_bytes())
-        if d.get("NSPrivacyTracking") is not False:
-            err("PrivacyInfo NSPrivacyTracking must be false")
-        if d.get("NSPrivacyCollectedDataTypes"):
-            err("PrivacyInfo collected data types must be empty")
-        accessed = {
-            e.get("NSPrivacyAccessedAPIType"): sorted(
-                e.get("NSPrivacyAccessedAPITypeReasons") or [])
-            for e in d.get("NSPrivacyAccessedAPITypes") or []}
-        expected = {
-            "NSPrivacyAccessedAPICategoryUserDefaults": ["CA92.1"],
-            "NSPrivacyAccessedAPICategorySystemBootTime": ["35F9.1"]}
-        if accessed != expected:
-            err(f"PrivacyInfo accessed APIs={accessed} != {expected}")
+        try:
+            d = plistlib.loads(p.read_bytes())
+        except Exception as exc:
+            err(f"PrivacyInfo is not a valid plist: {exc}")
+        else:
+            for e in privacy_manifest_errors(d):
+                err(e)
     icon = ROOT / "ci/Assets.xcassets/AppIcon.appiconset/icon-1024.png"
     contents = ROOT / "ci/Assets.xcassets/AppIcon.appiconset/Contents.json"
     if not icon.is_file() or not contents.is_file():

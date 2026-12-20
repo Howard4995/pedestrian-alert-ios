@@ -3,7 +3,16 @@
 <!--
   Privacy manifest（隨 bundle 出貨，project.yml 以 resources 引用本檔）。
   內容須與程式實際行為一致，改行為先改這裡：
-  - 不追蹤、不蒐集任何資料：影像只在本機處理、不上傳（見 NSCameraUsageDescription）。
+  - 不追蹤（NSPrivacyTracking=false、無 tracking domains）。
+  - 影像只在本機處理、不上傳（見 NSCameraUsageDescription）。
+  - 唯一蒐集宣告：精確位置（NSPrivacyCollectedDataTypePreciseLocation）。
+    前方車路（RoadAhead）開關預設關；使用者開啟且偵測中才定位，
+    座標四捨五入小數 5 位（約 1.1m，仍屬 Apple 定義的 precise）
+    送 OpenStreetMap Overpass（overpass-api.de）查前方車行路面，
+    不附帳號/裝置 ID、不存軌跡。故 linked=false（不與身分連結）、
+    tracking=false（非跨 App/網站追蹤）、purpose 僅
+    AppFunctionality（前方車路顯示）。關閉開關即不定位、不送座標；
+    日後若改送出內容/對象/用途，須同步改本宣告。
   - Required-reason API 兩類，皆為程式現行實際使用：
     * UserDefaults（WarningEngine 設定、HotUpdate A/B 槽指標）→ CA92.1
       （存取自己 App 的 defaults）
@@ -19,7 +28,20 @@
 	<key>NSPrivacyTrackingDomains</key>
 	<array/>
 	<key>NSPrivacyCollectedDataTypes</key>
-	<array/>
+	<array>
+		<dict>
+			<key>NSPrivacyCollectedDataType</key>
+			<string>NSPrivacyCollectedDataTypePreciseLocation</string>
+			<key>NSPrivacyCollectedDataTypeLinked</key>
+			<false/>
+			<key>NSPrivacyCollectedDataTypeTracking</key>
+			<false/>
+			<key>NSPrivacyCollectedDataTypePurposes</key>
+			<array>
+				<string>NSPrivacyCollectedDataTypePurposeAppFunctionality</string>
+			</array>
+		</dict>
+	</array>
 	<key>NSPrivacyAccessedAPITypes</key>
 	<array>
 		<dict>
