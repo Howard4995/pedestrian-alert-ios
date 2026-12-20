@@ -18,6 +18,7 @@ final class WebDiagnostics: ObservableObject {
     @Published private(set) var documentURL = "（尚無）"
     @Published private(set) var readyState = "未 ready"
     @Published private(set) var ackState = "未 ack"
+    @Published private(set) var hotUpdateState = "（尚無）"
 
     private let logger = Logger(subsystem: "pedestrian.native",
                                 category: "WebBridge")
@@ -87,6 +88,12 @@ final class WebDiagnostics: ObservableObject {
         log("ready=\(state)")
     }
 
+    func setHotUpdate(_ state: String) {
+        hotUpdateState = state
+        exportDirty = true
+        log("hotUpdate=\(state)")
+    }
+
     func setAck(_ state: String) {
         ackState = state
         log("ack=\(state)")
@@ -105,6 +112,7 @@ final class WebDiagnostics: ObservableObject {
         document URL: \(documentURL)
         ready 狀態: \(readyState)
         ack 狀態: \(ackState)
+        熱更新: \(hotUpdateState)
         ---
         """
         out += "\n" + lines.joined(separator: "\n")
