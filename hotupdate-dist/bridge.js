@@ -776,7 +776,7 @@
     var mute = $("btnMute");
     var rem = muted ? Math.max(1, remaining || 0) : 0;
     mute.textContent = pending ? (muted ? "靜音中…" : "取消中…") :
-      muted ? "靜音中" + rem + "秒" : "靜音30秒";
+      muted ? "剩" + rem + "秒" : "靜音30秒";
     mute.setAttribute("aria-label", pending ?
       (muted ? "靜音送出中，等待原生確認" : "取消靜音送出中，等待原生確認") :
       muted ? "靜音中，剩 " + rem + " 秒，點按取消靜音（只擋聲音，不擋震動）" :
@@ -1225,11 +1225,11 @@
         '<div class="nearest-sub">' + esc(sub) + '</div></span>';
       paintStartButton(wasRunning, false);
       var mute = $("btnMute");
-      mute.textContent = "靜音狀態未知";
+      mute.textContent = "靜音未知";
       mute.className = "btn side";
       mute.disabled = true;
       mute.setAttribute("aria-pressed", "false");
-      mute.setAttribute("aria-label", "靜音狀態未知，狀態更新中斷");
+      mute.setAttribute("aria-label", "靜音未知，狀態更新中斷");
       var sheetStop = $("btnSheetStop");
       /* P0 凍結/未啟動/stale 停止永遠可用（原生實際狀態未知） */
       sheetStop.textContent = "停止";
@@ -1295,6 +1295,7 @@
     wrapEl.classList.toggle("danger", p.gateReady && ds.eff === "danger");
     wrapEl.classList.toggle("caution", p.gateReady && ds.eff === "caution");
     wrapEl.classList.toggle("paused", p.isRunning && !p.gateReady);
+    $("wrap").classList.toggle("preview-on", !!(p.isRunning && p.settings && p.settings.previewOn));
     $("idleMsg").classList.toggle("hidden", !!p.isRunning);
 
     /* P1 傾角覆蓋以原生裁決為準，不自行判定：payload 的 tiltValid 是
