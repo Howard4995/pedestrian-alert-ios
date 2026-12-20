@@ -262,7 +262,9 @@ def drop_measured_width(min_lat, max_lat):
     return clamp(span, 0.05, 12.0)
 
 
-def in_corridor_interval(lo, hi, corridor_half=0.6):
+def in_corridor_interval(lo, hi, corridor_half=0.3):
+    # 走廊總寬 60cm（Howard 2026-12-20）：半寬 0.3m，
+    # 決策區間進入 ±0.3m 線內才算進走廊提示。
     return hi >= -corridor_half and lo <= corridor_half
 
 
@@ -369,9 +371,10 @@ class SidePlaneTest(unittest.TestCase):
             ob["halfWidth"],
             clamp((pct(sl, 0.90) - pct(sl, 0.10)) / 2 + 0.10,
                   0.15, 0.35), places=9)
-        # 區間侵入走廊 -> inCorridor
-        self.assertTrue(in_corridor_interval(ob["latLo"],
-                                             ob["latHi"]))
+        # 牆心 0.65、區間在 60cm 走廊（±0.3）外 ->
+        # 不進走廊提示（側邊 caution 另由等級判定）
+        self.assertFalse(in_corridor_interval(ob["latLo"],
+                                              ob["latHi"]))
 
     def test_tier_b_inner_below_035_full_core(self):
         depths, lats = wall_pixels(0.5)
@@ -409,8 +412,10 @@ class SidePlaneTest(unittest.TestCase):
                              inner)
         self.assertFalse(ob["blocksAhead"])
         self.assertFalse(ob["maxCautionOnly"])
-        self.assertTrue(in_corridor_interval(ob["latLo"],
-                                             ob["latHi"]))
+        # 牆心 0.5、決策區間下界約 0.32，未進 60cm
+        # 走廊線（±0.3）-> 不進走廊；側擋旗標仍封右側
+        self.assertFalse(in_corridor_interval(ob["latLo"],
+                                              ob["latHi"]))
 
     def test_central_tier_b_left_wall_blocks_left(self):
         depths, lats = wall_pixels(-0.5)
@@ -472,11 +477,15 @@ class SidePlaneTest(unittest.TestCase):
 
 class IntervalAndWidthTest(unittest.TestCase):
     def test_interval_corridor_overlap(self):
+        # 60cm 走廊（±0.3）：貼線算進、線外不進
+        self.assertFalse(in_corridor_interval(0.31, 2.0))
+        self.assertTrue(in_corridor_interval(0.30, 2.0))
+        self.assertTrue(in_corridor_interval(0.1, 0.5))
+        self.assertFalse(in_corridor_interval(-2.0, -0.31))
+        self.assertTrue(in_corridor_interval(-2.0, -0.30))
+        # 物體中心在線外但身體區間跨進線內 -> 提示
+        self.assertTrue(in_corridor_interval(0.5 - 0.2, 0.5 + 0.2))
         self.assertFalse(in_corridor_interval(0.7, 2.0))
-        self.assertTrue(in_corridor_interval(0.5, 2.0))
-        self.assertTrue(in_corridor_interval(0.6, 2.0))
-        self.assertFalse(in_corridor_interval(-2.0, -0.7))
-        self.assertTrue(in_corridor_interval(-2.0, -0.6))
 
     def test_width_m_not_half_width_times_two(self):
         # 一般未知障礙：實測跨度 0.3，halfWidth 安全公式

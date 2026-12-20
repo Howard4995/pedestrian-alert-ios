@@ -1463,7 +1463,7 @@ final class DepthEstimator {
     /// 未知障礙掃描（相容入口）：只回區塊清單。不可評估與
     /// 淨空同為 []，新呼叫端請用 unknownObstaclesDetailed。
     func unknownObstacles(in map: DepthMap,
-                          corridorHalfM: Double = 0.6,
+                          corridorHalfM: Double = GroundGeometry.corridorHalfWidthM,
                           maxCount: Int = 3,
                           session: Int? = nil,
                           now: TimeInterval = Date().timeIntervalSince1970,
@@ -1522,7 +1522,7 @@ final class DepthEstimator {
     /// 自癒＋resetUnknownObstacleScanGate() 手動重置。
     func unknownObstaclesDetailed(
         in map: DepthMap,
-        corridorHalfM: Double = 0.6,
+        corridorHalfM: Double = GroundGeometry.corridorHalfWidthM,
         maxCount: Int = 3,
         session: Int? = nil,
         now: TimeInterval = Date().timeIntervalSince1970,
@@ -1733,8 +1733,12 @@ final class DepthEstimator {
                 let inFootprint = expectedHorizontal <= 6.5
                     && abs(expectedLat) <= laneHalfM
                 // 車道索引：0 左 / 1 中 / 2 右（預期地面 lat）。
-                let lane = expectedLat < -corridorHalfM ? 0
-                    : (expectedLat > corridorHalfM ? 2 : 1)
+                // 覆蓋切分用身體覆蓋半寬 ±0.6，不隨提示走廊
+                // 60cm 縮窄放寬中央車道 evaluable 閘門。
+                let coverageHalfM = max(
+                    corridorHalfM, GroundGeometry.coverageHalfWidthM)
+                let lane = expectedLat < -coverageHalfM ? 0
+                    : (expectedLat > coverageHalfM ? 2 : 1)
                 if inFootprint {
                     corridorFootprint += 1
                     laneFootprint[lane] += 1

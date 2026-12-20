@@ -78,7 +78,7 @@ struct WebUIPayload: Encodable {
     /// BEV 鳥瞰圖參數（rangeM/corridorHalfM 對齊 bridge.js 與 ContentView）。
     struct BEV: Encodable {
         var rangeM: Double = 6.0
-        var corridorHalfM: Double = 0.6
+        var corridorHalfM: Double = GroundGeometry.corridorHalfWidthM
         var hfovDeg: Double
         var blindZoneM: Double
         var gateReady: Bool
@@ -548,7 +548,8 @@ extension WarningEngine {
                             walkSpeed: clampFin(walkSpeed, 0.6, 2.2, 2),
                             previewOn: previewOn, soundOn: soundOn,
                             vibrationOn: vibrationOn, depthOn: depthOn),
-            bev: .init(hfovDeg: clampFin(hfovDeg, 10, 180, 1),
+            bev: .init(corridorHalfM: GroundGeometry.corridorHalfWidthM,
+                       hfovDeg: clampFin(hfovDeg, 10, 180, 1),
                        blindZoneM: clampFin(blindZoneM, 0, 99, 2),
                        gateReady: state.gateReady,
                        visiblePolygon: visiblePolygon),

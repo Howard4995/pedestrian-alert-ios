@@ -1552,8 +1552,10 @@ private final class PiPRadarView: UIView {
         let live = state.isRunning && !state.stale
         // 通道帶
         ctx.setFillColor(UIColor(red: 0.43, green: 0.67, blue: 0.88, alpha: live ? 0.30 : 0.12).cgColor)
-        ctx.fill(CGRect(x: egoX - 0.6 * scale, y: egoY - rangeM * scale,
-                        width: 1.2 * scale, height: rangeM * scale))
+        ctx.fill(CGRect(x: egoX - GroundGeometry.corridorHalfWidthM * scale,
+                        y: egoY - rangeM * scale,
+                        width: GroundGeometry.corridorWidthM * scale,
+                        height: rangeM * scale))
         // 距離圈
         ctx.setStrokeColor(UIColor(red: 0.31, green: 0.37, blue: 0.43, alpha: 0.7).cgColor)
         ctx.setLineWidth(1.4)

@@ -85,7 +85,18 @@
   var lastSpeedChipHtml = "";
 
   /* ---------- BEV 鳥瞰圖（移植網頁版 drawBev，資料來自原生） ---------- */
-  var BEV_RANGE = 6, CORRIDOR_HALF = 0.6;  // 預設；render 以 payload.bev 為準
+  var BEV_RANGE = 6;
+  /* 走廊總寬 60cm（Howard 2026-12-20）：半寬 0.3m。舊殼
+     payload 仍送 ±0.6，熱更新先把藍帶封頂 60cm；原生提示
+     判定同步改 ±0.3 須簽 v1.28，舊殼期間提示仍較早觸發，
+     不會漏報、只會比藍線早。 */
+  var CORRIDOR_HALF = 0.3;
+  function corridorHalfOf(p) {
+    var raw = (p.bev && isNum(p.bev.corridorHalfM) &&
+        p.bev.corridorHalfM > 0 && p.bev.corridorHalfM <= 3) ?
+      p.bev.corridorHalfM : CORRIDOR_HALF;
+    return Math.min(raw, CORRIDOR_HALF);
+  }
   function fitCanvas(cv) {
     var r = cv.getBoundingClientRect();
     var dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -325,9 +336,11 @@
     var height = (p.settings && isNum(p.settings.phoneHeightM) &&
         p.settings.phoneHeightM >= 0.8 && p.settings.phoneHeightM <= 1.4) ?
       p.settings.phoneHeightM : 1.4;
-    var corridorHalf = (p.bev && isNum(p.bev.corridorHalfM) &&
-        p.bev.corridorHalfM > 0 && p.bev.corridorHalfM <= 3) ?
-      p.bev.corridorHalfM : CORRIDOR_HALF;
+    /* 多邊形真偽驗證的覆蓋半寬與提示走廊分開：前緣須與
+       ±0.6m 覆蓋帶相交才算同源；提示走廊已縮為 ±0.3m，
+       若拿 0.3 驗 roll 側偏多邊形會誤殺整片可見地面。
+       綠燈另有原生盲區/橫向視野閘門把關。 */
+    var corridorHalf = Math.max(corridorHalfOf(p), 0.6);
     /* 範圍物理上限：地面點到鏡頭的斜距 sqrt(dist²+h²) 乘上
        橫向射線斜率。aMax=tan(hfov/2)；roll 使長邊視野混入
        橫向，bMax 以直向比例 aMax×1280/720 估（追隨原生有效
@@ -379,7 +392,7 @@
        至多盲區外一列（掃描 max +0.20m），更遠代表多邊形與
        盲區不同源/過期，整區不宣稱而非只畫遠處假裝近處未知
        已標示。前緣區間須與走廊相交：合法首列恆交走廊
-       （roll 側邊條最偏仍交 ±0.6m），整段偏在走廊外卻以
+       （roll 側邊條最偏仍交 ±0.6m 覆蓋帶），整段偏在走廊外卻以
        nearD 錨定近盲區扇形/綠色前置是假宣稱。 */
     if (nearD < p.blindZoneM - 0.35 || nearD > p.blindZoneM + 0.45 ||
         nearRight < -corridorHalf || nearLeft > corridorHalf)
@@ -633,8 +646,7 @@
     var s = fitCanvas(cv), w = s.w, h = s.h;
     gl.viewport(0, 0, cv.width, cv.height);
     var rangeM = (p.bev && isNum(p.bev.rangeM)) ? p.bev.rangeM : BEV_RANGE;
-    var corridorHalf = (p.bev && isNum(p.bev.corridorHalfM)) ?
-      p.bev.corridorHalfM : CORRIDOR_HALF;
+    var corridorHalf = corridorHalfOf(p);  // 總寬 60cm 藍帶
     var ds = displayState(p);
     /* 相機：自己後上方 10m，俯視前方 3D 空間 */
     var eye = [0, 10.0, 2.8], center = [0, 0.2, -2.0];
@@ -819,8 +831,8 @@
     if (p.isRunning) {
       ctx.font = "11px 'PingFang TC',sans-serif";
       var legend = ring ?
-        (vis && vis.ring ? "亮區=地面可見（原生幾何）·暗區=未覆蓋" :
-         "亮區=地面可見（保守）·暗區=未覆蓋") :
+        (vis && vis.ring ? "亮區=可見·暗區=未覆蓋·藍帶60cm" :
+         "亮區=可見（保守）·暗區=未覆蓋·藍帶60cm") :
         "地面可見區未知，不宣稱覆蓋";
       var lw = Math.min(ctx.measureText(legend).width + 12, w - aw - 24);
       ctx.fillStyle = "rgba(255,255,255,.78)";
@@ -941,8 +953,7 @@
     ctx.setTransform(s.dpr, 0, 0, s.dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
     var rangeM = (p.bev && isNum(p.bev.rangeM)) ? p.bev.rangeM : BEV_RANGE;
-    var corridorHalf = (p.bev && isNum(p.bev.corridorHalfM)) ?
-      p.bev.corridorHalfM : CORRIDOR_HALF;
+    var corridorHalf = corridorHalfOf(p);  // 總寬 60cm 藍帶
     var egoX = w / 2, egoY = h - 30;
     var scale = Math.min(w / 7.6, Math.max(0, h - 56) / (rangeM + 0.6));
     if (!(scale > 0) || !isFinite(scale)) scale = 0.01;
@@ -1039,8 +1050,8 @@
       ctx.font = "11px 'PingFang TC',sans-serif";
       ctx.fillStyle = "rgba(255,255,255,.78)";
       var legend = visPoly ?
-        (vis && vis.ring ? "亮區=地面可見（原生幾何）·暗區=未覆蓋" :
-         "亮區=地面可見（保守）·暗區=未覆蓋") :
+        (vis && vis.ring ? "亮區=可見·暗區=未覆蓋·藍帶60cm" :
+         "亮區=可見（保守）·暗區=未覆蓋·藍帶60cm") :
         "地面可見區未知，不宣稱覆蓋";
       var lw = Math.min(ctx.measureText(legend).width + 12, w - 12);
       ctx.fillRect(w - lw - 6, 6, lw, 20);

@@ -187,7 +187,7 @@ final class ARKitWallDetector: NSObject, ARSessionDelegate {
         }
     }
 
-    /// 牆面多邊形 ∩ 走廊（|lat|≤0.6）∩ 身體高度帶，取最小
+    /// 牆面多邊形 ∩ 走廊（|lat|≤0.3，總寬 60cm）∩ 身體高度帶，取最小
     /// forward。不可用 anchor center 距離或無限平面垂距
     /// （側牆/身後牆會誤報）。
     private static func evaluateWall(
@@ -247,8 +247,8 @@ final class ARKitWallDetector: NSObject, ARSessionDelegate {
             return out
         }
         poly = clip(poly) { simd_dot($0 - p, f) - 0.05 }
-        poly = clip(poly) { 0.6 - simd_dot($0 - p, r) }
-        poly = clip(poly) { 0.6 + simd_dot($0 - p, r) }
+        poly = clip(poly) { GroundGeometry.corridorHalfWidthM - simd_dot($0 - p, r) }
+        poly = clip(poly) { GroundGeometry.corridorHalfWidthM + simd_dot($0 - p, r) }
         poly = clip(poly) { ($0.y - p.y) + 1.05 }
         poly = clip(poly) { 0.9 - ($0.y - p.y) }
         guard !poly.isEmpty else { return nil }

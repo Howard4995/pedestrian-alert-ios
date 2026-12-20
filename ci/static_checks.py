@@ -3279,6 +3279,56 @@ def check_unknown_wall_contract() -> None:
         err("unknown-wall contract: 雷達不得退回正方體 g.cube")
 
 
+def check_corridor_60cm_contract() -> None:
+    """走廊總寬 60cm 契約（Howard 2026-12-20）：半寬
+    0.3m 單一來源 GroundGeometry，物體決策區間進入
+    ±0.3m 線內才算進走廊提示；bridge.js 藍帶封頂
+    60cm（舊殼 payload ±0.6 不得蓋回），PiP/ARKit/
+    Depth/WebBridge 全同步。任一漂移即紅。"""
+    geo = read("Sources/Geometry.swift")
+    engine = read("Sources/WarningEngine.swift")
+    depth = read("Sources/DepthEstimator.swift")
+    bridge_swift = read("Sources/WebBridge.swift")
+    bridge_js = read("WebUI/bridge.js")
+    pip = read("Sources/PiPController.swift")
+    arkit = read("Sources/ARKitWallDetector.swift")
+    for text, needle, msg in [
+        (geo, "static let corridorWidthM: Double = 0.6",
+         "走廊總寬必須 0.6m"),
+        (geo, "static let corridorHalfWidthM: Double = corridorWidthM / 2",
+         "走廊半寬必須由總寬推導（0.3m）"),
+        (geo, "static let coverageHalfWidthM: Double = 0.6",
+         "盲區/綠燈覆蓋半寬必須維持 0.6m 不連帶放寬"),
+        (bridge_js, "var CORRIDOR_HALF = 0.3;",
+         "bridge.js 藍帶半寬必須 0.3m"),
+        (bridge_js, "return Math.min(raw, CORRIDOR_HALF);",
+         "bridge.js 必須封頂舊殼 payload 走廊"),
+        (bridge_js, "藍帶60cm",
+         "雷達圖例必須標示藍帶 60cm"),
+        (pip, "GroundGeometry.corridorWidthM * scale",
+         "PiP 走廊寬必須用 60cm 常數"),
+        (arkit, "GroundGeometry.corridorHalfWidthM - simd_dot",
+         "ARKit 走廊裁切必須用半寬常數"),
+        (depth, "corridorHalfM: Double = GroundGeometry.corridorHalfWidthM",
+         "DepthEstimator 預設走廊必須用半寬常數"),
+        (bridge_swift, "corridorHalfM: GroundGeometry.corridorHalfWidthM",
+         "payload corridorHalfM 必須用半寬常數"),
+    ]:
+        if needle not in text:
+            err(f"corridor-60cm contract: {msg}（缺 {needle!r}）")
+    # WarningEngine 走廊判定不得退回寫死 ±0.6
+    for bad in ("<= 0.6 && hi >= -0.6",
+                "intervalHi >= -0.6, intervalLo <= 0.6",
+                "corridorHalfM: 0.6",
+                "abs($0) <= 0.95"):
+        if bad in engine:
+            err(f"corridor-60cm contract: WarningEngine "
+                f"殘留舊走廊門檻 {bad!r}")
+    if engine.count("GroundGeometry.corridorHalfWidthM") < 10:
+        err("corridor-60cm contract: WarningEngine 走廊判定"
+            "必須普遍引用半寬常數")
+
+
 def main() -> int:
     check_workflow()
     check_project()
@@ -3295,6 +3345,7 @@ def main() -> int:
     check_pip_landscape_contract()
     check_side_wall_ransac_contract()
     check_unknown_wall_contract()
+    check_corridor_60cm_contract()
     for w in warnings:
         print(f"::warning::static checks: {w}")
     for e in errors:

@@ -36,7 +36,7 @@ struct Obstacle: Identifiable {
     var ttcText: String
     var srcText: String
     /// 橫向半寬（公尺）：走廊判定看區間 [lat−halfWidth, lat+halfWidth]
-    /// 與走廊 [−0.6, 0.6] 是否重疊，不只看中心點——寬車中心在走廊外、
+    /// 與走廊 [−0.3, 0.3]（總寬 60cm）是否重疊，不只看中心點——寬車中心在走廊外、
     /// 車身已侵入走廊時不可漏。未知障礙無寬度資訊，給保守預設。
     var halfWidth: Double = 0.35
     /// 實測物理寬度（公尺）：bbox 左右緣 lat 跨度（已知）或深度區塊跨度（未知），不含不確定性餘裕。nil=無法反推。
@@ -87,7 +87,7 @@ struct Obstacle: Identifiable {
     /// 決策區間相對 lat 的偏移（右牆維修 C-lite）：
     /// 區間 = [lat+latLoOff, lat+latHiOff]，含 pad 與
     /// 截斷側 +0.4，非對稱。inCorridor 以區間與
-    /// [-0.6, 0.6] 重疊判定；avoidDirection 仍用對稱
+    /// [-0.3, 0.3] 重疊判定；avoidDirection 仍用對稱
     /// halfWidth 保守不放寬。nil = 無區間資訊，退舊
     /// 對稱判定（fail-closed）。已知 YOLO 障礙為 nil。
     var latLoOff: Double? = nil
@@ -5222,9 +5222,9 @@ final class WarningEngine: ObservableObject {
                     // 橫向裁切 lat 是界：區間往裁切側延伸
                     // 0.4m 再判走廊重疊（第5輪整合）。
                     let corr = cand.lat.map {
-                        $0 - hw - (cand.det.clippedLeft ? 0.4 : 0) <= 0.6
+                        $0 - hw - (cand.det.clippedLeft ? 0.4 : 0) <= GroundGeometry.corridorHalfWidthM
                             && $0 + hw
-                                + (cand.det.clippedRight ? 0.4 : 0) >= -0.6
+                                + (cand.det.clippedRight ? 0.4 : 0) >= -GroundGeometry.corridorHalfWidthM
                     } ?? (abs(cand.bearing) <= 15)
                     var lvl = Self.levelFor(
                         dist: cand.dist.map { $0 * cand.levelDistFactor },
@@ -5415,7 +5415,11 @@ final class WarningEngine: ObservableObject {
                         }
                         return s
                     }
-                    let candCorridor = cand.lat.map { abs($0) <= 0.95 }
+                    let candCorridor = cand.lat.map {
+                        abs($0) <= GroundGeometry.corridorHalfWidthM + 0.35
+                            + (cand.dist ?? 3) * 0.12
+                            + (cand.det.widthTruncated ? 0.4 : 0)
+                    }
                         ?? (abs(cand.bearing) <= 15)
                     let candLevel = Self.levelFor(
                         dist: cand.dist.map { $0 * cand.levelDistFactor },
@@ -5743,7 +5747,9 @@ final class WarningEngine: ObservableObject {
                             ttcText = "約\(max(1, Int(ceil(ttc))))秒內"
                         }
                     }
-                } else if let dNow = dist, abs(l) <= 0.95 {
+                } else if let dNow = dist,
+                          abs(l) <= GroundGeometry.corridorHalfWidthM
+                              + (track.lastObstacle?.halfWidth ?? 0.35) {
                     // provisional 先驗 TTC：無任何歷史窗可實測時，
                     // 走廊附近先以步速接近計（靜止障礙的真實接近
                     // 速率），封底 danger 門檻——先驗只到 caution，
@@ -5813,7 +5819,7 @@ final class WarningEngine: ObservableObject {
             if candTrack[ci] != nil { track.hits += 1 }
 
             // 半寬：框左右緣在該距離的橫向跨度一半。走廊判定看
-            // 區間重疊（|lat| ≤ 0.6＋halfWidth），不只看中心點：
+            // 區間重疊（|lat| ≤ 0.3＋halfWidth），不只看中心點：
             // 寬車中心在走廊外、車身已侵入走廊時舊判定漏掉。
             // 距離未知時給保守半寬，方向仍以 bearing 判。
             // 框貼左右緣 = 寬度被畫面截斷，旗標貫穿到
@@ -5874,13 +5880,13 @@ final class WarningEngine: ObservableObject {
                     - (cand.det.clippedLeft ? 0.4 : 0)
                 let hi = lat + halfWidth
                     + (cand.det.clippedRight ? 0.4 : 0)
-                if lo <= 0.6 && hi >= -0.6 { return true }
+                if lo <= GroundGeometry.corridorHalfWidthM && hi >= -GroundGeometry.corridorHalfWidthM { return true }
                 if let dist,
                    let interval = geo.latInterval(
                        latM: lat, halfWidthM: halfWidth,
                        atForwardM: dist) {
-                    return interval.left <= 0.6
-                        && interval.right >= -0.6
+                    return interval.left <= GroundGeometry.corridorHalfWidthM
+                        && interval.right >= -GroundGeometry.corridorHalfWidthM
                 }
                 return false
             }()
@@ -6074,7 +6080,7 @@ final class WarningEngine: ObservableObject {
             // 無偏移退對稱 latNow±halfWidth（fail-closed）。
             // halfWidth 擴大涵蓋區間聯集（avoidDirection
             // 對稱保守不放寬）；inCorridor 只在區間與
-            // 走廊 [-0.6, 0.6] 真重疊時點亮，不以擴大後
+            // 走廊 [-0.3, 0.3] 真重疊時點亮，不以擴大後
             // 的對稱半寬假裝侵入（右牆 [0.7, 2] 被覆蓋
             // 合併後仍不進走廊）。
             let intervalLo = latLoOff.map { latNow + $0 }
@@ -6085,7 +6091,7 @@ final class WarningEngine: ObservableObject {
                 result[idx].halfWidth,
                 oLat - intervalLo,
                 intervalHi - oLat)
-            if intervalHi >= -0.6, intervalLo <= 0.6 {
+            if intervalHi >= -GroundGeometry.corridorHalfWidthM, intervalLo <= GroundGeometry.corridorHalfWidthM {
                 result[idx].inCorridor = true
             }
             return true
@@ -6161,8 +6167,23 @@ final class WarningEngine: ObservableObject {
                 // 等級還被走廊外規則壓頂。等級只升不降（下方），
                 // inCorridor 本身如實更新供目標挑選。
                 if let lat = coasted.lat {
-                    coasted.inCorridor = abs(lat)
-                        <= 0.6 + coasted.halfWidth
+                    // 與主判定同語意：區間含裁切側延伸，
+                    // 並以 latInterval（yaw/比例不確定性）
+                    // 複核，coasting 不可把跨線提示降成線外。
+                    let lo = lat - coasted.halfWidth
+                        - (coasted.clippedLeft ? 0.4 : 0)
+                    let hi = lat + coasted.halfWidth
+                        + (coasted.clippedRight ? 0.4 : 0)
+                    coasted.inCorridor =
+                        (lo <= GroundGeometry.corridorHalfWidthM
+                         && hi >= -GroundGeometry.corridorHalfWidthM)
+                        || (geo.latInterval(
+                                latM: lat,
+                                halfWidthM: coasted.halfWidth,
+                                atForwardM: extrapolated).map {
+                                $0.left <= GroundGeometry.corridorHalfWidthM
+                                    && $0.right >= -GroundGeometry.corridorHalfWidthM
+                            } ?? false)
                 }
                 coasted.dist = extrapolated
                 coasted.tooClose = coasted.tooClose || extrapolated < 0.8
@@ -6318,13 +6339,13 @@ final class WarningEngine: ObservableObject {
                 // 只回走廊內者、掃描半寬 1.5m < 車道外緣
                 // 2.15m，車道柱子被丟棄。DepthEstimator
                 // detailed 版內部 laneHalf=max(corridor+1.6,
-                // 2.2) 回車道相關者，corridorHalfM 維持 0.6
+                // 2.2) 回車道相關者，corridorHalfM 為 0.3（總寬 60cm）
                 // 真走廊語意（牆面分類依此）；maxCount 3→8
                 // 防擠掉，truncated 標飽和。用 detailed 版
                 // 取得 evaluable/truncated，不再以 [] 猜語意。
                 let scan = depth.unknownObstaclesDetailed(
                     in: depthMap,
-                    corridorHalfM: 0.6, maxCount: 8,
+                    corridorHalfM: GroundGeometry.corridorHalfWidthM, maxCount: 8,
                     session: frame.generation, now: scanNow,
                     expectedTiltDeg: depthPose.tiltDeg,
                     expectedRollDeg: depthPose.rollDeg,
@@ -6557,10 +6578,10 @@ final class WarningEngine: ObservableObject {
                     let inCorridorNow: Bool = {
                         if let lo = unk.latLoM,
                            let hi = unk.latHiM {
-                            return hi >= -0.6 && lo <= 0.6
+                            return hi >= -GroundGeometry.corridorHalfWidthM && lo <= GroundGeometry.corridorHalfWidthM
                         }
                         return abs(unk.latM)
-                            <= 0.6 + unk.halfWidthM
+                            <= GroundGeometry.corridorHalfWidthM + unk.halfWidthM
                     }()
                     // 實測 rate/TTC 進等級（與已知軌跡同慣例：
                     // TTC 以原始距離/rate 計，距離折減不重複
@@ -6702,10 +6723,10 @@ final class WarningEngine: ObservableObject {
                 if !coveredByDetection {
                     let inCorridor = latNow.map { lat in
                         if let cachedOffsets {
-                            return lat + cachedOffsets.hiOff >= -0.6
-                                && lat + cachedOffsets.loOff <= 0.6
+                            return lat + cachedOffsets.hiOff >= -GroundGeometry.corridorHalfWidthM
+                                && lat + cachedOffsets.loOff <= GroundGeometry.corridorHalfWidthM
                         }
-                        return abs(lat) <= 0.6 + halfWidth
+                        return abs(lat) <= GroundGeometry.corridorHalfWidthM + halfWidth
                     } ?? true
                     let levelFactor = depthMap.scaleCalibrated ? 0.82 : 0.70
                     // 已確認/快取未知同樣以實測 rate/TTC 定
@@ -6827,10 +6848,10 @@ final class WarningEngine: ObservableObject {
             guard !duplicated else { continue }
             let inCorridor = latNow.map { lat in
                 if let coastOffsets {
-                    return lat + coastOffsets.hiOff >= -0.6
-                        && lat + coastOffsets.loOff <= 0.6
+                    return lat + coastOffsets.hiOff >= -GroundGeometry.corridorHalfWidthM
+                        && lat + coastOffsets.loOff <= GroundGeometry.corridorHalfWidthM
                 }
-                return abs(lat) <= 0.6 + coast.halfWidth
+                return abs(lat) <= GroundGeometry.corridorHalfWidthM + coastHalfWidth
             } ?? true
             // coasting 折減誠實：未知層恆以未校準深度折減計
             // （無圖可查 scaleCalibrated 時不假設已校準）。
@@ -7777,9 +7798,9 @@ final class WarningEngine: ObservableObject {
         // roll 使可見範圍整段偏一側（left>0）時仍可能通過，
         // 另一側走廊盲區被漏判。
         if dangerLatRange == nil
-            || dangerLatRange!.left > -0.6
-            || dangerLatRange!.right < 0.6 {
-            degraded.append("近距離左右視野不足，走廊兩側可能有盲區")
+            || dangerLatRange!.left > -GroundGeometry.coverageHalfWidthM
+            || dangerLatRange!.right < GroundGeometry.coverageHalfWidthM {
+            degraded.append("近距離左右視野不足，身體兩側可能有盲區")
             directionBlocked.append("近距離左右視野不足")
         }
         // FOV（P0 修復）：硬體值已知時焦距直接以硬體值計算，

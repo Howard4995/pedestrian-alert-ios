@@ -325,9 +325,16 @@ struct GroundGeometry {
     /// 驗證）。2° 約對應焦距 ~3–4% 偏差，再大不可沿用
     /// holdout 誤差宣稱。呼叫端共用此常數，禁止另寫死。
     static let fovMismatchToleranceDeg: Double = 2
-    /// 行走走廊半寬（公尺）：blindZoneM 預設（走廊語意）與
-    /// 近距離可見範圍檢查共用，禁止各寫死 0.6。
-    static let corridorHalfWidthM: Double = 0.6
+    /// 行走走廊總寬 60cm（Howard 2026-12-20 定案）：半寬
+    /// 0.3m，物體決策區間進入 ±0.3m 線內才算進走廊提示。
+    /// 提示判定共用此單一來源，禁止各處寫死 0.3/0.6。
+    /// 盲區/覆蓋閘門另用 coverageHalfWidthM，不連帶放寬。
+    static let corridorWidthM: Double = 0.6
+    static let corridorHalfWidthM: Double = corridorWidthM / 2
+    /// 安全覆蓋半寬（身體寬＋餘裕）：盲區與綠燈橫向覆蓋
+    /// 閘門用此值，不隨提示走廊縮窄而放寬——藍帶 60cm
+    /// 只決定提示觸發，近距左右 ±0.6m 看不見仍降級擋綠。
+    static let coverageHalfWidthM: Double = 0.6
     /// 可評估 forward 上限（公尺）： 超過此值一律 nil，不外推。
     static let maxEvaluableForwardM: Double = 50
 
@@ -888,13 +895,13 @@ struct GroundGeometry {
     }
 
     /// 走廊盲區（保守語意，降級判定用）：畫面下緣地面交點中
-    /// lat 落在走廊 ±corridorHalfWidthM 內者，forward 的
+    /// lat 落在覆蓋帶 ±coverageHalfWidthM 內者，forward 的
     /// 最大值——走廊內任一橫向位置的地面要到此距離外才
     /// 看得見。roll 時走廊高側盲區明顯大於中央欄（例
     /// tilt80/roll25°：走廊 1.55m、中央欄 1.43m、下緣最小
     /// 1.16m），舊版多欄取最小（「最近看得見的地面」）或
     /// 只算中央欄都會低估走廊盲區、danger 範圍一側看不見
-    /// 仍不降級。注意此值不保證走廊 ±0.6m 橫向全覆蓋
+    /// 仍不降級。注意此值不保證覆蓋帶 ±0.6m 橫向全覆蓋
     /// （窄 hfov 下近處本就覆蓋不滿），橫向覆蓋另以
     /// visibleLatRangeM 逐側檢查，兩者不可互相替代。
     /// 走廊段在下緣完全不可見（無交點 lat 落入走廊）或
@@ -902,7 +909,7 @@ struct GroundGeometry {
     /// 降級，不可當 0）。
     func corridorBlindZoneM(tiltDeg: Double, rollDeg: Double = 0,
                             corridorHalfWidthM: Double
-                                = GroundGeometry.corridorHalfWidthM)
+                                = GroundGeometry.coverageHalfWidthM)
         -> Double? {
         guard corridorHalfWidthM.isFinite,
               corridorHalfWidthM > 0, corridorHalfWidthM <= 2,
@@ -1077,7 +1084,7 @@ struct GroundGeometry {
     /// yaw 誤差造成的 lat 偏移量（公尺，絕對值）：
     /// |forward · tan(yawError)|。例：10°、3m → 0.53m；
     /// 5°、3m → 0.26m；10°、1.2m（danger）→ 0.21m。
-    /// 走廊半寬 0.6m 下 yaw 是 lat 的主導誤差源，不可忽略。
+    /// 走廊半寬 0.3m 下 yaw 是 lat 的主導誤差源，不可忽略。
     static func latShiftFromYawM(forwardM: Double,
                                  maxYawErrorDeg: Double) -> Double? {
         guard forwardM.isFinite, forwardM > 0,
