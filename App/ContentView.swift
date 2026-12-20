@@ -3240,13 +3240,14 @@ struct ContentView: View {
     private func longDisclosure<Content: View>(
         fold: Bool,
         @ViewBuilder content: () -> Content) -> some View {
+        let inner = content()
         if fold {
-            DisclosureGroup("詳細說明") { content() }
+            DisclosureGroup("詳細說明") { inner }
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(PedNativeTheme.ink2)
                 .frame(minHeight: 44)
         } else {
-            content()
+            inner
         }
     }
 
