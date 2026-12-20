@@ -3042,15 +3042,156 @@ def check_side_wall_ransac_contract() -> None:
             err(f"side-wall RANSAC contract: {msg}（缺 {needle!r}）")
 
 
+def _strip_swift_comments_and_strings(text: str) -> str:
+    """剔除 Swift 註解與字串內容（保留換行與程式碼）。
+
+    禁止式掃描用：註解/字串裡的 halfWidth*2 不誤紅，
+    字串裡的 //（URL）不誤吞後續程式碼；巢狀區塊
+    註解、多行字串、字串內插（內插程式碼保留、
+    其中巢狀字串再剔除）皆處理。"""
+    out = []
+    # stack: (kind, aux)；code 的 aux 為內插括號深度，
+    # None 為一般程式碼；block 的 aux 為巢狀深度。
+    stack = [("code", None)]
+    i, n = 0, len(text)
+    while i < n:
+        kind, aux = stack[-1]
+        c = text[i]
+        two = text[i:i + 2]
+        if kind == "line":
+            if c == "\n":
+                stack.pop()
+                out.append(c)
+            else:
+                out.append(" ")
+            i += 1
+            continue
+        if kind == "block":
+            if two == "/*":
+                stack[-1] = ("block", aux + 1)
+                out.append("  ")
+                i += 2
+            elif two == "*/":
+                out.append("  ")
+                i += 2
+                if aux == 1:
+                    stack.pop()
+                else:
+                    stack[-1] = ("block", aux - 1)
+            else:
+                out.append("\n" if c == "\n" else " ")
+                i += 1
+            continue
+        if kind in ("string", "mlstring"):
+            if kind == "mlstring" \
+                    and text[i:i + 3] == '"""':
+                out.append("   ")
+                i += 3
+                stack.pop()
+                continue
+            if two == "\\(":
+                out.append("  ")
+                i += 2
+                stack.append(("code", 1))
+                continue
+            if c == "\\" and i + 1 < n:
+                out.append(" \n" if text[i + 1] == "\n"
+                           else "  ")
+                i += 2
+                continue
+            if kind == "string" and c == '"':
+                out.append(" ")
+                i += 1
+                stack.pop()
+                continue
+            if kind == "string" and c == "\n":
+                # 未閉合字串：復原為程式碼，不吞後文。
+                out.append(c)
+                i += 1
+                stack.pop()
+                continue
+            out.append("\n" if c == "\n" else " ")
+            i += 1
+            continue
+        # code
+        if two == "//":
+            stack.append(("line", None))
+            out.append("  ")
+            i += 2
+            continue
+        if two == "/*":
+            stack.append(("block", 1))
+            out.append("  ")
+            i += 2
+            continue
+        if text[i:i + 3] == '"""':
+            stack.append(("mlstring", None))
+            out.append("   ")
+            i += 3
+            continue
+        if c == '"':
+            stack.append(("string", None))
+            out.append(" ")
+            i += 1
+            continue
+        if aux is not None:
+            if c == "(":
+                stack[-1] = ("code", aux + 1)
+            elif c == ")":
+                if aux == 1:
+                    stack.pop()
+                    out.append(" ")
+                    i += 1
+                    continue
+                stack[-1] = ("code", aux - 1)
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+# measuredWidthM/widthM 賦值（: 或 =，含跨行）右側
+# 240 字元內出現 halfWidth*2 / 2*halfWidth（含
+# halfWidthM 與成員存取）即安全直徑冒充實測寬度。
+# 窗口以 ; 與下一個 measuredWidthM/widthM 標籤截斷，
+# 不跨語句誤紅。
+_MEASURED_HALF_WIDTH_RE = re.compile(
+    r"\b(?:measuredWidthM|widthM)\s*[:=](?!=)"
+    r"(?:(?!\b(?:measuredWidthM|widthM)\s*[:=])[^;]){0,240}?"
+    r"(?:\b\w*[Hh]alfWidth\w*\s*\*\s*2(?:\.0)?\b"
+    r"|\b2(?:\.0)?\s*\*\s*(?:\w+\.)*\w*[Hh]alfWidth\w*)",
+    re.DOTALL)
+
+
+def measured_width_half_width_errors(file_texts: dict) -> list:
+    """全 Sources 掃描（mutation 可測）：禁止以
+    halfWidth*2 安全直徑賦值 measuredWidthM/widthM。
+    舊版只查 WarningEngine 子字串，落差候選在
+    DepthEstimator 的同式賦值漏檢（v1.27 FAIL1）。"""
+    errs = []
+    for rel, text in sorted(file_texts.items()):
+        code = _strip_swift_comments_and_strings(text)
+        for m in _MEASURED_HALF_WIDTH_RE.finditer(code):
+            line = code.count("\n", 0, m.start()) + 1
+            errs.append(
+                f"{rel}:{line} assigns measuredWidthM/"
+                "widthM from halfWidth*2 safety diameter "
+                "(measured width must be a real lat span "
+                "or nil)")
+    return errs
+
+
 def check_unknown_wall_contract() -> None:
     """右牆維修 A+B+C-lite 契約（needle 只查原始碼，
     不依賴 workflow run 行——遠端舊 workflow 未部署
     新測試，static_checks 不可要求 workflow 含
     test_unknown_wall，否則遠端 CI 紅）：
-    A 縱向側平面 TierA/B 抑制旗標貫穿
-    DepthEstimator->WarningEngine（只擋該側閃避、
-    不進 degraded）；B measuredWidthM 與安全半寬
-    分離（禁止 halfWidth*2 發 widthM）、DTO
+    A 縱向側平面 TierA/B 側擋旗標貫穿
+    DepthEstimator->WarningEngine（TierB 亦依
+    latMed 符號設旗標防中央導向穿牆；只擋該側
+    閃避、不進 degraded/不擋綠）；B measuredWidthM
+    與安全半寬分離（全 Sources 禁止 halfWidth*2
+    賦值 measuredWidthM/widthM，落差候選用 bin
+    實測 lat 跨度）、DTO
     safetyHalfWidthM/widthTruncated、bridge.js/PiP
     三軸薄盒同表；C-lite 決策區間 latLoM/latHiM 與
     latLoOff/latHiOff 貫穿 tuple。"""
@@ -3061,9 +3202,15 @@ def check_unknown_wall_contract() -> None:
     pip = read("Sources/PiPController.swift")
     for text, needle, msg in [
         (depth, "var sidePlaneBlockedLeft: Bool = false",
-         "UnknownScanResult 必須帶 TierA 左側旗標"),
+         "UnknownScanResult 必須帶 TierA/B 左側旗標"),
         (depth, "var sidePlaneBlockedRight: Bool = false",
-         "UnknownScanResult 必須帶 TierA 右側旗標"),
+         "UnknownScanResult 必須帶 TierA/B 右側旗標"),
+        (depth, "var minLat = Double.infinity",
+         "落差 bin 必須記錄實測 lat 下界"),
+        (depth, "var maxLat = -Double.infinity",
+         "落差 bin 必須記錄實測 lat 上界"),
+        (depth, "measuredWidthM: dropMeasuredWidthM",
+         "落差實測寬度必須用 bin lat 跨度"),
         (depth, "depthP95 - depthP05 >= 1.2",
          "側平面 forward 延伸門檻必須 1.2m"),
         (depth, "slope <= 0.12",
@@ -3077,11 +3224,11 @@ def check_unknown_wall_contract() -> None:
         (depth, "var latHiM: Double? = nil",
          "UnknownObstacle 必須帶決策區間上界"),
         (engine, "unknownSidePlaneBlockedLeft",
-         "engine 必須保存 TierA 左側狀態"),
+         "engine 必須保存 TierA/B 左側狀態"),
         (engine, "unknownSidePlaneBlockedRight",
-         "engine 必須保存 TierA 右側狀態"),
+         "engine 必須保存 TierA/B 右側狀態"),
         (engine, "effectiveSidePlaneBlockedLeft",
-         "TierA 必須只在 avoidDirection 處 OR 擋側"),
+         "TierA/B 必須只在 avoidDirection 處 OR 擋側"),
         (engine, "cached.measuredWidthM",
          "快取發出 widthM 必須用實測寬度"),
         (engine, "coast.measuredWidthM",
@@ -3109,9 +3256,25 @@ def check_unknown_wall_contract() -> None:
     ]:
         if needle not in text:
             err(f"unknown-wall contract: {msg}（缺 {needle!r}）")
-    if "halfWidth*2" in engine or "halfWidth * 2" in engine:
-        err("unknown-wall contract: 禁止以 halfWidth*2 "
-            "安全直徑發 widthM")
+    # TierB 亦須設側擋旗標（v1.27 FAIL2）：TierA 與
+    # TierB 各一處賦值，少一處即中央 TierB 可導向穿牆。
+    for flag in ("sidePlaneBlockedLeft = true",
+                 "sidePlaneBlockedRight = true"):
+        if depth.count(flag) < 2:
+            err(f"unknown-wall contract: {flag} 必須在 "
+                "TierA 與 TierB 各設一次（依 latMed 符號）")
+    # 全 Sources 掃描 halfWidth*2 式實測寬度賦值
+    # （註解/字串剔除後比對，見 helper）。
+    sources = {
+        str(p.relative_to(ROOT)): p.read_text(
+            encoding="utf-8", errors="replace")
+        for p in sorted((ROOT / "Sources").rglob("*.swift"))
+    }
+    if not sources:
+        err("unknown-wall contract: Sources 無 Swift 檔，"
+            "halfWidth*2 掃描不可假綠")
+    for e in measured_width_half_width_errors(sources):
+        err(f"unknown-wall contract: {e}")
     if "g.cube(" in bridge_js:
         err("unknown-wall contract: 雷達不得退回正方體 g.cube")
 

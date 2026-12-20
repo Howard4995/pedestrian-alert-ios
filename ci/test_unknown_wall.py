@@ -9,19 +9,139 @@
 真機深度品質不在此宣稱。
 
 案例：右牆抑制+blockedRight、左牆、前牆 blocksAhead
-保留、走廊柱保留、侵入牆 TierB、牆+突出柱不抑制、
+保留、走廊柱保留、侵入牆 TierB、中央 TierB 設側擋
+旗標防導向穿牆、牆+突出柱不抑制、
 DA 相對錨定不抑制、weak 窄柱不抑制、
-widthM != halfWidth*2、區間 [0.7,2] 不進走廊 /
+widthM != halfWidth*2（全 Sources 掃描，含落差 bin
+實測 lat 跨度）、區間 [0.7,2] 不進走廊 /
 [0.5,2] 進 / 貼邊 [0.6,2] 進、舊殼 fallback。
 """
 import json
 import math
 import pathlib
+import re
 import shutil
 import subprocess
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+def _strip_swift_comments_and_strings(text):
+    """剔除 Swift 註解與字串內容（保留換行與程式碼）。
+
+    與 ci/static_checks.py 同邏輯：註解/字串裡的
+    halfWidth*2 不誤紅，字串裡的 //（URL）不誤吞
+    後續程式碼；巢狀區塊註解、多行字串、字串內插
+    （內插程式碼保留）皆處理。"""
+    out = []
+    stack = [("code", None)]
+    i, n = 0, len(text)
+    while i < n:
+        kind, aux = stack[-1]
+        c = text[i]
+        two = text[i:i + 2]
+        if kind == "line":
+            if c == "\n":
+                stack.pop()
+                out.append(c)
+            else:
+                out.append(" ")
+            i += 1
+            continue
+        if kind == "block":
+            if two == "/*":
+                stack[-1] = ("block", aux + 1)
+                out.append("  ")
+                i += 2
+            elif two == "*/":
+                out.append("  ")
+                i += 2
+                if aux == 1:
+                    stack.pop()
+                else:
+                    stack[-1] = ("block", aux - 1)
+            else:
+                out.append("\n" if c == "\n" else " ")
+                i += 1
+            continue
+        if kind in ("string", "mlstring"):
+            if kind == "mlstring" \
+                    and text[i:i + 3] == '"""':
+                out.append("   ")
+                i += 3
+                stack.pop()
+                continue
+            if two == "\\(":
+                out.append("  ")
+                i += 2
+                stack.append(("code", 1))
+                continue
+            if c == "\\" and i + 1 < n:
+                out.append(" \n" if text[i + 1] == "\n"
+                           else "  ")
+                i += 2
+                continue
+            if kind == "string" and c == '"':
+                out.append(" ")
+                i += 1
+                stack.pop()
+                continue
+            if kind == "string" and c == "\n":
+                out.append(c)
+                i += 1
+                stack.pop()
+                continue
+            out.append("\n" if c == "\n" else " ")
+            i += 1
+            continue
+        if two == "//":
+            stack.append(("line", None))
+            out.append("  ")
+            i += 2
+            continue
+        if two == "/*":
+            stack.append(("block", 1))
+            out.append("  ")
+            i += 2
+            continue
+        if text[i:i + 3] == '"""':
+            stack.append(("mlstring", None))
+            out.append("   ")
+            i += 3
+            continue
+        if c == '"':
+            stack.append(("string", None))
+            out.append(" ")
+            i += 1
+            continue
+        if aux is not None:
+            if c == "(":
+                stack[-1] = ("code", aux + 1)
+            elif c == ")":
+                if aux == 1:
+                    stack.pop()
+                    out.append(" ")
+                    i += 1
+                    continue
+                stack[-1] = ("code", aux - 1)
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+_MEASURED_HALF_WIDTH_RE = re.compile(
+    r"\b(?:measuredWidthM|widthM)\s*[:=](?!=)"
+    r"(?:(?!\b(?:measuredWidthM|widthM)\s*[:=])[^;]){0,240}?"
+    r"(?:\b\w*[Hh]alfWidth\w*\s*\*\s*2(?:\.0)?\b"
+    r"|\b2(?:\.0)?\s*\*\s*(?:\w+\.)*\w*[Hh]alfWidth\w*)",
+    re.DOTALL)
+
+
+def measured_width_half_width_hits(text):
+    code = _strip_swift_comments_and_strings(text)
+    return [code.count("\n", 0, m.start()) + 1
+            for m in _MEASURED_HALF_WIDTH_RE.finditer(code)]
 
 
 def pct(sorted_xs, q):
@@ -109,6 +229,37 @@ def tier_b_obstacle(lat_p10, lat_p90, inner_edge):
         "blocksAhead": False,
         "measuredWidthM": clamp(spread90, 0.05, 12.0),
     }
+
+
+def side_plane_blocked(inner_edge, lat_med):
+    """鏡像側擋旗標：TierA（inner>0.75）與 TierB
+    （inner<=0.75，含中央）皆依 latMed 符號設旗標；
+    非側平面不設。回傳 (blockedLeft, blockedRight)。"""
+    if inner_edge is None:
+        return (False, False)
+    return (lat_med < 0, lat_med >= 0)
+
+
+def avoid_side(blocked_left, blocked_right, prefer="right"):
+    """鏡像 avoidDirection 的 laneBlocked OR 語意
+    （簡化車道選擇）：被側擋旗標封死的側不可選，
+    兩側皆封死回 stop；旗標不進警告/綠燈/degraded。"""
+    order = ["right", "left"] if prefer == "right" \
+        else ["left", "right"]
+    blocked = {"left": blocked_left, "right": blocked_right}
+    for side in order:
+        if not blocked[side]:
+            return side
+    return "stop"
+
+
+def drop_measured_width(min_lat, max_lat):
+    """鏡像落差候選實測寬度：bin 內 edgeLat 真跨度，
+    非有限回 None（不以安全 halfWidth 直徑冒充）。"""
+    span = max_lat - min_lat
+    if not math.isfinite(span):
+        return None
+    return clamp(span, 0.05, 12.0)
 
 
 def in_corridor_interval(lo, hi, corridor_half=0.6):
@@ -232,6 +383,64 @@ class SidePlaneTest(unittest.TestCase):
                              inner)
         self.assertFalse(ob["maxCautionOnly"])
 
+    def test_central_tier_b_right_wall_blocks_right(self):
+        # 中央 TierB：右牆 latMed +0.5、innerEdge<0.35
+        # 貼進走廊、發全等級整形障礙；同時必須設
+        # blockedRight，否則中央目標閃避評分可能導向
+        # 右側穿牆（v1.27 FAIL2）。
+        depths, lats = wall_pixels(0.5)
+        inner = classify_side_plane(depths, lats)
+        self.assertEqual(tier_of(inner), "B")
+        self.assertLess(inner, 0.35)
+        lat_med = median(lats)
+        self.assertGreater(lat_med, 0)
+        blocked_left, blocked_right = side_plane_blocked(
+            inner, lat_med)
+        self.assertFalse(blocked_left)
+        self.assertTrue(blocked_right)
+        # 中央目標原本偏好右閃，旗標封死右側 -> 左閃
+        self.assertEqual(
+            avoid_side(blocked_left, blocked_right,
+                       prefer="right"), "left")
+        # 旗標不改警告語意：TierB 障礙照發、caution
+        # 封頂仍由 innerEdge 決定（此例全等級）。
+        sl = sorted(lats)
+        ob = tier_b_obstacle(pct(sl, 0.10), pct(sl, 0.90),
+                             inner)
+        self.assertFalse(ob["blocksAhead"])
+        self.assertFalse(ob["maxCautionOnly"])
+        self.assertTrue(in_corridor_interval(ob["latLo"],
+                                             ob["latHi"]))
+
+    def test_central_tier_b_left_wall_blocks_left(self):
+        depths, lats = wall_pixels(-0.5)
+        inner = classify_side_plane(depths, lats)
+        self.assertEqual(tier_of(inner), "B")
+        self.assertLess(inner, 0.35)
+        blocked_left, blocked_right = side_plane_blocked(
+            inner, median(lats))
+        self.assertTrue(blocked_left)
+        self.assertFalse(blocked_right)
+        self.assertEqual(
+            avoid_side(blocked_left, blocked_right,
+                       prefer="left"), "right")
+
+    def test_tier_b_both_sides_blocked_stop(self):
+        # 左右各一面 TierB 牆：兩側皆封死 -> stop，
+        # 不可任選一側穿牆。
+        _, right_blocked = side_plane_blocked(0.3, 0.5)
+        left_blocked, _ = side_plane_blocked(0.3, -0.5)
+        self.assertEqual(
+            avoid_side(left_blocked, right_blocked), "stop")
+        # 非側平面不設旗標，方向不受影響
+        self.assertEqual(side_plane_blocked(None, 0.5),
+                         (False, False))
+        # TierA 同語意（回歸）
+        self.assertEqual(side_plane_blocked(1.0, 1.2),
+                         (False, True))
+        self.assertEqual(side_plane_blocked(1.0, -1.2),
+                         (True, False))
+
     def test_wall_with_protruding_pillar_not_suppressed(self):
         depths, lats = wall_pixels(1.2)
         # 突出柱：lat 朝走廊殘差 0.45m、同 forward bin 成簇
@@ -275,13 +484,69 @@ class IntervalAndWidthTest(unittest.TestCase):
         measured = 0.3
         half_width = max(0.35, 0.24 / 2 / 0.8) + 0.19 + 0.4
         self.assertNotAlmostEqual(measured, half_width * 2)
-        # 原始碼契約：發出 widthM 禁止 halfWidth*2
+        # 原始碼契約：全 Sources 禁止 halfWidth*2 式
+        # measuredWidthM/widthM 賦值（舊版只查
+        # WarningEngine，落差候選漏檢，v1.27 FAIL1）。
+        sources = sorted(
+            (ROOT / "Sources").rglob("*.swift"))
+        self.assertTrue(sources)
+        for path in sources:
+            hits = measured_width_half_width_hits(
+                path.read_text())
+            self.assertEqual(
+                hits, [],
+                f"{path.name}:{hits} halfWidth*2 賦值"
+                "實測寬度")
         engine = (ROOT / "Sources/WarningEngine.swift") \
             .read_text()
-        self.assertNotIn("halfWidth*2", engine)
-        self.assertNotIn("halfWidth * 2", engine)
         self.assertIn("cached.measuredWidthM", engine)
         self.assertIn("coast.measuredWidthM", engine)
+
+    def test_drop_measured_width_is_bin_lat_span(self):
+        # 落差 bin edgeLat 實測跨度 [-0.1, 0.5] = 0.6；
+        # 安全 halfWidth 下限 0.35 的直徑 0.7 不得冒充。
+        self.assertAlmostEqual(
+            drop_measured_width(-0.1, 0.5), 0.6, places=9)
+        self.assertNotAlmostEqual(
+            drop_measured_width(-0.1, 0.5), 0.35 * 2)
+        self.assertAlmostEqual(
+            drop_measured_width(0.2, 0.21), 0.05, places=9)
+        self.assertIsNone(
+            drop_measured_width(math.inf, -math.inf))
+
+    def test_half_width_scanner_mutations(self):
+        # 真違規（含跨行、2*halfWidth、halfWidthM）必抓
+        bad = [
+            "measuredWidthM: min(max(halfWidth * 2, 0.05),"
+            " 12.0),",
+            "measuredWidthM: min(\n max(halfWidth*2, 0.05),"
+            " 12.0),",
+            "widthM: 2 * halfWidth,",
+            "widthM = obstacle.halfWidthM * 2.0",
+            "let widthM: Double? = halfWidth * 2",
+        ]
+        for src in bad:
+            self.assertTrue(
+                measured_width_half_width_hits(src), src)
+        # 註解/字串裡的同式不誤紅；字串 URL 的 // 不
+        # 誤吞後續真違規；實測跨度賦值不誤紅。
+        good = [
+            "// measuredWidthM: halfWidth * 2 禁止\n"
+            "measuredWidthM: span,",
+            "/* widthM: halfWidth * 2 */ widthM: span,",
+            'let s = "widthM: halfWidth * 2"',
+            "measuredWidthM: dropMeasuredWidthM,",
+            "widthM: cached.measuredWidthM,",
+        ]
+        for src in good:
+            self.assertEqual(
+                measured_width_half_width_hits(src), [], src)
+        url_then_bad = (
+            'let u = "https://example.com/a"\n'
+            "widthM: halfWidth * 2,")
+        self.assertEqual(
+            measured_width_half_width_hits(url_then_bad),
+            [2])
 
     def test_merge_interval_union_lat_not_midpoint(self):
         # 合併存真區間聯集、latM 保留最近碎片值
@@ -370,14 +635,28 @@ class SourceContractTest(unittest.TestCase):
         for needle in ("sidePlaneBlockedLeft",
                        "sidePlaneBlockedRight",
                        "measuredWidthM", "latLoM", "latHiM",
-                       "isRelativeAnchored"):
+                       "isRelativeAnchored",
+                       "var minLat = Double.infinity",
+                       "var maxLat = -Double.infinity",
+                       "measuredWidthM: dropMeasuredWidthM"):
             self.assertIn(needle, depth)
+        # TierB 亦設側擋旗標：TierA/TierB 各一處賦值
+        self.assertGreaterEqual(
+            depth.count("sidePlaneBlockedLeft = true"), 2)
+        self.assertGreaterEqual(
+            depth.count("sidePlaneBlockedRight = true"), 2)
         engine = (ROOT / "Sources/WarningEngine.swift") \
             .read_text()
         for needle in ("unknownSidePlaneBlockedLeft",
                        "sidePlaneBlockedRight:",
-                       "latLoOff", "latHiOff"):
+                       "latLoOff", "latHiOff",
+                       "|| effectiveSidePlaneBlockedLeft",
+                       "|| effectiveSidePlaneBlockedRight"):
             self.assertIn(needle, engine)
+        # 側擋旗標只 OR 進 avoidDirection，不進 degraded
+        for line in engine.splitlines():
+            if "degraded.append" in line:
+                self.assertNotIn("SidePlane", line)
         bridge = (ROOT / "Sources/WebBridge.swift") \
             .read_text()
         self.assertIn("safetyHalfWidthM", bridge)

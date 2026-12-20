@@ -1676,9 +1676,10 @@ final class WarningEngine: ObservableObject {
     /// 同圖後續幀沿用至下一張可評估掃描。
     nonisolated(unsafe) private var unknownLaneUnevaluableLeft = false
     nonisolated(unsafe) private var unknownLaneUnevaluableRight = false
-    /// 縱向側平面 TierA 抑制（右牆維修 A）：側牆不發
-    /// 障礙、只擋該側閃避車道。與分車道旗標同生命
-    /// 週期（可評估新掃描才更新，unevaluable 不清），
+    /// 縱向側平面 TierA/TierB 側擋（右牆維修 A）：
+    /// TierA 不發障礙、TierB 發整形障礙並同設旗標，
+    /// 皆只擋該側閃避車道（中央 TierB 防導向穿牆）。
+    /// 與分車道旗標同生命週期（可評估新掃描才更新，unevaluable 不清），
     /// 但不進 degraded/不擋綠——publish 獨立參數傳入，
     /// 只在 avoidDirection 處 OR 進 laneBlocked。
     nonisolated(unsafe) private var unknownSidePlaneBlockedLeft = false
@@ -6422,7 +6423,7 @@ final class WarningEngine: ObservableObject {
                         !scan.laneEvaluableLeft
                     unknownLaneUnevaluableRight =
                         !scan.laneEvaluableRight
-                    // TierA 側平面只擋該側閃避（右牆維修
+                    // TierA/TierB 側平面只擋該側閃避（右牆維修
                     // A）：不進 otherScanSaturated/truncated、
                     // 不降級、不擋綠。
                     unknownSidePlaneBlockedLeft =
@@ -7695,9 +7696,9 @@ final class WarningEngine: ObservableObject {
             && laneBlockedLeft
         let effectiveLaneBlockedRight = laneScanUsable
             && laneBlockedRight
-        // TierA 側平面（右牆維修 A）：只擋該側閃避，
+        // TierA/TierB 側平面（右牆維修 A）：只擋該側閃避，
         // 不進 degraded 清單（不擋綠、不降級）——側牆
-        // 在走廊外不是前方障礙。下方 avoidDirection
+        // 不因旗標本身降級。下方 avoidDirection
         // 處 OR 進 laneBlockedLeft/Right。
         let effectiveSidePlaneBlockedLeft = laneScanUsable
             && sidePlaneBlockedLeft

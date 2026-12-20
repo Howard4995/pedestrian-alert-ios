@@ -1446,13 +1446,16 @@ final class DepthEstimator {
         /// UnknownObstacle.stripRemainderDiscarded）；
         /// 為 true 時 truncated 同步為 true。
         var stripRemainderDiscarded: Bool = false
-        /// 縱向側平面（側牆）TierA 抑制（右牆維修 A）：
-        /// 內緣離走廊 >0.75m 的縱向側牆不發障礙物，改以
-        /// 此旗標擋該側閃避車道。只擋該側方向，不進
-        /// 等級、不擋綠、不設 truncated——側牆在走廊外
-        /// 本就不是前方障礙，舊版發成未知障礙大方塊
-        /// 才是誤報。警告層 OR 進 avoidDirection 的
-        /// laneBlockedLeft/Right（不進 degraded）。
+        /// 縱向側平面（側牆）旗標（右牆維修 A）：
+        /// TierA（內緣離走廊 >0.75m）不發障礙物，改以
+        /// 此旗標擋該側閃避車道；TierB（innerEdge
+        /// ≤0.75m，含貼進走廊中央者）除發整形障礙外
+        /// 亦依 latMed 符號設此旗標——中央 TierB 障礙
+        /// 本身只占其區間，閃避評分可能導向牆側車道
+        /// 穿牆，旗標封死該側。兩者皆只擋該側方向，
+        /// 不進等級、不擋綠、不設 truncated、不進
+        /// degraded。警告層只 OR 進 avoidDirection 的
+        /// laneBlockedLeft/Right。
         var sidePlaneBlockedLeft: Bool = false
         var sidePlaneBlockedRight: Bool = false
     }
@@ -1852,7 +1855,7 @@ final class DepthEstimator {
         // 該處實際有東西但未進清單，結果須標 truncated
         // 讓警告層飽和降級＋擋方向，車道不可因此看似淨空。
         var rejectedWideLaneBlock = false
-        // 縱向側平面 TierA 抑制累積（右牆維修 A）。
+        // 縱向側平面 TierA/TierB 側擋累積（右牆維修 A）。
         var sidePlaneBlockedLeft = false
         var sidePlaneBlockedRight = false
         // 窄條抽取丟棄寬部餘部（P0）：柱貼牆只報柱、牆面
@@ -2201,6 +2204,16 @@ final class DepthEstimator {
                     // blocksAhead=false；innerEdge ≥ 0.35
                     // 等級封頂 caution，< 0.35（貼進走廊）
                     // 恢復 core 全等級。latM 用平面中位。
+                    // 亦依 latMed 符號設側擋旗標（與 TierA
+                    // 同語意）：中央 TierB 只發區間障礙時
+                    // 閃避可能導向牆側穿牆，旗標封死該側；
+                    // 只影響 avoidDirection OR，不影響
+                    // 警告等級/綠燈/degraded。
+                    if latMed < 0 {
+                        sidePlaneBlockedLeft = true
+                    } else {
+                        sidePlaneBlockedRight = true
+                    }
                     halfWidth = min(
                         max(latSpread90 / 2 + 0.10, 0.15), 0.35)
                     obstacleLatM = latMed
@@ -2296,6 +2309,11 @@ final class DepthEstimator {
                 var latSum = 0.0
                 var latSqSum = 0.0
                 var distSum = 0.0
+                // bin 內實測 edgeLat 跨度（measuredWidthM
+                // 唯一來源，禁止以安全 halfWidth 直徑
+                // 冒充實測寬度）。
+                var minLat = Double.infinity
+                var maxLat = -Double.infinity
             }
             var dropBins: [Int: DropBin] = [:]
             for y in yLo..<yHi {
@@ -2321,6 +2339,8 @@ final class DepthEstimator {
                     bin.latSum += edgeLat
                     bin.latSqSum += edgeLat * edgeLat
                     bin.distSum += expectedHorizontal
+                    bin.minLat = min(bin.minLat, edgeLat)
+                    bin.maxLat = max(bin.maxLat, edgeLat)
                     dropBins[key] = bin
                 }
             }
@@ -2333,6 +2353,14 @@ final class DepthEstimator {
                 let halfWidth = min(
                     max(0.35, 2 * variance.squareRoot()), laneHalfM)
                 let distance = bin.distSum / Double(bin.count)
+                // 實測寬度 = bin 內 edgeLat 真跨度；
+                // min/max 非有限（理論上 count 達標時
+                // 不發生）誠實回 nil，不假造體積。
+                let measuredSpan = bin.maxLat - bin.minLat
+                let dropMeasuredWidthM: Double? =
+                    measuredSpan.isFinite
+                    ? min(max(measuredSpan, 0.05), 12.0)
+                    : nil
                 let obstacle = UnknownObstacle(
                     distance: distance, latM: latM,
                     halfWidthM: halfWidth,
@@ -2348,8 +2376,7 @@ final class DepthEstimator {
                     modelVersion: map.modelVersion,
                     isDropOffCandidate: true,
                     stripRemainderDiscarded: false,
-                    measuredWidthM: min(
-                        max(halfWidth * 2, 0.05), 12.0),
+                    measuredWidthM: dropMeasuredWidthM,
                     latLoM: latM - halfWidth,
                     latHiM: latM + halfWidth)
                 found.append((
