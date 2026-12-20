@@ -28,11 +28,13 @@ push main / 手動觸發（PR 只檢查、不 upload artifact）
        required status check 應設 static-checks；
        Xcode 16.4 + XcodeGen 2.49.1 釘版、actions 釘 commit SHA；
        另以釘版 swiftc 實跑 Swift canonical 向量）
-       ├─ 模型分流（fail-closed）：兩顆 .mlpackage 完全缺席才用鎖定
+       ├─ 模型分流（fail-closed）：兩顆 YOLO .mlpackage 完全缺席才用鎖定
        │   權重（ci/weights.lock.json 先驗雜湊）+ 鎖定版本重轉；
        │   只缺一顆/不完整直接 fail；bundled 逐檔 SHA-256 對
        │   ci/model_hashes.json，兩條路徑都驗 CoreML I/O 契約
-       │   （深度輸出名稱不限、恰一路 multiArray，實檔 var_1249）
+       │   （YOLO 深度輸出名稱不限、恰一路 multiArray，實檔 var_1249；
+       │   DA2 518×392 image 輸出、DA3 504×504→depth_inv [1,504,504]
+       │   inverse 方向契約，四顆皆驗）
        ├─ xcodegen generate → xcodebuild archive（CODE_SIGNING_ALLOWED=NO，
        │   build number = run_number*100 + run_attempt；
        │   'nearly matches' 警告出現即 fail）
@@ -54,11 +56,11 @@ push main / 手動觸發（PR 只檢查、不 upload artifact）
 - CI **不持有任何簽名 secret**（含熱更新 seed，seed 只在 repo 外本機
   保管、CI 不發熱更新包），沒有 signed / Ad Hoc / TestFlight job，
   也沒有自動發布或「點更新」；殼每次更新都要 Howard 重新自簽。
-  介面/參數熱更新**已接通、尚未部署**：App 啟動檢查
+  介面/參數熱更新**已部署至公開 dist repo**（目前 dist `2026.12.21-43`、bundle 標記 `2026.12.21-42`、殼 0.1.3；真機套用待裝置回報）：App 啟動檢查
   `https://raw.githubusercontent.com/Howard4995/pedestrian-alert-ios/main/hotupdate-dist/manifest.json`
   （Ed25519 驗簽、A/B 槽、失敗退回內建版；內建標記
-  `WebUI/version.json` = `2026.12.19-1`、首包 `2026.12.20-1` 為歷史、
-  目前 dist `2026.12.20-6` 勝出），
+  `WebUI/version.json` = `2026.12.21-42`、首包 `2026.12.20-1` 為歷史、
+  目前 dist `2026.12.21-43` 勝出），
   但 `hotupdate-dist/` 尚未推送且 raw 未登入存取要求 repo 公開
   （目前 private）——託管三選項待 Howard 拍板：(a) 公開整個 repo
   （整個 git 歷史含已刪檔案公開、fork/clone 後轉 private 收不回、
@@ -69,7 +71,7 @@ push main / 手動觸發（PR 只檢查、不 upload artifact）
   （網域/TLS 到期、主機被入侵可扣留更新或重播舊包、需可用性監控）。
   未拍板前不部署；部署前 App 每次啟動檢查失敗退 bundled 屬預期，
   不可宣稱已部署。殼內重播下限 `minimumPackVersion = "2026.12.20-1"`，
-  目前 dist `2026.12.20-6` 含新 `bridge.js`、三檔與現行 WebUI 逐位元組
+  目前 dist `2026.12.21-43` 三檔與現行 WebUI 逐位元組
   相同、`parameters {}`（首包 `2026.12.20-1` 為歷史、已存檔至 repo 外）；seed 在 repo 外
   `~/workspace/pedestrian-hotupdate-keys/seed.b64`（0600、無離線備份，
   遺失只能新鑰 + 重簽殼），公鑰已寫入殼。模型熱更新未啟用
@@ -89,7 +91,7 @@ push main / 手動觸發（PR 只檢查、不 upload artifact）
   hotupdate 測試/canonical 向量/標記斷言 + macOS Swift canonical
   實跑 + bundle/IPA WebUI 四檔 allowlist）。
 - 釘版（與 `project.yml` / workflow env 同步，升版三處一起改）：
-  App 版本 `MARKETING_VERSION 0.1.2`（`project.yml` 單一來源，CI 斷言
+  App 版本 `MARKETING_VERSION 0.1.3`（`project.yml` 單一來源，CI 斷言
   與 Info.plist `CFBundleShortVersionString` 一致；**不是**由 tag 注入）、
   build number = `run_number*100 + run_attempt`（本機預設 1）、
   Bundle ID `com.howard.pedestrian`、iOS 18.0（deployment target 與
@@ -123,10 +125,23 @@ push main / 手動觸發（PR 只檢查、不 upload artifact）
   把關清單本身）。PiP 浮起三情境/預覽與警告橫幅呈現/還原/
   收起即暫停/鎖屏/耗電保活尚未真機驗證（清單見 README），
   驗證前不可宣稱背景偵測可靠持續。
-- 模型：YOLO26n（imgsz 640、nms 烘入）+ YOLO26n-depth（imgsz 768）
-  （偵測 640／深度 768，舊 640 深度模型 CI/Swift 契約 fail-closed 拒載）
-  轉 CoreML，**非 OpenCore**。bundled 模型隨 repo 提交、CI 逐檔驗
-  SHA-256；僅兩顆完全缺席時才重轉，重轉釘選組合為 Python 3.12.3 /
+- 模型：四顆 bundled CoreML（**非 OpenCore**）——YOLO26n（imgsz 640、
+  nms 烘入）+ YOLO26n-depth（imgsz 768 metric，舊 640 深度模型
+  CI/Swift 契約 fail-closed 拒載）+ DepthAnythingV2SmallF16
+  （518×392 相對 inverse depth）+ DepthAnythingV3Small（DA3-Small，
+  504×504 FP16、輸出 `depth_inv` [1,504,504] 相對 inverse depth、
+  越大越近、非公尺）。深度後端三選一（預設 YOLO26n-depth；V2/DA3
+  地面錨定、永遠降級）。DA3 provenance：官方
+  `depth-anything/DA3-SMALL` revision
+  `e08cab65ca0ec38e7826075418411ab90cab4da3`、`model.safetensors`
+  137248940 bytes、SHA-256
+  `364492e38a3a06d221ac75da7f6621ada3f2361cd24fde11ba79091e9f40efcf`、
+  Apache-2.0，`ci/convert_da3.py` 本機自轉（參數化路徑、權重雜湊
+  先驗、missing 恰 aux 6 鍵、seed、版本記錄）；授權/provenance 見
+  `THIRD_PARTY_NOTICES.md`。DA2/DA3 bundled-only：下載通道契約恰
+  雙模型（YOLO 兩顆）尚未擴充，故隨 IPA 內建、IPA 約 107MB。
+  bundled 四模型隨 repo 提交、CI 逐檔驗 SHA-256；僅兩顆 YOLO
+  完全缺席時才重轉（DA2/DA3 缺席/損壞直接 fail），重轉釘選組合為 Python 3.12.3 /
   numpy 2.3.5 / torch 2.7.0 / torchvision 0.22.0 / coremltools 9.0 /
   ultralytics 8.4.249（`ci/requirements-coreml.txt`），權重以
   `ci/weights.lock.json` 固定 URL + SHA-256 鎖定；transitive 依賴
@@ -168,7 +183,7 @@ push / 手動觸發
        ├─ export IPA（Ad Hoc 或 App Store/TestFlight 兩種 exportOptions）
        ├─ Ad Hoc：IPA 上傳 GitHub Release（私有 repo）→ Howard 下載安裝
        └─ TestFlight：App Store Connect API key 上傳 → TestFlight App 點更新
-熱更新包（已接通、未部署；本機 pack，不走 CI workflow）
+熱更新包（已部署公開 dist repo；本機 pack，不走 CI workflow）
   └─ 打包 WebUI 三檔/參數 → Ed25519 簽 manifest → 推送 hotupdate-dist/
      → App 啟動檢查下載驗簽套用（模型走獨立下載通道 ModelStore、已實作未部署；見 hotupdate/README.md）
 ```
@@ -342,7 +357,7 @@ jobs:
 `ExportOptions-testflight.plist`：`method=app-store-connect`（新版 Xcode 名稱，
 舊版 `app-store`），其餘相同。
 
-版本號：現行 `MARKETING_VERSION 0.1.2` 為 `project.yml` 單一來源
+版本號：現行 `MARKETING_VERSION 0.1.3` 為 `project.yml` 單一來源
 （CI 斷言與 Info.plist 一致），**未**由 tag 注入；未來簽名管線若改由
 tag 注入，須同步改 `project.yml` 與 CI 版本斷言，不可只改 workflow。
 `CURRENT_PROJECT_VERSION`（build number）沿用現行
@@ -372,7 +387,7 @@ tag 注入，須同步改 `project.yml` 與 CI 版本斷言，不可只改 workf
 
 ---
 
-## 4. 熱更新發布（已接通、尚未部署；本機 pack，不走 CI）
+## 4. 熱更新發布（已部署公開 dist repo；本機 pack，不走 CI）
 
 與殼完全分開：不同金鑰、不同觸發。殼一年更新幾次，熱更新包可能每週
 發，權限面必須隔離——CI 不持有熱更新 seed、不發包，發版在本機完成；
@@ -395,7 +410,7 @@ CI 對熱更新只做把關（見現況段）。完整流程、金鑰保管與�
   可用性監控。未完成前不可宣稱已部署。
 - **發版流程**（完整版見 `hotupdate/README.md` §5）：本機
   `hotupdate.py pack`（seed 在 repo 外 0600/目錄 0700；工具硬擋
-  三檔不齊、版號 <2026.12.20-1 或 ≤2026.12.19-1、改名 seed
+  三檔不齊、版號 <2026.12.20-1 或 ≤bundle 標記 2026.12.21-42、改名 seed
   簽入、pubkey 不符殼內錨；env seed 預設拒 `--allow-env-seed`
   才放行；`keygen --force` 須加 `--i-understand-rotation`；危險
   旗標雙旗標：`--allow-model`+`--i-understand-model-not-enabled`、
@@ -422,8 +437,8 @@ CI 對熱更新只做把關（見現況段）。完整流程、金鑰保管與�
   `hotupdate/README.md` §5.5；刪 manifest/轉 private 不會讓已套壞包
   裝置退回）。
 - **版號**：格式統一 `YYYY.MM.DD-<seq>`、dash 分隔、seq ≥ 1（無
-  seq 0）；內建標記 `WebUI/version.json` = `2026.12.19-1`，首包
-  `2026.12.20-1` 為歷史，目前 dist `2026.12.20-6`（含新 `bridge.js`、
+  seq 0）；內建標記 `WebUI/version.json` = `2026.12.21-42`，首包
+  `2026.12.20-1` 為歷史，目前 dist `2026.12.21-43`（
   三檔同現行 WebUI、`parameters {}`），殼內重播下限
   `minimumPackVersion = "2026.12.20-1"`，數值比較、防降版與重播
   下限由客戶端強制。
@@ -530,7 +545,7 @@ CI 對熱更新只做把關（見現況段）。完整流程、金鑰保管與�
    驗證與 App 呼叫端接線皆已施工，模型下載通道已實作未部署，未編譯/真機驗證）；
    剩下的是部署：Howard
    拍板託管三選項（公開整個 repo / 另開公開靜態託管（推薦）/ VPS
-   託管，見 §4），推送 `hotupdate-dist/` 目前 dist `2026.12.20-6` 後
+   託管，見 §4），推送 `hotupdate-dist/` 目前 dist `2026.12.21-43` 後
    未登入 curl 驗 URL + 真機驗啟動檢查全鏈。未拍板前不部署，在此
    之前不可宣稱已部署。
 7. 需要時加 TestFlight 通道；設到期提醒（憑證/profile/會員/TestFlight 90 天）。

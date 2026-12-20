@@ -622,6 +622,8 @@ canvas.bev{ flex:1 1 auto; min-height:0; width:100%; display:block;
 .field input[type=range]{ width:100%; height:48px; margin:0;
   accent-color:var(--amber); touch-action:pan-y; }
 .field input[type=range]:disabled{ opacity:.45; }
+/* depthScale 相對/未知後端停用：視覺明示不可填（文案在 hint） */
+.numbox input:disabled{ opacity:.45; cursor:default; }
 .numbox{ display:inline-flex; align-items:center; gap:6px;
   color:var(--ink-2); font-weight:400; }
 .numbox input{ width:76px; min-height:50px;

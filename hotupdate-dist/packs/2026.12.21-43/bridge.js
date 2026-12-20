@@ -153,11 +153,42 @@
     /* 1200ms 鏡像原生 DepthEstimator.maxDepthAgeSeconds */
     return p.depthFresh === true && live != null && live <= 1200;
   }
+  /* 實際深度後端（payload depthBackend = 原生
+     actualDepthBackend 顯示名；已載入時為實際後端、與
+     所選可不同，未載入時為所選名供未就緒文案帶名，
+     呈現時以 depthReady 區分不冒充實際）。欄位可選：舊殼快照缺欄
+     或 null = 未回報（kind "missing"），顯示/校準文案誠實
+     標未確認、不宣稱校準、不給綠；未知名稱（新殼新後端、
+     本包未認識）kind "unknown"，同樣不宣稱校準/不給綠，
+     depthScale 輸入停用。只有 YOLO26n-depth 是 metric
+     公尺深度、depthScale 倍率與捲尺校準才適用；
+     DepthAnythingV2／DA3-Small 是相對深度經地面幾何
+     錨定，非公尺校準、永遠降級。 */
+  function depthBackendName(p) {
+    return (p && typeof p.depthBackend === "string" &&
+      p.depthBackend) ? p.depthBackend : null;
+  }
+  function depthBackendKind(p) {
+    var name = depthBackendName(p);
+    if (!name) return "missing";
+    if (name === "YOLO26n-depth") return "metric";
+    if (name === "DepthAnythingV2" || name === "DA3-Small")
+      return "relative";
+    return "unknown";
+  }
+  /* 顯示用實際後端標籤：缺欄不冒充任何後端。 */
+  function depthBackendLabel(p) {
+    var name = depthBackendName(p);
+    return name ? "實際後端 " + name : "實際後端未回報（舊版殼）";
+  }
   function calibrationOk(p) {
     /* 深度關閉不再直接通過：未知障礙層停用時永不綠（見下），
-       幾何與深度尺度校準兩者皆須成立。 */
+       幾何與深度尺度校準兩者皆須成立。相對/未知/未回報
+       後端永不成立：相對深度不可宣稱捲尺校準，即使快照
+       depthScaleCalibrated 矛盾地為 true 也不給綠。 */
     return p.geometryCalibrated === true &&
-      p.depthScaleCalibrated === true;
+      p.depthScaleCalibrated === true &&
+      depthBackendKind(p) === "metric";
   }
   function greenPrerequisites(p) {
     var s = p.settings;
@@ -1427,7 +1458,48 @@ drawObstacle2D(x, y, o, isTarget);
   /* A8b 零通道常駐揭露旗標：只清自己寫的揭露，不每幀
      清掉其他設定通知（清除設定/被擋說明等）。 */
   var zeroChannelNoticeShown = false;
+  /* depthScale 輸入依實際後端停用/標示：相對後端
+     （DepthAnythingV2／DA3-Small）與未知後端不套用此
+     倍率、不可宣稱捲尺校準，輸入停用並明示，欄位保留
+     值只是 YOLO 設定、不清除；metric（YOLO26n-depth）
+     才可填。舊殼缺欄（missing）為相容舊包維持可填，
+     但標示後端未回報、只適用 YOLO，請先看原生狀態。
+     待送的 depthScale 在變成不適用時一併取消，不讓
+     相對後端期間送出一個不套用的倍率冒充校準。 */
+  function updateDepthScaleControl(p) {
+    var el = $("depthScaleNum");
+    if (!el) return;
+    var kind = depthBackendKind(p);
+    var name = depthBackendName(p);
+    var applicable = kind === "metric" || kind === "missing";
+    el.disabled = !applicable;
+    el.setAttribute("aria-disabled", applicable ? "false" : "true");
+    if (!applicable && typeof pendingSettings !== "undefined" &&
+        pendingSettings && "depthScale" in pendingSettings)
+      delete pendingSettings.depthScale;
+    var stateText = kind === "metric"
+        ? "（" + name + "，metric，可校準）" :
+      kind === "relative"
+        ? "（" + name + "，相對深度，不適用，已停用）" :
+      kind === "unknown"
+        ? "（實際後端 " + name + "，未知，不適用，已停用）" :
+        "（實際後端未回報）";
+    var stateEl = $("depthScaleState");
+    if (stateEl && stateEl.textContent !== stateText)
+      stateEl.textContent = stateText;
+    var hintText = kind === "metric"
+        ? name + "（metric 公尺深度）：此倍率乘上公尺輸出。預設 1.00；捲尺校準後填「實際距離 ÷ 顯示距離」（例如實際 3 公尺、顯示 2.5 公尺就填 1.20）。只影響深度距離，不影響地面幾何。換深度模型後舊校準自動失效，切回 YOLO 須重新捲尺校準。" :
+      kind === "relative"
+        ? name + "（相對深度經地面幾何錨定，非公尺校準，距離僅供參考）：此倍率不套用、不可宣稱捲尺校準，輸入已停用；欄位保留的數值是 YOLO26n-depth 的設定，切回 YOLO 後才適用且須重新捲尺校準。" :
+      kind === "unknown"
+        ? "實際後端 " + name + "（本介面未認識）：無法確認是否為 metric 公尺深度，此倍率不套用、輸入已停用，不可宣稱捲尺校準；請更新介面或殼後再校準。" :
+        "實際後端未回報（舊版殼）：此倍率只適用 YOLO26n-depth 的 metric 公尺輸出，相對深度後端（DepthAnythingV2／DA3-Small）不套用、不可宣稱捲尺校準。填寫前請先在原生狀態確認實際後端；預設 1.00，捲尺校準後填「實際距離 ÷ 顯示距離」。";
+    var hintEl = $("depthScaleHint");
+    if (hintEl && hintEl.textContent !== hintText)
+      hintEl.textContent = hintText;
+  }
   function renderSettings(p) {
+    updateDepthScaleControl(p);
     settingEls.forEach(function (row) {
       var el = $(row[0]); if (!el || document.activeElement === el) return;
       var v = p.settings[row[1]];
@@ -1519,6 +1591,17 @@ drawObstacle2D(x, y, o, isTarget);
          中間值送原生套用，滑桿/快照跟著跳；數字欄只在 change
          （確認/離開欄位）送，滑桿 input 照常即時合併送。 */
       if (!commit && el.type === "number") return;
+      /* depthScale 只適用 metric 實際後端：相對/未知後端
+         輸入已停用，此處再擋競態（停用前已聚焦/事件
+         排隊），不送出不套用的倍率，並還原原生值。 */
+      if (row[1] === "depthScale" && last &&
+          (depthBackendKind(last) === "relative" ||
+           depthBackendKind(last) === "unknown")) {
+        if (last.settings) el.value = last.settings.depthScale;
+        settingsNotice(depthBackendLabel(last) +
+          "，深度尺度倍率不適用、未送出；相對深度不可宣稱捲尺校準。");
+        return;
+      }
       var value = row[2] === "bool" ? el.checked : parseFloat(el.value);
       if (row[2] === "num" && !isFinite(value)) return;
       if (row[2] === "num" && commit) {
@@ -1685,7 +1768,7 @@ drawObstacle2D(x, y, o, isTarget);
   }
   $("btnClearSettings").addEventListener("click", function () {
     if (last && last.isRunning) {
-      settingsNotice("偵測中不可清除設定，請先停止偵測。");
+      settingsNotice("偵測中不可清除設定，請先停止偵測。清除會把深度模型重置為 YOLO26n-depth（預設），並撤銷校準。");
       return;
     }
     /* 先取消本地待送設定，否則清除後計時器會把舊值送回覆蓋 */
@@ -1696,13 +1779,13 @@ drawObstacle2D(x, y, o, isTarget);
        一次（冪等；期間使用者改任何設定即取消重送，見
        queueSetting；開始偵測也不重送）。文案不假裝已成功，
        實際值以原生回送快照為準。 */
-    settingsNotice("已送出清除設定，實際值以原生回送為準。");
+    settingsNotice("已送出清除設定：深度模型將重置為 YOLO26n-depth（預設）、校準撤銷，實際值以原生回送為準。");
     send({ type: "clearSettings" });
     cancelClearRetry();
     clearRetryTimer = setTimeout(function () {
       clearRetryTimer = null;
       if (last && last.isRunning) return;
-      settingsNotice("清除設定未確認，已重送一次，實際值以原生回送為準。");
+      settingsNotice("清除設定未確認，已重送一次：深度模型將重置為 YOLO26n-depth（預設）、校準撤銷，實際值以原生回送為準。");
       send({ type: "clearSettings" });
     }, 1150);
   });
@@ -1858,6 +1941,14 @@ drawObstacle2D(x, y, o, isTarget);
       return false;
     if ("depthScaleCalibrated" in p && !isBool(p.depthScaleCalibrated))
       return false;
+    /* depthBackend（實際後端顯示名）欄位可選，舊殼快照
+       缺欄/null 放行（顯示標未回報、不給綠），不可因缺欄
+       整包打回 stale；帶了須是非空字串（未知名稱放行，
+       由 depthBackendKind 降級標未知、不宣稱校準），
+       型別畸形才整包無效。 */
+    if ("depthBackend" in p && p.depthBackend != null &&
+        !(isStr(p.depthBackend) && p.depthBackend &&
+          p.depthBackend.length <= 64)) return false;
     /* 步速顯示欄位：舊殼缺欄放行（退回設定步速顯示）；帶了
        須合規，量測值 null=未量測，來源只收已知集合。 */
     if ("walkSpeedMps" in p && !(p.walkSpeedMps == null ||
@@ -2114,6 +2205,9 @@ drawObstacle2D(x, y, o, isTarget);
       settingEls.forEach(function (row) {
         var el = $(row[0]); if (el) el.disabled = !enabled;
       });
+      /* 恢復啟用不可把相對/未知後端的 depthScale 一併
+         啟用：依最新快照實際後端重套停用/標示。 */
+      if (enabled && last) updateDepthScaleControl(last);
       $("btnClearSettings").disabled = !enabled;
       /* 設定鈕保持可用：sheet 內的停止鈕是 stale 時的第二停止路徑，
          設定欄位本身已停用，不會誤改。 */
@@ -2256,6 +2350,11 @@ drawObstacle2D(x, y, o, isTarget);
       $("fpsVal").textContent = "狀態未知";
       $("dotDepth").className = "dot err";
       $("depthState").textContent = "狀態未知";
+      /* stale 時實際後端同樣未知：depthScale 標籤不殘留
+         上一幀後端名冒充現況（輸入已由 setControlsEnabled
+         停用，恢復 render 時依新快照重寫）。 */
+      var dsState = $("depthScaleState");
+      if (dsState) dsState.textContent = "（狀態更新中斷，實際後端未知）";
       $("angleNum").textContent = "—";
       var st = $("angleState");
       st.textContent = "狀態未知";
@@ -2403,31 +2502,53 @@ drawObstacle2D(x, y, o, isTarget);
        協定也沒有重試事件，WebUI 送任何「重試」都是假的；唯一自動
        重載是模型下載成功後 reloadModelsFromStoreIfIdle。文案與
        實際一致：無重試按鈕、下載成功自動重載、否則重開 App。 */
-    /* 深度誠實狀態：關閉/未載入/新鮮/未更新/新鮮度未知分開。
-       depthFresh/depthAgeMs 為原生真值時顯示圖齡並獨立複驗
-       （fresh 但圖齡 >1.2 秒算未更新）；null/缺欄（引擎未暴露）
-       維持「已載入不等於新鮮」降級文案。校準旗標獨立列示，
-       未校準明示距離僅供參考/可能偏差（與永不綠同一真相）。 */
+    /* 深度誠實狀態：關閉/未就緒/新鮮/未更新/新鮮度未知分開，
+       一律帶實際後端名（depthBackend，未就緒亦然；舊殼缺欄
+       標未回報不冒充）。depthFresh/depthAgeMs 為原生真值時
+       顯示圖齡並獨立複驗（fresh 但圖齡 >1.2 秒算未更新）；
+       null/缺欄維持「已載入不等於新鮮」降級文案。校準文案
+       分後端：metric 才談捲尺校準/未校準偏差，相對後端明示
+       非公尺校準不可宣稱，未知/未回報不可確認（與永不綠
+       同一真相）。depthScale 輸入停用/標示同步重套。 */
+    updateDepthScaleControl(p);
+    var backendKind = depthBackendKind(p);
+    var backendName = depthBackendName(p);
+    var backendLabel = depthBackendLabel(p);
     var depthLiveMs = depthAgeLiveMs(p);
     var depthAgeText = depthLiveMs != null && isFinite(depthLiveMs) ?
       "（圖齡約 " + (depthLiveMs / 1000).toFixed(1) + " 秒）" : "";
+    /* 未就緒/已關閉時 payload 名可能是所選佔位（未載入），
+       只帶後端名、不宣稱「實際」；已載入/新鮮才用
+       backendLabel 明示實際後端。 */
+    var backendNameLabel = backendName || "後端未回報";
     var depthText = !p.settings.depthOn ?
-        "深度輔助已關閉，未知障礙層停用" :
+        "深度輔助已關閉（" + backendNameLabel + "），未知障礙層停用" :
       !p.depthReady ?
-        "深度未載入，未知障礙層停用" :
+        "深度模型尚未就緒（" + backendNameLabel + "），未知障礙層停用" :
       depthFreshEffective(p) ?
-        "深度資料新鮮" + depthAgeText :
+        backendLabel + "，深度資料新鮮" + depthAgeText :
       p.depthFresh === false || isNum(p.depthAgeMs) ?
-        "深度資料未更新" + depthAgeText + "，未知障礙層未確認" :
-        "深度模型已載入（資料新鮮度以橫幅降級原因為準）";
+        backendLabel + "，深度資料未更新" + depthAgeText +
+          "，未知障礙層未確認" :
+        backendLabel +
+          "，深度模型已載入（資料新鮮度以橫幅降級原因為準）";
+    var depthCalibText = backendKind === "relative" ?
+        backendName +
+          " 相對深度經地面幾何錨定，非公尺校準、不可宣稱捲尺校準，距離僅供參考" :
+      backendKind === "metric" ?
+        "深度尺度（" + backendName + "）" +
+          (p.depthScaleCalibrated === true ? "已捲尺校準" :
+           p.depthScaleCalibrated === false ?
+             "未捲尺校準，深度距離可能偏差" : "校準狀態未回報") :
+      backendKind === "unknown" ?
+        "深度校準（實際後端 " + backendName +
+          " 未知）不可確認、不可宣稱捲尺校準，距離僅供參考" :
+        "深度校準實際後端未回報（舊版殼），不可確認、距離僅供參考";
     var calibText =
       "地面幾何" + (p.geometryCalibrated === true ? "已校準" :
         p.geometryCalibrated === false ? "未捲尺校準，距離僅供參考" :
         "校準狀態未回報") +
-      " · 深度尺度" + (p.depthScaleCalibrated === true ? "已校準" :
-        p.depthScaleCalibrated === false ?
-          "未校準（相對深度後端不可校準），深度距離僅供參考" :
-          "校準狀態未回報");
+      " · " + depthCalibText;
     $("modelStatusText").textContent =
       (p.detectorReady ? "YOLO26n 已載入" :
         "YOLO26n 載入失敗，未就緒（App 內沒有重試按鈕；下載新版模型成功會自動重載，否則重新開啟 App 才會重新載入）") +
@@ -2445,11 +2566,15 @@ drawObstacle2D(x, y, o, isTarget);
     $("dotDepth").className = "dot " +
       (p.settings.depthOn && p.depthReady && depthFreshEffective(p) ?
        "on" : "warn");
-    $("depthState").textContent = !p.settings.depthOn ? "已關閉" :
-      !p.depthReady ? "未載入" :
-      depthFreshEffective(p) ? "資料新鮮" :
-      (p.depthFresh === false || isNum(p.depthAgeMs)) ? "未更新" :
-      "已載入";
+    /* pill 亦帶實際後端名（未就緒/已關閉同樣），缺欄標
+       未回報，不只寫狀態讓人猜是哪顆模型。 */
+    $("depthState").textContent =
+      (backendName || "後端未回報") + " · " +
+      (!p.settings.depthOn ? "已關閉" :
+       !p.depthReady ? "尚未就緒" :
+       depthFreshEffective(p) ? "資料新鮮" :
+       (p.depthFresh === false || isNum(p.depthAgeMs)) ? "未更新" :
+       "已載入");
     $("angleNum").textContent = p.isRunning ? Math.round(p.tiltDeg) + "°" : "—";
     /* P1 角度狀態同樣以原生裁決為準：閘門開（gateReady）就是有效，
        即使瞬時 tiltValid 在遲滯帶內為 false；閘門關則顯示原生

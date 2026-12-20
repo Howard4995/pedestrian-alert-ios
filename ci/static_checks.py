@@ -94,10 +94,14 @@
   亦須含等效 COCO_CLASS_LABELS 檢查
 - DA3-Small 四顆模型契約（da3_model_contract_errors）：project.yml
   sources / verify_models MODELS+IO_EXPECT / verify_model_io
-  expects+恰四顆 / verify_ipa weight-min+allowlist+required /
-  workflow 模型清單+allowlist+verify 參數+weight-min env /
-  test_depth_direction 方向測試，任一面漏接 DA3（504x504 ->
-  depth_inv [1,504,504] inverse depth）即紅
+  expects+恰四顆+非對稱合成圖案/左右方向煙霧 / verify_ipa
+  weight-min+allowlist+required / workflow 模型清單+allowlist+
+  verify 參數+weight-min env / test_depth_direction 方向測試 /
+  Sources/DepthEstimator.swift DA3 後端（504 letterbox/輸入輸出
+  契約、相對錨定 isRelativeAnchored+anchorRelativeDepth a>0、
+  校準擋 !isRelativeAnchored 三處+相對圖 scaleCalibrated:false），
+  任一面漏接 DA3（504x504 -> depth_inv [1,504,504] inverse
+  depth）或相對後端被當 metric/可宣稱校準即紅
 
 任一不符印 ::error:: 並 exit 1。檢查本身以 test_ci_static.py
 的合成案例驗證不會 false-pass（mode==0、fat Mach-O 等）。
@@ -1527,12 +1531,14 @@ def da3_model_contract_errors(texts: dict) -> list:
     """DA3/四顆模型跨檔契約（mutation 可測）。
 
     texts keys: project / verify_models / verify_model_io /
-    verify_ipa / workflow / direction_test。檢查每一面都恰
-    接四顆且 DA3 契約（504x504 -> depth_inv [1,504,504]
-    inverse depth、weight-min 兩處一致）完整；註解提及
-    不算數的面（workflow run 行）以 effective_run_lines
-    判讀。模型檔本身與 model_hashes.json 不在此驗（主線
-    放入模型後重寫 hashes，verify_models 逐檔比對）。"""
+    verify_ipa / workflow / direction_test / depth_estimator。
+    檢查每一面都恰接四顆且 DA3 契約（504x504 -> depth_inv
+    [1,504,504] inverse depth、weight-min 兩處一致）完整，
+    含 DepthEstimator.swift 的 504/相對錨點/校準擋關鍵字
+    （code 形狀 needle，註解提及不算數）；workflow run 行
+    以 effective_run_lines 判讀。模型檔本身與
+    model_hashes.json 不在此驗（verify_models 逐檔比對；
+    故意換模型以 --write 重寫 hashes）。"""
     errs = []
     project = texts.get("project", "")
     models_py = texts.get("verify_models", "")
@@ -1540,6 +1546,7 @@ def da3_model_contract_errors(texts: dict) -> list:
     ipa_py = texts.get("verify_ipa", "")
     workflow = texts.get("workflow", "")
     direction = texts.get("direction_test", "")
+    depth_est = texts.get("depth_estimator", "")
     # project.yml：四顆逐檔 sources 條目（type file +
     # buildPhase sources），不多不少。
     pkg_paths = re.findall(
@@ -1586,7 +1593,15 @@ def da3_model_contract_errors(texts: dict) -> list:
             ("inverseDepth: true",
              "DA3 inverse-depth flag"),
             ("imageWidth: 504, imageHeight: 504",
-             "DA3 504x504 image input")]:
+             "DA3 504x504 image input"),
+            # 合成推論方向煙霧：非均勻非對稱圖案 + 左右
+            # 均值差異斷言不得退回均勻灰圖/只驗正值。
+            ("asymmetricSyntheticPattern",
+             "non-uniform asymmetric synthetic pattern"),
+            ("checkDepthDirectionSmoke",
+             "depth left/right direction smoke assertion"),
+            ("leftMean", "direction smoke left mean"),
+            ("rightMean", "direction smoke right mean")]:
         if needle not in io_swift:
             errs.append(f"verify_model_io.swift missing {label} "
                         f"({needle!r})")
@@ -1641,6 +1656,63 @@ def da3_model_contract_errors(texts: dict) -> list:
             "workflow verify_model_io.swift must pass DA3 in "
             f"both invocations (pre-archive + compiled), "
             f"found {len(io_runs)}")
+    # DepthEstimator.swift（唯讀契約面，不改 Sources）：
+    # DA3 後端 504 契約 + 相對錨點 + 校準擋。needle 皆
+    # code 形狀，註解提及 DA3/504 不算數；任一被刪改
+    # （DA3 被當 metric、504 漂移、相對後端可宣稱校準）
+    # 即紅，不等真機拒載/假校準才發現。
+    for needle, label in [
+            ("case depthAnythingV3Small",
+             "DA3 backend case"),
+            ("return (504, 504)",
+             "DA3 504x504 letterbox target"),
+            ("inC.pixelsWide == 504, inC.pixelsHigh == 504",
+             "DA3 504x504 image input contract"),
+            ("shape.suffix(2).allSatisfy({ $0 == 504 })",
+             "DA3 depth_inv trailing dims exactly 504"),
+            ("expectedSide: 504",
+             "DA3 depth_inv read expectedSide 504"),
+            ('resource = "DepthAnythingV3Small"',
+             "DA3 bundled resource name"),
+            # 相對錨點：DA3 與 V2 同屬相對後端、走地面
+            # 幾何仿射錨定且擬合 a>0（方向不可翻）。
+            ("case .depthAnythingV2, .depthAnythingV3Small:",
+             "DA3 classified relative-anchored with V2"),
+            ("anchorRelativeDepth(",
+             "relative-depth ground anchoring call"),
+            ("guard a > 0,",
+             "anchoring fit a>0 direction guard"),
+            ("isRelativeAnchored: true",
+             "anchored DepthMap relative flag"),
+            ("相對深度經地面幾何錨定，非公尺校準，"
+             "距離僅供參考",
+             "relative-anchored degraded reason text"),
+            # 校準擋：相對圖不可宣稱捲尺校準（結構健全性
+            # + 相對圖建構 scaleCalibrated:false）。
+            ("!isRelativeAnchored || !scaleCalibrated",
+             "relative map must not claim calibration "
+             "(structural sanity)"),
+            ("scaleCalibrated: false",
+             "anchored DepthMap scaleCalibrated false"),
+            ("!backendSnapshot.isRelativeAnchored",
+             "estimate calibration snapshot relative block")]:
+        if needle not in depth_est:
+            errs.append(
+                f"Sources/DepthEstimator.swift missing {label} "
+                f"({needle!r}); DA3 504/relative-anchor/"
+                "calibration-block contract must not drift")
+    # 校準宣稱三入口（isScaleCalibrated getter / setScale /
+    # applyScaleSetting）皆須擋相對後端：少一處即有一條
+    # 路徑能把錨定洗成捲尺校準。
+    calib_blocks = depth_est.count(
+        "!backendStorage.isRelativeAnchored")
+    if calib_blocks < 3:
+        errs.append(
+            "Sources/DepthEstimator.swift calibration block "
+            f"!backendStorage.isRelativeAnchored found "
+            f"{calib_blocks} times, expected >= 3 "
+            "(isScaleCalibrated/setScale/applyScaleSetting; "
+            "relative DA3/V2 must never claim tape calibration)")
     # 方向測試本體：a>0 斷言與翻轉拒絕不得被刪空。
     for needle, label in [
             ("anchor_fit", "anchoring fit mirror"),
@@ -1673,7 +1745,13 @@ def check_verify_script():
     models_py = read("ci/verify_models.py")
     for needle, label in [
             ("COCO_CLASS_LABELS", "COCO-80 label table"),
-            ("_class_label_errors", "classLabels order check")]:
+            ("_class_label_errors", "classLabels order check"),
+            # --write 後 I/O 未驗 fail-closed，不得退回
+            # warning 假綠（雜湊照寫、exit 1）。
+            ("model I/O NOT ",
+             "--write unverified I/O fail-closed"),
+            ("hashes written but model I/O FAILED",
+             "--write failed I/O fail-closed")]:
         if needle not in models_py:
             err(f"verify_models.py missing {label} ({needle!r})")
     for e in da3_model_contract_errors({
@@ -1683,7 +1761,9 @@ def check_verify_script():
             "verify_ipa": read("ci/verify_ipa.py"),
             "workflow": read(".github/workflows/ios.yml"),
             "direction_test": read(
-                "ci/test_depth_direction.py")}):
+                "ci/test_depth_direction.py"),
+            "depth_estimator": read(
+                "Sources/DepthEstimator.swift")}):
         err(e)
 
 

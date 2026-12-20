@@ -3,13 +3,12 @@
 > 狀態（2026-12-20）：**已有 CI unsigned IPA 經 Howard 自簽安裝真機的紀錄，
 > PiP 基本浮起經 Howard 真機回報正常**（見下）；但其後模型介面驗證
 > （`Int.min` 哨兵）、Native 介面改版與模型下載等變更**尚未經新版 IPA
-> 真機確認**，熱更新與模型下載**皆未部署**，不可宣稱整體已完成或可上架。
+> 真機確認**，熱更新已部署至公開 dist repo（目前 dist `2026.12.21-43`、bundle 標記 `2026.12.21-42`、殼 0.1.3），真機套用仍待裝置回報，不可宣稱整體已完成或可上架。
 > 定位：自用優先。**實際分發路徑只有一條：CI 產 unsigned IPA，Howard 下載後
 > 用自己的 p12/profile 自簽安裝**（CI 不持有任何簽名 secret；沒有 signed /
 > Ad Hoc / TestFlight job，那些只是 `CI.md` 裡未實作的未來設計）。殼每次更新
-> 都要重新自簽；熱更新已接通但**尚未部署**（`hotupdate-dist/` 未推送、
-> 託管前提未滿足，見下），所以部署前介面/參數變更仍要重建殼並重新自簽，
-> 不能宣稱已可免重簽更新。**PiP 視訊預覽浮窗（視訊通話型）、
+> 都要重新自簽；熱更新已部署至公開 dist repo（見下），但真機套用未驗證前
+> 不能宣稱已可免重簽更新；殼本身（原生/模型）變更仍要重建殼並重新自簽。**PiP 視訊預覽浮窗（視訊通話型）、
 > 運行時開關預設關**（使用者可開，開啟時誠實提示背景續跑代價；
 > 程式碼編入正式 build、無 build-flag 閘門）：開啟後偵測中切背景
 > 嘗試浮起視訊預覽窗（不保證浮起），浮起時相機與偵測在背景繼續、
@@ -32,13 +31,20 @@
 > **未完成捲尺校準前永不給綠色 clear**（幾何與深度尺度任一未校準即恆降級；
 > 且校準宣稱入口尚無 UI/捲尺流程接線，見「已知限制」）。
 >
-> 釘版一覽（升版須同步程式/CI/文件）：App 版本 `MARKETING_VERSION 0.1.2`
+> 釘版一覽（升版須同步程式/CI/文件）：App 版本 `MARKETING_VERSION 0.1.3`
 > （`project.yml` 單一來源，CI 斷言與 Info.plist 一致；本機 build 預設 1，
 > CI build number = `run_number*100 + run_attempt`）、Bundle ID
 > `com.howard.pedestrian`、Deployment Target / MinimumOSVersion iOS 18.0、
 > iPhone only、Swift 5.0 語言模式、Xcode 16.4、XcodeGen 2.49.1。
-> 模型為 YOLO26n + YOLO26n-depth 轉 CoreML（**非 OpenCore**）；
-> 轉換釘選組合見施工步驟 4。
+> 模型為四顆 bundled CoreML（**非 OpenCore**）：YOLO26n（640 偵測）+
+> YOLO26n-depth（768 metric 深度）+ DepthAnythingV2SmallF16（518×392
+> 相對 inverse depth）+ DA3-Small（`DepthAnythingV3Small`，官方 `depth-anything/DA3-SMALL` revision `e08cab65ca0ec38e7826075418411ab90cab4da3`、`model.safetensors` 137248940 bytes、SHA-256 `364492e38a3a06d221ac75da7f6621ada3f2361cd24fde11ba79091e9f40efcf`、Apache-2.0，`ci/convert_da3.py` 自轉 504×504 FP16，輸出 `depth_inv` [1,504,504] 相對 inverse depth、越大越近、非公尺）。
+> 深度後端三選一並存切換（預設 YOLO26n-depth；V2/DA3 相對深度經地面
+> 錨定、永遠降級、不可宣稱捲尺校準）。授權/provenance 見
+> `THIRD_PARTY_NOTICES.md`（YOLO AGPL 自用、DA3 Apache-2.0、DA2
+> 來源/授權未查證為殘留）；轉換釘選組合見施工步驟 4。DA2/DA3 為
+> bundled-only：模型下載通道契約恰雙模型（YOLO 兩顆）尚未擴充，
+> 故四模型隨 IPA 內建，IPA 約 107MB。
 
 ## 目錄
 
@@ -48,13 +54,15 @@ pedestrian-native/
 ├── project.yml                XcodeGen 專案定義（CI/本機 generate 來源）
 ├── .github/workflows/ios.yml  唯一 CI job：unsigned IPA（見 CI.md 現況）
 ├── CI.md                      CI 現況 + 未實作的簽名管線未來設計
+├── THIRD_PARTY_NOTICES.md     四模型授權/provenance（DA3 Apache-2.0 釘版、YOLO AGPL、DA2 缺口）
+├── PARITY.md                  網頁 v24 vs 原生對照（含深度後端補記）
 ├── REPAIR_LOG.md              各輪修復紀錄（協調者彙整）
 ├── DESIGN.md                  Native 設計規格（stringers.io Native 風格）
 ├── tokens.css                 Native 設計 token 唯一來源（值同步 inline 進 WebUI/style.css）
 ├── Models/                    內建 CoreML 模型（隨 repo 提交、CI 逐檔驗雜湊）
 ├── ci/                        模型轉換/驗證腳本、icon、privacy manifest、佔位 ExportOptions
-├── hotupdate/                 熱更新打包工具 + 發版/金鑰文件（已接通本機、未部署，見下）
-├── hotupdate-dist/            熱更新通道（已部署公開 dist repo）：根 manifest.json + 三檔，packs/2026.12.20-41/ 為目前 dist 存檔；三檔與現行 WebUI 同步
+├── hotupdate/                 熱更新打包工具 + 發版/金鑰文件（已部署公開 dist repo，見下）
+├── hotupdate-dist/            熱更新通道（已部署公開 dist repo）：根 manifest.json + 三檔，packs/2026.12.21-43/ 為目前 dist 存檔；三檔與現行 WebUI 同步
 ├── App/
 │   ├── PedestrianApp.swift    @main 入口
 │   ├── ContentView.swift      WKWebView 宿主 + 載入失敗原生備援
@@ -64,12 +72,12 @@ pedestrian-native/
 │   ├── index.html             狀態帶 / BEV / 巨字 / 三按鈕 / 設定 sheet（CSP 鎖遠端）
 │   ├── style.css              原型 CSS 原樣
 │   ├── bridge.js              只顯示 WarningState 快照、回傳按鈕/設定事件，無警告邏輯
-│   └── version.json           bundle 版號標記 2026.12.20-39（dash 格式、seq≥1；首包 2026.12.20-1 為歷史、目前 dist 2026.12.20-41 勝出）
+│   └── version.json           bundle 版號標記 2026.12.21-42（dash 格式、seq≥1；首包 2026.12.20-1 為歷史、目前 dist 2026.12.21-43 勝出）
 └── Sources/
     ├── CameraSession.swift    AVCaptureSession（1280×720）+ 影格輸出；PiP 開啟且支援多工相機時背景續跑，否則切背景停相機降級暫停
     ├── PiPController.swift    PiP 視訊預覽浮窗+警告橫幅（編入正式 build，運行時開關預設關；收起即暫停偵測）
     ├── Detector.swift         YOLO26n CoreML 偵測（nms 烘入、Vision 介面）
-    ├── DepthEstimator.swift   YOLO26n-depth 公尺深度 + 未知障礙層（柱子）
+    ├── DepthEstimator.swift   深度後端三選一（YOLO26n-depth metric／DA2／DA3-Small 相對 inverse）+ 未知障礙層（柱子）
     ├── Geometry.swift         地面幾何距離（焦距單一來源、bias、盲區）
     ├── WarningEngine.swift    單一 warningState 狀態機（遲滯、方向鎖定、fail-closed）
     ├── Haptics.swift          CoreHaptics 方向震動（左/右/正前節奏編碼）
@@ -84,7 +92,7 @@ pedestrian-native/
 ## 架構（2026-12-19 改版）
 
 原生核心 + 網頁介面層（Capacitor 式，不引第三方框架）：
-- **原生 Swift**：相機 / CoreML 雙模型 / 陀螺儀 / 警告決策（safetyGate）/
+- **原生 Swift**：相機 / CoreML 四模型（偵測 1 + 深度後端 3） / 陀螺儀 / 警告決策（safetyGate）/
   聲音 / CoreHaptics 方向震動 / 原生預覽小窗。警告邏輯永遠在原生。
 - **網頁層**（`WebUI/` 三檔）：功能承接網頁版原型，視覺已依
   `DESIGN.md`（stringers.io「Native」風格）+ `tokens.css` 改版
@@ -95,7 +103,7 @@ pedestrian-native/
   按鈕與設定事件經 `webkit.messageHandlers.pedestrian` 回傳原生。
   熱更新部署後改介面 = 發熱更新包（下節），不用重簽；部署前仍是
   改三檔後重建殼 + Howard 重新自簽。
-- **熱更新（已接通、尚未部署）**：App 啟動/停止偵測時抓 manifest
+- **熱更新（已部署公開 dist repo、真機套用待驗證）**：App 啟動/停止偵測時抓 manifest
   （`https://raw.githubusercontent.com/Howard4995/pedestrian-alert-dist/main/hotupdate-dist/manifest.json`，
   三檔與 manifest 同目錄）→ Ed25519 驗簽 → 逐檔雜湊 → A/B 槽切換
   並進入試啟動（pending-trial；`confirmHealthy` 後才記
@@ -107,10 +115,10 @@ pedestrian-native/
   只本次抑制、下次啟動重試；rollback 只認 lastKnownGood，否則
   退 bundled。App 呼叫端已接線（啟動試啟動檢查、偵測閘門、
   停止後切槽、UI ready 後健康確認與專屬文案，見
-  `hotupdate/README.md` §5.9），但未部署、試啟動接線未真機驗證。
-  內建版標記 `WebUI/version.json` = `2026.12.20-39`
+  `hotupdate/README.md` §5.9），但試啟動接線未真機驗證。
+  內建版標記 `WebUI/version.json` = `2026.12.21-42`
   （dash 格式、seq≥1），首包 `2026.12.20-1` 為歷史，目前 dist
-  `2026.12.20-41`（`parameters {}`、minShell 0.1.2）三檔與現行
+  `2026.12.21-43`（`parameters {}`、minShell 0.1.3）三檔與現行
   WebUI 同步，dist 根與 packs 存檔已跑 `verify-dist`。殼內重播下限
   `minimumPackVersion = "2026.12.20-1"`。包內容恰 WebUI 三檔
   （不齊 pack/verify 硬擋）+ 白名單參數（整組取代；包絡
@@ -118,8 +126,10 @@ pedestrian-native/
   cautionTtc 2.4–3.8，有效值另須 caution−danger ≥ 0.8 且
   caution ≥ danger×1.4）；UI 熱更新包不含模型（含模型檔整包
   拒絕），模型走獨立下載通道（下段）。
-- **模型下載式（已實作、未部署）**：首次連網（閒置檢查時）下載
-  雙模型到 `Application Support/Models/<version>/`，manifest 與
+- **模型下載式（已實作、恰雙 YOLO 模型）**：首次連網（閒置檢查時）下載
+  雙模型（恰 YOLO26n + YOLO26nDepth；下載通道契約尚未擴充到
+  四模型，DepthAnything V2/DA3-Small 為 bundled-only 隨 IPA 內建、
+  IPA 約 107MB，不走此通道）到 `Application Support/Models/<version>/`，manifest 與
   熱更新同格式、同一 Ed25519 公鑰驗簽 + 逐檔 SHA-256，內容恰
   雙 `.mlpackage` 6 檔；之後離線用下載版（每次載入重驗），
   下載版缺失/損壞/smoke 失敗退上一版下載版、再退 bundle 內建
@@ -133,18 +143,10 @@ pedestrian-native/
   打包：`hotupdate/model_pack.py pack/verify`（見其 docstring，
   draft release 先傳資產、最後 publish；`verify` 要求
   `--manifest` 與 assets 目錄內 `model-manifest.json`
-  **逐 byte 相同**，驗的必須是將發布的那份）。dist repo/release
-  尚未建立前下載失敗、誠實維持內建版，不可宣稱已部署。尚未部署的原因：`hotupdate-dist/` 還沒
-  推送，且 raw 未登入存取要求 repo 公開——repo 目前 private，託管
-  三選項待 Howard 拍板：(a) 公開整個 repo（整個 git 歷史含已刪檔案
-  公開、fork/clone 後轉 private 收不回、模型權重授權散布、公開前須
-  歷史 secret 掃描、與 `CI.md` 未來 p12 進 CI 需 private 直接衝突）、
-  (b) 另開只放 manifest + 三檔的公開 repo/Pages/R2 靜態託管、原始碼
-  維持 private（推薦；殼未正式安裝前改 URL 幾乎零成本，現在是免費
-  窗口）、(c) VPS 靜態託管（網域/TLS 到期、主機被入侵可扣留更新或
-  重播舊包、需可用性監控）。未拍板前不部署；部署前 App 每次啟動
-  檢查抓不到 manifest、顯示檢查失敗並誠實退 bundled，屬預期，
-  不可宣稱已部署。金鑰保管（seed 在 repo 外
+  **逐 byte 相同**，驗的必須是將發布的那份）。託管已採 (b) 公開
+  dist repo、主 repo 維持 private（歷史三選項與風險見
+  `hotupdate/README.md` §1）；真機下載/載入仍待裝置驗證，失敗時
+  誠實維持內建版。金鑰保管（seed 在 repo 外
   `~/workspace/pedestrian-hotupdate-keys/seed.b64`、0600、無離線備份，
   遺失只能新鑰 + 重簽殼；公鑰已寫入殼）與完整發版流程（pack →
   verify packs → 複製三檔+manifest 到根 →
@@ -183,7 +185,7 @@ pedestrian-native/
      偵測、不支援多工相機降級暫停。非通話宣告 voip 上架審核
      高風險，自用側載前提，上架版須移除 voip 並停用浮窗；
      不要在本機專案單邊增刪背景模式，CI 會斷言恰 [audio, voip]）。
-4. **模型檔**：`ci/convert_models.py` 把 YOLO26n（imgsz 640、nms 烘入）與
+4. **模型檔（四顆 bundled）**：`ci/convert_models.py` 把 YOLO26n（imgsz 640、nms 烘入）與
    YOLO26n-depth（imgsz 768 官方建議）轉 CoreML（偵測 640／深度 768，
    舊 416 模型被 Swift/CI 契約 fail-closed 拒載；720×1280
    深度 letterbox 內容 432×768、左右各 pad 168） 放進 `Models/`（自用 AGPL；上架須換模型；
@@ -196,15 +198,28 @@ pedestrian-native/
    模型已隨 repo 提交，CI 直接用並做完整性斷言（必要檔 + 最低大小 +
    逐檔 SHA-256 對 `ci/model_hashes.json` + CoreML I/O 契約；深度輸出
    名稱不限、恰一路 multiArray，bundled 實檔為 `var_1249`）。
-   只有兩顆模型**完全缺席**時 CI 才用鎖定權重/版本重轉；只缺一顆或
+   只有兩顆 YOLO 模型**完全缺席**時 CI 才用鎖定權重/版本重轉
+   （DA2/DA3 bundled-only 不重轉，缺席/損壞直接 fail）；只缺一顆或
    不完整/雜湊不符直接 fail（損壞事件要人看，不重轉蓋過去）。
    本機也可手動跑同一支腳本（先轉暫存、驗證通過才整批換入）。
+   DepthAnythingV2SmallF16（518×392、相對 inverse depth）與
+   DepthAnythingV3Small（DA3-Small）為 bundled-only，CI 不重轉、
+   缺席/損壞直接 fail。DA3 provenance：官方 `depth-anything/DA3-SMALL`
+   revision `e08cab65ca0ec38e7826075418411ab90cab4da3`、
+   `model.safetensors` 137248940 bytes、SHA-256
+   `364492e38a3a06d221ac75da7f6621ada3f2361cd24fde11ba79091e9f40efcf`、
+   Apache-2.0；`ci/convert_da3.py` 自轉（路徑參數化、先驗權重雜湊、
+   missing 恰 aux 6 鍵斷言、seed、版本記錄）504×504 FP16，輸出
+   `depth_inv` [1,504,504] 相對 inverse depth（越大越近、非公尺，
+   地面錨定後才進公尺管線、永遠降級）。bundled 理由：模型下載通道
+   契約恰雙模型（YOLO 兩顆）尚未擴充，IPA 約 107MB。授權全文口徑
+   與 DA2 provenance 缺口見 `THIRD_PARTY_NOTICES.md`。
 5. **真機跑**：相機、CoreHaptics 必須真機（模擬器無相機/震動）。
    前景定位：PiP 關閉時切出 App 偵測暫停，橫幅誠實顯示未就緒；
    PiP 開啟時切背景浮起視訊預覽窗續跑（不支援多工相機降級暫停）。
-6. **熱更新（已接通本機、待部署）**：完整發版流程 = 本機
+6. **熱更新（已部署公開 dist repo）**：完整發版流程 = 本機
    `hotupdate.py pack`（seed 在 repo 外 0600/目錄 0700，工具硬擋
-   三檔不齊、版號 <2026.12.20-1 或 ≤2026.12.19-1、改名 seed 簽入、
+   三檔不齊、版號 <2026.12.20-1 或 ≤bundle 標記 2026.12.21-42、改名 seed 簽入、
    pubkey 不符殼內錨；env seed 預設拒）→ `verify` packs 存檔
    （無 `--files-root` 須明加 `--signature-only`，發版不可用）→
    複製三檔 + manifest 到 `hotupdate-dist/` 根（三檔先、manifest
@@ -365,7 +380,8 @@ CoreHaptics、語音、熱更新器。網頁原型已驗證的規則（寬幅焦
   不跳，required status check 應設 `static-checks`；
   `unsigned-ipa`（macOS，另跑 Swift canonical 向量實跑）：
   push 到 `main`、手動觸發（PR 只做檢查、不 upload artifact）→
-  模型分流斷言（兩顆完全缺席才鎖版重轉；bundled 逐檔雜湊 + I/O 契約，
+  模型分流斷言（兩顆 YOLO 完全缺席才鎖版重轉、DA2/DA3 缺席直接 fail；
+  四顆 bundled 逐檔雜湊 + I/O 契約，
   編譯後 `.mlmodelc` 再驗一次）→ `CODE_SIGNING_ALLOWED=NO` archive
   （`nearly matches` 警告致命化）→ 產物斷言（執行檔 arm64/minOS/連結
   framework、`.mlmodelc` 必要檔與權重大小、WebUI 四檔（含
@@ -384,9 +400,9 @@ CoreHaptics、語音、熱更新器。網頁原型已驗證的規則（寬幅焦
   是未實作的未來設計，不是現行流程。
 - **更新路徑**：殼更新 = 新 unsigned IPA + Howard 重新自簽安裝（無法免除）；
   介面/參數熱更新已接通本機（Ed25519 驗簽、A/B 槽、失敗退回），但尚未
-  部署（`hotupdate-dist/` 未推送 + 託管三選項未拍板，見架構節），
-  部署後才免重簽，且不碰警告邏輯；模型下載通道已實作未部署
-  （公開 dist repo 待建），部署後換模型發 model manifest、不重簽殼，
+  公開 dist repo（目前 dist `2026.12.21-43`，真機套用待驗證），
+  介面/參數免重簽且不碰警告邏輯；模型下載通道恰雙 YOLO 模型
+  （DA2/DA3 bundled-only），換 YOLO 模型發 model manifest、不重簽殼，
   內建模型保留備援。
   部署前另須 CI/真機驗證試啟動接線（未驗證，見架構節）。
   PiP 已編入殼（運行時開關預設關、視訊預覽浮窗、開啟切背景

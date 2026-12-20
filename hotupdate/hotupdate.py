@@ -152,7 +152,7 @@ MAX_COMPONENT_CHARS = 128
 # pack refuses it instead of failing silently on device. Update
 # this constant with every shell release; pack/verify cross-check
 # it against ../project.yml so drift fails loudly.
-CURRENT_SHELL_VERSION = "0.1.2"
+CURRENT_SHELL_VERSION = "0.1.3"
 # Tool location anchors: the shell source / project file /
 # bundled marker are resolved relative to THIS script
 # (../Sources/HotUpdate.swift, ../project.yml,

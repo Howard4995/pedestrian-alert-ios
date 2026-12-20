@@ -44,10 +44,11 @@ from pathlib import Path
 MIN_IPA_BYTES = 5_000_000
 # 與 .github/workflows/ios.yml 的 *_WEIGHT_MIN_BYTES env 一致
 # （ci/static_checks.py da3_model_contract_errors 交叉比對）。
-# DA3 門檻 5MB 為模型檔放入前的保守下限（擋空殼/截斷/LFS
-# pointer；完整性主把關是 model_hashes.json SHA-256）：主線
-# 放入實檔後應依實檔 weight.bin 約 40% 同步上修本值與
-# workflow DEPTH_ANYTHING_V3_WEIGHT_MIN_BYTES，不要默默放寬。
+# DA3 門檻 27MB：bundled 實檔 weight.bin 68,565,888 bytes
+# 的約 39%（擋空殼/截斷/LFS pointer；完整性主把關是
+# model_hashes.json SHA-256）。故意換模型改大小時須同步
+# 本值與 workflow DEPTH_ANYTHING_V3_WEIGHT_MIN_BYTES，
+# 不要默默放寬。
 MLMODELC_WEIGHT_MIN = {
     "YOLO26n.mlmodelc": 2_000_000,
     "YOLO26nDepth.mlmodelc": 4_000_000,

@@ -397,7 +397,8 @@ final class WarningEngine: ObservableObject {
     /// 捲尺校準，殘留的 YOLO 校準宣稱不可在相對模式復活。
     var depthScaleCalibratedEffective: Bool {
         depthScaleCalibrated
-            && !depth.backend.isRelativeAnchored
+            && depth.loadedBackend != nil
+            && !(depth.loadedBackend?.isRelativeAnchored ?? true)
             && depthScaleCalibratedModelVersion == depth.modelVersion
             && depth.modelVersion != "none"
     }
@@ -1223,10 +1224,16 @@ final class WarningEngine: ObservableObject {
     nonisolated private let modelSwapLock = NSLock()
     nonisolated(unsafe) private var modelSwapGeneration = 0
     nonisolated(unsafe) private var modelSwapping = false
-    nonisolated private func beginModelSwap() {
+    /// 開始換版並回傳本輪世代號：載入者在載入前（begin
+    /// 當下）捕捉此號，applyModelLoadResult 以此核對，
+    /// 不可在載入完成後才讀世代——完成後讀到的是「當下」
+    /// 世代，另一輪換版已開始/結束時會誤認或誤殺。
+    @discardableResult
+    nonisolated private func beginModelSwap() -> Int {
         modelSwapLock.lock()
         modelSwapGeneration += 1
         modelSwapping = true
+        let generation = modelSwapGeneration
         modelSwapLock.unlock()
         depthLock.lock()
         lastDepthSnapshot = nil
@@ -1269,6 +1276,7 @@ final class WarningEngine: ObservableObject {
                 self.applyNotReady("模型切換中，警告暫停")
             }
         }
+        return generation
     }
     nonisolated private func endModelSwap() {
         depthLock.lock()
@@ -1285,21 +1293,91 @@ final class WarningEngine: ObservableObject {
         modelSwapLock.lock(); defer { modelSwapLock.unlock() }
         return (modelSwapGeneration, modelSwapping)
     }
-    /// 背景成對載入完成回呼：ready 雙側同步寫入，但
-    /// 世代已變/新一輪 swapping 中時不寫回 true，避免
-    /// 舊回呼在換版窗口宣稱就緒。modelRetryInFlight
-    /// 一律清，避免旗標卡死擋住後續重試。
+    /// 成對載入結果：swapGeneration 為載入前 beginModelSwap
+    /// 捕捉的本輪世代（非完成後讀的當下世代），
+    /// requestedBackend 為本輪實際嘗試的選擇後端——
+    /// 完成核對 selected≠requested 時補重載，不被
+    /// modelRetryInFlight 吞掉閒置切換。
+    struct ModelLoadResult {
+        var detector: Bool
+        var depth: Bool
+        var swapGeneration: Int
+        var requestedBackend: DepthEstimator.Backend
+    }
+    /// 背景載入派工序號（主執行緒）：apply 只認最新派工，
+    /// 舊派工的遲到回呼不清除新派工的 inFlight 旗標。
+    private var modelLoadDispatchID = 0
+    /// 載入進行中排隊的補重載意圖（閒置切換/start 核對
+    /// 時 inFlight）：完成後核對 selected≠actual 即補
+    /// 重載，不因旗標被吞。偵測中一般切換不排隊（下次
+    /// 啟動生效，start/stop 核對補上）。
+    private var modelReloadQueued = false
+    /// 派工背景成對載入（呼叫端已確認不在飛）：ready
+    /// 先誠實清 false，換版窗口不宣稱舊模型就緒。
+    private func dispatchModelLoad(
+        needDetector: Bool = true, needDepth: Bool = true) {
+        modelRetryInFlight = true
+        modelLoadDispatchID += 1
+        let dispatchID = modelLoadDispatchID
+        detectorReady = false
+        depthReady = false
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            let loaded = self.loadModels(
+                needDetector: needDetector, needDepth: needDepth)
+            Task { @MainActor in
+                self.applyModelLoadResult(
+                    loaded, dispatchID: dispatchID)
+            }
+        }
+    }
+    /// 背景成對載入完成回呼：ready 雙側同步寫入（並以
+    /// 實際 isReady 遮罩，loaded 宣稱與實體不符時誠實
+    /// false），但世代已變/新一輪 swapping 中時不寫回
+    /// 本輪結果，避免舊回呼在換版窗口宣稱就緒。完成後
+    /// 核對排隊意圖與 selected≠actual：有排隊（閒置
+    /// 切換/start 核對）且實際後端仍不符選擇，立即補
+    /// 重載（即使已開始偵測，換版窗口誠實暫停）；無
+    /// 排隊但閒置且選擇已在載入期間變更，同樣補重載。
+    /// 載入失敗且選擇未變不自動重試成迴圈，等
+    /// watchdog/start 核對。
     private func applyModelLoadResult(
-        _ loaded: (detector: Bool, depth: Bool),
-        swapGeneration: Int) {
+        _ loaded: ModelLoadResult, dispatchID: Int) {
+        guard dispatchID == modelLoadDispatchID else {
+            return   // 新派工擁有旗標與排隊評估權
+        }
         modelRetryInFlight = false
         let swapNow = currentModelSwapState()
-        guard !swapNow.swapping,
-              swapNow.generation == swapGeneration else { return }
-        detectorReady = loaded.detector
-        detectorLoadFailure = loaded.detector
-            ? nil : detector.lastLoadFailureReason
-        depthReady = loaded.depth
+        if swapNow.swapping {
+            // 另一輪換版進行中：排隊意圖保留，待其完成
+            // 回呼評估；選擇已變亦排隊，不被吞。
+            if depthBackend != loaded.requestedBackend {
+                modelReloadQueued = true
+            }
+            return
+        }
+        if swapNow.generation == loaded.swapGeneration {
+            detectorReady = loaded.detector && detector.isReady
+            detectorLoadFailure = detectorReady
+                ? nil : detector.lastLoadFailureReason
+            depthReady = loaded.depth && depth.isReady
+        } else {
+            // 世代已變（他輪載入插隊完成）：ready 以實體
+            // 為準同步，不寫回本輪宣稱。
+            detectorReady = detector.isReady
+            detectorLoadFailure = detectorReady
+                ? nil : detector.lastLoadFailureReason
+            depthReady = depth.isReady
+        }
+        let queued = modelReloadQueued
+        modelReloadQueued = false
+        let backendMismatch = depth.loadedBackend != depthBackend
+        if queued, backendMismatch {
+            dispatchModelLoad()
+        } else if !isRunning,
+                  depthBackend != loaded.requestedBackend {
+            reloadModelsFromStoreIfIdle()
+        }
     }
 
     /// 深度後端載入結果 log（成功也要記）：selected（使用者
@@ -1311,10 +1389,8 @@ final class WarningEngine: ObservableObject {
     /// 不漏記任一條成功/失敗路徑。
     nonisolated private func logDepthBackendOutcome(
         selected: DepthEstimator.Backend,
-        result: (detector: Bool, depth: Bool))
-        -> (detector: Bool, depth: Bool) {
-        let actual = depth.isReady
-            ? depth.backend.displayName : "none"
+        result: ModelLoadResult) -> ModelLoadResult {
+        let actual = depth.loadedBackend?.displayName ?? "none"
         let line = "depth backend selected="
             + "\(selected.displayName)(\(selected.rawValue))"
             + " actual=\(actual)"
@@ -1351,7 +1427,7 @@ final class WarningEngine: ObservableObject {
     /// （prepare 首次載入除外，與原 loadBundled 同位置）。
     nonisolated func loadModels(needDetector: Bool = true,
                                 needDepth: Bool = true)
-        -> (detector: Bool, depth: Bool) {
+        -> ModelLoadResult {
         let chosenBackend = DepthEstimator.Backend(
             rawValue: UserDefaults.standard
                 .object(forKey: "depthBackend") as? String ?? "")
@@ -1359,12 +1435,28 @@ final class WarningEngine: ObservableObject {
         guard needDetector || needDepth else {
             return logDepthBackendOutcome(
                 selected: chosenBackend,
-                result: (detector.isReady, depth.isReady))
+                result: ModelLoadResult(
+                    detector: detector.isReady,
+                    depth: depth.isReady,
+                    swapGeneration:
+                        currentModelSwapState().generation,
+                    requestedBackend: chosenBackend))
         }
         modelPairLoadLock.lock()
         defer { modelPairLoadLock.unlock() }
-        beginModelSwap()
+        // 世代號載入前捕捉（begin 當下），隨結果回傳
+        // apply 核對；不可完成後才讀當下世代。
+        let swapGeneration = beginModelSwap()
         defer { endModelSwap() }
+        func outcome(_ detectorOK: Bool, _ depthOK: Bool)
+            -> ModelLoadResult {
+            logDepthBackendOutcome(
+                selected: chosenBackend,
+                result: ModelLoadResult(
+                    detector: detectorOK, depth: depthOK,
+                    swapGeneration: swapGeneration,
+                    requestedBackend: chosenBackend))
+        }
         // 相對深度模式（DepthAnythingV2/DA3-Small）：偵測
         // 模型照舊（下載版優先）+ bundled 相對深度成對
         // 載入（下載版深度是 YOLO metric 深度，不混搭）；
@@ -1374,14 +1466,18 @@ final class WarningEngine: ObservableObject {
             // 偵測模型仍用下載版（若有），只換深度後端；
             // 下載偵測載入失敗隔離該版退 bundled。
             var detectorOK = false
+            var downloadedDetectorVersion: String?
             if let downloaded =
                 ModelStore.verifiedInstalledModels() {
                 detectorOK = detector.load(
                     modelURL: downloaded.detectorURL,
                     version: "downloaded-\(downloaded.version)")
                 if detectorOK {
-                    ModelStore.confirmVersionHealthy(
-                        downloaded.version)
+                    // 不在此 confirm：健康確認須成對成功
+                    // （偵測+相對深度皆載入）才成立，深度
+                    // 失敗時 pending 保留待下次成對成功，
+                    // 不把未成對驗證的版號洗成健康。
+                    downloadedDetectorVersion = downloaded.version
                 } else {
                     detector.unload()
                     ModelStore.quarantineFailedVersion(
@@ -1398,12 +1494,13 @@ final class WarningEngine: ObservableObject {
                 depth.unload()
                 Self.log.error(
                     "relative depth paired load failed (selected=\(chosenBackend.displayName, privacy: .public) detector=\(detectorOK, privacy: .public) depth=\(depthOK, privacy: .public)); unloaded both")
-                return logDepthBackendOutcome(
-                    selected: chosenBackend,
-                    result: (false, false))
+                return outcome(false, false)
             }
-            return logDepthBackendOutcome(
-                selected: chosenBackend, result: (true, true))
+            // 成對成功才 confirm（見上方註解）。
+            if let version = downloadedDetectorVersion {
+                ModelStore.confirmVersionHealthy(version)
+            }
+            return outcome(true, true)
         }
         // 最多試 active＋previous 兩版下載版（外加防
         // verified 回傳同版的保險上限）：每版成對試載，
@@ -1424,9 +1521,7 @@ final class WarningEngine: ObservableObject {
                 modelURL: downloaded.depthURL, version: version)
             if detectorOK, depthOK {
                 ModelStore.confirmVersionHealthy(downloaded.version)
-                return logDepthBackendOutcome(
-                    selected: chosenBackend,
-                    result: (true, true))
+                return outcome(true, true)
             }
             // 任一失敗整對不用：先 unload 雙顆——成功
             // 的那顆已換上本版、失敗的那顆還留著舊版，
@@ -1451,11 +1546,9 @@ final class WarningEngine: ObservableObject {
             depth.unload()
             Self.log.error(
                 "bundled models paired load failed (detector=\(detectorOK, privacy: .public) depth=\(depthOK, privacy: .public)); unloaded both, models not ready")
-            return logDepthBackendOutcome(
-                selected: chosenBackend, result: (false, false))
+            return outcome(false, false)
         }
-        return logDepthBackendOutcome(
-            selected: chosenBackend, result: (true, true))
+        return outcome(true, true)
     }
 
     /// 目前偵測模型版本（downloaded-<版號> / bundled-… /
@@ -1463,24 +1556,33 @@ final class WarningEngine: ObservableObject {
     var detectorModelVersion: String { detector.modelVersion }
     var depthModelVersion: String { depth.modelVersion }
     /// 實際載入的深度後端（與使用者選擇 depthBackend
-    /// 可能不同：偵測中切換待停止後重載）。
-    var actualDepthBackend: DepthEstimator.Backend { depth.backend }
+    /// 可能不同：偵測中切換待停止後重載）。未載入時
+    /// 回 nil 誠實標示，不拿 unload 後的預設後端冒充。
+    var actualDepthBackendIfLoaded: DepthEstimator.Backend? {
+        depth.loadedBackend
+    }
+    /// 相容既有 UI 的非 optional 讀法：僅在 depthReady
+    /// （且實體 isReady）時有意義，UI 已以 depthReady
+    /// 遮罩；未載入時回選擇後端僅供文案佔位，呈現層
+    /// 不可據此宣稱已載入。誠實值走
+    /// actualDepthBackendIfLoaded。
+    var actualDepthBackend: DepthEstimator.Backend {
+        depth.loadedBackend ?? depthBackend
+    }
 
-    /// 模型下載完成後閒置 reload（偵測中不換模型）：
-    /// 背景成對載入下載版，任一失敗卸雙顆、隔離該版
-    /// 後成對退 previous/bundled，不混搭。
+    /// 閒置 reload（深度後端切換/停止後/下載完成）：
+    /// 背景成對載入，任一失敗卸雙顆、隔離該版後成對
+    /// 退 previous/bundled，不混搭。載入進行中呼叫不
+    /// 被吞：排隊意圖記下，完成後核對 selected≠actual
+    /// 補重載（applyModelLoadResult）。偵測中呼叫亦
+    /// 排隊，停止核對時補上。
     func reloadModelsFromStoreIfIdle() {
-        guard !isRunning, !modelRetryInFlight else { return }
-        modelRetryInFlight = true
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            guard let self else { return }
-            let loaded = self.loadModels()
-            let swapGen = self.currentModelSwapState().generation
-            Task { @MainActor in
-                self.applyModelLoadResult(
-                    loaded, swapGeneration: swapGen)
-            }
+        guard !isRunning, !modelRetryInFlight else {
+            modelReloadQueued = true
+            return
         }
+        modelReloadQueued = false
+        dispatchModelLoad()
     }
     private let haptics = Haptics()
     /// 警告聲音通道（.playback session＋方向 pan＋退避節奏），
@@ -2146,7 +2248,7 @@ final class WarningEngine: ObservableObject {
                                   modelIdentity: String) -> Bool {
         let version = depth.modelVersion
         guard depth.isReady,
-              !depth.backend.isRelativeAnchored,
+              depth.loadedBackend?.isRelativeAnchored == false,
               fittedScale.isFinite,
               (0.5...2.0).contains(fittedScale),
               holdoutMaxErrorM.isFinite, holdoutMaxErrorM >= 0,
@@ -2402,10 +2504,10 @@ final class WarningEngine: ObservableObject {
         // 舊模型（第4輪A P1-2）：ready 反映「有可用模型」，
         // 不可因重載失敗把能用的偵測/深度宣稱未載入。
         let loadedModels = loadModels()
-        detectorReady = loadedModels.detector
+        detectorReady = loadedModels.detector && detector.isReady
         detectorLoadFailure = detectorReady
             ? nil : detector.lastLoadFailureReason
-        depthReady = loadedModels.depth
+        depthReady = loadedModels.depth && depth.isReady
         // P0 #10：震動運行中失效（被系統停掉/播放失敗）立即回報降級，
         // 不等下一幀 publish 才撤綠；每幀 degraded 清單另持續呈現。
         haptics.setFailureHandler { [weak self] in
@@ -2561,6 +2663,16 @@ final class WarningEngine: ObservableObject {
             return
         }
         prepare()
+        // start 前核對 selected≠actual（偵測中切換、閒置
+        // 切換被在飛載入排隊、或上次載入失敗未就緒）：
+        // 補重載不被吞——閒置立即派工，在飛則排隊完成
+        // 後補上（換版窗口 publish 誠實暫停，不拿舊
+        // 後端冒充選擇後端服役整輪）。ARKit 模式深度
+        // 暫停，不在此換版，下次一般 start 再核對。
+        if !arWallEnabled,
+           depth.loadedBackend != depthBackend {
+            reloadModelsFromStoreIfIdle()
+        }
         camera.prepare()   // 授權後重試組裝（prepare 成功才 latch）
         // P0 #10：prepare latch 後震動偶發失敗永不重試是假通道；
         // 每次 start 重試重建（健康時 no-op），仍失敗由 degraded 呈現。
@@ -2808,24 +2920,13 @@ final class WarningEngine: ObservableObject {
                     if (!self.detectorReady
                         || (self.depthOn && !self.depthReady)),
                        !self.modelRetryInFlight {
-                        self.modelRetryInFlight = true
-                        let needDetector = !self.detectorReady
-                        let needDepth = self.depthOn && !self.depthReady
-                        DispatchQueue.global(qos: .utility).async {
-                            [weak self] in
-                            guard let self else { return }
-                            let loaded = self.loadModels(
-                                needDetector: needDetector,
-                                needDepth: needDepth)
-                            // 成對載入/卸載，ready 雙側同步
-                            // 且世代核對（applyModelLoadResult）。
-                            let swapGen =
-                                self.currentModelSwapState().generation
-                            Task { @MainActor in
-                                self.applyModelLoadResult(
-                                    loaded, swapGeneration: swapGen)
-                            }
-                        }
+                        // 世代號由 loadModels 載入前捕捉並
+                        // 隨結果回傳 apply 核對，不在此
+                        // 完成後讀當下世代。
+                        self.dispatchModelLoad(
+                            needDetector: !self.detectorReady,
+                            needDepth: self.depthOn
+                                && !self.depthReady)
                     }
                     if self.vibrationOn, !self.haptics.isReady {
                         self.haptics.prepare()
@@ -3015,7 +3116,7 @@ final class WarningEngine: ObservableObject {
         clearTrackingState(resetTrackIDs: true)
         // 偵測中切換深度後端：停止後立即重載，下次啟動
         // 即新後端（文案承諾）。
-        if depth.backend != depthBackend {
+        if depth.loadedBackend != depthBackend {
             reloadModelsFromStoreIfIdle()
         }
     }
@@ -4543,17 +4644,8 @@ final class WarningEngine: ObservableObject {
         if !modelRetryInFlight,
            detector.modelVersion == "bundled-yolo26n"
                || detector.modelVersion.hasPrefix("downloaded-") {
-            modelRetryInFlight = true
-            DispatchQueue.global(qos: .utility).async { [weak self] in
-                guard let self else { return }
-                let loaded = self.loadModels(
-                    needDetector: true, needDepth: false)
-                let swapGen = self.currentModelSwapState().generation
-                Task { @MainActor in
-                    self.applyModelLoadResult(
-                        loaded, swapGeneration: swapGen)
-                }
-            }
+            dispatchModelLoad(needDetector: true,
+                              needDepth: false)
         }
     }
 
@@ -7173,6 +7265,15 @@ final class WarningEngine: ObservableObject {
         if let reason = geo.degradedReason { calibrationReasons.append(reason) }
         if snap.depthOn, let reason = depthMap?.degradedReason {
             calibrationReasons.append(reason)
+        } else if snap.depthOn, depthMap == nil,
+                  let loaded = depth.loadedBackend,
+                  let reason = loaded.relativeAnchoredDegradedReason {
+            // 無 DepthMap（錨定失敗/退避/過熱暫停）時相對
+            // 後端的永遠降級理由仍須帶實際後端名呈現，
+            // 不可只剩泛稱「深度更新中」讓使用者不知是哪
+            // 個後端在跑/失敗。metric 無圖不疊校準理由
+            // （publish 已有未更新降級，校準狀態看圖）。
+            calibrationReasons.append(reason)
         }
         let final = result
         let sideWallsNow = depthFresh ? sideWallSmoothed
@@ -7246,6 +7347,14 @@ final class WarningEngine: ObservableObject {
     /// 背靠背連跑把裝置燒得更熱；失敗計數歸零。
     /// 失敗：指數退避 1.2→2.4→4.8→9.6→19.2→30 秒（上限），
     /// 以推論完成時間起算；退避期間深度圖過期，publish 誠實降級。
+    /// 相對後端（V2/DA3-Small）專屬：504 推論＋地面錨定
+    /// 常態耗時高於 metric，慢成功門檻放寬（0.5→0.9 秒，
+    /// 仍須到達未過期）且退避上限縮短（30→4 秒、起跳
+    /// 0.6 秒），避免常態慢成功被當失敗指數退避餓死、
+    /// 相對深度永遠無新圖；thermal critical 時相對深度
+    /// 直接暫停排程（錨定 CPU 成本＋推論熱預算，偵測
+    /// 優先），publish 以過熱＋深度未更新誠實降級，
+    /// 溫度降回 serious 以下下一幀自動恢復排程。
     /// 同時只允許一張實際在飛（depthPhysicalInFlight 硬上限
     /// 1）；stop/restart（generation 變更）後在途結果丟棄，
     /// 不把舊 session 的深度圖帶進新 session。
@@ -7257,6 +7366,14 @@ final class WarningEngine: ObservableObject {
         // 成對換版中不排深度：舊版在途結果會被作廢，
         // 排了也只是浪費推論與混搭風險。
         guard !currentModelSwapState().swapping else { return }
+        // thermal critical 暫停相對深度（DA3/V2 錨定
+        // 額外 CPU 成本）：不派工、不推 nextDepthAttemptAt，
+        // 溫度降回後下一幀立即恢復；期間深度圖過期由
+        // publish 誠實降級（帶後端名），偵測照常。
+        if ProcessInfo.processInfo.thermalState == .critical,
+           depth.loadedBackend?.isRelativeAnchored == true {
+            return
+        }
         depthLock.lock()
         // 在途逾時作廢（第4輪A P1-12 修訂）：推論卡死超過
         // 10 秒，序號遞增作廢其結果（晚完成不覆寫快照/退避、
@@ -7335,22 +7452,30 @@ final class WarningEngine: ObservableObject {
                 self.depthLock.unlock(); return
             }
             if let map {
-                // 慢成功退避（偵測優先）：推論耗時 D>0.5 秒
+                // 慢成功退避（偵測優先）：推論耗時超門檻
                 // 或到達即過期（圖齡 >1.2 秒新鮮窗）視同
                 // 失敗退避——慢深度背靠背連跑會與偵測搶
                 // ANE/熱預算，偵測 1.2 秒未更新。仍新鮮的
                 // 慢圖照存供融合（不浪費），過期圖不存、
-                // 不重置失敗計數。
+                // 不重置失敗計數。相對後端門檻放寬至
+                // 0.9 秒、退避上限 4 秒（見函式註解），
+                // 常態 0.5–0.9 秒的 DA3 成功走正常間隔，
+                // 不被指數退避餓死。
+                let isRelative = map.backend.isRelativeAnchored
+                let slowThreshold = isRelative ? 0.9 : 0.5
                 let duration = finishedAt - now
                 let expiredOnArrival = !map.isFresh(now: finishedAt)
-                if duration > 0.5 || expiredOnArrival {
+                if duration > slowThreshold || expiredOnArrival {
                     if !expiredOnArrival {
                         self.lastDepthSnapshot = DepthMapSnapshot(
                             map: map, pose: pose)
                     }
                     self.depthFailures += 1
-                    let delay = min(30.0, 1.2 * pow(2.0,
-                        Double(min(self.depthFailures - 1, 5))))
+                    let delay = isRelative
+                        ? min(4.0, 0.6 * pow(2.0,
+                            Double(min(self.depthFailures - 1, 3))))
+                        : min(30.0, 1.2 * pow(2.0,
+                            Double(min(self.depthFailures - 1, 5))))
                     self.nextDepthAttemptAt = finishedAt + delay
                     let failures = self.depthFailures
                     self.depthLock.unlock()
@@ -7373,7 +7498,16 @@ final class WarningEngine: ObservableObject {
                 }
             } else {
                 self.depthFailures += 1
-                let delay = min(30.0, 1.2 * pow(2.0, Double(min(self.depthFailures - 1, 5))))
+                // 相對後端失敗（錨定失敗多為場景因素）退避
+                // 上限同縮短至 4 秒，場景一變即可恢復，
+                // 不被 30 秒退避餓死。
+                let isRelative = self.depth.loadedBackend?
+                    .isRelativeAnchored == true
+                let delay = isRelative
+                    ? min(4.0, 0.6 * pow(2.0,
+                        Double(min(self.depthFailures - 1, 3))))
+                    : min(30.0, 1.2 * pow(2.0,
+                        Double(min(self.depthFailures - 1, 5))))
                 self.nextDepthAttemptAt = finishedAt + delay
                 let failures = self.depthFailures
                 self.depthLock.unlock()
@@ -7898,16 +8032,27 @@ final class WarningEngine: ObservableObject {
                 $0 >= -0.1
                     && $0 <= DepthEstimator.maxDepthAgeSeconds
             } ?? false)
-        if depthOn, !depthReady {
-            degraded.append("深度模型未載入，未知障礙層停用")
+        // ready 遮罩強化：@Published depthReady 快取可能
+        // 落後實體（換版窗口/unload 後），以實體
+        // loadedBackend 為準；未載入誠實標選擇後端，
+        // 無圖/掃描不可評估時帶實際後端名。
+        let effectiveDepthReady = depthReady
+            && depth.loadedBackend != nil
+        let actualBackendName = depth.loadedBackend?
+            .displayName ?? "未載入"
+        if depthOn, !effectiveDepthReady {
+            degraded.append(
+                "深度模型未載入（選擇 \(depthBackend.displayName)），未知障礙層停用")
             directionBlocked.append("深度模型未載入")
         } else if depthOn, !depthFreshNow {
-            degraded.append("深度資料更新中，未知障礙層未確認")
+            degraded.append(
+                "深度資料更新中（實際後端 \(actualBackendName)），未知障礙層未確認")
             directionBlocked.append("深度資料未更新")
         } else if depthOn, !depthScanEvaluable || !depthScanned {
             // 有新鮮圖但未掃描/unevaluable（P0-3/4）：
             // 未知層等於沒看過，不可綠、不可給方向。
-            degraded.append("未知障礙掃描無法評估，柱子可能漏檢")
+            degraded.append(
+                "未知障礙掃描無法評估（實際後端 \(actualBackendName)），柱子可能漏檢")
             directionBlocked.append("未知障礙掃描無法評估")
         } else if !depthOn {
             degraded.append("深度輔助已關閉")
@@ -8078,7 +8223,15 @@ final class WarningEngine: ObservableObject {
         // 過熱降載（handleFrame 已降 fps 上限）：明示降級，
         // 不默默變慢還給綠；fair 不降級、只降載。
         switch ProcessInfo.processInfo.thermalState {
-        case .serious, .critical:
+        case .critical:
+            degraded.append("裝置過熱，辨識已降速")
+            if depthOn,
+               let loaded = depth.loadedBackend,
+               loaded.isRelativeAnchored {
+                degraded.append(
+                    "裝置過熱，\(loaded.displayName) 相對深度已暫停")
+            }
+        case .serious:
             degraded.append("裝置過熱，辨識已降速")
         default: break
         }

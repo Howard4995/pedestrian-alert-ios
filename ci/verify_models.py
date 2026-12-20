@@ -25,6 +25,10 @@ image 輸入、無必填非 image 輸入、輸出集合不多不少、浮點型�
 驗證仍是 ci/verify_model_io.swift 以 CoreML 本體讀 classLabels）。
 防 imgsz 轉錯、兩顆模型互換、nms 沒烘進去這類「大小正常但介面錯」的壞模型。
 --write：故意換模型後重寫 model_hashes.json（須與模型同 commit）。
+雜湊照寫，但寫後 I/O 未驗（coremltools 缺席）或驗不過一律
+exit 1（fail-closed，不假綠）：雜湊已落地不代表模型可提交，
+須在有 coremltools 的環境跑 --require-io 通過（CI 另以
+ci/verify_model_io.swift 以 CoreML 本體驗）才算完成換模型。
 """
 import hashlib, json, re, sys
 from pathlib import Path
@@ -453,19 +457,28 @@ def main() -> int:
             json.dumps(actual, indent=2, sort_keys=True) + "\n")
         print(f"wrote {HASH_FILE} ({len(actual)} files)")
         io_errors = verify_io()
-        for err in io_errors:
-            print(f"::warning::model I/O after --write: {err}")
         if io_errors:
-            # coremltools 缺席只是「沒驗」可警告；已安裝卻驗不過是壞模型，
-            # 雜湊已寫入也必須 exit 1，否則壞模型會被當正常更新提交。
+            # fail-closed：雜湊照寫（既有換模型流程不變），但
+            # I/O 未驗（coremltools 缺席）與驗不過同樣 exit 1，
+            # 不得只印 warning 假綠——否則未驗/壞模型會被當
+            # 正常更新提交。補驗路徑：有 coremltools 的環境
+            # 跑 --require-io 通過，或 CI 的 verify_model_io.swift。
+            for err in io_errors:
+                print(f"::error::model I/O after --write: {err}")
             only_missing = all("not installed" in e for e in io_errors)
-            if not only_missing:
+            if only_missing:
+                print("::error::hashes written but model I/O NOT "
+                      "VERIFIED (coremltools not installed); do not "
+                      "commit these models/hashes until "
+                      "verify_models.py --require-io passes in an "
+                      "environment with coremltools (CI also runs "
+                      "ci/verify_model_io.swift)")
+            else:
                 print("::error::hashes written but model I/O FAILED; "
                       "do not commit these models/hashes")
-                return 1
-            print("::warning::hashes written but I/O not verified; "
-                  "run verify_models.py --require-io (with coremltools) "
-                  "before committing the new models")
+            return 1
+        print("Model I/O verified after --write "
+              "(names/types/input sizes match Swift side)")
         return 0
     fail = False
     if "--skip-hash" in args:

@@ -2,15 +2,15 @@
 
 狀態：**已部署至公開 dist repo**（2026-12-20 查證：本機、公開
 `Howard4995/pedestrian-alert-dist` 與主 repo
-`pedestrian-alert-ios` 三邊皆目前 dist `2026.12.21-42`；
-bundle 標記 `WebUI/version.json` 為 `2026.12.20-40`，dist -38
+`pedestrian-alert-ios` 三邊皆目前 dist `2026.12.21-43`；
+bundle 標記 `WebUI/version.json` 為 `2026.12.21-42`，dist -43
 數值比較勝出）。客戶端（`../Sources/HotUpdate.swift`、
 `../Sources/WebUILoader.swift`）已實作啟動檢查、Ed25519 驗簽、逐檔雜湊、
 A/B 槽切換、試啟動確認、discard 分級與 rollback 只認 lastKnownGood
 （§5.9）；打包工具 `hotupdate.py` 有 `keygen` / `pack` / `verify` /
 `verify-dist` 四個指令，CI static gate 驗 dist 根佈局、同步常數與
-seed 形狀（§6）。目前 dist `2026.12.21-42`：`hotupdate-dist/`
-根目錄放 manifest + 三檔，`hotupdate-dist/packs/2026.12.21-42/`
+seed 形狀（§6）。目前 dist `2026.12.21-43`：`hotupdate-dist/`
+根目錄放 manifest + 三檔，`hotupdate-dist/packs/2026.12.21-43/`
 為同版存檔（packs 恰一版）；三檔與現行 WebUI 逐位元組相同、
 `parameters` 為 `{}`。首包 `2026.12.20-1` 為歷史。公開 dist repo
 已推送同版（裝置實際抓的那份）；本機 workflow 尚未部署至
@@ -29,19 +29,26 @@ seed 形狀（§6）。目前 dist `2026.12.21-42`：`hotupdate-dist/`
 更新。**UI 熱更新包不含模型**：manifest 含模型檔（`.zip/.mlmodel/
 .onnx/.bin` 或 `model/` 路徑）整包拒絕，不忽略、不半套用。模型走
 獨立下載通道 `Sources/ModelStore.swift` + `model_pack.py`：同一
-manifest 格式/同一 Ed25519 公鑰，內容恰雙 `.mlpackage` 6 檔、
+manifest 格式/同一 Ed25519 公鑰，內容恰雙 `.mlpackage` 6 檔
+（恰 YOLO26n + YOLO26nDepth；契約尚未擴充到四模型，
+DepthAnythingV2SmallF16 與 DA3-Small（`DepthAnythingV3Small`，
+官方 `depth-anything/DA3-SMALL` revision
+`e08cab65ca0ec38e7826075418411ab90cab4da3`、Apache-2.0、
+504×504 FP16 自轉、輸出 `depth_inv` 相對 inverse depth，
+provenance 見 `../THIRD_PARTY_NOTICES.md`）為 bundled-only
+隨 IPA 內建，IPA 約 107MB，不走此通道、不可塞進雙模型 manifest）、
 parameters 空；首次下載存 Application Support、離線用下載版、
 bundle 內建備援；託管預設公開 dist repo 的 GitHub Release 資產
 （原 repo private 資產未登入抓不到），URL 可設定。詳見
-`model_pack.py` docstring 與根 README 架構節；dist 未建前未部署。
+`model_pack.py` docstring 與根 README 架構節。
 
 釘版事實（升版須同步程式/文件）：殼版本以 `../project.yml`
-`MARKETING_VERSION` 為準（工具每次交叉比對、讀不到直接失敗）；
+`MARKETING_VERSION` 為準（現行 0.1.3）（工具每次交叉比對、讀不到直接失敗）；
 bundle 標記以 `WebUI/version.json` 為準（工具每次讀取該檔，
 **不硬編碼** bundled 版號，讀不到/解析失敗直接失敗，見 §3）；
 殼內重播下限
 `minimumPackVersion = "2026.12.20-1"`（低於此版的已簽包一律拒絕）；
-首包 `2026.12.20-1`（歷史）；目前 dist `2026.12.21-42`；manifest URL（寫死在殼內）=
+首包 `2026.12.20-1`（歷史）；目前 dist `2026.12.21-43`；manifest URL（寫死在殼內）=
 `https://raw.githubusercontent.com/Howard4995/pedestrian-alert-dist/main/hotupdate-dist/manifest.json`；
 公鑰已寫入殼；seed 在 repo 外
 `~/workspace/pedestrian-hotupdate-keys/seed.b64`（權限 0600、**無離線
@@ -73,13 +80,14 @@ App（原生殼）
 - **部署現況**：已採 (b)：公開 repo
   `Howard4995/pedestrian-alert-dist` 託管 `hotupdate-dist/`，
   主 repo 維持 private。2026-12-20 查證本機、公開 dist repo
-  與主 repo 三邊皆目前 dist `2026.12.21-42`。
+  與主 repo 三邊皆目前 dist `2026.12.21-43`。
 - **託管三選項（歷史決策記錄，現行採 (b)）：**
 
   **(a) 公開整個 repo**（現行 URL 不變，殼不用改）。後果必須先講清：
   公開的是**整個 git 歷史，含已刪除的檔案**，不是只有目前的檔案；
   任何人 fork/clone 之後，之後再轉回 private 也**收不回**已散布的
-  副本；repo 內模型權重（YOLO26n / YOLO26n-depth 轉出的 CoreML）
+  副本；repo 內四顆 bundled 模型權重（YOLO 兩顆 AGPL、DA3
+  Apache-2.0、DA2 授權未查證，見 `../THIRD_PARTY_NOTICES.md`）
   隨之公開散布，須先確認授權（AGPL 等）允許這樣散布；公開前必須做
   **歷史 secret 掃描**（全歷史、含已刪檔案，不只是工作樹），掃到
   secret 視同已外洩、要輪替，不能只刪檔；且與 `../CI.md` 未來設計
@@ -182,7 +190,7 @@ manifest + 三檔 + `packs/`、manifest files 恰為三檔，loader 也只
   `../WebUI/version.json`，讀不到/解析失敗/形狀不對直接
   die，不退回任何硬編碼值），格式與包版號相同、seq
   同樣 ≥ 1（**沒有 seq 0**，舊文件寫 seq 0 是錯的，已統一）。
-  目前 dist `2026.12.21-42`（首包 `2026.12.20-1` 為歷史）數值比較
+  目前 dist `2026.12.21-43`（首包 `2026.12.20-1` 為歷史）數值比較
   勝出 bundle 標記才會被採用；殼升級
   內建了更新的 UI 時，舊熱更新包不得遮蔽新內建版。低於殼內重播下限
   `minimumPackVersion = "2026.12.20-1"` 的已簽包一律拒絕。
@@ -296,7 +304,7 @@ manifest + 三檔 + `packs/`、manifest files 恰為三檔，loader 也只
 
 前提：託管已採 (b) 公開 dist repo（§1），發版須同步推送本機、
 公開 dist repo、主 repo 三邊，版號一致。範例版號用變數表示：
-`2026.12.20-1` 至目前 dist `2026.12.21-42` 皆已用掉，範例不可
+`2026.12.20-1` 至目前 dist `2026.12.21-43` 皆已用掉，範例不可
 原樣重跑——每次發版先選一個**未用過、且大於裝置已安裝版號**的新版號（真實日期 + seq ≥ 1）。
 
 ### 5.1 打包與驗證 packs 存檔
@@ -495,7 +503,7 @@ python3 hotupdate/hotupdate.py pack --src /tmp/killswitch-staging/ \
 ### 5.6 首包 smoke 強度與第二包建議
 
 首包 `2026.12.20-1`（歷史）三檔與當時內建逐位元組相同、
-`parameters {}`；目前 dist `2026.12.21-42` 三檔與現行 WebUI
+`parameters {}`；目前 dist `2026.12.21-43` 三檔與現行 WebUI
 逐位元組相同、`parameters {}`，
 smoke 強度同理。部署
 驗證**只能證明「抓得到、驗得過、切得過去」**，證明不了換 UI 或換
@@ -613,10 +621,10 @@ Swift canonical 向量；bundle/IPA 斷言 WebUI 恰四檔（含
 
 ## 7. 同步狀態 / 待處理（2026-12-20 查證）
 
-- **三邊 dist 版號**：本機目前 dist `2026.12.21-42`、公開
-  `Howard4995/pedestrian-alert-dist` 同為 -37、主 repo
-  `pedestrian-alert-ios` 遠端同為 -37，三邊一致；bundle
-  標記為 `2026.12.20-39`。公開 dist 的 packs/ 恰留 -38
+- **三邊 dist 版號**：本機目前 dist `2026.12.21-43`、公開
+  `Howard4995/pedestrian-alert-dist` 同為 -43、主 repo
+  `pedestrian-alert-ios` 遠端同為 -43，三邊一致；bundle
+  標記為 `2026.12.21-42`。公開 dist 的 packs/ 恰留 -43
   一版（歷史版已移出 dist 至本機存檔區）。
   `ci/verify_dist_repo.py` 明示公開 vs 本機版號漂移；
   `ci/static_checks.py` 另驗本文件「目前 dist」標記與

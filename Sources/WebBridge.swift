@@ -207,6 +207,18 @@ struct WebUIPayload: Encodable {
     /// JS 獨立驗證，任一未校準（深度開啟時）永不給綠。
     var geometryCalibrated: Bool = false
     var depthScaleCalibrated: Bool = false
+    /// 實際載入的深度後端顯示名（actualDepthBackend
+    /// .displayName：YOLO26n-depth／DepthAnythingV2／
+    /// DA3-Small）——偵測中切換待停止後生效時與所選可
+    /// 不同，JS 顯示/校準文案/depthScale 停用以此為準。
+    /// 未載入時 actualDepthBackend 回所選後端名，JS 以
+    /// depthReady=false 呈現「尚未就緒（X）」帶名但不
+    /// 宣稱實際/已載入；depthScale 依該名停用/標示亦正確
+    /// （所選相對後端載入後本就不套用倍率）。
+    /// 欄位可選：舊殼快照缺欄、舊熱更新包忽略新欄，JS
+    /// 驗證不可因缺欄整包打回；null = 未回報，JS 標
+    /// 後端未確認、不宣稱校準、不給綠。
+    var depthBackend: String? = nil
     /// 主介面步速顯示：walkSpeedMps 為自動步速量測值（GPS＋
     /// 步態融合，null = 未量測/過期/自動步速關閉，JS 顯示設定
     /// 步速並標「設定」）；walkSpeedSource 為
@@ -237,6 +249,7 @@ extension WebUIPayload {
         case vibrationReady, muted, muteRemaining, settingsOpen
         case warnTargetId, nearestId, depthFresh, depthAgeMs
         case wakeLockHeld, geometryCalibrated, depthScaleCalibrated
+        case depthBackend
         case walkSpeedMps, walkSpeedSource, effectiveWalkSpeedMps
         case settings, bev, obstacles, sideWalls, roadAhead
     }
@@ -283,6 +296,8 @@ extension WebUIPayload {
         try c.encode(wakeLockHeld, forKey: .wakeLockHeld)
         try c.encode(geometryCalibrated, forKey: .geometryCalibrated)
         try c.encode(depthScaleCalibrated, forKey: .depthScaleCalibrated)
+        // Optional overload：nil -> 明確 null（未回報），不省略 key
+        try c.encode(depthBackend, forKey: .depthBackend)
         try c.encode(walkSpeedMps, forKey: .walkSpeedMps)
         try c.encode(walkSpeedSource, forKey: .walkSpeedSource)
         try c.encode(effectiveWalkSpeedMps,
@@ -551,6 +566,9 @@ extension WarningEngine {
             // 深度校準送有效值（綁模型版本），非原始宣稱旗標：
             // 換模型後宣稱不成立，JS 不可據舊旗標給綠。
             depthScaleCalibrated: depthScaleCalibratedEffective,
+            // 實際後端名（非所選）：切換待停止後生效或載入
+            // 失敗卸載時與所選不同，JS 不可拿所選冒充實際。
+            depthBackend: actualDepthBackend.displayName,
             walkSpeedMps: clampOpt(displayWalkSpeed.mps, 0, 6, 2),
             walkSpeedSource: displayWalkSpeed.source,
             effectiveWalkSpeedMps: clampFin(

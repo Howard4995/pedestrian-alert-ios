@@ -21,7 +21,7 @@ settings:
     # 勿直接升 6.0。全檔只能定義一次；CI 以 -showBuildSettings 斷言實際值 5.0，
     # ci/static_checks.py 亦斷言單一來源。
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.1.2"        # 全檔只能定義一次（CI 斷言單一來源並與 Info.plist 比對）
+    MARKETING_VERSION: "0.1.3"        # 全檔只能定義一次（CI 斷言單一來源並與 Info.plist 比對）
     CURRENT_PROJECT_VERSION: "1"        # 本機預設；CI 以 run_number*100+run_attempt 注入（rerun 不撞號），勿靠改這裡升版
     TARGETED_DEVICE_FAMILY: "1"        # iPhone only；project 層與 target 層（下方 settings.base）須各明示一處、值皆 "1"：只寫 project 層時交付 IPA 實測 UIDeviceFamily=[1,2] 被 target 預設蓋掉（A6），ci/static_checks.py 斷言恰兩處
     ENABLE_PREVIEWS: NO
@@ -45,7 +45,7 @@ targets:
       - path: WebUI                    # 顯示層（index.html/style.css/bridge.js）
         type: folder                   # folder reference 保留 WebUI/ 結構進 bundle，
                                        # 含 version.json bundle 版號標記（現行
-                                       # 2026.12.19-1，與包版號同格式 seq>=1；
+                                       # 2026.12.21-42，與包版號同格式 seq>=1；
                                        # 熱更新包版號嚴格大於標記才勝出，
                                        # CI allowlist 恰四檔斷言）
         buildPhase: resources          # WebUILoader 以 subdirectory: "WebUI" 找 index.html
@@ -69,8 +69,9 @@ targets:
       # DA3-Small：image 504x504 輸入、multiArray depth_inv
       # [1,504,504] 輸出（inverse depth，越大越近；契約見
       # ci/verify_models.py IO_EXPECT / ci/verify_model_io.swift）。
-      # 與其他三顆同為逐檔明列；模型檔由主線放入 Models/ 後
-      # 須重寫 ci/model_hashes.json（verify_models.py --write）。
+      # 與其他三顆同為逐檔明列；模型檔已 bundled 於 Models/，
+      # 雜湊鎖在 ci/model_hashes.json（故意換模型須同 commit
+      # 重寫：verify_models.py --write，見該檔 --write 契約）。
       - path: Models/DepthAnythingV3Small.mlpackage
         type: file
         buildPhase: sources

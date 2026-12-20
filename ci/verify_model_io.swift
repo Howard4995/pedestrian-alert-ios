@@ -21,15 +21,20 @@
 //                multiArray 且形狀恰 [1,504,504]（exactShape，不接受
 //                [504,504]/[1,1,504,504]/彈性維）；inverse depth
 //                越大越近（方向語意由 ci/test_depth_direction.py
-//                鏡像錨定擬合 a>0 把關；此處合成推論驗有限值+正值）
+//                鏡像錨定擬合 a>0 把關；此處合成推論另做方向煙霧，
+//                見下）
 // 另斷言：恰一路 image 輸入、無必填非 image 輸入（App 不會代填）、
 // 輸出浮點型別與形狀（-1 為彈性維度，見 DepthEstimator 形狀規則）。
-// 介面通過後再做合成推論（灰階圖、CPU only 求可重現）：輸出須存在、
-// 形狀與宣告相符（彈性維度以實際值驗）、數值全有限；偵測兩路實際
-// 列數 N 須相等且 <= 4096（宣告彈性時只有實際值能證明，NMS 兩路
-// 列數不一致或爆量真機配對必錯）；深度（含 DA3 depth_inv）另須有正值
-// （全零/NaN 深度圖介面再對也是壞模型）。只驗介面擋不住權重損壞到
-// 輸出 NaN 的模型，故推論檢查不可省。
+// 介面通過後再做合成推論（非均勻非對稱圖案、CPU only 求可重現）：
+// 輸出須存在、形狀與宣告相符（彈性維度以實際值驗）、數值全有限；
+// 偵測兩路實際列數 N 須相等且 <= 4096（宣告彈性時只有實際值能
+// 證明，NMS 兩路列數不一致或爆量真機配對必錯）；深度（含 DA3
+// depth_inv、DA2 depth image）另須有正值且左右三分之一均值皆
+// 為正、相對差異 > 0.5%（方向煙霧：非對稱輸入下常數/塌陷輸出
+// 擋下；只驗差異量、不預設哪側較近——亮度不決定近遠，符號
+// 方向由錨定擬合 a>0 把關）。全零/NaN/常數深度圖介面再對也
+// 是壞模型；均勻灰圖餵不出空間差異，故合成圖案不可退回均勻。
+// 只驗介面擋不住權重損壞到輸出 NaN 的模型，故推論檢查不可省。
 // .mlpackage/.mlmodel 必須先 MLModel.compileModel(at:) 編成 .mlmodelc
 // 才能 MLModel(contentsOf:)（與 Detector/DepthEstimator 載入路徑一致）；
 // 直接 contentsOf: .mlpackage 必失敗，archive 前 verify 會恆紅。
@@ -209,9 +214,60 @@ func checkShape(base: String, name: String, shape: [Int],
     }
 }
 
-/// 合成推論：灰階 pixel buffer 餵 image 輸入，驗輸出形狀/有限性。
-/// 深度輸出名不限（恰一路 multiArray，bundled 為 var_1249），
-/// 故以實際輸出集合逐路驗，不寫死名稱。
+/// 非均勻非對稱合成圖案（BGRA）：左右亮度/色溫梯度 +
+/// 垂直梯度 + 左上亮矩形 + 右下暗矩形，內容確定性。
+/// 均勻灰圖下深度輸出本來就近常數，驗不出常數/塌陷
+/// 輸出；非對稱圖案讓左右均值差異斷言（方向煙霧）
+/// 有判讀意義。回 (B, G, R)。
+func asymmetricSyntheticPattern(col: Int, row: Int,
+                                width: Int, height: Int)
+    -> (UInt8, UInt8, UInt8) {
+    let nx = Double(col) / Double(max(width - 1, 1))
+    let ny = Double(row) / Double(max(height - 1, 1))
+    var r = 40 + 140 * (1 - nx) + 50 * ny
+    var g = 30 + 90 * nx + 70 * (1 - ny)
+    var b = 200 - 120 * nx - 40 * ny
+    if nx >= 0.12 && nx < 0.38 && ny >= 0.18 && ny < 0.55 {
+        r = 245; g = 230; b = 210   // 左上亮塊（近物替身）
+    }
+    if nx >= 0.62 && nx < 0.88 && ny >= 0.55 && ny < 0.88 {
+        r = 15; g = 20; b = 35      // 右下暗塊
+    }
+    func clamp(_ v: Double) -> UInt8 {
+        UInt8(min(max(v.rounded(), 0), 255))
+    }
+    return (clamp(b), clamp(g), clamp(r))
+}
+
+/// 深度方向煙霧斷言：左右三分之一均值皆有限、皆為正、
+/// 相對差異 > 0.5%。只驗差異量不驗符號（合成亮度不
+/// 決定近遠；inverse/metric 方向符號由錨定擬合 a>0
+/// 把關，見 ci/test_depth_direction.py）。常數/塌陷
+/// 輸出（權重損壞、輸出接錯常數頭）在此擋下。
+func checkDepthDirectionSmoke(base: String, name: String,
+                              leftMean: Double,
+                              rightMean: Double) {
+    let scale = max(abs(leftMean), abs(rightMean))
+    if !leftMean.isFinite || !rightMean.isFinite
+        || leftMean <= 0 || rightMean <= 0
+        || scale <= 0
+        || abs(leftMean - rightMean) <= 0.005 * scale {
+        fail("\(base): depth output '\(name)' direction smoke "
+            + "failed: leftMean=\(leftMean) "
+            + "rightMean=\(rightMean); expected both finite, "
+            + "both positive, and left/right relative "
+            + "difference > 0.5% under the asymmetric "
+            + "synthetic pattern (constant/collapsed depth?)")
+    } else {
+        print("[infer] \(base).\(name): direction smoke "
+            + "leftMean=\(leftMean) rightMean=\(rightMean)")
+    }
+}
+
+/// 合成推論：非對稱圖案 pixel buffer 餵 image 輸入，驗
+/// 輸出形狀/有限性/深度方向煙霧。深度輸出名不限（恰一
+/// 路 multiArray，bundled 為 var_1249），故以實際輸出
+/// 集合逐路驗，不寫死名稱。
 func syntheticInference(base: String, model: MLModel, expect: Expect) {
     var pixelBuffer: CVPixelBuffer?
     let status = CVPixelBufferCreate(
@@ -225,14 +281,17 @@ func syntheticInference(base: String, model: MLModel, expect: Expect) {
     if let baseAddress = CVPixelBufferGetBaseAddress(buffer) {
         let bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
         let height = CVPixelBufferGetHeight(buffer)
-        // 中灰 + alpha=255；逐列填滿含 padding，內容確定性。
+        // 非均勻非對稱圖案 + alpha=255；逐列填滿，確定性。
         for row in 0..<height {
             let rowPtr = baseAddress.advanced(by: row * bytesPerRow)
                 .assumingMemoryBound(to: UInt8.self)
             for col in 0..<expect.imageWidth {
-                rowPtr[col * 4] = 128
-                rowPtr[col * 4 + 1] = 128
-                rowPtr[col * 4 + 2] = 128
+                let (b, g, r) = asymmetricSyntheticPattern(
+                    col: col, row: row,
+                    width: expect.imageWidth, height: height)
+                rowPtr[col * 4] = b
+                rowPtr[col * 4 + 1] = g
+                rowPtr[col * 4 + 2] = r
                 rowPtr[col * 4 + 3] = 255
             }
         }
@@ -272,7 +331,83 @@ func syntheticInference(base: String, model: MLModel, expect: Expect) {
         if w != 518 || h != 392 {
             fail("\(base): depth image is \(w)x\(h), expected 518x392")
         }
-        print("[infer] \(base).depth: image \(w)x\(h) format=\(CVPixelBufferGetPixelFormatType(buf))")
+        // DA2 相對 inverse depth 同做有限/正值/左右差異
+        // 方向煙霧（格式鏡像 DepthEstimator.
+        // relativeDepthValues 支援集；不支援格式真機亦
+        // 拒載，CI 先擋）。
+        guard CVPixelBufferLockBaseAddress(buf, .readOnly)
+                == kCVReturnSuccess,
+              let baseAddress = CVPixelBufferGetBaseAddress(buf)
+        else {
+            fail("\(base): depth image buffer not lockable")
+            return
+        }
+        let rowBytes = CVPixelBufferGetBytesPerRow(buf)
+        let format = CVPixelBufferGetPixelFormatType(buf)
+        func pixel(_ x: Int, _ y: Int) -> Double? {
+            let rowPtr = baseAddress.advanced(by: y * rowBytes)
+            switch format {
+            case kCVPixelFormatType_OneComponent16Half:
+                return Double(Float(Float16(bitPattern:
+                    rowPtr.assumingMemoryBound(to: UInt16.self)[x])))
+            case kCVPixelFormatType_OneComponent32Float:
+                return Double(rowPtr.assumingMemoryBound(
+                    to: Float.self)[x])
+            case kCVPixelFormatType_OneComponent8:
+                return Double(rowPtr.assumingMemoryBound(
+                    to: UInt8.self)[x]) / 255
+            default:
+                return nil
+            }
+        }
+        var nonFinite = 0
+        var positive = 0
+        var leftSum = 0.0, rightSum = 0.0
+        var leftCount = 0, rightCount = 0
+        var unsupportedFormat = false
+        for y in stride(from: 0, to: h, by: 2) {
+            for x in 0..<w {
+                guard let v = pixel(x, y) else {
+                    unsupportedFormat = true
+                    break
+                }
+                if !v.isFinite {
+                    nonFinite += 1
+                    continue
+                }
+                if v > 0 { positive += 1 }
+                if x < w / 3 {
+                    leftSum += v; leftCount += 1
+                } else if x >= 2 * w / 3 {
+                    rightSum += v; rightCount += 1
+                }
+            }
+            if unsupportedFormat { break }
+        }
+        CVPixelBufferUnlockBaseAddress(buf, .readOnly)
+        if unsupportedFormat {
+            fail("\(base): depth image format \(format) "
+                + "unsupported (expected OneComponent16Half/"
+                + "32Float/8, mirroring DepthEstimator)")
+            return
+        }
+        if nonFinite > 0 {
+            fail("\(base): depth image has \(nonFinite) "
+                + "non-finite sampled values")
+        }
+        if positive == 0 {
+            fail("\(base): depth image has no positive values; "
+                + "not a depth map")
+        }
+        if leftCount > 0 && rightCount > 0 {
+            checkDepthDirectionSmoke(
+                base: base, name: "depth",
+                leftMean: leftSum / Double(leftCount),
+                rightMean: rightSum / Double(rightCount))
+        } else {
+            fail("\(base): depth image left/right sampling empty")
+        }
+        print("[infer] \(base).depth: image \(w)x\(h) format=\(format)")
         return
     }
     var actualShapes: [String: [Int]] = [:]
@@ -308,7 +443,7 @@ func syntheticInference(base: String, model: MLModel, expect: Expect) {
             }
         }
         if array.count == 0 {
-            // NMS 偵測在灰階圖上零偵測是合法的（[0,4]/[0,80]）；
+            // NMS 偵測在合成圖案上零偵測是合法的（[0,4]/[0,80]）；
             // 深度圖零元素不合法（形狀檢查已擋，此處再明示）。
             if expect.isDepth {
                 fail("\(base): depth output '\(name)' has 0 elements")
@@ -341,6 +476,44 @@ func syntheticInference(base: String, model: MLModel, expect: Expect) {
                     ? " (inverse depth must have positive values, "
                         + "larger = nearer)"
                     : ""))
+        }
+        if expect.isDepth && shape.count >= 2 {
+            // 左右三分之一均值方向煙霧（抽樣每 4 列/行；
+            // 以 indices 下標讀，尊重 strides，不假設
+            // 連續佈局）。形狀已由 checkShape 把關
+            // （DA3 恰 [1,504,504]、YOLO 深度末兩維恰
+            // 768）；領先維皆 1，索引補 0。
+            let outH = shape[shape.count - 2]
+            let outW = shape[shape.count - 1]
+            var leftSum = 0.0, rightSum = 0.0
+            var leftCount = 0, rightCount = 0
+            if outH > 0 && outW >= 3 {
+                let leading = [NSNumber](
+                    repeating: 0, count: shape.count - 2)
+                for y in stride(from: 0, to: outH, by: 4) {
+                    for x in stride(from: 0, to: outW, by: 4)
+                    where x < outW / 3 || x >= 2 * outW / 3 {
+                        let v = array[leading + [NSNumber(value: y),
+                                                  NSNumber(value: x)]]
+                            .doubleValue
+                        if !v.isFinite { continue }
+                        if x < outW / 3 {
+                            leftSum += v; leftCount += 1
+                        } else {
+                            rightSum += v; rightCount += 1
+                        }
+                    }
+                }
+            }
+            if leftCount > 0 && rightCount > 0 {
+                checkDepthDirectionSmoke(
+                    base: base, name: name,
+                    leftMean: leftSum / Double(leftCount),
+                    rightMean: rightSum / Double(rightCount))
+            } else {
+                fail("\(base): depth output '\(name)' "
+                    + "left/right sampling empty (shape \(shape))")
+            }
         }
         print("[infer] \(base).\(name): shape=\(shape) "
             + "count=\(array.count) min=\(minValue) max=\(maxValue)")
@@ -581,6 +754,7 @@ if failures > 0 {
     exit(1)
 }
 print("Model I/O verified (exactly 4 models; interface + "
-    + "COCO-80 classLabels order + synthetic inference "
-    + "finite/shaped/positive depth; DA3 depth_inv exactly "
+    + "COCO-80 classLabels order + asymmetric synthetic "
+    + "inference finite/shaped/positive depth with "
+    + "left/right direction smoke; DA3 depth_inv exactly "
     + "[1,504,504] inverse depth)")

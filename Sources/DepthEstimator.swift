@@ -309,11 +309,25 @@ final class DepthEstimator {
         }
     }
 
+    /// 實際載入的後端；未載入（model == nil，含 unload
+    /// 後 backendStorage 退回預設 yolo26Depth）回 nil，
+    /// 不可拿預設值冒充實際後端。backend 屬性僅供已確認
+    /// isReady 的路徑（estimate 快照等）使用；呈現/降級
+    /// 文案一律走本屬性，未載入誠實標 none/未載入。
+    var loadedBackend: Backend? {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return model != nil ? backendStorage : nil
+    }
+
     /// 未校準時的降級原因（nil = 已校準）。供 WarningEngine
     /// publish 併入 degraded 清單：未校準深度不可支撐 clear，
-    /// 距離只能當區間/第二意見。
+    /// 距離只能當區間/第二意見。未載入時誠實回未載入，
+    /// 不以 unload 後的預設後端寫相對/metric 文案。
     var degradedReason: String? {
-        if let reason = backend.relativeAnchoredDegradedReason {
+        guard let loaded = loadedBackend else {
+            return "深度模型未載入，未知障礙層停用"
+        }
+        if let reason = loaded.relativeAnchoredDegradedReason {
             return reason
         }
         return isScaleCalibrated ? nil
@@ -841,6 +855,7 @@ final class DepthEstimator {
                         rel.values, width: rel.width,
                         height: rel.height,
                         validRect: prepared.validRect,
+                        backend: backendSnapshot,
                         groundZ: groundZ)
                 else {
                     Self.log.error("relative depth anchoring failed (\(backendSnapshot.displayName, privacy: .public)); honest no-depth")
@@ -926,18 +941,39 @@ final class DepthEstimator {
         }
         let rowStride = strides[strides.count - 2]
         let colStride = strides[strides.count - 1]
+        // arr.count 是邏輯元素數（shape 乘積），不是實體
+        // 配置大小：ANE padding 時 rowStride > w、最大索引
+        // (h-1)*rowStride+(w-1)*colStride 本就 > count，
+        // 以 count 為界會把合法 padding 輸出全拒（DA3
+        // 504 列對齊 512 即中）。改以 stride 正值＋合理
+        // 上限把關：CoreML 保證 dataPointer 對其宣告的
+        // strides 有效，上限只擋離譜 stride 的野讀——
+        // colStride 正常 1（交錯通道亦遠小於 64），
+        // rowStride 正常 w 至對齊後的數倍，4 倍寬裕；
+        // 最大索引另設絕對上限並查溢位。
+        let (rowSpan, rowOverflow) = (h - 1)
+            .multipliedReportingOverflow(by: rowStride)
+        let (colSpan, colOverflow) = (w - 1)
+            .multipliedReportingOverflow(by: colStride)
+        let (maxIndex, indexOverflow) = rowSpan
+            .addingReportingOverflow(colSpan)
         guard rowStride > 0, colStride > 0,
-              rowStride <= arr.count, colStride <= arr.count,
-              (h - 1) * rowStride + (w - 1) * colStride < arr.count
+              colStride <= 64,
+              rowStride <= max(w * 4, w + 4096),
+              !rowOverflow, !colOverflow, !indexOverflow,
+              maxIndex <= 64_000_000
         else {
             log.error("depth output strides invalid: \(strides.description, privacy: .public) count \(arr.count)")
             return nil
         }
+        // 實體跨度（含 padding），bindMemory capacity 用
+        // 此值，不用邏輯 count 謊報配置大小。
+        let physicalCount = maxIndex + 1
         var values = [Float](repeating: 0, count: w * h)
         switch arr.dataType {
         case .float32:
             let ptr = arr.dataPointer.bindMemory(
-                to: Float.self, capacity: arr.count)
+                to: Float.self, capacity: physicalCount)
             for y in 0..<h {
                 for x in 0..<w {
                     values[y * w + x] =
@@ -947,7 +983,7 @@ final class DepthEstimator {
             }
         case .float16:
             let ptr = arr.dataPointer.bindMemory(
-                to: UInt16.self, capacity: arr.count)
+                to: UInt16.self, capacity: physicalCount)
             for y in 0..<h {
                 for x in 0..<w {
                     values[y * w + x] =
@@ -958,7 +994,7 @@ final class DepthEstimator {
             }
         case .double:
             let ptr = arr.dataPointer.bindMemory(
-                to: Double.self, capacity: arr.count)
+                to: Double.self, capacity: physicalCount)
             for y in 0..<h {
                 for x in 0..<w {
                     values[y * w + x] =
@@ -1044,17 +1080,54 @@ final class DepthEstimator {
         return (values, w, h)
     }
 
+    /// 錨定診斷 log 節流（成功/失敗皆記 a/b/keep/殘差，
+    /// 5 秒至多一行，真機可判錨定是死在值域/覆蓋/殘差
+    /// 哪一關，不逐幀洗版）。
+    private static let anchorLogLock = NSLock()
+    nonisolated(unsafe) private static var lastAnchorLogUptime:
+        TimeInterval = -.infinity
+    private static func logAnchorDiagnostic(
+        backend: Backend, ok: Bool, reason: String,
+        a: Double, b: Double, keep: Int, total: Int,
+        rejectedD: Int, medianResidual: Double,
+        p90Residual: Double) {
+        let now = ProcessInfo.processInfo.systemUptime
+        anchorLogLock.lock()
+        guard now - lastAnchorLogUptime >= 5 else {
+            anchorLogLock.unlock(); return
+        }
+        lastAnchorLogUptime = now
+        anchorLogLock.unlock()
+        let line = "anchor \(backend.displayName) ok=\(ok)"
+            + " reason=\(reason)"
+            + String(format: " a=%.5g b=%.5g", a, b)
+            + " keep=\(keep)/\(total) rejectedD=\(rejectedD)"
+            + String(format: " medRes=%.4f p90Res=%.4f",
+                     medianResidual, p90Residual)
+        if ok { log.info("\(line, privacy: .public)") }
+        else { log.error("\(line, privacy: .public)") }
+    }
+
     /// 相對 inverse depth → 公尺 z：以走廊地面像素的預期
     /// 地面 z 仿射錨定 1/z = a·d + b（disparity 空間仿射
     /// 是相對深度對齊的標準做法）。穩健擬合：迭代最小
-    /// 平方＋正殘差（障礙比地面近、d 偏大）剔除。樣本
-    /// 不足、a≤0、殘差過大一律回 nil（誠實無深度），
-    /// 不用假設尺度硬湊公尺。
+    /// 平方＋正殘差（障礙比地面近、d 偏大）剔除，最後
+    /// 對保留集重擬合（剔除後 a/b 不沿用舊集的值）。
+    /// 值域把關：d 須 >0 且 ≤ 絕對上限 100——DA3
+    /// depth_inv 的飽和平台（如 10000）或負值/零進擬合
+    /// 會把 a 壓到近零、整圖錨成假近/假遠；平台像素在
+    /// 轉換時亦回 0（無效），不可 clamp 成 0.1m 假近物。
+    /// a/b 合理範圍、keep 比例、殘差、z 覆蓋分位任一
+    /// 不合一律回 nil（誠實無深度），不用假設尺度硬湊。
     private static func anchorRelativeDepth(
         _ rel: [Float], width w: Int, height h: Int,
-        validRect: CGRect,
+        validRect: CGRect, backend: Backend,
         groundZ: (Double, Double) -> Double?) -> [Float]? {
+        // d 絕對上限：V2 正規化 d∈[0,1]、DA3 depth_inv
+        // 合理量級遠小於此；100 只擋飽和平台/野值。
+        let dMax = 100.0
         var samples: [(d: Double, invZ: Double)] = []
+        var rejectedD = 0
         let xLo = Int(Double(validRect.minX) * Double(w))
         let xHi = Int(Double(validRect.maxX) * Double(w))
         let yLo = Int(Double(validRect.minY) * Double(h))
@@ -1074,17 +1147,55 @@ final class DepthEstimator {
                       z.isFinite, (0.5...8).contains(z)
                 else { continue }
                 let d = Double(rel[y * w + x])
-                guard d.isFinite else { continue }
+                guard d.isFinite, d > 0, d <= dMax else {
+                    rejectedD += 1
+                    continue
+                }
                 samples.append((d, 1 / z))
             }
         }
-        guard samples.count >= 200 else { return nil }
+        // 失敗出口統一記診斷（節流）；a/b 未擬合時記 0。
+        func fail(_ reason: String, a: Double = 0,
+                  b: Double = 0, keep: Int = 0,
+                  medRes: Double = -1,
+                  p90Res: Double = -1) -> [Float]? {
+            logAnchorDiagnostic(
+                backend: backend, ok: false, reason: reason,
+                a: a, b: b, keep: keep, total: samples.count,
+                rejectedD: rejectedD, medianResidual: medRes,
+                p90Residual: p90Res)
+            return nil
+        }
+        guard samples.count >= 200 else {
+            return fail("samples<200")
+        }
+        // d 分位上限（第二道，擋未達絕對上限的平台）：
+        // 地面 d 隨列平滑變化，p99 以上且超過 p90 三倍
+        // 者屬飽和/野值尾巴，剔除後再擬合；剔除量計入
+        // rejectedD 診斷。p90 本身已是平台時本道不擋，
+        // 由絕對上限與下方 a/b/keep 把關。
+        let sortedD = samples.map(\.d).sorted()
+        func quantile(_ sorted: [Double], _ q: Double) -> Double {
+            sorted[min(sorted.count - 1,
+                       max(0, Int(Double(sorted.count - 1) * q)))]
+        }
+        let dCap = min(dMax, max(quantile(sortedD, 0.99),
+                                 quantile(sortedD, 0.90) * 3))
+        if dCap < dMax {
+            let before = samples.count
+            samples.removeAll { $0.d > dCap }
+            rejectedD += before - samples.count
+            guard samples.count >= 200 else {
+                return fail("samples<200-after-dcap")
+            }
+        }
         let invRange = (samples.map(\.invZ).max() ?? 0)
             - (samples.map(\.invZ).min() ?? 0)
-        guard invRange > 0.15 else { return nil }
-        var keep = samples
-        var a = 0.0, b = 0.0
-        for _ in 0..<6 {
+        guard invRange > 0.15 else { return fail("invRange") }
+        // 最小平方法擬合（keep 集）；sdd 過小（d 近常數，
+        // 如整片平台）回 nil。
+        func fit(_ keep: [(d: Double, invZ: Double)])
+            -> (a: Double, b: Double)? {
             let n = Double(keep.count)
             guard keep.count >= 120 else { return nil }
             let md = keep.reduce(0) { $0 + $1.d } / n
@@ -1095,31 +1206,105 @@ final class DepthEstimator {
                 sdi += (s.d - md) * (s.invZ - mi)
             }
             guard sdd > 1e-9 else { return nil }
-            a = sdi / sdd
-            b = mi - a * md
-            guard a > 0, a.isFinite, b.isFinite else { return nil }
+            let a = sdi / sdd
+            let b = mi - a * md
+            guard a.isFinite, b.isFinite else { return nil }
+            return (a, b)
+        }
+        // a/b 合理範圍：a>0（越大越近的方向契約）且量級
+        // 合理（d 已限 ≤100，a 過大/過小皆屬平台壓扁或
+        // 尺度野值）；b 為 d=0（無限遠）的 invZ，須在
+        // [-1, 0.5]，超出代表仿射外推已失真。另以 keep
+        // 的 d 分位預測 invZ 查尺度無關的合理性：p10/p90
+        // 預測須落在 [-0.5, 2.5]（z 約 0.4m 至無限遠）。
+        func coefficientsSane(
+            _ a: Double, _ b: Double,
+            keep: [(d: Double, invZ: Double)]) -> Bool {
+            guard a > 0, (0.0005...50).contains(a),
+                  (-1.0...0.5).contains(b) else { return false }
+            let kd = keep.map(\.d).sorted()
+            let predLo = a * quantile(kd, 0.10) + b
+            let predHi = a * quantile(kd, 0.90) + b
+            return predLo >= -0.5 && predHi <= 2.5
+                && predHi - predLo >= 0.05
+        }
+        var keep = samples
+        var a = 0.0, b = 0.0
+        for _ in 0..<6 {
+            guard let fitted = fit(keep) else {
+                return fail("fit", a: a, b: b, keep: keep.count)
+            }
+            a = fitted.a; b = fitted.b
+            guard coefficientsSane(a, b, keep: keep) else {
+                return fail("ab-range", a: a, b: b,
+                            keep: keep.count)
+            }
             let residuals = keep.map { $0.invZ - (a * $0.d + b) }
             let sorted = residuals.map(abs).sorted()
             let mad = sorted[sorted.count / 2]
-            let tol = max(0.04, mad * 4)
+            // tol 上限 0.08：障礙污染使 mad 膨脹時 tol
+            // 不跟著放大把障礙全留住；剔除後下一輪以
+            // 新 a/b 從全樣本重新篩選（被誤剔的地面點
+            // 可回來），不只在 keep 子集內越剔越少。
+            let tol = min(max(0.03, mad * 3.5), 0.08)
             // 障礙比地面近 → d 偏大 → residual 為負，
             // 負側剔得更嚴。
-            let next = zip(keep, residuals).filter {
-                $0.1 > -tol * 0.7 && $0.1 < tol
-            }.map(\.0)
+            let next = samples.filter {
+                let r = $0.invZ - (a * $0.d + b)
+                return r > -tol * 0.7 && r < tol
+            }
             if next.count == keep.count { keep = next; break }
             keep = next
         }
+        // 最後重擬合：剔除迴圈結束時 a/b 是上一輪 keep
+        // 的值，須對最終 keep 重算，殘差/覆蓋亦以此為準。
+        guard let refit = fit(keep) else {
+            return fail("refit", a: a, b: b, keep: keep.count)
+        }
+        a = refit.a; b = refit.b
+        guard coefficientsSane(a, b, keep: keep) else {
+            return fail("ab-range-refit", a: a, b: b,
+                        keep: keep.count)
+        }
+        // keep 比例：地面樣本過半須與仿射一致，否則場景
+        // 多為障礙/牆面、錨定不可信（舊 0.35 太鬆，
+        // 少數地面點可把整圖錨偏）。
         guard keep.count >= 120,
-              Double(keep.count) >= Double(samples.count) * 0.35
-        else { return nil }
+              Double(keep.count) >= Double(samples.count) * 0.5
+        else {
+            return fail("keep-ratio", a: a, b: b,
+                        keep: keep.count)
+        }
+        // z 覆蓋分位：keep 的地面 z 須跨近/遠兩段，
+        // 只錨在窄 z 帶時外推到走廊遠端全是猜測。
+        // q10（近段）≤3m、q90（遠段）≥3m 且跨度比 ≥2。
+        let keepZ = keep.map { 1 / $0.invZ }.sorted()
+        let zQ10 = quantile(keepZ, 0.10)
+        let zQ90 = quantile(keepZ, 0.90)
+        guard zQ10 <= 3.0, zQ90 >= 3.0, zQ90 >= zQ10 * 2
+        else {
+            return fail("z-coverage", a: a, b: b,
+                        keep: keep.count)
+        }
         let finalRes = keep.map { abs($0.invZ - (a * $0.d + b)) }
             .sorted()
-        guard finalRes[finalRes.count / 2] < 0.06 else {
-            return nil
+        let medRes = finalRes[finalRes.count / 2]
+        let p90Res = quantile(finalRes, 0.90)
+        guard medRes < 0.05, p90Res < 0.12 else {
+            return fail("residual", a: a, b: b,
+                        keep: keep.count, medRes: medRes,
+                        p90Res: p90Res)
         }
-        return rel.map { d in
-            let inv = a * Double(d) + b
+        logAnchorDiagnostic(
+            backend: backend, ok: true, reason: "ok",
+            a: a, b: b, keep: keep.count, total: samples.count,
+            rejectedD: rejectedD, medianResidual: medRes,
+            p90Residual: p90Res)
+        return rel.map { raw in
+            let d = Double(raw)
+            // 平台/野值像素回 0 無效，不 clamp 成假近物。
+            guard d.isFinite, d > 0, d <= dMax else { return 0 }
+            let inv = a * d + b
             guard inv.isFinite, inv > 0.03 else { return 0 }
             return Float(min(max(1 / inv, 0.1), 30))
         }

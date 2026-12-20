@@ -2928,9 +2928,13 @@ struct ContentView: View {
             reasons.append("手機傾角不在50–90°，警告暫停")
         }
         if !engine.depthOn {
-            reasons.append("深度輔助已關閉")
+            reasons.append(
+                "深度輔助已關閉（\(depthBackendStatusLabel)）")
         } else if !engine.depthReady {
-            reasons.append("深度模型尚未就緒，未知障礙層停用")
+            // 未就緒亦帶實際後端名（與所選不同時一併明示，
+            // 不拿所選冒充實際載入的那顆）。
+            reasons.append(
+                "深度模型尚未就緒（\(depthBackendStatusLabel)），未知障礙層停用")
         }
         if engine.isRunning, engine.state.gateReady, engine.fps < 3 {
             reasons.append("辨識速度過慢")
@@ -2975,8 +2979,12 @@ struct ContentView: View {
             // DepthMap.degradedReason 同文案、合併時去重。
             reasons.append(
                 "\(engine.actualDepthBackend.displayName) 相對深度經地面幾何錨定，非公尺校準，距離僅供參考")
-        } else if engine.depthOn, !engine.depthScaleCalibrated {
-            reasons.append("深度尺度未捲尺校準，深度距離可能偏差")
+        } else if engine.depthOn, engine.depthReady,
+                  !engine.depthScaleCalibrated {
+            // metric 後端才談深度尺度捲尺校準；未就緒時上方
+            // 未就緒理由已帶後端名，不再疊一條校準理由。
+            reasons.append(
+                "深度尺度未捲尺校準（\(engine.actualDepthBackend.displayName)），深度距離可能偏差")
         }
         return reasons
     }
@@ -2997,6 +3005,25 @@ struct ContentView: View {
         }
     }
 
+    /// 實際深度後端標籤（單一文案來源）：實際與所選不同
+    /// 時一併明示所選尚未生效——生效時機全 App 一致：
+    /// 閒置切換立即重載，偵測中切換待停止後生效（停止時
+    /// 重載），不再寫「下次啟動生效」。
+    private var depthBackendStatusLabel: String {
+        // 未載入時 actualDepthBackend 只是所選佔位，不可
+        // 冒充實際：明示所選名 + 實際後端未載入。
+        guard let loaded = engine.actualDepthBackendIfLoaded
+        else {
+            return "所選 \(engine.depthBackend.displayName)"
+                + "，實際後端未載入"
+        }
+        guard loaded != engine.depthBackend
+        else { return "實際後端 \(loaded.displayName)" }
+        return "實際後端 \(loaded.displayName)，所選 "
+            + "\(engine.depthBackend.displayName) 尚未生效"
+            + "（偵測中切換待停止後生效）"
+    }
+
     private var modelText: String {
         let detector = engine.detectorReady
             ? "辨識模型：已載入"
@@ -3004,11 +3031,12 @@ struct ContentView: View {
                 + (engine.detectorLoadFailure.map { "：\($0)" }
                    ?? "")
                 + "）"
+        // 已載入/尚未就緒/已關閉一律帶實際後端名。
         let depth = !engine.depthOn
-            ? "深度輔助：已關閉"
+            ? "深度輔助：已關閉（\(depthBackendStatusLabel)）"
             : (engine.depthReady
-                ? "深度模型：已載入（\(engine.actualDepthBackend.displayName)\(engine.actualDepthBackend != engine.depthBackend ? "，切換待停止後生效" : "")）"
-                                 : "深度模型：尚未就緒")
+                ? "深度模型：已載入（\(depthBackendStatusLabel)）"
+                : "深度模型：尚未就緒（\(depthBackendStatusLabel)）")
         return "\(detector) · \(depth)"
     }
 
@@ -3230,8 +3258,11 @@ struct ContentView: View {
     /// 暫停；<1.5m 警告。未找到平面不代表無牆。
     /// 深度模型切換（原生層）：YOLO26n-depth（預設、
     /// metric）、DepthAnythingV2 與 DA3-Small（相對深度
-    /// 地面錨定、永遠降級）並存，舊模型不刪。偵測中
-    /// 切換下次啟動生效，閒置立即重載。
+    /// 地面錨定、永遠降級）並存，舊模型不刪。生效時機
+    /// 全 App 一致：閒置切換立即重載，偵測中切換待停止
+    /// 後生效（停止時重載）。Picker 選的是所選後端，
+    /// 實際後端另行明示，兩者不同時不冒充已生效。
+    /// 清除已存設定會把所選重置為 YOLO26n-depth。
     private var depthBackendRow: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("深度模型")
@@ -3247,6 +3278,13 @@ struct ContentView: View {
             }
             .pickerStyle(.segmented)
             .frame(minHeight: 44)
+            .accessibilityHint(
+                "閒置切換立即重載，偵測中切換待停止後生效；實際後端見下方標示")
+            Text(depthBackendStatusLabel
+                 + (engine.depthReady ? "" : "，尚未就緒"))
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(PedNativeTheme.amber)
+                .fixedSize(horizontal: false, vertical: true)
             Text(depthBackendDescription)
                 .font(.footnote)
                 .foregroundStyle(PedNativeTheme.ink2)
@@ -3256,15 +3294,17 @@ struct ContentView: View {
     }
 
     /// 深度後端說明文案（三路 switch，新增後端漏寫會
-    /// 編譯失敗）：相對後端明示非公尺、距離僅供參考。
+    /// 編譯失敗）：相對後端明示非公尺校準、距離僅供
+    /// 參考；生效時機三路共用同一句，不各寫一份。
     private var depthBackendDescription: String {
+        let timing = "閒置切換立即重載，偵測中切換待停止後生效（停止時重載）；切換不刪舊模型，隨時切回。清除已存設定會重置為 YOLO26n-depth。"
         switch engine.depthBackend {
         case .yolo26Depth:
-            return "YOLO26n-depth：metric 公尺深度（預設）。切換其他深度模型不刪舊模型，隨時切回。"
+            return "YOLO26n-depth：metric 公尺深度（預設），深度尺度可捲尺校準。\(timing)"
         case .depthAnythingV2:
-            return "DepthAnythingV2：相對深度經地面幾何錨定轉距離，非公尺校準、永遠降級，距離僅供參考；錨定失敗時誠實無深度。偵測中切換下次啟動生效。"
+            return "DepthAnythingV2：相對深度經地面幾何錨定轉距離，非公尺校準、永遠降級，距離僅供參考，深度尺度倍率不適用；錨定失敗時誠實無深度。\(timing)"
         case .depthAnythingV3Small:
-            return "DA3-Small：相對深度（inverse depth，越大越近）經地面幾何錨定轉距離，非公尺、非公尺校準、永遠降級，距離僅供參考；錨定失敗時誠實無深度。偵測中切換下次啟動生效。"
+            return "DA3-Small：相對深度（inverse depth，越大越近）經地面幾何錨定轉距離，非公尺校準、永遠降級，距離僅供參考，深度尺度倍率不適用；錨定失敗時誠實無深度。\(timing)"
         }
     }
 

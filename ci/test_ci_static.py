@@ -386,6 +386,49 @@ class ModelShapeTests(unittest.TestCase):
             "detect", "confidence", [-1, 20], False))
 
 
+class VerifyModelsWriteTests(unittest.TestCase):
+    """--write 後 I/O 未驗/驗不過 fail-closed（雜湊照寫）。"""
+
+    def run_write(self, io_errors):
+        import contextlib
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            hash_file = Path(tmp) / "model_hashes.json"
+            out = io.StringIO()
+            with mock.patch.object(
+                    verify_models, "collect",
+                    return_value={"Models/X": {"sha256": "0" * 64,
+                                               "size": 1}}), \
+                    mock.patch.object(
+                        verify_models, "verify_io",
+                        return_value=io_errors), \
+                    mock.patch.object(
+                        verify_models, "HASH_FILE", hash_file), \
+                    mock.patch.object(
+                        sys, "argv",
+                        ["verify_models.py", "--write"]), \
+                    contextlib.redirect_stdout(out):
+                code = verify_models.main()
+            # 雜湊照寫（既有換模型流程不變），只改 exit 語意。
+            self.assertTrue(hash_file.is_file())
+            return code, out.getvalue()
+
+    def test_write_unverified_io_fails(self):
+        code, out = self.run_write(
+            ["coremltools not installed; model I/O not verified"])
+        self.assertEqual(code, 1, out)
+        self.assertIn("NOT VERIFIED", out)
+
+    def test_write_failed_io_fails(self):
+        code, out = self.run_write(["DA3 shape wrong"])
+        self.assertEqual(code, 1, out)
+        self.assertIn("I/O FAILED", out)
+
+    def test_write_verified_io_passes(self):
+        code, out = self.run_write([])
+        self.assertEqual(code, 0, out)
+
+
 class Da3ModelContractTests(unittest.TestCase):
     """四顆模型跨檔契約：任一面漏接 DA3 必須紅。"""
 
@@ -401,6 +444,9 @@ class Da3ModelContractTests(unittest.TestCase):
             "workflow": (ROOT / ".github/workflows/ios.yml")
                 .read_text(),
             "direction_test": (CI_DIR / "test_depth_direction.py")
+                .read_text(),
+            "depth_estimator": (ROOT / "Sources"
+                                / "DepthEstimator.swift")
                 .read_text(),
         }
 
@@ -430,10 +476,42 @@ class Da3ModelContractTests(unittest.TestCase):
             "direction_test": self.texts["direction_test"]
                 .replace("assertGreater(a, 0)",
                          "assertGreaterEqual(a, 0)"),
+            # DepthEstimator 504 漂移（letterbox 改 V2 尺寸）
+            "depth_estimator": self.texts["depth_estimator"]
+                .replace("return (504, 504)",
+                         "return (518, 392)"),
         }
         for key, mutated in mutations.items():
             self.assertNotEqual(mutated, self.texts[key], key)
             self.assertTrue(self.errors(**{key: mutated}), key)
+
+    def test_depth_estimator_calibration_block_fails(self):
+        # 校準擋三入口少一處（相對 DA3 可宣稱捲尺校準）必紅；
+        # 相對錨定分類被拆掉（DA3 當 metric）亦必紅。
+        for mutated in (
+                self.texts["depth_estimator"].replace(
+                    "!backendStorage.isRelativeAnchored",
+                    "true", 1),
+                self.texts["depth_estimator"].replace(
+                    "case .depthAnythingV2, "
+                    ".depthAnythingV3Small:",
+                    "case .depthAnythingV2:"),
+                self.texts["depth_estimator"].replace(
+                    "guard a > 0,", "guard a != 0,")):
+            self.assertNotEqual(
+                mutated, self.texts["depth_estimator"])
+            self.assertTrue(
+                self.errors(depth_estimator=mutated))
+
+    def test_verify_model_io_pattern_removed_fails(self):
+        # 合成推論退回均勻圖/刪左右方向煙霧必紅。
+        mutated = self.texts["verify_model_io"].replace(
+            "asymmetricSyntheticPattern", "uniformGrayPattern")
+        self.assertNotEqual(mutated, self.texts["verify_model_io"])
+        self.assertTrue(self.errors(verify_model_io=mutated))
+        mutated = self.texts["verify_model_io"].replace(
+            "checkDepthDirectionSmoke", "checkNothing")
+        self.assertTrue(self.errors(verify_model_io=mutated))
 
     def test_workflow_direction_gate_commented_fails(self):
         mutated = self.texts["workflow"].replace(

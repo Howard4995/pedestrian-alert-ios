@@ -171,7 +171,7 @@
 
 | # | 項目 | 網頁 v24 | 原生現況 | 判定 |
 |---|---|---|---|---|
-| 109 | 模型下載同意 | YOLO26n 約 9MB＋depth 約 20MB 下載同意卡，SHA-256 驗證，consent 版本綁定，拒絕無備援模型明示 | 模型隨 App bundle，CI 逐檔 SHA-256 斷言；無下載同意流程 | (d) 平台專屬：原生無下載負擔，同意卡不適用；雜湊驗證在 CI 完成 |
+| 109 | 模型下載同意 | YOLO26n 約 9MB＋depth 約 20MB 下載同意卡，SHA-256 驗證，consent 版本綁定，拒絕無備援模型明示 | 四顆模型隨 App bundle（YOLO26n／YOLO26n-depth／DepthAnythingV2SmallF16／DA3-Small，IPA 約 107MB），CI 逐檔 SHA-256 斷言；模型下載通道契約恰雙模型（YOLO 兩顆）尚未擴充，DA2/DA3 bundled-only；無下載同意流程 | (d) 平台專屬：原生無下載負擔，同意卡不適用；雜湊驗證在 CI 完成 |
 | 110 | 相機取得/復原 | getUserMedia 約束階梯、facingMode 驗證、rvfc、track muted/ended、重連階梯 | AVCaptureSession、首幀驗證、硬體 FOV 讀取、中斷通知、節流重啟 | (d) 平台專屬：各自平台的串流健康機制，語意（不拿舊畫面給綠）已在 #86 對齊 |
 | 111 | gyro 授權 | DeviceOrientationEvent.requestPermission 手勢內請求、iframe 阻擋判定、拒絕不自動重問 | CoreMotion deviceMotion，系統授權，15Hz 採樣＋幀時刻同步 | (d) 平台專屬（手動 fallback 缺失是 #93，非此列） |
 | 112 | 音訊解鎖 | AudioContext 手勢解鎖、靜音開關提醒、duck 無 | AVAudioSession .playback、duck 只在播放期間、音量/session 降級偵測 | (d) 平台專屬 |
@@ -179,6 +179,26 @@
 | 114 | 橫向/方向 | landscape 偵測暫停、streamOrientation/crop 校正寬幅 | 直向鎖定＋roll 閘門，串流尺寸進幾何 | (d) 平台專屬 |
 | 115 | 熱更新/PiP | 無 | 熱更新已接通本機未部署（Ed25519 驗簽、A/B 槽，見 README）；PiP 已編入正式 build、運行時開關預設關，窗只有「偵測已暫停」靜態卡片、無相機畫面、偵測切背景照樣暫停，`UIBackgroundModes=[audio, voip]`（voip 只供暫停卡片浮窗存活、非通話不保相機、多工相機明示關閉） | (d) 平台專屬，不進 parity。非通話宣告 voip 上架審核高風險（Guideline 2.5.4），自用側載前提；**目前無 build-flag 切分，產不出無 voip 的上架版（殘留）**，上架前須先做殼切分（移除 voip 並停用浮窗）並同步 CI 契約。開啟 PiP 後 voip 使程序在背景保活，長時間浮窗可能增加耗電/發熱，未真機量測。PiP 浮起/卡片呈現/還原/收起/鎖屏/耗電保活尚未真機驗證（清單見 README） |
 | 116 | 背景行為 | visibilitychange 暫停判斷、回前景 grace | 切背景/inactive 先發暫停訊號再停、清追蹤、回前景重新啟動橫幅 | (d) 平台專屬（暫停訊號語意已在 #87 對齊） |
+
+## 深度後端補記（2026-12-21，非 parity 列）
+
+原生現行四顆 bundled 模型、深度後端三選一並存切換（預設
+YOLO26n-depth 768 metric；DepthAnythingV2SmallF16 518×392 與
+DA3-Small 504×504 為相對 inverse depth、越大越近、非公尺，經
+地面幾何錨定才進公尺管線，永遠降級、不可宣稱捲尺校準——與
+#82 未校準永不綠同向，審查不重報）。DA3 provenance：官方
+`depth-anything/DA3-SMALL` revision
+`e08cab65ca0ec38e7826075418411ab90cab4da3`、`model.safetensors`
+137248940 bytes、SHA-256
+`364492e38a3a06d221ac75da7f6621ada3f2361cd24fde11ba79091e9f40efcf`、
+Apache-2.0，`ci/convert_da3.py` 自轉 FP16、輸出 `depth_inv`
+[1,504,504] inverse；授權/provenance 見 `THIRD_PARTY_NOTICES.md`
+（YOLO AGPL 自用、DA2 來源/授權未查證為殘留）。DA2/DA3
+bundled-only 理由：模型下載通道契約恰雙模型尚未擴充，IPA 約
+107MB。版號同步：殼 `MARKETING_VERSION 0.1.3`、bundle 標記
+`2026.12.21-42`、目前 dist `2026.12.21-43`。網頁 v24 無此三後端
+切換，屬平台專屬新增，不進上方 116 列判定/統計；相對後端的
+未知層/融合語意仍受 #14/#26/#61–#68 約束，真機錨定品質待驗證。
 
 ## 統計
 
