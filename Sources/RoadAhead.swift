@@ -2709,10 +2709,8 @@ enum RoadAhead {
         func keys(latLo: Double, latHi: Double,
                   fwdLo: Double, fwdHi: Double) -> [Int] {
             var out: [Int] = []
-            for x in axisIndex(latLo, minLat)
-                ...axisIndex(latHi, minLat) {
-                for y in axisIndex(fwdLo, minFwd)
-                    ...axisIndex(fwdHi, minFwd) {
+            for x in axisIndex(latLo, minLat)...axisIndex(latHi, minLat) {
+                for y in axisIndex(fwdLo, minFwd)...axisIndex(fwdHi, minFwd) {
                     out.append(x * perAxis + y)
                 }
             }
@@ -5480,6 +5478,9 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         let lon = ((loc.coordinate.longitude + shiftLon)
             * 1e5).rounded() / 1e5
         startQuery(lat: lat, lon: lon,
+                   userLat: loc.coordinate.latitude,
+                   userLon: loc.coordinate.longitude,
+                   shiftM: shiftM,
                    endpoint: endpoint,
                    usedIndex: usedIndex, host: host,
                    gen: generation,
@@ -5491,7 +5492,9 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
     /// relation 膨脹打死時，失敗分支同週期改呼叫
     /// 本函式 wayOnly 版（見 shouldDegradeToWayOnly）。
     private func startQuery(
-        lat: Double, lon: Double, endpoint: String,
+        lat: Double, lon: Double, userLat: Double,
+        userLon: Double, shiftM: Double,
+        endpoint: String,
         usedIndex: Int, host: String, gen: Int,
         wayOnly: Bool) {
         // 第19項＋台灣組：relation 路面（multipolygon）
@@ -5569,9 +5572,9 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         // 使用者距離，不依查詢中心（快取期間使用者
         // 可離中心 20m，近使用者幾何不得被截掉）。
         let userENU = RoadAhead.ENU(
-            e: (loc.coordinate.longitude - lon) * 111320
+            e: (userLon - lon) * 111320
                 * cos(lat * .pi / 180),
-            n: (loc.coordinate.latitude - lat) * 110540)
+            n: (userLat - lat) * 110540)
         // 自建 session＋delegate（OverpassTransport）：
         // 總期限、串流2MiB 上限、同 host 重導向、無
         // cookie/快取，皆在 transport 把關；completion
@@ -5612,6 +5615,9 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
                             "degraded wayOnly retry \(host)"
                         self.startQuery(
                             lat: lat, lon: lon,
+                            userLat: userLat,
+                            userLon: userLon,
+                            shiftM: shiftM,
                             endpoint: endpoint,
                             usedIndex: usedIndex, host: host,
                             gen: gen, wayOnly: true)
