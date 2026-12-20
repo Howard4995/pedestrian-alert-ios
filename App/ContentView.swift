@@ -2,6 +2,11 @@ import SwiftUI
 import UIKit
 import AVFoundation
 
+// PROBE ONLY (probe-sim-v140, never merge): simulator stub matrix.
+enum PedStub {
+    static let cell = ProcessInfo.processInfo.environment["PED_STUB"] ?? "S0"
+}
+
 // MARK: - 熱更新呼叫端狀態機
 
 /// 熱更新接線的單一狀態持有者（PedestrianApp 以 @StateObject
@@ -2402,6 +2407,10 @@ struct ContentView: View {
             // WebView 透明，底色在此（Native 暖白氛圍底，
             // 與 WebUI --canvas 同色系，載入不閃色）
             PedNativeAtmosphere()
+            if PedStub.cell == "S2" {
+                Color(red: 0.85, green: 0.85, blue: 0.85)
+                    .overlay(Text("PROBE S2 NOWEB").foregroundColor(.black))
+            } else {
             WebUIView(engine: engine,
                       retryToken: hot.reloadToken,
                       // JS start 與原生啟動共用成對閘門：
@@ -2441,6 +2450,12 @@ struct ContentView: View {
                 // 備援/遮罩蓋住時，VoiceOver 不可再讀到下層可能過期
                 // 的網頁狀態（視覺遮住但輔助科技仍宣讀綠色同樣是假安全）。
                 .accessibilityHidden(webUILoadFailed || sceneCoverVisible)
+            }
+            if PedStub.cell == "S1" {
+                Color(red: 0.85, green: 0.85, blue: 0.85)
+                    .ignoresSafeArea()
+                    .overlay(Text("PROBE S1 GREY").foregroundColor(.black))
+            }
             if showSheetStopPill {
                 sheetStopPill
             }
@@ -2498,10 +2513,10 @@ struct ContentView: View {
         .preferredColorScheme(.light)
         .tint(PedNativeTheme.amber)
         .onAppear {
-            engine.prepare()
+            if PedStub.cell != "S3" { engine.prepare() }
             // 熱更新 once 消費/檢查在 session 內把關，
             // 重入與背景預熱不重跑（見 HotUpdateSession）。
-            hot.onAppear(engine: engine, phase: scenePhase)
+            if PedStub.cell != "S4" { hot.onAppear(engine: engine, phase: scenePhase) }
             if scenePhase != .active {
                 sceneCoverReason = "App 不在前景"
                 sceneCoverVisible = true
