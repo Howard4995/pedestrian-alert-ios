@@ -598,7 +598,7 @@ extension WarningEngine {
                     confidence: clampFin(
                         sideWalls.right.confidence, 0, 1, 3)),
                 attitudeStatus: sideWalls.attitudeStatus.rawValue,
-                imuDelayMs: sideWalls.imuDelayMs)))
+                imuDelayMs: sideWalls.imuDelayMs))
     }
 
 }
