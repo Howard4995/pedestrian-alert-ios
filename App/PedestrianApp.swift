@@ -12,9 +12,13 @@ import UIKit
 /// 亦可能續跑。收起浮窗即暫停偵測；裝置不支援多工
 /// 相機/浮起失敗即降級暫停，背景已暫停者回前景不自動
 /// 恢復，續跑回前景由 ContentView 以 VO 宣讀偵測仍
-/// 進行。簽名條件：本專案不附 entitlements 檔，自簽
-/// provisioning profile 須含 multitasking-camera-access
-/// entitlement，否則多工相機啟用失敗、降級暫停。
+/// 進行。Entitlement 單一真相
+/// PiPCapabilityState.canonicalText：多工相機以
+/// runtime 讀回為準；本專案不附 entitlements 檔，
+/// 簽名 profile 是否含 multitasking-camera-access
+/// 為 unknown（App 內無法驗證，待 Howard 簽名
+/// profile 確認），不宣稱須含或不需；缺失/未啟用
+/// 只降級 PiP 暫停、不 crash。
 /// sheet/面板開啟切背景前須先關面板（面板開啟時浮窗
 /// 可能無法浮起），文案在 ContentView 明示；關閉開關
 /// 後 anchor chip 保留至 disarm 非同步收尾完成
@@ -75,9 +79,11 @@ struct PedestrianApp: App {
             case .inactive:
                 engine.suspendForInactive()
             case .background:
-                // PiP 開啟且多工相機啟用成功（含 profile
-                // entitlement 條件）時引擎內判定背景/鎖屏
-                // 續跑，否則降級暫停；本檔只轉交不另判。
+                // PiP 開啟且多工相機 runtime 讀回啟用成功
+                // 時引擎內判定背景/鎖屏續跑，否則降級
+                // 暫停（profile entitlement 為 unknown，
+                // 見 PiPCapabilityState.canonicalText）；
+                // 本檔只轉交不另判。
                 engine.suspendForBackground()
             case .active:
                 // 回前景收起 PiP 浮窗/解除武裝（不依賴

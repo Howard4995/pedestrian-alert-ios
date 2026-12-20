@@ -206,10 +206,194 @@ class TrackingFilterTests(unittest.TestCase):
         # 前景中位數
         de = (ROOT / "Sources/DepthEstimator.swift").read_text()
         self.assertIn("前景子集", de)
-        seg = de.split("medianHorizontalDistance")[1] \
+        seg = de.split("medianHorizontalDistance(in")[1] \
             .split("UnknownObstacle")[0]
         self.assertIn("return foreground[foreground.count / 2]", seg)
         self.assertIn("anchor * 1.25", seg)
+
+
+def canonical_label(label):
+    import unicodedata
+    return unicodedata.normalize(
+        "NFC", label.strip().lower()).strip()
+
+
+class TrialGateMirror:
+    """ModelStore 試用閘鏡像：pending 必須等於 active；
+    previous 各自記錄；未服役元件 attempted 不 quarantine。"""
+
+    def __init__(self, active, pending, active_trial,
+                 previous=None, previous_trial=None):
+        self.active = active
+        self.pending = pending
+        self.active_trial = dict(active_trial)
+        self.previous = previous
+        self.previous_trial = dict(previous_trial or {})
+
+    def consistent(self):
+        if self.pending is not None and self.pending != self.active:
+            return False
+        return True
+
+    def evaluate(self, version, components, attempted_here=()):
+        if not self.consistent():
+            return "corrupt"
+        record = (self.active_trial if version == self.active
+                  else self.previous_trial
+                  if version == self.previous else None)
+        if record is None:
+            return "corrupt"
+        if all(v == "confirmed" for v in record.values()):
+            return "notPending"
+        for comp in components:
+            if record.get(comp) == "attempted" \
+                    and (version, comp) not in attempted_here:
+                return "quarantine"
+        return "serve"
+
+
+class SmokeWALMirror:
+    def __init__(self):
+        self.records = {}
+        self.failed = set()
+
+    def start(self, version, hash_, comp):
+        if (version, hash_) in self.failed:
+            return False
+        self.records[(version, hash_, comp)] = "smokeStarted"
+        return True
+
+    def finish(self, version, hash_, comp, ok):
+        self.records[(version, hash_, comp)] = \
+            "smokePassed" if ok else "smokeFailed"
+        if not ok:
+            self.failed.add((version, hash_))
+
+    def recover(self):
+        quarantined = []
+        for (version, hash_, comp), phase in list(
+                self.records.items()):
+            if phase == "smokeStarted":
+                self.finish(version, hash_, comp, False)
+                quarantined.append(version)
+        return quarantined
+
+
+def deferred_backoff(attempts):
+    return min(300.0, 2.0 ** min(attempts, 9))
+
+
+def ios(a, b):
+    ix = max(0.0, min(a[0] + a[2], b[0] + b[2])
+             - max(a[0], b[0]))
+    iy = max(0.0, min(a[1] + a[3], b[1] + b[3])
+             - max(a[1], b[1]))
+    inter = ix * iy
+    smaller = min(a[2] * a[3], b[2] * b[3])
+    return inter / smaller if smaller else 0.0
+
+
+def association_allowed(track_label, track_super, det_label,
+                        det_super, track_box, det_box):
+    if canonical_label(track_label) == canonical_label(det_label):
+        return ios(track_box, det_box) >= 0.5
+    # 跨類別/異 fine 不靠 containment。
+    return False
+
+
+def vehicle_immediate(in_corridor, dist, closing, growing,
+                      conf, threshold, too_close=False):
+    if not in_corridor or conf < threshold:
+        return False
+    if too_close:
+        return True
+    return dist is not None and dist <= 1.2 \
+        and (closing or growing)
+
+
+class Q6StateMachineTests(unittest.TestCase):
+    def test_pending_not_active_corrupt(self):
+        gate = TrialGateMirror(
+            "2", "1", {"detector": "untested",
+                       "depth": "untested"})
+        self.assertEqual(gate.evaluate("2", ["detector"]),
+                         "corrupt")
+
+    def test_previous_attempted_quarantine_untested_serve(self):
+        gate = TrialGateMirror(
+            "2", "2", {"detector": "confirmed",
+                       "depth": "confirmed"},
+            previous="1",
+            previous_trial={"detector": "attempted",
+                            "depth": "untested"})
+        self.assertEqual(gate.evaluate("1", ["detector"]),
+                         "quarantine")
+        gate.previous_trial["detector"] = "untested"
+        self.assertEqual(gate.evaluate("1", ["detector"]),
+                         "serve")
+
+    def test_depth_attempted_relative_mode_no_quarantine(self):
+        gate = TrialGateMirror(
+            "2", "2", {"detector": "confirmed",
+                       "depth": "attempted"})
+        self.assertEqual(gate.evaluate("2", ["detector"]),
+                         "serve")
+        self.assertEqual(
+            gate.evaluate("2", ["detector", "depth"]),
+            "quarantine")
+
+    def test_wal_incomplete_quarantine_no_retry(self):
+        wal = SmokeWALMirror()
+        self.assertTrue(wal.start("2", "abc", "detector"))
+        self.assertEqual(wal.recover(), ["2"])
+        self.assertFalse(wal.start("2", "abc", "detector"))
+
+    def test_deferred_backoff_capped(self):
+        self.assertEqual(deferred_backoff(1), 2.0)
+        self.assertEqual(deferred_backoff(20), 300.0)
+
+    def test_ios_only_same_fine_label(self):
+        big = (0.0, 0.0, 1.0, 1.0)
+        small = (0.4, 0.4, 0.2, 0.2)
+        self.assertTrue(association_allowed(
+            "person", "person", " Person ", "person",
+            big, small))
+        self.assertFalse(association_allowed(
+            "bicycle", "vehicle", "person", "person",
+            big, small))
+
+    def test_parked_vehicle_no_hysteresis_exemption(self):
+        self.assertFalse(vehicle_immediate(
+            True, 1.0, False, False, 0.9, 0.5))
+        self.assertTrue(vehicle_immediate(
+            True, 1.0, True, False, 0.9, 0.5))
+        self.assertFalse(vehicle_immediate(
+            False, 1.0, True, False, 0.9, 0.5))
+
+    def test_canonical_label(self):
+        self.assertEqual(canonical_label("  Bicycle\n"),
+                         "bicycle")
+        self.assertEqual(canonical_label("PERSON"), "person")
+
+    def test_swift_contracts(self):
+        ms = (ROOT / "Sources/ModelStore.swift").read_text()
+        for token in ("evaluateTrialGate", "pendingConsistent",
+                      "previousTrial", "smokeStarted",
+                      "recoverIncompleteSmokeWAL",
+                      "deferredInstallStatus",
+                      "retryDeferredInstallIfIdle",
+                      "markTombstone", "confirmStatus"):
+            self.assertIn(token, ms)
+        det = (ROOT / "Sources/Detector.swift").read_text()
+        for token in ("canonicalLabel", "loadDetailed",
+                      "ScoreDiagnostics", "saturated",
+                      "generationSnapshot"):
+            self.assertIn(token, det)
+        tf = (ROOT / "Sources/TrackingFilter.swift").read_text()
+        for token in ("TrackAssociationPolicy",
+                      "VehicleHysteresisPolicy",
+                      "DistinctCaptureConfirmation"):
+            self.assertIn(token, tf)
 
 
 if __name__ == "__main__":

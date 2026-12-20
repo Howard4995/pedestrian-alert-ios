@@ -169,6 +169,18 @@ with tempfile.TemporaryDirectory() as td:
         "--key", str(td / "seed.b64"), "--out", str(td / "dist"),
         *TK, expect=1)
 
+    # params inside --src would be packed as a resource:
+    # hard-refused (examples keep params outside src).
+    (td / "pack/params.json").write_text(
+        json.dumps({"dangerTtcSeconds": 1.8}))
+    run("pack", "--src", str(td / "pack"), "--version", V(2),
+        "--min-shell", "0.1.0",
+        "--params", str(td / "pack/params.json"),
+        *MODEL, "--allow-placeholder-zip",
+        "--key", str(td / "seed.b64"), "--out", str(td / "dist"),
+        *TK, expect=1)
+    (td / "pack/params.json").unlink()
+
     # Native executable content must be refused. (.js is allowed:
     # it is the signed WebUI layer, see WebUI pack test below.)
     (td / "pack/evil.sh").write_text("echo hi")
@@ -853,4 +865,82 @@ with tempfile.TemporaryDirectory() as td:
     run("keygen", "--out", str(td / "stalekeys"))
     assert not (td / "stalekeys/seed.b64.tmp-stale").exists()
 print("P1 pack/verify/keygen/verify-dist guards ok")
+
+# --- G4: shell-upgrade trial + corrupt pending hardening ---
+# Behaviour itself runs in ci/hotupdate_state_check.swift
+# (macOS swiftc harness, subprocess phases); here we pin the
+# client contract so the mechanisms cannot be silently
+# removed on platforms where the Swift harness does not run.
+_swift = (HERE.parent / "Sources" / "HotUpdate.swift").read_text(
+    encoding="utf-8")
+_harness = (HERE.parent / "ci"
+            / "hotupdate_state_check.swift").read_text(
+                encoding="utf-8")
+for _needle, _label in [
+        ('confirmedShellKey = "hotUpdate.confirmedShell"',
+         "confirmedShell state record"),
+        ("func shellIdentity(", "shell version+build identity"),
+        ('"CFBundleVersion"', "shell build read from bundle"),
+        ("func beginShellTrialIfNeeded(",
+         "shell-change trial synthesis"),
+        ("func handleCorruptPendingTrial(",
+         "corrupt pending clear + retreat bundled"),
+        ("func seedShellTrialForRollbackTarget(",
+         "rollback target shell-trial seeding"),
+        ("func invalidateKnownGoodProof(",
+         "exhausted shell-trial LKG proof invalidation"),
+        ("pendingTrialAttemptsCap",
+         "pending attempts clamp cap"),
+        ("pendingTrialFirstEpochCap",
+         "pending firstEpoch clamp cap"),
+        ("min(attempts, pendingTrialAttemptsCap)",
+         "attempts clamped at parse"),
+        ("epoch.isFinite, epoch >= 0",
+         "non-finite firstEpoch discarded, not corrupt"),
+        ("writeConfirmedShell(state: state, identity: identity",
+         "promotion records confirmed shell"),
+        ("isConfirmedUnderShell(state: state",
+         "shell mismatch checked before trial/confirm")]:
+    assert _needle in _swift, f"G4 contract missing: {_label}"
+# Corrupt pending must not fall through as nil/noPending:
+# beginLaunchTrialCheck checks record presence vs parse.
+assert "defaults.object(forKey: pendingTrialKey) != nil" in _swift
+assert "return handleCorruptPendingTrial" in _swift
+# Attempts overflow path must stay clamped: the old saturating
+# Int.max special case is gone because parse clamps first.
+assert "pending.attempts >= Int.max" not in _swift
+# Harness behaviour cases for shell trial / corrupt / clamp.
+for _phase in ("shelltrial", "shellconfirmed", "shellchange",
+               "shellexhaust", "corruptpending", "hugepending",
+               "epochpending"):
+    assert f'"{_phase}"' in _harness, \
+        f"hotupdate_state_check phase missing: {_phase}"
+print("G4 shell-trial + corrupt-pending contract ok")
+
+# --- G4 item 3: onAppear order vs F1 background prepare ---
+# ContentView.onAppear still calls engine.prepare() before
+# hot.onAppear; that is safe only while prepare() dispatches
+# model loading to the background (F1) instead of blocking
+# the main thread and starving the hot-update check.
+_content = (HERE.parent / "App" / "ContentView.swift").read_text(
+    encoding="utf-8")
+_engine = (HERE.parent / "Sources"
+           / "WarningEngine.swift").read_text(encoding="utf-8")
+_onappear = _content.index(".onAppear {")
+_prepare_at = _content.index("engine.prepare()", _onappear)
+_hot_at = _content.index("hot.onAppear(", _onappear)
+# Either order is safe if prepare() stays non-blocking; the
+# dangerous combination is prepare-first + synchronous model
+# load. Pin that combination out, not the exact order.
+assert 'dispatchModelLoad(origin: "prepare")' in _engine
+assert "DispatchQueue.global(qos: .utility).async" in _engine
+_prepare_body = _engine[_engine.index("func prepare() {"):]
+_prepare_body = _prepare_body[:_prepare_body.index(
+    "haptics.setFailureHandler")]
+if _prepare_at < _hot_at:
+    assert "loadModels(" not in _prepare_body, \
+        "prepare() loads models synchronously again " \
+        "(F1 regressed); engine.prepare() before " \
+        "hot.onAppear would starve hot update"
+print("G4 onAppear order + F1 background prepare ok")
 print("ALL PASS")

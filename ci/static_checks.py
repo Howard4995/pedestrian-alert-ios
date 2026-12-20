@@ -22,8 +22,9 @@
   多工相機時才啟用背景續拍/偵測，未開/不支援切背景照樣
   暫停並誠實降級。非通話宣告 voip 上架審核高風險，自用
   側載前提，上架版須移除 voip 並停用浮窗；repo 無
-  entitlements 時警告自簽 profile 須含 multitasking-
-  camera-access entitlement，未驗證不假綠）、
+  entitlements 時警告自簽 profile 是否含 multitasking-
+  camera-access 為 unknown 待簽名確認、缺失只降級 PiP
+  暫停，未驗證不假綠）、
   SWIFT_ACTIVE_COMPILATION_CONDITIONS 不得含 FEATURE_PIP
   （閘門已移除，不得回歸）
 - ci/weights.lock.json：恰兩條、https github URL、sha256/size 合法
@@ -42,8 +43,10 @@
   讀 container 內槽檔 contentModificationDate 組指紋，
   漏宣告上架審查擋，workflow 產物斷言同期望不得鎖舊值）
 - 診斷 log 保留契約：WebDiagnostics 7 天 TTL（啟動/log/
-  面板/匯出 prune）+ clearAll 全清快照、ContentView 清除
-  按鈕與保留期限文案、workflow privacy 期望與本檔一致
+  面板/匯出 prune）+ purgeDiagnostics 單一入口逐 store
+  回報（快照/記憶體 map/verifyDiag/OSLog 不可刪揭露，
+  ContentView 不得繞過直呼 clearAll）、清除按鈕與保留
+  期限文案、workflow privacy 期望與本檔一致
 - Sources/App 唯讀檢查（不改 Sources/App）：無
   #if/#elseif FEATURE_PIP 閘門殘留（PiP 由運行時開關控制）、
   pipEnabled 型別/預設值/載入預設恰 false（翻預設即紅）、
@@ -708,6 +711,114 @@ def workflow_timeout_errors(yml: str) -> list:
     return errs
 
 
+
+def workflow_anchor_errors(yml: str, requirements_text: str = "") -> list:
+    """static-checks 關鍵步驟存在且順序正確（結構化錨點）。
+
+    廉價子集，不做全面 YAML 解析：只認本 repo 縮排形狀，
+    擋主要繞過形狀——numpy 沒在 discovery 前裝、setup-node
+    缺席/浮動版、REQUIRE_NODE 非全域字面值或 env 間接、
+    heredoc 藏指令、numpy 版號 env 間接、|| true 吞安裝
+    失敗、關鍵 step if:false/continue-on-error（後兩者
+    effective_run_lines 另行報錯，此處順序判定亦不計）。
+    順序：checkout < setup-python < setup-node <
+    numpy install < static_checks（discovery 在其內）。
+    """
+    errs = []
+    # REQUIRE_NODE 全域 env 字面值恰 "1"（頂層 env 區塊，
+    # 縮排 2；job/step 層同名不算全域，${{ }} 間接不算）。
+    if not re.search(r'^env:\n(?:  [^\n]*\n)*?  REQUIRE_NODE: "1"\s*$',
+                     yml, re.M):
+        errs.append(
+            "workflow top-level env must set REQUIRE_NODE: \"1\" "
+            "literally (node absence must fail mirror tests, "
+            "not skip; job/step-level or ${{ }} indirection "
+            "does not count as global)")
+    # static-checks job 區塊內的錨點位置（非註解行；
+    # run 行亦算，structural 會剔 run 故直接掃原文區塊）。
+    block, inside = [], False
+    for raw in yml.splitlines():
+        m = re.match(r"^  ([a-z][a-z0-9-]*):\s*$", raw)
+        if m:
+            inside = m.group(1) == "static-checks"
+        if inside and not raw.strip().startswith("#"):
+            block.append(raw)
+    if not block:
+        return errs + ["workflow missing static-checks job "
+                       "(anchor order unverifiable)"]
+    def find(pattern):
+        for i, line in enumerate(block):
+            if re.search(pattern, line):
+                return i
+        return None
+    anchors = [
+        ("checkout", r"uses:\s*actions/checkout@[0-9a-f]{40}"),
+        ("setup-python", r"uses:\s*actions/setup-python@[0-9a-f]{40}"),
+        ("setup-node", r"uses:\s*actions/setup-node@[0-9a-f]{40}"),
+        ("numpy install", r"pip install[^\n]*numpy=="),
+        ("static_checks", r"python3 ci/static_checks\.py"),
+    ]
+    positions = {}
+    for label, pattern in anchors:
+        positions[label] = find(pattern)
+        if positions[label] is None:
+            errs.append(
+                f"workflow static-checks missing anchor {label} "
+                f"({pattern!r}); a comment mentioning it does "
+                "not count")
+    order = [label for label, _ in anchors]
+    for earlier, later in zip(order, order[1:]):
+        a, b = positions[earlier], positions[later]
+        if a is not None and b is not None and a >= b:
+            errs.append(
+                f"workflow static-checks anchor order: {earlier} "
+                f"must come before {later} (numpy/node must be "
+                "installed before static_checks discovery runs "
+                "the mirror tests)")
+    # node-version 釘 exact x.y.z（浮動 22/latest 漂移不算釘版）。
+    if not any(re.fullmatch(
+            r'\s*node-version:\s*"\d+\.\d+\.\d+"\s*', line)
+            for line in block):
+        errs.append(
+            "workflow setup-node must pin node-version to an "
+            "exact x.y.z (floating major/latest drifts)")
+    # numpy 版號字面值且與 requirements 釘版一致；env 間接
+    # （numpy==$VAR / ${{ }}）不算，|| true 吞失敗不算。
+    numpy_lines = [line.strip() for line in block
+                   if "pip install" in line and "numpy" in line]
+    pinned = None
+    m = re.search(r"^numpy==([0-9][^\s#]*)", requirements_text, re.M)
+    if m:
+        pinned = m.group(1)
+    ok_numpy = False
+    for line in numpy_lines:
+        code = _strip_shell_comment(line)
+        vm = re.search(r'"numpy==([0-9][^"]*)"', code)
+        if vm and (pinned is None or vm.group(1) == pinned) \
+                and line_executes_needle(
+                    code, "--only-binary=:all:"):
+            ok_numpy = True
+    if not ok_numpy:
+        errs.append(
+            "workflow numpy install must be a literal "
+            f"\"numpy=={pinned or '2.3.5'}\" (matching "
+            "ci/requirements-coreml.txt) with "
+            "--only-binary=:all: and no failure swallowing; "
+            "env indirection does not count")
+    # heredoc 藏指令：static-checks run 區塊不得用 << 餵
+    # shell（錨點掃描看不見 heredoc 內容的執行語意）。
+    steps, _ = workflow_steps(yml)
+    for step in steps:
+        if step["job"] != "static-checks":
+            continue
+        for line in step["run"]:
+            if re.search(r"<<[-~]?\s*['\"]?[A-Za-z_]", line):
+                errs.append(
+                    "workflow static-checks run line uses a "
+                    f"heredoc: {line!r} (gate commands must be "
+                    "plain run lines the anchor scan can see)")
+    return errs
+
 def workflow_required_errors(yml: str) -> list:
     """workflow 把關完整性（mutation 可測：註解掉執行行必紅）。"""
     errs = []
@@ -738,6 +849,8 @@ def workflow_required_errors(yml: str) -> list:
                         "it, or a failure-swallowing form, "
                         "does not count")
     errs.extend(workflow_timeout_errors(yml))
+    errs.extend(workflow_anchor_errors(
+        yml, read("ci/requirements-coreml.txt")))
     struct_text = "\n".join(structural)
     for pattern, label in WORKFLOW_STRUCT_REQUIRED:
         if not re.search(pattern, struct_text, re.M):
@@ -1258,10 +1371,12 @@ def multitasking_entitlement_findings(entitlement_texts: dict,
     entitlement com.apple.developer.avfoundation.
     multitasking-camera-access；repo 目前無 .entitlements
     檔、unsigned IPA 也不含 profile，CI 無法驗證自簽
-    profile 是否含此 entitlement——此時必須明示警告
-    （自簽 profile/entitlements 須含該 key=true，否則
-    多工相機啟用不了、背景續拍不成立），不得假綠宣稱
-    已驗證。repo 之後若加入 entitlements 檔卻缺 key 或
+    profile 是否含此 entitlement——此時必須明示警告：
+    是否含該 key=true 為 unknown 待簽名 profile 確認
+    （單一真相 PiPCapabilityState.canonicalText，runtime
+    讀回為準）；缺失/未啟用只降級 PiP 暫停、不 crash、
+    不宣稱背景必續跑，不得假綠宣稱已驗證。repo 之後
+    若加入 entitlements 檔卻缺 key 或
     非 true，或 project.yml 引用了不存在的 entitlements
     檔，直接紅。"""
     errs, warns = [], []
@@ -1292,12 +1407,17 @@ def multitasking_entitlement_findings(entitlement_texts: dict,
         warns.append(
             "no .entitlements file in repo; CI cannot "
             "verify the multitasking camera entitlement. "
-            "The self-signing provisioning profile / "
-            "entitlements MUST contain "
-            f"{MULTITASKING_CAMERA_ENTITLEMENT}=true, "
-            "otherwise isMultitaskingCameraAccessEnabled "
-            "cannot take effect and video-call-style PiP "
-            "background continuation will not work. This "
+            "Whether the self-signing provisioning "
+            "profile contains "
+            f"{MULTITASKING_CAMERA_ENTITLEMENT}=true is "
+            "unknown pending signed-profile confirmation "
+            "(PiPCapabilityState.canonicalText is the "
+            "single source of truth; runtime readback "
+            "decides). If absent or not enabled, "
+            "isMultitaskingCameraAccessEnabled cannot "
+            "take effect and video-call-style PiP only "
+            "degrades to pause (no crash, no claim that "
+            "background continuation will work). This "
             "is NOT verified by CI (not a pass).")
     return errs, warns
 
@@ -1335,8 +1455,9 @@ def check_pip_contract():
     for e in pip_default_errors(file_texts):
         err(e)
     # entitlement 缺口：repo 無 .entitlements 時警告自簽
-    # profile 須含 multitasking-camera-access（CI 未驗證、
-    # 不假綠）；有檔缺 key/引用不存在的檔則紅。
+    # profile 是否含 multitasking-camera-access 為 unknown
+    # 待簽名確認、缺失只降級 PiP 暫停（CI 未驗證、不假
+    # 綠）；有檔缺 key/引用不存在的檔則紅。
     entitlement_texts = {
         str(path.relative_to(ROOT)): path.read_text(
             encoding="utf-8", errors="replace")
@@ -1570,7 +1691,12 @@ def check_privacy_and_icon():
 
 def check_diagnostics_retention_contract():
     # 診斷 log（含 map 狀態行）保留期限與清除：7 天 TTL
-    # 自動清 + 使用者立即全清，任一環節被拿掉即紅。
+    # 自動清 + 使用者立即清除。清除單一入口已由
+    # clearAll 直呼改為 purgeDiagnostics 逐 store 回報
+    # （快照/記憶體 map/verifyDiag 各自結果＋OSLog 不可
+    # 刪揭露，不假裝全清）；錨點同步新入口並逐項鎖
+    # report 欄位與其來源，任一環節被拿掉即紅。needle
+    # 只認真程式碼（註解提及不算數）。
     diag = read("Sources/WebDiagnostics.swift")
     for needle in (
             "static let logRetentionSeconds: TimeInterval "
@@ -1579,22 +1705,53 @@ def check_diagnostics_retention_contract():
             "func clearAll()",
             "pruneExpiredLines(now:",
             "savedAtEpoch",
-            "deleteSnapshotFile()"):
-        if needle not in diag:
+            "deleteSnapshotFile()",
+            # purge 逐 store 結果型別與四欄位
+            "struct DiagnosticsPurgeReport",
+            "var snapshotDeleted: Bool",
+            "var memoryMapCleared: Bool",
+            "var verifyDiagCleared: Bool",
+            "var osLogNote: String",
+            # 單一入口：內部走 clearAll 後逐 store 組回報
+            "func purgeDiagnostics() "
+            "-> DiagnosticsPurgeReport",
+            "let deleted = clearAll()",
+            "snapshotDeleted: deleted",
+            "memoryMapCleared: mapLines.isEmpty",
+            "verifyDiagCleared:\n"
+            "                HotUpdater"
+            ".verifyDiagnosticSummary\n"
+            "                    .contains"
+            "(\"lastFailure=（尚無）\")",
+            "osLogNote: HotUpdater.osLogDisclosure"):
+        if not needle_in_code(diag, needle):
             err(f"WebDiagnostics retention contract missing "
-                f"{needle!r} (7-day TTL + clear must stay)")
+                f"{needle!r} (7-day TTL + purgeDiagnostics "
+                "per-store report must stay)")
     # prune 須接在啟動還原/log/匯出三路徑（定義 1 處 +
     # 呼叫至少 3 處），只定義不呼叫不算自動清。
-    if diag.count("pruneExpiredLines(now:") < 4:
+    diag_code = _strip_code_comments(diag, keep_strings=False)
+    if diag_code.count("pruneExpiredLines(now:") < 4:
         err("WebDiagnostics pruneExpiredLines must be called "
             "from init/log/exportText (definition + >=3 calls)")
     content = read("App/ContentView.swift")
-    for needle in ("webDiag.clearAll()",
+    for needle in ("let report = webDiag.purgeDiagnostics()",
+                   "report.snapshotDeleted",
+                   "report.memoryMapCleared",
+                   "report.verifyDiagCleared",
+                   "report.osLogNote",
                    "webDiag.pruneExpired()",
                    "只保留 7 天，逾期自動清除"):
-        if needle not in content:
+        if not needle_in_code(content, needle):
             err(f"ContentView diagnostics panel missing "
-                f"{needle!r} (clear button/retention notice)")
+                f"{needle!r} (purgeDiagnostics per-store "
+                "result/retention notice)")
+    # 不得繞過單一入口直呼 clearAll：逐 store 結果與
+    # OSLog 揭露會被跳過、假裝全清。
+    if needle_in_code(content, "webDiag.clearAll()"):
+        err("ContentView diagnostics panel must clear via "
+            "webDiag.purgeDiagnostics() (per-store report), "
+            "not webDiag.clearAll() directly")
     # workflow 產物斷言期望須與本檔一致：不得鎖回
     # 「不蒐集」空宣告或漏 FileTimestamp。
     workflow = read(".github/workflows/ios.yml")
@@ -3473,6 +3630,37 @@ def dist_webui_sync_errors(dist: Path, webui: Path) -> list:
     return errs
 
 
+
+def dist_minshell_errors(manifest, bundled_version,
+                         shell_version, bridge_text: str) -> list:
+    """新 UI 依賴 openNativeControl（殼 0.1.4 才有）：dist
+    版號 > bundle 標記（會勝出）時 minShell 必須 >= 現行殼，
+    否則舊殼 0.1.3 會套上缺橋接的 UI。dist 等於標記
+    （-47 stale 待 -48）不觸發——stale 錯誤另報。model
+    pack 不走此檢查（IO 契約未變，minShell 維持 0.1.3）。"""
+    if not isinstance(manifest, dict):
+        return []
+    version = manifest.get("version")
+    min_shell = manifest.get("minShellVersion")
+    vkey = pack_version_key(version) \
+        if isinstance(version, str) else None
+    bkey = pack_version_key(bundled_version) \
+        if isinstance(bundled_version, str) else None
+    if vkey is None or bkey is None or vkey <= bkey:
+        return []
+    if "openNativeControl" not in (bridge_text or ""):
+        return []
+    if shell_version and isinstance(min_shell, str) and \
+            shell_at_least(min_shell, shell_version):
+        return []
+    return [f"hotupdate-dist minShellVersion {min_shell!r} < "
+            f"current shell {shell_version!r} but dist "
+            f"{version} beats bundled marker "
+            f"{bundled_version} and current WebUI requires "
+            "openNativeControl (shell 0.1.4+); repack with "
+            f"--min-shell {shell_version} so old shells refuse "
+            "it and keep the bundled UI"]
+
 def dist_readme_version_errors(readme_text: str,
                                dist_version) -> list:
     """hotupdate/README「目前 dist `X`」須全等根 manifest 版號。
@@ -3565,6 +3753,16 @@ def check_hotupdate():
             dist_version = None
         for e in dist_readme_version_errors(
                 read("hotupdate/README.md"), dist_version):
+            err(e)
+        try:
+            dist_manifest = json.loads(
+                (dist / "manifest.json").read_bytes())
+        except (OSError, ValueError):
+            dist_manifest = None
+        for e in dist_minshell_errors(
+                dist_manifest, bundled_version,
+                consts.get("shell_version"),
+                read("WebUI/bridge.js")):
             err(e)
 
 
@@ -4297,18 +4495,27 @@ def check_road_filter_contract() -> None:
                    # multipolygon、成員 way tags 查表、膨脹
                    # 降級 way-only、截斷 incomplete 降 waiting
                    'rel(bw.roads)["type"~"^ *multipolygon *$",i]',
-                   r"way(r.roads)(around:\(radiusText),",
+                   # 成員 way tags 查表：.roads 集合由
+                   # around 半徑查詢建立，幾何由 .roads
+                   # out geom 輸出、成員 tags 另以
+                   # way(r.roads) out tags 輸出（set 語意
+                   # 去重、不重複輸出幾何）；三段一併鎖，
+                   # 不得退回無集合來源的 way 查詢。
+                   ")->.roads;",
+                   ".roads out geom qt;",
+                   "way(r.roads) out tags qt;",
                    "relationInheritsRestrictions(",
                    "shouldDegradeToWayOnly(",
                    "degradedWayOnlyCooldownS = 300.0",
                    "maxRelationElements = 128",
                    # duplicate merge 新簽名（member
-                   # indexByKey 跨重複 merge 重用）；
+                   # indexByKey 跨重複 merge 重用、
+                   # elementKey 供 invalid 元素隔離）；
                    # 合併後 element 仍須過
                    # acceptNormalized 才進候選：way／
                    # relation／member 三路排除 guard
                    # 一併綁定，被排除者不進候選。
-                   "mergedElement(\n                    existing, el, indexByKey: &index)",
+                   "mergedElement(\n                    existing, el, elementKey: key,\n                    indexByKey: &index)",
                    "guard RoadAhead.acceptNormalized(ntags)",
                    "RoadAhead.acceptNormalized(rtagsN),",
                    "guard memberOk else { continue }",
@@ -4667,6 +4874,91 @@ def disclosure_errors(index_html: str) -> list:
     return errs
 
 
+def _swift_func_body(text: str, signature: str) -> str:
+    """取 signature 後第一個 { 起的配對大括號 body
+    （註解/字串剔除後掃描，字串內大括號不誤配）。"""
+    code = _strip_code_comments(text, keep_strings=False)
+    idx = code.find(signature)
+    if idx < 0:
+        return ""
+    start = code.find("{", idx)
+    if start < 0:
+        return ""
+    depth = 0
+    for i in range(start, len(code)):
+        if code[i] == "{":
+            depth += 1
+        elif code[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return code[start:i + 1]
+    return ""
+
+
+def check_launch_model_load_contract() -> None:
+    """F1 啟動全黑閃退契約：prepare/start 主執行緒
+    不同步 loadModels（hash/compile/smoke/cpuOnly
+    全背景 dispatchModelLoad），已確認/bundled 才
+    interfaceOnly 免 smoke、pending/殼試用必 smoke，
+    殼變更先記 attempted 落盤（crash 下次 quarantine），
+    lease 主執行緒不等待，啟動耗時 log 齊備。"""
+    engine = read("Sources/WarningEngine.swift")
+    store = read("Sources/ModelStore.swift")
+    detector = read("Sources/Detector.swift")
+    depth = read("Sources/DepthEstimator.swift")
+    for name, sig in (("prepare", "func prepare()"),
+                      ("start", "func start()")):
+        body = _swift_func_body(engine, sig)
+        if not body:
+            err(f"launch model-load contract: {name} body "
+                "not found (contract cannot pass blind)")
+        elif "loadModels(" in body:
+            err(f"launch model-load contract: {name} must "
+                "not synchronously call loadModels on the "
+                "main thread (dispatchModelLoad background)")
+    for e in needle_errors([
+        (engine, 'dispatchModelLoad(origin: "prepare")',
+         "prepare 首次載入必須背景派工"),
+        (engine, 'dispatchModelLoad(origin: "start")',
+         "start 未 ready 必須背景補派工不堵主執行緒"),
+        (engine, "DispatchQueue.global(qos: .utility).async",
+         "模型載入必須 utility 背景佇列"),
+        (engine, "interfaceOnly: downloaded.isConfirmed(.detector)",
+         "detector 僅已確認元件可免 smoke"),
+        (engine, "interfaceOnly: downloaded.isConfirmed(.depth)",
+         "depth 僅已確認元件可免 smoke"),
+        (engine, "loadBundled(interfaceOnly: true)",
+         "bundled 介面驗證免 smoke"),
+        (engine, '"prepare timing prepareMs=',
+         "prepare 返回耗時必須進診斷 log"),
+        (engine, '"model load timing origin=',
+         "背景載入耗時/ready 時間必須進診斷 log"),
+        (engine, '"first frame timing',
+         "首幀耗時必須進診斷 log"),
+        (store, "lastConfirmedShellKey",
+         "殼試用必須記錄最後確認殼版號"),
+        (store, "shellUnproven",
+         "殼變更未確認元件必須先記 attempted"),
+        (store, "selected.confirmedMask",
+         "confirmedMask 必須由標記後 trial 狀態推導"),
+        (store, "Thread.isMainThread ? 0 : 0.5",
+         "shared lease 主執行緒不等待、背景有界等待"),
+        (detector, "interfaceOnly: Bool = false",
+         "detector load 預設必 smoke"),
+        (detector, "if !interfaceOnly,",
+         "detector smoke 僅 interfaceOnly 可跳"),
+        (depth, "interfaceOnly: Bool = false",
+         "depth load 預設必 smoke"),
+        (depth, 'smokeSkipped=confirmedOrBundled"',
+         "depth 免 smoke 必須明示不冒充 liveness"),
+    ], "launch model-load contract"):
+        err(e)
+    if needle_in_code(store, "interfaceOnly"):
+        err("launch model-load contract: ModelStore "
+            "staging smoke must never pass interfaceOnly "
+            "(unconfirmed packages always smoke)")
+
+
 def check_disclosure_contract() -> None:
     for e in disclosure_errors(read("WebUI/index.html")):
         err(e)
@@ -4690,6 +4982,19 @@ def check_disclosure_contract() -> None:
 # 退場：workflow 可推後改單一步驟+required，移除寄生
 # （見 WORKFLOW_RUN_REQUIRED 註解）。遠端舊 workflow
 # 沒跑 static_checks，寄生在可推前只保護本地。
+# hotupdate 測試同屬 local gate（workflow 亦跑）：discovery
+# 一併全跑，刪檔/改名同樣紅，不只靠 workflow run 行。
+HOTUPDATE_TEST_MANIFEST = [
+    "test_hotupdate.py",
+    "test_model_pack.py",
+]
+# 最低數量門檻：manifest 本身被縮小（連同刪檔）也要紅，
+# 不能靠改 manifest 把覆蓋縮到零還綠。
+MIN_CI_TESTS = 9
+MIN_TOTAL_TESTS = 11
+# 每檔子程序 timeout（秒）：hang 住的測試不得把 gate
+# 拖到 job timeout 才以誤導訊息紅。
+DISCOVERY_TIMEOUT_SECONDS = 240
 TEST_MANIFEST = [
     "test_bridge_contract.py",
     "test_ci_static.py",
@@ -4704,14 +5009,27 @@ TEST_MANIFEST = [
 _DISCOVERY_ENV_FLAG = "STATIC_CHECKS_DISCOVERY_CHILD"
 
 
-def discovery_plan(names, system: str, env_flag: str):
+def discovery_plan(names, system: str, env_flag: str,
+                   hotupdate_names=None):
     """discovery 決策（mutation 可測）：回 (run, errors)。
-    names = ci/ 下實際 test_*.py 檔名集合。"""
+    names = ci/ 下實際 test_*.py 檔名集合；
+    hotupdate_names = hotupdate/ 下實際 test_*.py（None =
+    呼叫端未提供，只判 ci 部分；run_test_discovery 必傳）。
+    run 為 (目錄, 檔名) 清單，ci 在前、hotupdate 在後。"""
     if system != "Linux":
         return [], []
     if env_flag:
         return [], []
     errs = []
+    if len(TEST_MANIFEST) < MIN_CI_TESTS or \
+            len(TEST_MANIFEST) + len(HOTUPDATE_TEST_MANIFEST) \
+            < MIN_TOTAL_TESTS:
+        errs.append(
+            "test discovery: manifest shrunk below minimum "
+            f"(ci {len(TEST_MANIFEST)}/{MIN_CI_TESTS}, total "
+            f"{len(TEST_MANIFEST) + len(HOTUPDATE_TEST_MANIFEST)}"
+            f"/{MIN_TOTAL_TESTS}); shrinking the manifest "
+            "must fail, not silently drop coverage")
     if not names:
         errs.append(
             "test discovery: no ci/test_*.py found; an "
@@ -4728,16 +5046,41 @@ def discovery_plan(names, system: str, env_flag: str):
         errs.append(
             f"test discovery: unlisted test files {extra} "
             "(add to TEST_MANIFEST so deletion is caught)")
-    return sorted(names), errs
+    run = [("ci", n) for n in sorted(names)]
+    if hotupdate_names is not None:
+        h_missing = [n for n in HOTUPDATE_TEST_MANIFEST
+                     if n not in hotupdate_names]
+        h_extra = sorted(
+            set(hotupdate_names) - set(HOTUPDATE_TEST_MANIFEST))
+        if h_missing:
+            errs.append(
+                "test discovery: hotupdate manifest tests "
+                f"missing {h_missing} (deleted/renamed "
+                "hotupdate test must fail the local gate)")
+        if h_extra:
+            errs.append(
+                "test discovery: unlisted hotupdate test "
+                f"files {h_extra} (add to "
+                "HOTUPDATE_TEST_MANIFEST so deletion is caught)")
+        run += [("hotupdate", n)
+                for n in sorted(hotupdate_names)]
+    if len(run) < MIN_TOTAL_TESTS and hotupdate_names is not None:
+        errs.append(
+            f"test discovery: only {len(run)} tests found, "
+            f"below minimum {MIN_TOTAL_TESTS}")
+    return run, errs
 
 
 def run_test_discovery() -> int:
     """Linux 全跑 ci/test_*.py；回非零 exit 數。"""
     ci_dir = ROOT / "ci"
     names = sorted(p.name for p in ci_dir.glob("test_*.py"))
+    hotupdate_names = sorted(
+        p.name for p in (ROOT / "hotupdate").glob("test_*.py"))
     run, errs = discovery_plan(
         names, platform.system(),
-        os.environ.get(_DISCOVERY_ENV_FLAG, ""))
+        os.environ.get(_DISCOVERY_ENV_FLAG, ""),
+        hotupdate_names=hotupdate_names)
     for e in errs:
         err(e)
     if errs:
@@ -4751,15 +5094,26 @@ def run_test_discovery() -> int:
     env[_DISCOVERY_ENV_FLAG] = "1"
     env["REQUIRE_NODE"] = "1"
     failures = 0
-    for name in run:
-        print(f"test discovery: running ci/{name}")
-        proc = subprocess.run(
-            [sys.executable, str(ci_dir / name)],
-            cwd=str(ROOT), env=env)
-        if proc.returncode != 0:
+    for directory, name in run:
+        print(f"test discovery: running {directory}/{name}")
+        try:
+            proc = subprocess.run(
+                [sys.executable,
+                 str(ROOT / directory / name)],
+                cwd=str(ROOT), env=env,
+                timeout=DISCOVERY_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
             failures += 1
-            err(f"test discovery: ci/{name} exited "
-                f"{proc.returncode}")
+            err(f"test discovery: {directory}/{name} timed "
+                f"out after {DISCOVERY_TIMEOUT_SECONDS}s")
+            continue
+        if proc.returncode != 0:
+            # import error / 語法錯誤同樣非零 exit：一律紅，
+            # 不得把「跑不起來」當 skip。
+            failures += 1
+            err(f"test discovery: {directory}/{name} exited "
+                f"{proc.returncode} (import/runtime failure "
+                "fails the gate, never a skip)")
     return failures
 
 
@@ -4786,6 +5140,7 @@ def main() -> int:
     check_road_width_contract()
     check_hot_parameter_single_source_contract()
     check_mirror_constants()
+    check_launch_model_load_contract()
     check_disclosure_contract()
     for w in warnings:
         print(f"::warning::static checks: {w}")

@@ -72,6 +72,61 @@ final class DepthEstimator {
             return "\(displayName) 相對深度經地面幾何錨定，非公尺校準，距離僅供參考"
         }
     }
+    struct LoadResult {
+        var success: Bool
+        var computeUnits: String = "none"
+        var smokeLatencyMs: Double = 0
+        var backend: Backend = .yolo26Depth
+        var cpuOnlyDegraded: Bool = false
+        var failureReason: String?
+        var generation: Int = 0
+        var smokeDiagnostics: SmokeDiagnostics?
+    }
+    /// Depth smoke 統計（liveness 前置 + 切換軟性保護）：
+    /// 近常數/負值/飽和只在舊模型可用時擋下載切換，
+    /// 不做裝置端語意/方向閘（left/right 僅診斷）。
+    struct SmokeDiagnostics {
+        var finiteRatio: Double = 0
+        var zeroRatio: Double = 0
+        var negativeRatio: Double = 0
+        var saturatedRatio: Double = 0
+        var minValue: Double = 0
+        var maxValue: Double = 0
+        var meanValue: Double = 0
+        var leftMean: Double?
+        var rightMean: Double?
+        var nearConstant: Bool {
+            maxValue - minValue <= 1e-6
+        }
+        var isAnomalous: Bool {
+            nearConstant || negativeRatio > 0.5
+                || zeroRatio > 0.95 || saturatedRatio > 0.5
+        }
+        var summary: String {
+            "finite=\(finiteRatio) zero=\(zeroRatio) neg=\(negativeRatio) sat=\(saturatedRatio) range=\(minValue)..\(maxValue)"
+        }
+    }
+    /// Anchor 記帳診斷（不盲改門檻）：eligible 全體為
+    /// shadow 分母只記錄不設閘；現行 keep 閘維持。
+    struct AnchorDiagnostics {
+        var eligible: Int = 0
+        var rejectedD: Int = 0
+        var dCapRejected: Int = 0
+        var keep: Int = 0
+        var shadowKeepRatioEligible: Double = 0
+        var currentKeepRatio: Double = 0
+        var dCap: Double = 0
+        var keepDMin: Double?
+        var keepDMax: Double?
+        var keepInvZMin: Double?
+        var keepInvZMax: Double?
+        var extrapolatedInvalidCount: Int = 0
+        var saturatedNearCount: Int = 0
+        /// v-band（近/中/遠地面帶）中位絕對殘差診斷。
+        var vBandMedianResiduals: [Double?] = [nil, nil, nil]
+        var degraded: Bool = false
+        var backend: Backend = .yolo26Depth
+    }
     private var backendStorage: Backend = .yolo26Depth
     var backend: Backend {
         stateLock.lock(); defer { stateLock.unlock() }
@@ -126,6 +181,25 @@ final class DepthEstimator {
     /// 最近一次 load smoke 抽樣統計（finite/zero 比例、
     /// min/max/mean、units），供真機基準判讀。
     private var lastSmokeStatsStorage: String?
+    private var lastSmokeDiagnosticsStorage: SmokeDiagnostics?
+    private var lastAnchorDiagnosticsStorage: AnchorDiagnostics?
+    private var generationStorage = 0
+    var loadGeneration: Int {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return generationStorage
+    }
+    var lastSmokeDiagnostics: SmokeDiagnostics? {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return lastSmokeDiagnosticsStorage
+    }
+    var lastAnchorDiagnostics: AnchorDiagnostics? {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return lastAnchorDiagnosticsStorage
+    }
+    var verifiedServingVersion: String? {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return model != nil ? versionStorage : nil
+    }
     /// compileModel 暫存 .mlmodelc（目前模型在用者）；
     /// 換模型後刪舊的、載入失敗刪當次的，不累積暫存。
     private var compiledTempStorage: URL?
@@ -374,10 +448,42 @@ final class DepthEstimator {
     /// 是降級不是修復）；無舊模型且 smoke/載入失敗才退
     /// .cpuOnly 並記錄降級（isCPUOnlyDegraded，慢但不盲）。
     /// 介面不符與 computeUnits 無關，不退 cpuOnly 重試。
+    /// interfaceOnly（F1）：僅供已在此殼確認的下載版與
+    /// bundled——跳過 smoke 真推論（768×768）只做介面
+    /// 驗證；staging/pending/殼試用未確認版必傳 false
+    /// 跑完整 smoke。載入含 cpuOnly 重試呼叫端須背景。
     @discardableResult
     func load(modelURL: URL, version: String,
               backend: Backend = .yolo26Depth,
-              allowCPUOnlyFallback: Bool = true) -> Bool {
+              allowCPUOnlyFallback: Bool = true,
+              interfaceOnly: Bool = false) -> Bool {
+        loadDetailed(modelURL: modelURL, version: version,
+                     backend: backend,
+                     allowCPUOnlyFallback: allowCPUOnlyFallback,
+                     interfaceOnly: interfaceOnly)
+            .success
+    }
+
+    @discardableResult
+    func loadDetailed(modelURL: URL, version: String,
+                      backend: Backend = .yolo26Depth,
+                      allowCPUOnlyFallback: Bool = true,
+                      interfaceOnly: Bool = false)
+        -> LoadResult {
+        let loadStart = ProcessInfo.processInfo.systemUptime
+        func result(_ success: Bool, units: String = "none",
+                    cpuOnly: Bool = false,
+                    failure: String? = nil,
+                    diag: SmokeDiagnostics? = nil) -> LoadResult {
+            LoadResult(
+                success: success, computeUnits: units,
+                smokeLatencyMs: (ProcessInfo.processInfo
+                    .systemUptime - loadStart) * 1000,
+                backend: backend, cpuOnlyDegraded: cpuOnly,
+                failureReason: failure,
+                generation: loadGeneration,
+                smokeDiagnostics: diag)
+        }
         // 序列化（P1）：並行 load（主執行緒 prepare＋watchdog
         // 背景重載＋熱更新）整段互斥，避免新舊模型/版本交錯。
         loadLock.lock(); defer { loadLock.unlock() }
@@ -385,9 +491,15 @@ final class DepthEstimator {
         // 版本字串；雜湊失敗 fail-closed 保留舊模型。
         guard let contentHash = Self.modelContentHash(at: modelURL) else {
             Self.log.error("depth model content hash failed (\(version, privacy: .public)), keeping previous model \(self.modelVersion, privacy: .public)")
-            return false
+            return result(false, failure: "contentHash")
         }
+        // calibration 綁 identity+backend+imgsz：換後端/
+        // imgsz 即換 identity，幾何/尺度校準自動失效。
+        let imgsz = backend.letterboxTargetSize.map {
+            "\($0.width)x\($0.height)"
+        } ?? "\(Self.inputSide)x\(Self.inputSide)"
         let identity = "\(version)#sha256:\(contentHash)"
+            + "#backend=\(backend.rawValue);imgsz=\(imgsz)"
         var compiledTemp: URL?
         let compiledURL: URL
         do {
@@ -401,7 +513,7 @@ final class DepthEstimator {
             }
         } catch {
             Self.log.error("depth model compile failed (\(version, privacy: .public)): \(error.localizedDescription, privacy: .public); keeping previous model \(self.modelVersion, privacy: .public)")
-            return false
+            return result(false, failure: "compile")
         }
         stateLock.lock()
         let hasPrevious = model != nil
@@ -425,14 +537,24 @@ final class DepthEstimator {
                     newModel, backend: backend) else {
                 Self.log.error("depth model interface invalid (\(version, privacy: .public)), keeping previous model \(self.modelVersion, privacy: .public)")
                 Self.removeCompiledTemp(compiledTemp)
-                return false
+                return result(false, units: "\(units)",
+                              failure: "interface")
             }
             // 換模型前 smoke（只證 liveness 不證語意，見
             // smoke）：失敗保留舊模型；無舊模型才退 cpuOnly。
-            let smoke = Self.smoke(
-                newModel, backend: backend, inputName: names.input,
-                outputName: names.output, version: version,
-                units: units)
+            // interfaceOnly（已確認/bundled）跳過真推論，
+            // stats 明示未 smoke，不冒充 liveness 證據。
+            let smoke: (ok: Bool, stats: String,
+                        diagnostics: SmokeDiagnostics?) =
+                interfaceOnly
+                ? (ok: true,
+                   stats: "interfaceOnly backend=\(backend.displayName) version=\(version) units=\(units) smokeSkipped=confirmedOrBundled",
+                   diagnostics: nil)
+                : Self.smoke(
+                    newModel, backend: backend,
+                    inputName: names.input,
+                    outputName: names.output, version: version,
+                    units: units)
             guard smoke.ok else {
                 Self.log.error("depth model smoke failed (\(version, privacy: .public), \(String(describing: units), privacy: .public)): \(smoke.stats, privacy: .public); keeping previous model \(self.modelVersion, privacy: .public)")
                 continue
@@ -441,6 +563,7 @@ final class DepthEstimator {
             // 同版本字串但內容不同（熱更新換權重）亦視為換
             // 模型：舊尺度/校準宣稱/掃描閘門/凍結指紋全作廢。
             let versionChanged = identity != versionStorage
+            let backendChanged = backendStorage != backend
             let oldTemp = compiledTempStorage
             model = newModel
             backendStorage = backend
@@ -450,6 +573,11 @@ final class DepthEstimator {
             outputName = names.output
             cpuOnlyDegradedStorage = units == .cpuOnly
             lastSmokeStatsStorage = smoke.stats
+            lastSmokeDiagnosticsStorage = smoke.diagnostics
+            if versionChanged || backendChanged {
+                generationStorage += 1
+                lastAnchorDiagnosticsStorage = nil
+            }
             compiledTempStorage = compiledTemp
             if versionChanged {
                 scaleStorage = 1.0
@@ -468,11 +596,13 @@ final class DepthEstimator {
             if units == .cpuOnly {
                 Self.log.error("depth model (\(version, privacy: .public), \(backend.displayName, privacy: .public)) running CPU-only (ANE smoke failed, no previous model); degraded, expect low fps")
             }
-            Self.log.info("depth smoke ok \(smoke.stats, privacy: .public)")
-            return true
+            Self.log.info("depth load ok interfaceOnly=\(interfaceOnly) \(smoke.stats, privacy: .public) backend=\(backend.rawValue, privacy: .public) semanticsUnknown=\(backend == .yolo26Depth)")
+            return result(true, units: "\(units)",
+                          cpuOnly: units == .cpuOnly,
+                          diag: smoke.diagnostics)
         }
         Self.removeCompiledTemp(compiledTemp)
-        return false
+        return result(false, failure: "smokeOrLoad")
     }
 
     private static func removeCompiledTemp(_ url: URL?) {
@@ -497,15 +627,17 @@ final class DepthEstimator {
         _ mlModel: MLModel, backend: Backend,
         inputName: String, outputName: String,
         version: String, units: MLComputeUnits)
-        -> (ok: Bool, stats: String) {
+        -> (ok: Bool, stats: String,
+            diagnostics: SmokeDiagnostics?) {
         let size: (width: Int, height: Int)
         switch backend {
         case .yolo26Depth: size = (inputSide, inputSide)
         case .depthAnythingV3Small: size = (504, 504)
         case .depthAnythingV2: size = (518, 392)
         }
-        func fail(_ reason: String) -> (Bool, String) {
-            (false, "backend=\(backend.displayName) version=\(version) units=\(units) fail=\(reason)")
+        func fail(_ reason: String)
+            -> (Bool, String, SmokeDiagnostics?) {
+            (false, "backend=\(backend.displayName) version=\(version) units=\(units) fail=\(reason)", nil)
         }
         let desc = mlModel.modelDescription
         guard let input = desc.inputDescriptionsByName[inputName],
@@ -536,6 +668,7 @@ final class DepthEstimator {
         else { return fail("output-missing") }
         // 抽樣統計：finite/zero 比例 + min/max/mean。
         var sampled = 0, finite = 0, zero = 0
+        var negative = 0, saturated = 0
         var minValue = Double.greatestFiniteMagnitude
         var maxValue = -Double.greatestFiniteMagnitude
         var sum = 0.0
@@ -544,6 +677,10 @@ final class DepthEstimator {
             guard v.isFinite else { return }
             finite += 1
             if v == 0 { zero += 1 }
+            if v < 0 { negative += 1 }
+            if v >= 100 || (backend == .yolo26Depth && v >= 30) {
+                saturated += 1
+            }
             minValue = min(minValue, v)
             maxValue = max(maxValue, v)
             sum += v
@@ -628,13 +765,21 @@ final class DepthEstimator {
         // 硬失敗門檻：有限值比例極低、全零。近常數允許
         // （min≈max 不判失敗），語意正確性靠服役錨定/
         // isDepthMapSane 與真機基準，不在此冒充證明。
+        let diagnostics = SmokeDiagnostics(
+            finiteRatio: finiteRatio, zeroRatio: zeroRatio,
+            negativeRatio: Double(negative) / Double(sampled),
+            saturatedRatio: Double(saturated) / Double(sampled),
+            minValue: finite > 0 ? minValue : 0,
+            maxValue: finite > 0 ? maxValue : 0,
+            meanValue: mean)
         guard finiteRatio >= 0.5 else {
-            return (false, stats + " fail=finite-ratio")
+            return (false, stats + " fail=finite-ratio",
+                    diagnostics)
         }
         guard zeroRatio < 1 else {
-            return (false, stats + " fail=all-zero")
+            return (false, stats + " fail=all-zero", diagnostics)
         }
-        return (true, stats)
+        return (true, stats, diagnostics)
     }
 
     /// 非對稱合成圖案（左右/上下梯度+亮暗塊，非常數圖
@@ -882,7 +1027,8 @@ final class DepthEstimator {
     }
 
     @discardableResult
-    func loadBundled(backend: Backend = .yolo26Depth) -> Bool {
+    func loadBundled(backend: Backend = .yolo26Depth,
+                     interfaceOnly: Bool = false) -> Bool {
         // resource/version 三路成對 switch：新增後端漏加
         // 分支會編譯失敗，不可落入 else 冒充 YOLO 載入。
         let resource: String
@@ -906,7 +1052,8 @@ final class DepthEstimator {
             return false
         }
         return load(modelURL: url, version: version,
-                    backend: backend)
+                    backend: backend,
+                    interfaceOnly: interfaceOnly)
     }
 
     var isReady: Bool {
@@ -940,6 +1087,8 @@ final class DepthEstimator {
         lastEstimateCaptureT = -.infinity
         lastEstimateFingerprint = nil
         cpuOnlyDegradedStorage = false
+        generationStorage += 1
+        lastAnchorDiagnosticsStorage = nil
         let oldTemp = compiledTempStorage
         compiledTempStorage = nil
         stateLock.unlock()
@@ -985,6 +1134,26 @@ final class DepthEstimator {
         /// 手工組圖預設 metric，與 isRelativeAnchored=false
         /// 成對；兩者不一致視為不健全（fail-closed）。
         var backend: Backend = .yolo26Depth
+        var generation: Int = 0
+        /// 飽和平台/外推像素（相對深度 d>dCap 或超出
+        /// keep 觀測範圍）：該像素 invalid，近距飽和
+        /// 供降級/tooClose 證據，不 clamp 假距離。
+        var saturatedNear: Bool = false
+        var saturatedNearCount: Int = 0
+        var anchorDiagnostics: AnchorDiagnostics?
+        /// YOLO depth z/radial 語意未真機證實：calibrated
+        /// 維持 false，未校準距離不宣稱精確。
+        var semanticsUnknown: Bool = true
+        /// validRect 侵蝕一像素後的取樣邊界（pad 鄰接
+        /// 像素不取樣）；座標換算仍用 validRect。
+        var erodedValidRect: CGRect {
+            let dx = 1.0 / Double(max(width, 1))
+            let dy = 1.0 / Double(max(height, 1))
+            return CGRect(
+                x: validRect.minX + dx, y: validRect.minY + dy,
+                width: max(0, validRect.width - 2 * dx),
+                height: max(0, validRect.height - 2 * dy))
+        }
 
         /// 圖齡（秒）：now 與 captureT 須同鐘（epoch 秒）。
         func ageSeconds(now: TimeInterval) -> TimeInterval { now - captureT }
@@ -1059,6 +1228,31 @@ final class DepthEstimator {
     /// 全零/全 NaN/log 深度誤讀/常數圖若照樣入庫，depthFresh
     /// 會宣稱深度在線、未知層卻全盲，是假安全；不合格回 nil
     /// 走呼叫端退避＋誠實降級。
+    private func isGenerationCurrent(_ generation: Int) -> Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return generationStorage == generation && model != nil
+    }
+
+    /// pad 區輸出 invalid（0）：letterbox pad 深度無
+    /// 意義，不得被取樣成障礙/地面。
+    private static func invalidatePad(
+        _ values: inout [Float], width w: Int, height h: Int,
+        validRect: CGRect) {
+        guard values.count == w * h else { return }
+        let xLo = max(0, Int(Double(validRect.minX) * Double(w)))
+        let xHi = min(w, Int((Double(validRect.maxX)
+            * Double(w)).rounded(.up)))
+        let yLo = max(0, Int(Double(validRect.minY) * Double(h)))
+        let yHi = min(h, Int((Double(validRect.maxY)
+            * Double(h)).rounded(.up)))
+        for y in 0..<h {
+            for x in 0..<w where x < xLo || x >= xHi
+                || y < yLo || y >= yHi {
+                values[y * w + x] = 0
+            }
+        }
+    }
+
     func estimate(pixelBuffer: CVPixelBuffer, captureT: TimeInterval,
                   poseTiltDeg: Double? = nil,
                   poseRollDeg: Double? = nil,
@@ -1078,6 +1272,7 @@ final class DepthEstimator {
             && calibratedIdentityStorage == versionStorage
             && versionStorage != "none"
         let identitySnapshot = versionStorage
+        let generationSnapshot = generationStorage
         stateLock.unlock()
         guard let model, let inputName, let outputName else {
             Self.log.error("depth estimate called with no validated model loaded")
@@ -1156,7 +1351,7 @@ final class DepthEstimator {
                     rel = nil   // isRelativeAnchored 已擋，防禦性
                 }
                 guard let groundZ, let rel,
-                      let anchored = Self.anchorRelativeDepth(
+                      let anchorResult = Self.anchorRelativeDepth(
                         rel.values, width: rel.width,
                         height: rel.height,
                         validRect: prepared.validRect,
@@ -1167,8 +1362,13 @@ final class DepthEstimator {
                     return nil
                 }
                 // 錨定已是公尺：不疊 YOLO 尺度倍率。
+                var anchoredValues = anchorResult.values
+                Self.invalidatePad(
+                    &anchoredValues, width: rel.width,
+                    height: rel.height,
+                    validRect: prepared.validRect)
                 let map = DepthMap(
-                    values: anchored,
+                    values: anchoredValues,
                     width: rel.width, height: rel.height,
                     captureT: captureT,
                     validRect: prepared.validRect,
@@ -1178,7 +1378,23 @@ final class DepthEstimator {
                     poseTiltDeg: poseTiltDeg,
                     poseRollDeg: poseRollDeg,
                     isRelativeAnchored: true,
-                    backend: backendSnapshot)
+                    backend: backendSnapshot,
+                    generation: generationSnapshot,
+                    saturatedNear: anchorResult.diagnostics
+                        .saturatedNearCount > 0,
+                    saturatedNearCount: anchorResult.diagnostics
+                        .saturatedNearCount,
+                    anchorDiagnostics: anchorResult.diagnostics,
+                    semanticsUnknown: false)
+                guard isGenerationCurrent(generationSnapshot)
+                else {
+                    Self.log.error("depth late result generation stale; discarding")
+                    return nil
+                }
+                stateLock.lock()
+                lastAnchorDiagnosticsStorage =
+                    anchorResult.diagnostics
+                stateLock.unlock()
                 guard Self.isDepthMapSane(map) else { return nil }
                 guard acceptIfNotFrozen(map) else { return nil }
                 return map
@@ -1195,7 +1411,12 @@ final class DepthEstimator {
                 Self.log.error("depth output \(outputName, privacy: .public) is not a valid multiArray")
                 return nil
             }
-            let map = DepthMap(values: values,
+            var metricValues = values
+            Self.invalidatePad(
+                &metricValues, width: Self.inputSide,
+                height: Self.inputSide,
+                validRect: prepared.validRect)
+            let map = DepthMap(values: metricValues,
                                width: Self.inputSide,
                                height: Self.inputSide,
                                captureT: captureT,
@@ -1205,7 +1426,14 @@ final class DepthEstimator {
                                modelVersion: identitySnapshot,
                                poseTiltDeg: poseTiltDeg,
                                poseRollDeg: poseRollDeg,
-                               backend: backendSnapshot)
+                               backend: backendSnapshot,
+                               generation: generationSnapshot,
+                               semanticsUnknown: true)
+            guard isGenerationCurrent(generationSnapshot)
+            else {
+                Self.log.error("depth late result generation stale; discarding")
+                return nil
+            }
             guard Self.isDepthMapSane(map) else { return nil }   // 已 os_log
             guard acceptIfNotFrozen(map) else { return nil }
             return map
@@ -1416,7 +1644,9 @@ final class DepthEstimator {
     private static func logAnchorDiagnostic(
         backend: Backend, ok: Bool, reason: String,
         a: Double, b: Double, keep: Int, total: Int,
-        rejectedD: Int, medianResidual: Double,
+        rejectedD: Int, eligible: Int = 0,
+        dCapRejected: Int = 0,
+        medianResidual: Double,
         p90Residual: Double) {
         let now = ProcessInfo.processInfo.systemUptime
         anchorLogLock.lock()
@@ -1428,7 +1658,10 @@ final class DepthEstimator {
         let line = "anchor \(backend.displayName) ok=\(ok)"
             + " reason=\(reason)"
             + String(format: " a=%.5g b=%.5g", a, b)
-            + " keep=\(keep)/\(total) rejectedD=\(rejectedD)"
+            + " eligible=\(eligible) rejectedD=\(rejectedD)"
+            + " dCapRejected=\(dCapRejected)"
+            + " keep=\(keep)/\(total)"
+            + " shadowKeepEligible=\(eligible > 0 ? Double(keep) / Double(eligible) : 0)"
             + String(format: " medRes=%.4f p90Res=%.4f",
                      medianResidual, p90Residual)
         if ok { log.info("\(line, privacy: .public)") }
@@ -1449,16 +1682,20 @@ final class DepthEstimator {
     private static func anchorRelativeDepth(
         _ rel: [Float], width w: Int, height h: Int,
         validRect: CGRect, backend: Backend,
-        groundZ: (Double, Double) -> Double?) -> [Float]? {
+        groundZ: (Double, Double) -> Double?)
+        -> (values: [Float], diagnostics: AnchorDiagnostics)? {
         // d 絕對上限：V2 正規化 d∈[0,1]、DA3 depth_inv
         // 合理量級遠小於此；100 只擋飽和平台/野值。
         let dMax = 100.0
-        var samples: [(d: Double, invZ: Double)] = []
+        var samples: [(d: Double, invZ: Double, v: Double)] = []
+        var eligible = 0
         var rejectedD = 0
-        let xLo = Int(Double(validRect.minX) * Double(w))
-        let xHi = Int(Double(validRect.maxX) * Double(w))
-        let yLo = Int(Double(validRect.minY) * Double(h))
-        let yHi = Int(Double(validRect.maxY) * Double(h))
+        var dCapRejected = 0
+        var dCapValue = dMax
+        let xLo = Int(Double(validRect.minX) * Double(w)) + 1
+        let xHi = Int(Double(validRect.maxX) * Double(w)) - 1
+        let yLo = Int(Double(validRect.minY) * Double(h)) + 1
+        let yHi = Int(Double(validRect.maxY) * Double(h)) - 1
         guard xHi > xLo, yHi > yLo else { return nil }
         for y in stride(from: yLo, to: yHi, by: 2) {
             for x in stride(from: xLo, to: xHi, by: 2) {
@@ -1473,23 +1710,28 @@ final class DepthEstimator {
                       let z = groundZ(cu, cv),
                       z.isFinite, (0.5...8).contains(z)
                 else { continue }
+                eligible += 1
                 let d = Double(rel[y * w + x])
                 guard d.isFinite, d > 0, d <= dMax else {
                     rejectedD += 1
                     continue
                 }
-                samples.append((d, 1 / z))
+                samples.append((d, 1 / z, cv))
             }
         }
         // 失敗出口統一記診斷（節流）；a/b 未擬合時記 0。
         func fail(_ reason: String, a: Double = 0,
                   b: Double = 0, keep: Int = 0,
                   medRes: Double = -1,
-                  p90Res: Double = -1) -> [Float]? {
+                  p90Res: Double = -1)
+            -> (values: [Float],
+                diagnostics: AnchorDiagnostics)? {
             logAnchorDiagnostic(
                 backend: backend, ok: false, reason: reason,
                 a: a, b: b, keep: keep, total: samples.count,
-                rejectedD: rejectedD, medianResidual: medRes,
+                rejectedD: rejectedD, eligible: eligible,
+                dCapRejected: dCapRejected,
+                medianResidual: medRes,
                 p90Residual: p90Res)
             return nil
         }
@@ -1508,10 +1750,11 @@ final class DepthEstimator {
         }
         let dCap = min(dMax, max(quantile(sortedD, 0.99),
                                  quantile(sortedD, 0.90) * 3))
+        dCapValue = dCap
         if dCap < dMax {
             let before = samples.count
             samples.removeAll { $0.d > dCap }
-            rejectedD += before - samples.count
+            dCapRejected = before - samples.count
             guard samples.count >= 200 else {
                 return fail("samples<200-after-dcap")
             }
@@ -1521,7 +1764,7 @@ final class DepthEstimator {
         guard invRange > 0.15 else { return fail("invRange") }
         // 最小平方法擬合（keep 集）；sdd 過小（d 近常數，
         // 如整片平台）回 nil。
-        func fit(_ keep: [(d: Double, invZ: Double)])
+        func fit(_ keep: [(d: Double, invZ: Double, v: Double)])
             -> (a: Double, b: Double)? {
             let n = Double(keep.count)
             guard keep.count >= 120 else { return nil }
@@ -1546,7 +1789,8 @@ final class DepthEstimator {
         // 預測須落在 [-0.5, 2.5]（z 約 0.4m 至無限遠）。
         func coefficientsSane(
             _ a: Double, _ b: Double,
-            keep: [(d: Double, invZ: Double)]) -> Bool {
+            keep: [(d: Double, invZ: Double, v: Double)])
+            -> Bool {
             guard a > 0, (0.0005...50).contains(a),
                   (-1.0...0.5).contains(b) else { return false }
             let kd = keep.map(\.d).sorted()
@@ -1625,16 +1869,66 @@ final class DepthEstimator {
         logAnchorDiagnostic(
             backend: backend, ok: true, reason: "ok",
             a: a, b: b, keep: keep.count, total: samples.count,
-            rejectedD: rejectedD, medianResidual: medRes,
+            rejectedD: rejectedD, eligible: eligible,
+            dCapRejected: dCapRejected, medianResidual: medRes,
             p90Residual: p90Res)
-        return rel.map { raw in
-            let d = Double(raw)
-            // 平台/野值像素回 0 無效，不 clamp 成假近物。
-            guard d.isFinite, d > 0, d <= dMax else { return 0 }
-            let inv = a * d + b
-            guard inv.isFinite, inv > 0.03 else { return 0 }
-            return Float(min(max(1 / inv, 0.1), 30))
+        // v-band 殘差診斷（近/中/遠地面帶）。
+        var vBands: [Double?] = [nil, nil, nil]
+        for band in 0..<3 {
+            let lo = 0.52 + Double(band) * 0.1533
+            let hi = band == 2 ? 0.99 : lo + 0.1533
+            let res = keep.filter { $0.v >= lo && $0.v < hi }
+                .map { abs($0.invZ - (a * $0.d + b)) }.sorted()
+            if !res.isEmpty { vBands[band] = res[res.count / 2] }
         }
+        let keepDMin = keep.map(\.d).min() ?? 0
+        let keepDMax = keep.map(\.d).max() ?? 0
+        let keepInvMin = keep.map(\.invZ).min() ?? 0
+        let keepInvMax = keep.map(\.invZ).max() ?? 0
+        var extrapolated = 0
+        var saturatedNear = 0
+        // dCap 同時作用擬合與全圖轉換；keep 觀測 d/invZ
+        // 範圍外標 invalid/degraded，不 clamp 0.1/30
+        // 假距離；飽和平台像素 invalid + saturatedNear。
+        let values: [Float] = rel.map { raw in
+            let d = Double(raw)
+            guard d.isFinite, d > 0 else { return 0 }
+            if d > dCapValue || d > dMax {
+                saturatedNear += 1
+                extrapolated += 1
+                return 0
+            }
+            let inv = a * d + b
+            guard inv.isFinite,
+                  d >= keepDMin, d <= keepDMax,
+                  inv >= keepInvMin, inv <= keepInvMax
+            else {
+                extrapolated += 1
+                if d > keepDMax { saturatedNear += 1 }
+                return 0
+            }
+            let z = 1 / inv
+            guard z.isFinite, (0.1...30).contains(z) else {
+                extrapolated += 1
+                return 0
+            }
+            return Float(z)
+        }
+        let diagnostics = AnchorDiagnostics(
+            eligible: eligible, rejectedD: rejectedD,
+            dCapRejected: dCapRejected, keep: keep.count,
+            shadowKeepRatioEligible: eligible > 0
+                ? Double(keep.count) / Double(eligible) : 0,
+            currentKeepRatio: samples.isEmpty ? 0
+                : Double(keep.count) / Double(samples.count),
+            dCap: dCapValue, keepDMin: keepDMin,
+            keepDMax: keepDMax, keepInvZMin: keepInvMin,
+            keepInvZMax: keepInvMax,
+            extrapolatedInvalidCount: extrapolated,
+            saturatedNearCount: saturatedNear,
+            vBandMedianResiduals: vBands,
+            degraded: extrapolated > 0, backend: backend)
+        return (values, diagnostics)
     }
 
     /// 深度圖抽樣指紋：約 512 個等距樣本的 bitPattern 混雜。
@@ -1942,6 +2236,41 @@ final class DepthEstimator {
     /// 過期圖（captureT 圖齡 > maxDepthAgeSeconds）直接回 nil：
     /// 舊圖距離進融合會把已接近的障礙報遠。now 須與
     /// captureT 同鐘（epoch 秒），預設取當下時間。
+    struct MedianDistanceResult {
+        var distance: Double?
+        var captureT: TimeInterval
+        var detectionCaptureT: TimeInterval?
+        var timestampDelta: Double?
+        /// 框與深度圖時間差過大：不做時間 warp，標不確定
+        /// 且 detailed 路徑不給距離（舊入口維持原語意）。
+        var uncertainTimestamp: Bool = false
+        var saturatedNear: Bool = false
+        var generation: Int = 0
+    }
+
+    func medianHorizontalDistanceDetailed(
+        in map: DepthMap, bbox: CGRect,
+        detectionCaptureT: TimeInterval?,
+        now: TimeInterval = Date().timeIntervalSince1970,
+        zToHorizontalFactor: (Double, Double) -> Double?)
+        -> MedianDistanceResult {
+        let delta = detectionCaptureT.map {
+            abs($0 - map.captureT)
+        }
+        let uncertain = delta.map { $0 > 0.5 } ?? false
+        return MedianDistanceResult(
+            distance: uncertain ? nil
+                : medianHorizontalDistance(
+                    in: map, bbox: bbox, now: now,
+                    zToHorizontalFactor: zToHorizontalFactor),
+            captureT: map.captureT,
+            detectionCaptureT: detectionCaptureT,
+            timestampDelta: delta,
+            uncertainTimestamp: uncertain,
+            saturatedNear: map.saturatedNear,
+            generation: map.generation)
+    }
+
     func medianHorizontalDistance(in map: DepthMap, bbox: CGRect,
                                   now: TimeInterval = Date().timeIntervalSince1970,
                                   zToHorizontalFactor: (Double, Double) -> Double?) -> Double? {
@@ -2086,6 +2415,38 @@ final class DepthEstimator {
         var latHiM: Double? = nil
     }
 
+    /// 深度覆蓋分帶結果（Q5 記帳先行）：車道
+    /// （left/center/right，±0.6m 切分同 laneCoverage）
+    /// × 距離帶（0–1.2/1.2–3/3–6m）。分母 =
+    /// 應有地面足跡像素（預期地面落在該帶者）；
+    /// 幾何不可評估的地面不進像素分母、由
+    /// WarningEngine CoverageAssessment 幾何平面
+    /// 另計未覆蓋（maxEvaluableGroundM<6 即擋綠），
+    /// 兩者合併才是完整分母。footprint 太小判
+    /// evaluable=false（不可評估），不以 0/0 通過。
+    /// valid 只計合理深度（z/預期地面比值
+    /// 0.12–1.6：天空/飽和遠值與落差遠值不計
+    /// 覆蓋，廉價合理性子集；整體 60% 閘門定義
+    /// 不變，本分帶供結構性破洞判定與 shadow 記帳）。
+    struct DepthCoverageBand: Equatable {
+        var lane: String = "center"
+        var nearM: Double = 0
+        var farM: Double = 0
+        var footprint: Int = 0
+        var valid: Int = 0
+        var evaluable: Bool = false
+        var coverage: Double? {
+            guard evaluable, footprint > 0 else { return nil }
+            return Double(valid) / Double(footprint)
+        }
+        /// 結構性破洞：不可評估或覆蓋 <60%（現行
+        /// 閘門值不盲改；整帶無效是空間結構問題，
+        /// 不是門檻值調整）。
+        var isStructuralHole: Bool {
+            !evaluable || (coverage ?? 0) < 0.60
+        }
+    }
+
     /// 未知掃描詳細結果（P0-1）：區分「掃了、沒看到」
     /// （evaluable=true, obstacles=[]）與「看不見/不可評估」
     /// （evaluable=false，reason 說明）——舊版兩者都回 []，
@@ -2140,6 +2501,27 @@ final class DepthEstimator {
         /// laneBlockedLeft/Right。
         var sidePlaneBlockedLeft: Bool = false
         var sidePlaneBlockedRight: Bool = false
+        /// 被拒寬車道阻擋旗標曝光（欄位先備）：存在即
+        /// truncated，警告層不可把該側當淨空。
+        var rejectedWideLaneBlock: Bool = false
+        /// Q5 分帶覆蓋記帳（9 帶，unevaluable 亦攜帶
+        /// 已算出的分帶；空 = 掃描未達覆蓋統計段）。
+        var coverageBands: [DepthCoverageBand] = []
+        /// 最大連續 unknown 縱深（公尺，0.3m 橫格×
+        /// 0.6m 縱格、格覆蓋 <60% 為 unknown）與其
+        /// 車道（left/center/right，nil = 無）。
+        var maxContinuousUnknownM: Double = 0
+        var maxContinuousUnknownLane: String? = nil
+        var saturatedNear: Bool = false
+        var saturatedNearCount: Int = 0
+        var generation: Int = 0
+        var backend: Backend = .yolo26Depth
+        /// unevaluable 與 [] 分明：evaluable=false 即
+        /// 看不見，不可清確認/給綠。
+        var isUnevaluable: Bool { !evaluable }
+        var saturated: Bool {
+            truncated || rejectedWideLaneBlock || saturatedNear
+        }
     }
 
     /// 未知障礙掃描（相容入口）：只回區塊清單。不可評估與
@@ -2218,6 +2600,11 @@ final class DepthEstimator {
         // 正常結果都攜帶，呼叫端可知是哪一側不可判淨空。
         var laneCoverage = [Double](repeating: 0, count: 3)
         var laneEvaluable = [Bool](repeating: false, count: 3)
+        // Q5 分帶記帳（覆蓋統計段填入，unevaluable
+        // closure 以引用捕捉、回傳當下值）。
+        var coverageBands: [DepthCoverageBand] = []
+        var maxContinuousUnknownM: Double = 0
+        var maxContinuousUnknownLane: String? = nil
         func unevaluable(_ reason: String,
                          coverage: Double = 0) -> UnknownScanResult {
             UnknownScanResult(
@@ -2229,7 +2616,15 @@ final class DepthEstimator {
                 laneCoverageRight: laneCoverage[2],
                 laneEvaluableLeft: laneEvaluable[0],
                 laneEvaluableCenter: laneEvaluable[1],
-                laneEvaluableRight: laneEvaluable[2])
+                laneEvaluableRight: laneEvaluable[2],
+                coverageBands: coverageBands,
+                maxContinuousUnknownM: maxContinuousUnknownM,
+                maxContinuousUnknownLane:
+                    maxContinuousUnknownLane,
+                saturatedNear: map.saturatedNear,
+                saturatedNearCount: map.saturatedNearCount,
+                generation: map.generation,
+                backend: map.backend)
         }
         let w = map.width, h = map.height
         guard map.isStructurallySane,
@@ -2386,6 +2781,21 @@ final class DepthEstimator {
         var laneFootprint = [Int](repeating: 0, count: 3)
         var laneValid = [Int](repeating: 0, count: 3)
         var thirdEvaluated = [Int](repeating: 0, count: 3)
+        // Q5 分帶累計：[lane][band] 足跡/合理有效；
+        // 連續 unknown 格：橫格 16（lat -2.4..2.4
+        // 步進 0.3）× 縱格 10（0..6 步進 0.6）。
+        var bandFootprint = [[Int]](
+            repeating: [Int](repeating: 0, count: 3),
+            count: 3)
+        var bandValid = [[Int]](
+            repeating: [Int](repeating: 0, count: 3),
+            count: 3)
+        var cellFootprint = [[Int]](
+            repeating: [Int](repeating: 0, count: 10),
+            count: 16)
+        var cellValid = [[Int]](
+            repeating: [Int](repeating: 0, count: 10),
+            count: 16)
         var bottomEvaluableY = [Int](repeating: -1, count: w)
         for y in yLo..<yHi {
             for x in xLo..<xHi {
@@ -2425,6 +2835,20 @@ final class DepthEstimator {
                     corridorFootprint += 1
                     laneFootprint[lane] += 1
                 }
+                // Q5 分帶足跡（3–6m 遠帶只計至宣稱
+                // 上限 6m，6.5m 掃描餘裕不進覆蓋宣稱）。
+                let band = expectedHorizontal <= 1.2 ? 0
+                    : expectedHorizontal <= 3.0 ? 1 : 2
+                let inBandFootprint = inFootprint
+                    && expectedHorizontal <= 6.0
+                if inBandFootprint {
+                    bandFootprint[lane][band] += 1
+                    let latBin = min(15, max(0, Int(
+                        (expectedLat + 2.4) / 0.3)))
+                    let distBin = min(9, max(0, Int(
+                        expectedHorizontal / 0.6)))
+                    cellFootprint[latBin][distBin] += 1
+                }
                 let z = Double(map.values[idx])
                 if z.isFinite, z > 0.1, z < 30 {
                     ratioOf[idx] = z / expected
@@ -2433,6 +2857,20 @@ final class DepthEstimator {
                     if inFootprint {
                         corridorValid += 1
                         laneValid[lane] += 1
+                    }
+                    // 合理性子集：天空/飽和遠值（比值
+                    // 遠大於地面）與落差遠值不計分帶
+                    // 覆蓋；近障礙（比值小）是已看見，
+                    // 計覆蓋。整體 60% 閘門不因此改變。
+                    if inBandFootprint,
+                       ratioOf[idx] >= 0.12,
+                       ratioOf[idx] <= 1.6 {
+                        bandValid[lane][band] += 1
+                        let latBin = min(15, max(0, Int(
+                            (expectedLat + 2.4) / 0.3)))
+                        let distBin = min(9, max(0, Int(
+                            expectedHorizontal / 0.6)))
+                        cellValid[latBin][distBin] += 1
                     }
                 }
             }
@@ -2458,6 +2896,46 @@ final class DepthEstimator {
                 >= minLaneFootprint
                 && laneCoverage[lane] >= 0.60
                 && thirdGeometry >= 0.04
+        }
+        // Q5 分帶結果組裝：足跡下限防遠帶像素太少
+        // 0/0 假通過（不可評估即結構性破洞候選，
+        // 由 WarningEngine 依車道/距離分級擋綠/擋側）。
+        let minBandFootprint = max(24, Int(validArea * 0.0003))
+        let laneNames = ["left", "center", "right"]
+        let bandEdges: [(Double, Double)] = [
+            (0, 1.2), (1.2, 3.0), (3.0, 6.0)]
+        coverageBands = (0..<3).flatMap { lane in
+            (0..<3).map { band in
+                DepthCoverageBand(
+                    lane: laneNames[lane],
+                    nearM: bandEdges[band].0,
+                    farM: bandEdges[band].1,
+                    footprint: bandFootprint[lane][band],
+                    valid: bandValid[lane][band],
+                    evaluable: bandFootprint[lane][band]
+                        >= minBandFootprint)
+            }
+        }
+        // 最大連續 unknown：逐橫格沿縱深找連續
+        // unknown 格（足跡 ≥8 且覆蓋 <60%）最長跑。
+        for latBin in 0..<16 {
+            var run = 0
+            for distBin in 0..<10 {
+                let fp = cellFootprint[latBin][distBin]
+                let unknown = fp >= 8
+                    && Double(cellValid[latBin][distBin])
+                        < Double(fp) * 0.60
+                run = unknown ? run + 1 : 0
+                if Double(run) * 0.6
+                    > maxContinuousUnknownM {
+                    maxContinuousUnknownM = Double(run) * 0.6
+                    let latCenter = -2.4
+                        + (Double(latBin) + 0.5) * 0.3
+                    maxContinuousUnknownLane =
+                        latCenter < -0.6 ? "left"
+                        : latCenter > 0.6 ? "right" : "center"
+                }
+            }
         }
         let sideLaneInsufficient = !laneEvaluable[0]
             || !laneEvaluable[2]
@@ -3210,7 +3688,14 @@ final class DepthEstimator {
             dropOffEvaluable: groundK != nil,
             stripRemainderDiscarded: stripRemainderDiscarded,
             sidePlaneBlockedLeft: sidePlaneBlockedLeft,
-            sidePlaneBlockedRight: sidePlaneBlockedRight)
+            sidePlaneBlockedRight: sidePlaneBlockedRight,
+            rejectedWideLaneBlock: rejectedWideLaneBlock,
+            coverageBands: coverageBands,
+            maxContinuousUnknownM: maxContinuousUnknownM,
+            maxContinuousUnknownLane: maxContinuousUnknownLane,
+            saturatedNear: map.saturatedNear,
+            saturatedNearCount: map.saturatedNearCount,
+            generation: map.generation, backend: map.backend)
     }
 
     /// 地面比值眾數估計：z/expectedGroundZ 的直方圖峰。地面是

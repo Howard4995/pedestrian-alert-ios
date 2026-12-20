@@ -23,6 +23,15 @@ final class SpeedFusionProvider: NSObject, CLLocationManagerDelegate {
         var source: String            // gps / pedometer / stationary
         var accuracyMps: Double?
         var updatedUptime: TimeInterval
+        /// publish 接收 continuous 錨點（睡眠不洗白
+        /// 估計年齡；擷取時刻 updatedUptime 不改）。
+        var updatedContinuous: TimeInterval = 0
+        /// 估計年齡取 uptime 與 continuous 較大者。
+        func ageSeconds(nowUptime: TimeInterval,
+                        nowContinuous: TimeInterval) -> Double {
+            max(nowUptime - updatedUptime,
+                nowContinuous - updatedContinuous)
+        }
     }
 
     var onEstimate: ((Estimate?) -> Void)?
@@ -30,6 +39,10 @@ final class SpeedFusionProvider: NSObject, CLLocationManagerDelegate {
     /// 步態授權/錯誤狀態變化通知 Engine 重推導
     /// guidance（probe 完成、pedometer error）。
     var onMotionStateChange: (() -> Void)?
+    /// motion probe 完成/錯誤回報協調者（退回 pending
+    /// 恢復按鈕）；Engine 接線至
+    /// coordinator.noteMotionProbeFinished。
+    var onMotionProbeFinished: (() -> Void)?
     /// 步態問題（拒絕/不支援/量測錯誤），進
     /// guidance 與 status 文案，不吞 error。
     private(set) var motionIssue: String?
@@ -40,10 +53,16 @@ final class SpeedFusionProvider: NSObject, CLLocationManagerDelegate {
     private let pedometer = CMPedometer()
     private var running = false
     private var generation = 0
+    /// 設定版本：start/stop/授權/降載變化遞增，尾隨
+    /// timer 捕捉版本＋lifecycle epoch，喚醒後舊
+    /// timer 不套舊設定/舊估計（Q7-5）。
+    private var settingsVersion = 0
+    private var pedometerRunning = false
 
     // 融合狀態
     private var vHat: Double?
     private var lastFusionUptime: TimeInterval = 0
+    private var lastFusionContinuous: TimeInterval = 0
     private var lastGPSUptime: TimeInterval = -1e9
     private var lastPedUptime: TimeInterval = -1e9
     private var lastStepCount: Int?
@@ -67,6 +86,26 @@ final class SpeedFusionProvider: NSObject, CLLocationManagerDelegate {
     private var statusTrailing: Task<Void, Never>?
 
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+    private var nowContinuous: TimeInterval {
+        ContinuousClock.now()
+    }
+    /// 融合年齡：uptime 與 continuous 較大者（睡眠
+    /// 後舊估計不得冒充新鮮）。
+    private var fusionAgeS: Double {
+        max(now - lastFusionUptime,
+            nowContinuous - lastFusionContinuous)
+    }
+
+    /// 診斷 log 欄位（Q7-6）。
+    var diagnosticText: String {
+        "speed running=\(running) gen=\(generation)"
+            + " settingsVersion=\(settingsVersion)"
+            + " fusionAgeCont="
+            + String(format: "%.1f", fusionAgeS)
+            + " motion=\(motionAuthorizationState)"
+            + " pedometerRunning=\(pedometerRunning)"
+            + " " + AppLifecycleEpoch.shared.diagnosticText
+    }
 
     override init() {
         super.init()
@@ -128,7 +167,13 @@ final class SpeedFusionProvider: NSObject, CLLocationManagerDelegate {
                 } else if self.motionAuthorizationState
                             == .authorized {
                     self.motionIssue = nil
+                    // grant 對稱：偵測中授權完成即啟步態，
+                    // 不等下次 start。
+                    self.startPedometerIfAuthorized()
                 }
+                // 完成/錯誤/仍未決皆回報協調者退回
+                // pending 恢復按鈕（不卡 awaiting）。
+                self.onMotionProbeFinished?()
                 self.onMotionStateChange?()
                 self.emitStatus()
             }
@@ -162,6 +207,7 @@ final class SpeedFusionProvider: NSObject, CLLocationManagerDelegate {
     /// 融合（步態不需定位授權）。
     private func handleAuthorization(
         _ state: SharedLocationAuthorizationState) {
+        settingsVersion += 1
         let load = appliedLoad
             ?? SharedLocationAuthorization.shared
                 .currentLoadParams()
@@ -170,6 +216,9 @@ final class SpeedFusionProvider: NSObject, CLLocationManagerDelegate {
             if running { ensureManager().startUpdatingLocation() }
         } else if let issue = state.issue,
                   issue != .notDetermined {
+            // revocation：停 GPS、清融合與佇列估計
+            // （publishEstimate(nil) 取消尾隨），舊峰值
+            // /queued fix 不得在重新授權後復活。
             locationManager?.stopUpdatingLocation()
             vHat = nil
             peakSpeed = 0
@@ -182,6 +231,7 @@ final class SpeedFusionProvider: NSObject, CLLocationManagerDelegate {
     /// 共用降載變化：套用精度/暫停；critical 停 GPS
     /// （pedometer 繼續），恢復且授權可用才重啟。
     private func handleLoad(_ load: RoadAhead.LoadParams) {
+        settingsVersion += 1
         appliedLoad = load
         if let locationManager {
             SharedLocationPolicy.applyLoad(
@@ -200,10 +250,59 @@ final class SpeedFusionProvider: NSObject, CLLocationManagerDelegate {
         emitStatus()
     }
 
+    /// 步態啟動（authorized 才）：start 與 probe grant
+    /// 共用；revoke 時 stopPedometer 對稱清除。
+    private func startPedometerIfAuthorized() {
+        guard running, !pedometerRunning,
+              motionAuthorizationState == .authorized
+        else { return }
+        pedometerRunning = true
+        motionIssue = nil
+        let gen = generation
+        pedometer.startUpdates(from: Date()) {
+            [weak self] data, error in
+            Task { @MainActor [weak self] in
+                guard let self, self.running,
+                      self.generation == gen else { return }
+                // revoke 對稱：授權已撤銷的佇列回呼丟棄
+                // 並停步態，不復活舊估計。
+                guard self.motionAuthorizationState
+                        == .authorized else {
+                    self.stopPedometer()
+                    self.motionIssue = "步態授權未開啟："
+                        + "步態量測不可用，請至系統設定"
+                        + "開啟「健身與運動」"
+                    self.onMotionStateChange?()
+                    self.emitStatus()
+                    return
+                }
+                if let error {
+                    self.motionIssue = "步態量測錯誤："
+                        + error.localizedDescription
+                    self.onMotionStateChange?()
+                    self.emitStatus()
+                    return
+                }
+                guard let data else { return }
+                if self.motionIssue != nil {
+                    self.motionIssue = nil
+                    self.onMotionStateChange?()
+                }
+                self.handlePedometer(data)
+            }
+        }
+    }
+
+    private func stopPedometer() {
+        pedometerRunning = false
+        pedometer.stopUpdates()
+    }
+
     func start() {
         guard !running else { return }
         running = true
         generation += 1
+        settingsVersion += 1
         vHat = nil
         gpsRejectStreak = 0
         peakSpeed = 0
@@ -229,29 +328,7 @@ final class SpeedFusionProvider: NSObject, CLLocationManagerDelegate {
         // GPS 仍照常、警告下限恆為設定步速。
         switch motionAuthorizationState {
         case .authorized:
-            motionIssue = nil
-            let gen = generation
-            pedometer.startUpdates(from: Date()) {
-                [weak self] data, error in
-                Task { @MainActor [weak self] in
-                    guard let self, self.running,
-                          self.generation == gen else { return }
-                    if let error {
-                        // error 不吞：記錄並呈現。
-                        self.motionIssue = "步態量測錯誤："
-                            + error.localizedDescription
-                        self.onMotionStateChange?()
-                        self.emitStatus()
-                        return
-                    }
-                    guard let data else { return }
-                    if self.motionIssue != nil {
-                        self.motionIssue = nil
-                        self.onMotionStateChange?()
-                    }
-                    self.handlePedometer(data)
-                }
-            }
+            startPedometerIfAuthorized()
         case .notDetermined:
             motionIssue = nil
         case .denied, .restricted:
@@ -268,8 +345,9 @@ final class SpeedFusionProvider: NSObject, CLLocationManagerDelegate {
         guard running else { return }
         running = false
         generation += 1
+        settingsVersion += 1
         locationManager?.stopUpdatingLocation()
-        pedometer.stopUpdates()
+        stopPedometer()
         vHat = nil
         peakSpeed = 0
         publishEstimate(nil)
@@ -286,12 +364,30 @@ final class SpeedFusionProvider: NSObject, CLLocationManagerDelegate {
         let speed = loc.speed
         let speedAcc = loc.speedAccuracy
         let hAcc = loc.horizontalAccuracy
-        let age = Date().timeIntervalSince(loc.timestamp)
+        // 擷取時刻不改（CLLocation.timestamp wall）；
+        // 接收記 continuous 錨點，執行時年齡＝接收
+        // 年齡＋continuous 經過（睡眠/排隊不洗白）。
+        let ageAtReceive = Date()
+            .timeIntervalSince(loc.timestamp)
+        let receivedContinuous = ContinuousClock.now()
         Task { @MainActor [weak self] in
             guard let self, self.running else { return }
+            // revocation 後佇列 fix 丟棄：授權已不可用
+            // 不融合、不復活 estimate。
+            guard SharedLocationAuthorization.shared
+                    .state.issue == nil else { return }
+            let age = ageAtReceive
+                + (ContinuousClock.now()
+                   - receivedContinuous)
             self.handleGPS(speed: speed, speedAcc: speedAcc,
                            hAcc: hAcc, age: age)
         }
+    }
+
+    /// 羅盤校正框不在偵測中跳（Q7-4）。
+    nonisolated func locationManagerShouldDisplayHeadingCalibration(
+        _ manager: CLLocationManager) -> Bool {
+        false
     }
 
     nonisolated func locationManagerDidChangeAuthorization(
@@ -392,6 +488,7 @@ final class SpeedFusionProvider: NSObject, CLLocationManagerDelegate {
             vHat = measured
         }
         lastFusionUptime = t
+        lastFusionContinuous = nowContinuous
         guard let v = vHat else { return }
         let clamped = min(max(v, 0), 6.0)
         // 峰值保持：警告用速度上升即時、下降緩慢衰減，
@@ -413,7 +510,8 @@ final class SpeedFusionProvider: NSObject, CLLocationManagerDelegate {
             warningSpeedMps: min(peakSpeed + 0.5 * accuracy, 2.6),
             source: stationary ? "stationary" : source,
             accuracyMps: accuracy,
-            updatedUptime: t))
+            updatedUptime: t,
+            updatedContinuous: lastFusionContinuous))
         emitStatus()
     }
 
@@ -450,13 +548,21 @@ final class SpeedFusionProvider: NSObject, CLLocationManagerDelegate {
         let delay = max(
             0, lastEstimatePublishUptime + 0.2 - t)
         let gen = generation
+        let version = settingsVersion
+        let lifecycle = AppLifecycleEpoch.shared.current
         estimateTrailing = Task { @MainActor [weak self] in
             try? await Task.sleep(
                 nanoseconds: UInt64(delay * 1e9))
             guard !Task.isCancelled, let self,
                   self.generation == gen,
+                  self.settingsVersion == version,
+                  AppLifecycleEpoch.shared
+                    .isCurrent(lifecycle),
                   let pending = self.pendingEstimate
-            else { return }
+            else {
+                self?.estimateTrailing = nil
+                return
+            }
             self.estimateTrailing = nil
             self.pendingEstimate = nil
             self.lastPublishedWarningMps =
@@ -475,7 +581,7 @@ final class SpeedFusionProvider: NSObject, CLLocationManagerDelegate {
         // 其餘 1Hz 合併，尾隨以當下狀態重算不送舊文。
         let state = SharedLocationAuthorization.shared.state
         let fresh = running && vHat != nil
-            && now - lastFusionUptime <= 4.0
+            && fusionAgeS <= 4.0
         let freshText = fresh
             ? String(format: "%.1f 公尺/秒（%@）", vHat!,
                      now - lastGPSUptime <= 4.0
@@ -532,11 +638,19 @@ final class SpeedFusionProvider: NSObject, CLLocationManagerDelegate {
             guard statusTrailing == nil else { return }
             let delay = max(
                 0, lastStatusPublishUptime + 1.0 - t)
+            let version = settingsVersion
+            let lifecycle = AppLifecycleEpoch.shared.current
             statusTrailing = Task { @MainActor [weak self] in
                 try? await Task.sleep(
                     nanoseconds: UInt64(delay * 1e9))
-                guard !Task.isCancelled, let self
-                else { return }
+                guard !Task.isCancelled, let self,
+                      self.settingsVersion == version,
+                      AppLifecycleEpoch.shared
+                        .isCurrent(lifecycle)
+                else {
+                    self?.statusTrailing = nil
+                    return
+                }
                 self.statusTrailing = nil
                 self.emitStatus(force: true)
             }

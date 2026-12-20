@@ -10,6 +10,10 @@
   clearMapDiagnostics 供清除 log 一併清記憶體 map 部分。
 - 定位字串（Info.plist/project.yml 逐值一致）揭露座標送
   Overpass、車路診斷僅記憶體、其他診斷本機 7 天可清除。
+- 啟動還原硬化（G3）：快照檔 512KB 上限超限刪檔回
+  nil、解碼後先 suffix(maxLines) 再 TTL/過濾、v1.38
+  舊格式 map status= 前綴 purge 生效、摘要欄位還原
+  與 setter 截斷 640 字。
 """
 import pathlib
 import plistlib
@@ -45,7 +49,8 @@ class MapDiagnosticsMemoryOnly(unittest.TestCase):
 
     def test_map_lines_go_to_memory_stream(self):
         log = func_body(DIAG, "func log(_ message: String)")
-        for prefix in ('"map v="', '"mapDrop "',
+        for prefix in ('"map v="', '"map status="',
+                       '"mapDrop "',
                        '"mapDropRecovered "'):
             self.assertIn(prefix, DIAG)
         map_branch = log[log.index("isMapMessage(flat)"):]
@@ -122,6 +127,118 @@ class OSLogAndPerf(unittest.TestCase):
         self.assertIn(
             "static let logRetentionSeconds: TimeInterval "
             "= 7 * 24 * 60 * 60", DIAG)
+
+
+class SnapshotRestoreHardening(unittest.TestCase):
+    """G3：loadSnapshot 大小上限/suffix 順序/舊格式
+    前綴/摘要截斷。"""
+
+    def test_snapshot_size_cap_deletes_and_returns_nil(self):
+        self.assertIn(
+            "private static let maxSnapshotBytes = 512 * 1024",
+            DIAG)
+        load = func_body(
+            DIAG, "private static func loadSnapshot(")
+        # 先查檔案大小再讀檔：超限不整檔讀入解碼。
+        self.assertLess(load.index("attributesOfItem"),
+                        load.index("Data(contentsOf:"))
+        self.assertIn("fileSize <= maxSnapshotBytes", load)
+        # 讀入後再驗一次（競態），兩處超限都刪檔回 nil。
+        self.assertIn("data.count <= maxSnapshotBytes", load)
+        self.assertEqual(load.count("deleteSnapshotFile()"), 2)
+        self.assertGreaterEqual(load.count("return nil"), 4)
+
+    def test_suffix_before_ttl_and_filter(self):
+        load = func_body(
+            DIAG, "private static func loadSnapshot(")
+        # 解碼後先 suffix(maxLines) 截尾，行數有界才
+        # 交 init 做 TTL/逐行過濾。
+        self.assertLess(load.index("JSONDecoder().decode"),
+                        load.index("suffix(maxLines)"))
+        init = func_body(DIAG, "private init() {")
+        self.assertLess(
+            init.index("Self.loadSnapshot("),
+            init.index("Self.isExpired(savedAt"))
+        self.assertLess(
+            init.index("Self.loadSnapshot("),
+            init.index("snapshot.lines.filter"))
+        # 截掉行計入 droppedLines 不靜默丟，竄改計數
+        # 夾非負有界防溢位。
+        self.assertIn("+ excess", load)
+        self.assertIn("max(0, snapshot.droppedLines)", load)
+        self.assertIn("1_000_000", load)
+        # 還原單行截 700（合法行 26+640 不傷）。
+        self.assertIn(
+            "private static let maxRestoredLineLength = 700",
+            DIAG)
+        self.assertIn("prefix(maxRestoredLineLength)", load)
+
+    def test_legacy_map_status_prefix_purges(self):
+        # 從 isMapMessage 本體抽前綴做分類驗算（不抄
+        # 一份 Python 副本假綠）：v1.38 舊格式須命中，
+        # 非 map 行不得誤殺。
+        start = DIAG.index(
+            "private static func isMapMessage")
+        segment = DIAG[start:DIAG.index(
+            "private static func isMapLine", start)]
+        prefixes = re.findall(
+            r'hasPrefix\("([^"]+)"\)', segment)
+        self.assertIn("map status=", prefixes)
+
+        def is_map(message):
+            return any(message.startswith(p)
+                       for p in prefixes)
+
+        for message in (
+                "map status=off nearest=3.2 acc=5",
+                "map v=1 status=off",
+                "mapDrop consumer=dto reason=stale total=1",
+                "mapDropRecovered consumer=dto reason=stale"):
+            self.assertTrue(is_map(message), message)
+        for message in (
+                "ready=已 ready",
+                "DeadBridgeCause=jsFreeze",
+                "maple status=off",
+                "--- App 重啟，還原上次診斷 log（3 行）---"):
+            self.assertFalse(is_map(message), message)
+        # suffix 截掉的頭部含 map 行（含舊格式）也要
+        # 同步改寫清除，不等 5 秒節流留檔上。
+        load = func_body(
+            DIAG, "private static func loadSnapshot(")
+        self.assertIn("droppedLegacyMapLines", load)
+        self.assertIn("isMapLine($0)", load)
+        init = func_body(DIAG, "private init() {")
+        self.assertIn(
+            "loaded.droppedLegacyMapLines", init)
+        legacy_branch = init[init.index(
+            "if legacyMapPurged {"):]
+        self.assertIn("persistNow()", legacy_branch)
+
+    def test_summary_fields_truncated_on_restore(self):
+        self.assertIn(
+            "private static let maxSummaryLength = 640", DIAG)
+        helper_start = DIAG.index(
+            "private static func truncatedSummary(")
+        helper = DIAG[helper_start:DIAG.index(
+            "持久化快照", helper_start)]
+        self.assertIn("prefix(maxSummaryLength)", helper)
+        # 換行壓平防偽造匯出標頭行。
+        self.assertIn('replacingOccurrences(of: "\\n"',
+                      helper)
+        load = func_body(
+            DIAG, "private static func loadSnapshot(")
+        for field in ("lastCause", "contentRuleError",
+                      "documentURL", "readyState",
+                      "ackState", "hotUpdateState"):
+            self.assertIn(
+                f"truncatedSummary(snapshot.{field})", load,
+                field)
+        # setter 同上限截斷，落盤不再超大小上限。
+        for sig in ("func setCause", "func setContentRuleError",
+                    "func setDocumentURL", "func setReady",
+                    "func setHotUpdate", "func setAck"):
+            self.assertIn("Self.truncatedSummary(",
+                          func_body(DIAG, sig), sig)
 
 
 class LocationDisclosure(unittest.TestCase):

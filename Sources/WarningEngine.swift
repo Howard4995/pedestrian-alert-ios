@@ -149,7 +149,7 @@ private struct DepthMapSnapshot {
 /// 單一警告狀態：橫幅、巨字、BEV、聲音、震動全部讀這一份，同幀同源。
 struct WarningState {
     var level: WarningLevel = .notReady
-    var bannerText: String = "⚠ 尚未開始偵測，無法確認前方是否安全"
+    var bannerText: String = "⚠ 尚未開始偵測，不會保護你，無法確認前方是否安全"
     var nearestArrow: String = "—"
     var nearestTitle: String = "尚未開始"
     var nearestDistance: String = ""
@@ -164,6 +164,322 @@ struct WarningState {
         case .clear: return Color(red: 0.20, green: 0.88, blue: 0.48)
         case .danger: return Color(red: 1.0, green: 0.32, blue: 0.28)
         }
+    }
+}
+
+/// 降級原因封閉 id 集合（Q5）：所有產出點（publish
+/// 明示 id、其餘路徑由 classify 由文案歸類）只能用
+/// 本集合，DTO/ContentView/PiP 以 id 判讀、不再
+/// 從文案反推。新增降級成因須先在此加 id。
+enum DegradedReasonID: String, CaseIterable, Equatable {
+    case dualChannelOff   // 聲音與震動皆不可用
+    case frozen           // 結果凍結/過期/推論卡死
+    case blindZone        // 近距離盲區過大
+    case coverageFar      // 幾何覆蓋不到 6m（低高度等）
+    case nearLateralBlind // 近距離左右視野不足
+    case tiltPaused       // 傾角/側傾暫停
+    case depthNotLoaded
+    case depthStale       // 深度資料未更新
+    case depthScanUnevaluable
+    case laneCoverage     // 分車道/分帶深度覆蓋不足
+    case saturated        // 障礙飽和/截斷/近距飽和
+    case dropOff
+    case blocksAhead
+    case coastUncertain
+    case provisionalConfirm
+    case poseChanged
+    case yawUnmeasured    // 含轉向中
+    case fovUnknown       // 含校準 FOV 不符
+    case cameraNotReady
+    case invalidNumeric
+    case quality          // 太暗/過曝等影像品質
+    case fpsSlow
+    case thermal
+    case muted
+    case soundOff         // 含聲音通道不可用
+    case vibrationOff     // 含震動不可用
+    case depthOff
+    case modelSwap
+    case notRunning       // 未開始/不在前景/已暫停
+    case starting
+    case arWall
+    case relativeDepth    // 相對深度永遠降級（常駐，靠後）
+    case uncalibrated     // 未捲尺校準（常駐，靠後）
+    case other
+
+    /// 排序權重（小者先）：雙通道關/凍結/盲區/覆蓋
+    /// 不足優先，常駐相對深度/未校準靠後（Q5）。
+    var severity: Int {
+        switch self {
+        case .dualChannelOff: return 0
+        case .frozen: return 1
+        case .blindZone: return 2
+        case .coverageFar: return 3
+        case .nearLateralBlind: return 4
+        case .tiltPaused: return 5
+        case .depthNotLoaded, .depthStale,
+             .depthScanUnevaluable: return 6
+        case .laneCoverage: return 7
+        case .saturated: return 8
+        case .dropOff: return 9
+        case .blocksAhead: return 10
+        case .cameraNotReady: return 11
+        case .poseChanged: return 12
+        case .yawUnmeasured: return 13
+        case .fovUnknown: return 14
+        case .invalidNumeric: return 15
+        case .coastUncertain, .provisionalConfirm:
+            return 16
+        case .quality: return 17
+        case .fpsSlow: return 18
+        case .thermal: return 19
+        case .muted: return 20
+        case .soundOff: return 21
+        case .vibrationOff: return 22
+        case .depthOff: return 23
+        case .modelSwap: return 24
+        case .notRunning: return 25
+        case .starting: return 26
+        case .arWall: return 27
+        case .relativeDepth: return 28
+        case .uncalibrated: return 29
+        case .other: return 30
+        }
+    }
+    /// 短詞（pill/banner/VO 共用，完整覆蓋每個 id）。
+    var short: String {
+        switch self {
+        case .dualChannelOff: return "雙通道關"
+        case .frozen: return "結果凍結"
+        case .blindZone: return "盲區過大"
+        case .coverageFar: return "覆蓋不足"
+        case .nearLateralBlind: return "左右視野不足"
+        case .tiltPaused: return "角度暫停"
+        case .depthNotLoaded: return "深度未載入"
+        case .depthStale: return "深度未更新"
+        case .depthScanUnevaluable: return "深度掃描不可評估"
+        case .laneCoverage: return "車道覆蓋不足"
+        case .saturated: return "障礙飽和"
+        case .dropOff: return "落差不可評估"
+        case .blocksAhead: return "前方阻擋"
+        case .coastUncertain: return "目標漏偵測"
+        case .provisionalConfirm: return "新障礙確認中"
+        case .poseChanged: return "姿態變化中"
+        case .yawUnmeasured: return "轉向未量測"
+        case .fovUnknown: return "視野角未確認"
+        case .cameraNotReady: return "相機未就緒"
+        case .invalidNumeric: return "數值異常"
+        case .quality: return "影像品質不足"
+        case .fpsSlow: return "辨識過慢"
+        case .thermal: return "裝置過熱"
+        case .muted: return "靜音中"
+        case .soundOff: return "聲音不可用"
+        case .vibrationOff: return "震動不可用"
+        case .depthOff: return "深度已關閉"
+        case .modelSwap: return "模型切換中"
+        case .notRunning: return "未偵測"
+        case .starting: return "啟動中"
+        case .arWall: return "牆面模式"
+        case .relativeDepth: return "相對深度"
+        case .uncalibrated: return "未校準"
+        case .other: return "未全覆蓋"
+        }
+    }
+}
+
+/// 結構化降級項目（Q5 單一真相）：publish 內同 id
+/// 只進一次（多文案合併 text），依 severity 排序。
+struct DegradedReasonItem: Equatable {
+    var id: DegradedReasonID
+    var severity: Int { id.severity }
+    var short: String
+    var text: String
+    var blocksDirection: Bool
+}
+
+/// 降級項目組裝器：同 id 去重合併、severity 排序。
+struct DegradedReasonBuilder {
+    private(set) var items: [DegradedReasonItem] = []
+    mutating func add(_ id: DegradedReasonID, _ text: String,
+                      blocksDirection: Bool = false,
+                      short: String? = nil) {
+        let trimmed = text.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if let i = items.firstIndex(where: { $0.id == id }) {
+            if !items[i].text.contains(trimmed) {
+                items[i].text += "；" + trimmed
+            }
+            items[i].blocksDirection =
+                items[i].blocksDirection || blocksDirection
+            return
+        }
+        items.append(DegradedReasonItem(
+            id: id, short: short ?? id.short,
+            text: trimmed, blocksDirection: blocksDirection))
+    }
+    var sorted: [DegradedReasonItem] {
+        items.enumerated().sorted {
+            $0.element.severity != $1.element.severity
+                ? $0.element.severity < $1.element.severity
+                : $0.offset < $1.offset
+        }.map(\.element)
+    }
+    var texts: [String] { sorted.map(\.text) }
+    var directionBlockedTexts: [String] {
+        sorted.filter(\.blocksDirection).map(\.text)
+    }
+    var isEmpty: Bool { items.isEmpty }
+}
+
+/// 文案→id 歸類（publish 以外路徑的結構化同步）：
+/// 關鍵詞對照封閉集合，未命中歸 other（short 仍有
+/// 值，不靜默丟棄）。publish 本體明示 id，不靠此。
+enum DegradedReasonClassifier {
+    static func id(for text: String) -> DegradedReasonID {
+        let rules: [(DegradedReasonID, [String])] = [
+            (.dualChannelOff, ["聲音與震動皆", "雙通道",
+                               "零警告通道"]),
+            (.frozen, ["凍結", "已過期", "推論卡死",
+                       "偵測中斷", "結果未更新"]),
+            (.laneCoverage, ["深度覆蓋不足", "車道覆蓋",
+                             "分帶覆蓋"]),
+            (.nearLateralBlind, ["左右視野"]),
+            (.coverageFar, ["覆蓋不足", "可評估距離",
+                            "無法覆蓋", "未全覆蓋",
+                            "no-green", "不會給綠"]),
+            (.blindZone, ["盲區"]),
+            (.tiltPaused, ["角度太", "側傾", "後仰",
+                           "角度在邊界", "警告暫停"]),
+            (.depthNotLoaded, ["深度模型未載入"]),
+            (.depthStale, ["深度資料更新中", "深度資料未更新"]),
+            (.depthScanUnevaluable, ["未知障礙掃描無法評估"]),
+            (.saturated, ["過多或近距", "飽和", "未列入"]),
+            (.dropOff, ["落差"]),
+            (.blocksAhead, ["前方阻擋"]),
+            (.coastUncertain, ["漏偵測且無實測"]),
+            (.provisionalConfirm, ["確認中，保守停下"]),
+            (.poseChanged, ["姿態變化"]),
+            (.yawUnmeasured, ["轉向未量測", "轉向中"]),
+            (.fovUnknown, ["視野角", "校準視野角"]),
+            (.cameraNotReady, ["相機串流", "相機中斷",
+                               "陀螺儀"]),
+            (.invalidNumeric, ["數值異常"]),
+            (.quality, ["太暗", "過曝", "影像"]),
+            (.fpsSlow, ["辨識速度過慢", "幀率"]),
+            (.thermal, ["過熱"]),
+            (.muted, ["靜音中"]),
+            (.soundOff, ["警告聲音已關閉", "警告聲音不可用",
+                         "聲音通道"]),
+            (.vibrationOff, ["震動已關閉", "震動不可用"]),
+            (.depthOff, ["深度輔助已關閉"]),
+            (.modelSwap, ["模型切換"]),
+            (.arWall, ["ARKit"]),
+            (.starting, ["啟動中", "等待第一幀"]),
+            (.notRunning, ["尚未開始", "不在前景",
+                           "已切出", "偵測已暫停",
+                           "未啟動"]),
+            (.relativeDepth, ["相對深度", "地面錨定"]),
+            (.uncalibrated, ["未捲尺校準", "未校準",
+                             "距離僅供參考",
+                             "校準宣稱"]),
+        ]
+        for (id, keys) in rules
+        where keys.contains(where: { text.contains($0) }) {
+            return id
+        }
+        return .other
+    }
+    static func items(
+        texts: [String],
+        directionBlockedTexts: [String])
+        -> [DegradedReasonItem] {
+        var builder = DegradedReasonBuilder()
+        for text in texts {
+            builder.add(
+                id(for: text), text,
+                blocksDirection: directionBlockedTexts
+                    .contains(text)
+                    || text.contains("不給閃避方向")
+                    || text.contains("不給方向"))
+        }
+        // directionBlocked 中未進 degraded 的項目
+        // （如未校準擋方向）亦結構化呈現，不遺失。
+        for text in directionBlockedTexts
+        where !texts.contains(text) {
+            builder.add(id(for: text), text,
+                        blocksDirection: true)
+        }
+        return builder.sorted
+    }
+}
+
+/// 覆蓋評估單一真相（Q5）：publish 每幀組裝，
+/// publish 綠色、PiP 藍帶欄位、WebBridge DTO
+/// （bev.coverageReady/maxCoveredM）、JS（經 DTO）
+/// 共用同一份。車路（RoadAhead）永不進本評估、
+/// 不讀 bev.rangeM=10 判 6m 覆蓋。
+/// coverageReady 語意（主/PiP/JS 同 predicate）：
+/// 幾何 1.2–6m 全平面 ±0.6m 覆蓋＋深度分帶無
+/// 結構性破洞＋本幀 degraded 空；消費端另須
+/// 新鮮（stateAge≤700ms、isRunning、gateReady）
+/// 才可畫實心藍帶/給綠（coverageReadyNow）。
+/// 障礙存在（caution/danger）不影響 coverageReady：
+/// 覆蓋完整時藍帶照畫，障礙以標記中斷呈現。
+struct CoverageAssessment: Equatable {
+    var geometry = GroundGeometry.CoverageAssessment()
+    var depthBands: [DepthEstimator.DepthCoverageBand] = []
+    var maxContinuousUnknownM: Double = 0
+    var maxContinuousUnknownLane: String? = nil
+    var coverageReady: Bool = false
+    var degraded: [DegradedReasonItem] = []
+    var directionBlocked: [DegradedReasonItem] = []
+    /// shadow 記帳：backend×tilt 分佈進 log 用。
+    var depthBackendName: String = "none"
+    var tiltDeg: Double = 0
+    var assessedAtUptime: TimeInterval = 0
+
+    var geometryCovered3m: Bool { geometry.geometryCovered3m }
+    var geometryCovered6m: Bool { geometry.geometryCovered6m }
+    var maxEvaluableGroundM: Double {
+        geometry.maxEvaluableGroundM
+    }
+    /// 中央車道深度分帶連續無破洞的最遠距離
+    /// （無分帶資料回 0，不假裝已覆蓋）。
+    var centerDepthCoveredThroughM: Double {
+        let center = depthBands.filter { $0.lane == "center" }
+            .sorted { $0.nearM < $1.nearM }
+        guard center.count == 3 else { return 0 }
+        var through = 0.0
+        for band in center {
+            if band.isStructuralHole { break }
+            through = band.farM
+        }
+        return through
+    }
+    /// bev.maxCoveredM：幾何與中央深度分帶連續
+    /// 覆蓋取小者（完整時 6）。
+    var maxCoveredM: Double {
+        min(maxEvaluableGroundM, centerDepthCoveredThroughM)
+    }
+    /// 結構性破洞清單（哪帶哪側不足，文案用）。
+    var structuralHoles:
+        [DepthEstimator.DepthCoverageBand] {
+        depthBands.filter(\.isStructuralHole)
+    }
+    /// 方向分級（Q5）：目標＋閃避驗證平面
+    /// （target+1m 穿越平面）在 maxEvaluableGroundM
+    /// 內、且該側幾何覆蓋通過、且中央深度分帶
+    /// 覆蓋到驗證平面時，覆蓋因素不擋方向；
+    /// 超出才擋。側車道深度破洞另由 laneBlocked
+    /// 逐側擋（avoidDirection），不在此 blanket。
+    func coverageBlocksDirection(targetDistM: Double?) -> Bool {
+        guard let d = targetDistM, d.isFinite else {
+            return !geometryCovered6m
+        }
+        let verifyPlane = d + 1.0
+        return verifyPlane > maxEvaluableGroundM
+            || verifyPlane > centerDepthCoveredThroughM
     }
 }
 
@@ -369,9 +685,190 @@ final class WarningEngine: ObservableObject {
     /// applyNotReady/傾角暫停同步寫入，ContentView/WebBridge
     /// 只讀此陣列，不再各自從 banner/sub 反推。空 = 本幀
     /// 無降級（仍須看 level/gateReady，不單獨支撐 clear）。
-    @Published private(set) var degradedReasons: [String] = []
+    @Published private(set) var degradedReasons: [String] = [] {
+        didSet { syncDegradedItemsIfNeeded() }
+    }
     /// 擋閃避方向的降級子集（publish 寫入）。
-    @Published private(set) var directionBlockedReasons: [String] = []
+    @Published private(set) var directionBlockedReasons: [String] = [] {
+        didSet { syncDegradedItemsIfNeeded() }
+    }
+    /// 結構化降級項目（Q5，ContentView/DTO 消費）：
+    /// publish 明示 id 組裝；其餘路徑寫入字串欄時
+    /// 由 didSet 以 classifier 同步，兩欄同源。
+    @Published private(set) var degradedReasonItems:
+        [DegradedReasonItem] = []
+    /// 擋方向子集（結構化）。
+    var directionBlockedItems: [DegradedReasonItem] {
+        degradedReasonItems.filter(\.blocksDirection)
+    }
+    /// 覆蓋評估單一真相（Q5，publish 每幀寫入；
+    /// PiP 藍帶欄位與 WebBridge DTO 共用，見
+    /// CoverageAssessment 語意註解）。
+    @Published private(set) var coverageAssessment =
+        CoverageAssessment()
+    /// 結構化同步重入守衛（publish 明示組裝時開啟，
+    /// 避免 classifier 覆寫明示 id）。
+    private var syncingDegradedItems = false
+    private func syncDegradedItemsIfNeeded() {
+        guard !syncingDegradedItems else { return }
+        degradedReasonItems = DegradedReasonClassifier.items(
+            texts: degradedReasons,
+            directionBlockedTexts: directionBlockedReasons)
+        if !degradedReasons.isEmpty,
+           coverageAssessment.coverageReady {
+            coverageAssessment.coverageReady = false
+            coverageAssessment.degraded = degradedReasonItems
+        }
+    }
+    /// 明示組裝寫入（publish/傾角暫停）：字串欄與
+    /// 結構化欄同源一次寫入。
+    private func setDegradedItems(
+        _ items: [DegradedReasonItem]) {
+        syncingDegradedItems = true
+        degradedReasonItems = items
+        degradedReasons = items.map(\.text)
+        directionBlockedReasons = items
+            .filter(\.blocksDirection).map(\.text)
+        syncingDegradedItems = false
+    }
+    /// 藍帶/綠色共用 predicate（主/PiP/DTO 同一）：
+    /// 完整覆蓋＋新鮮＋degraded 空。caution/danger
+    /// 障礙存在不影響（覆蓋完整仍可藍）。
+    var coverageReadyNow: Bool {
+        isRunning && state.gateReady && stateAgeMs <= 700
+            && degradedReasons.isEmpty
+            && coverageAssessment.coverageReady
+    }
+    /// no-green 模式（Q5 明示）：目前高度在任何
+    /// 接受傾角下都無法幾何覆蓋 6m 時為 true——
+    /// 永久無綠/無實心藍帶可接受，但須明示、
+    /// 警告照常、方向依覆蓋分級不 blanket 擋。
+    /// 門檻不寫死固定高度：以幾何評估掃傾角判定，
+    /// 所需高度由俯角公式導出（見警告文案）。
+    private var noGreenCacheKey: String?
+    private var noGreenCacheValue = false
+    var noGreenMode: Bool {
+        let key = "\(phoneHeightM)|\(longEdgeFovDeg)"
+            + "|\(tiltBiasDeg)|\(hardwareFovDeg ?? -1)"
+            + "|\(effectiveGeometryCalibrated)"
+        if key == noGreenCacheKey { return noGreenCacheValue }
+        let value = computeNoGreenMode()
+        noGreenCacheKey = key
+        noGreenCacheValue = value
+        return value
+    }
+    private func computeNoGreenMode() -> Bool {
+        let geo = geometrySnapshot()
+        var tilt = GroundGeometry.acceptedTiltRangeDeg.lowerBound
+        while tilt <= GroundGeometry.acceptedTiltRangeDeg
+            .upperBound {
+            if geo.coverageAssessment(tiltDeg: tilt)
+                .geometryCovered6m { return false }
+            tilt += 2
+        }
+        return true
+    }
+    /// 設定預警文案（Q1 設定 UI 消費）：no-green
+    /// 時講原因＋處置；可覆蓋時 nil。
+    var heightCoverageWarningText: String? {
+        guard noGreenMode else { return nil }
+        let needed = GroundGeometry.coverageClaimM
+            * tan(GroundGeometry.minGroundDepressionDeg
+                  * .pi / 180)
+        return "目前手機高度約\(String(format: "%.2f", phoneHeightM))公尺，"
+            + "在任何角度都無法覆蓋前方6公尺"
+            + "（6公尺地面俯角需高度至少約"
+            + "\(String(format: "%.2f", needed))公尺，"
+            + "實際還受視野角限制）：不會給綠燈/實心藍帶"
+            + "（no-green 模式），警告照常；"
+            + "請提高手機或修正高度設定"
+    }
+    /// VoiceOver 全文（Q5 原生側）：橫幅＋降級全部
+    /// 項目＋擋方向項目。與 JS live region 協調：
+    /// WebUI 顯示時 JS 負責播報、原生只在
+    /// degraded 集合變化時播（見
+    /// noteAccessibilityDegradedState），不逐幀轟炸。
+    var accessibilityText: String {
+        var parts = [state.bannerText]
+        if !degradedReasonItems.isEmpty {
+            parts.append("降級原因："
+                + degradedReasonItems.map(\.text)
+                    .joined(separator: "；"))
+        }
+        let blocked = directionBlockedItems
+        if !blocked.isEmpty {
+            parts.append("不給閃避方向："
+                + blocked.map(\.short)
+                    .joined(separator: "、")
+                + "，請停下確認")
+        }
+        if noGreenMode {
+            parts.append("目前高度無法覆蓋6公尺，"
+                + "不會給綠燈，警告照常")
+        }
+        return parts.joined(separator: "。")
+    }
+    private var lastAnnouncedDegradedKey: String?
+    private var lastCoverageShadowKey: String?
+    private var degradedRecoveryPendingSince: Date?
+    /// VO 播報節流（Q5）：首次進入降級不節流立即
+    /// 播、重複集合合併不重播、恢復須穩定 0.8 秒
+    /// 才播（防閃爍誤報恢復）。JS live region 同時
+    /// 存在時以 id 集合為鍵，兩邊播同一集合變化；
+    /// 原生不播逐幀文案變化（距離數字等）。
+    private func noteAccessibilityDegradedState() {
+        let key = degradedReasonItems.map(\.id.rawValue)
+            .joined(separator: ",")
+        if !key.isEmpty {
+            degradedRecoveryPendingSince = nil
+            guard key != lastAnnouncedDegradedKey else {
+                return
+            }
+            lastAnnouncedDegradedKey = key
+            UIAccessibility.post(
+                notification: .announcement,
+                argument: accessibilityText)
+        } else if lastAnnouncedDegradedKey != nil {
+            let now = Date()
+            if let since = degradedRecoveryPendingSince {
+                if now.timeIntervalSince(since) >= 0.8 {
+                    lastAnnouncedDegradedKey = nil
+                    degradedRecoveryPendingSince = nil
+                    UIAccessibility.post(
+                        notification: .announcement,
+                        argument: "降級已解除，偵測覆蓋恢復，"
+                            + "仍請自己看路")
+                }
+            } else {
+                degradedRecoveryPendingSince = now
+            }
+        }
+    }
+    /// Q6 ModelStore 接線：偵測運行鏡像（provider
+    /// 非隔離讀取）＋服役元件回報＋deferred retry
+    /// 設定（回前景由 ModelStore observer 觸發）。
+    nonisolated(unsafe) private var detectionRunningMirror = false
+    private func noteModelServingState() {
+        let backend = depth.loadedBackend ?? depthBackend
+        ModelStore.noteServingComponents(
+            backend.isRelativeAnchored
+                ? [.detector] : [.detector, .depth])
+    }
+    private func noteDetectionRunningState(_ running: Bool) {
+        detectionRunningMirror = running
+        ModelStore.noteDetectionRunning(running)
+        noteModelServingState()
+    }
+    private func configureModelDeferredRetry() {
+        guard let shell = Bundle.main.object(
+            forInfoDictionaryKey: "CFBundleShortVersionString")
+            as? String, !shell.isEmpty else { return }
+        ModelStore.configureDeferredRetry(
+            shellVersion: shell,
+            isDetectionRunning: { [weak self] in
+                self?.detectionRunningMirror ?? false
+            })
+    }
     /// 本幀警告目標/最近障礙 id（publish 寫入；未評估/
     /// 無目標為 nil，誠實不沿用上一幀）。
     @Published private(set) var warnTargetId: String?
@@ -696,6 +1193,59 @@ final class WarningEngine: ObservableObject {
         false
     @Published private(set) var
         authorizationNeedsMotionRequest = false
+    /// 冷啟動 persisted-on＋定位未決定：明確
+    /// 「授權定位」按鈕旗標（guidance 五元組消費，
+    /// 不自動跳框、不要求重切開關即可脫困）。
+    @Published private(set) var
+        authorizationNeedsLocationRequest = false
+    /// 授權健康快照（coordinator.health 發布）：
+    /// sheet 狀態區一行與診斷 log 消費；refresh
+    /// 時以同一 context 推導，nil = 尚未首次推導。
+    /// start 永不被授權擋（health 欄位明示）。
+    @Published private(set) var authorizationHealth:
+        AuthorizationHealth?
+    /// 診斷 log 閘門鍵（不含 awaiting 年齡，免
+    /// 每次 refresh 年齡微變刷屏）：健康關鍵欄位
+    /// 變化才記一行 coordinator.diagnosticText。
+    private var lastAuthorizationHealthLogKey: String?
+    /// sheet 授權健康一行（由已發布 health 推導，
+    /// 不另讀系統現值）：兩開關皆關且無待請求時
+    /// 仍明示定位/步態現況，不宣稱安全/會查詢。
+    var authorizationHealthText: String? {
+        guard let health = authorizationHealth else {
+            return nil
+        }
+        let locationText: String
+        switch health.roadAuthorizationIssue {
+        case .denied: locationText = "定位未授權"
+        case .restricted: locationText = "定位受限制"
+        case .reducedAccuracy:
+            locationText = "精確定位已關閉"
+        case .notDetermined:
+            locationText = "定位授權未決定"
+        case nil: locationText = "定位已授權"
+        }
+        let motionText: String
+        switch health.motionState {
+        case .notDetermined: motionText = "步態授權未決定"
+        case .denied, .restricted:
+            motionText = "步態未授權"
+        case .authorized: motionText = "步態已授權"
+        case .unavailable: motionText = "步態不支援"
+        }
+        func kinds(_ set: Set<AuthorizationKind>) -> String {
+            set.isEmpty ? "無" : set.map {
+                $0 == .location ? "定位" : "步態"
+            }.sorted().joined(separator: "、")
+        }
+        var text = "授權健康：\(locationText)；\(motionText)"
+        if !health.locationServicesEnabled {
+            text += "；系統定位服務已關閉"
+        }
+        text += "；待請求 \(kinds(health.pending))"
+            + "；等待回應 \(kinds(health.awaiting))"
+        return text
+    }
     /// VoiceOver 授權文案：由 guidance 同一推導
     /// （deferred/denied 變體；已授權回 nil 不噪音，
     /// 授權未給絕不宣稱會查詢車路）。
@@ -717,7 +1267,17 @@ final class WarningEngine: ObservableObject {
             locationIssue: SharedLocationAuthorization
                 .shared.state.issue,
             motionState: speedFusion.motionAuthorizationState,
-            motionIssue: speedFusion.motionIssue)
+            motionIssue: speedFusion.motionIssue,
+            // guidance/VO 直接推導亦須帶現值（不可靠
+            // Context 預設 true/false）：服務全域關閉
+            // 才走設定引導不立授權鈕、probe 失敗才
+            // 恢復「授權步態」重試鈕。協調者 normalized
+            // 以同源現值覆寫，兩路一致不漂移。
+            locationServicesEnabled:
+                SharedLocationAuthorization.shared
+                    .locationServicesEnabled,
+            motionProbeFailed:
+                authorizationCoordinator.motionProbeFailed)
     }
 
     /// 重推導 guidance 並同步 road deferred 旗標
@@ -743,6 +1303,36 @@ final class WarningEngine: ObservableObject {
             != guidance.needsMotionRequest {
             authorizationNeedsMotionRequest =
                 guidance.needsMotionRequest
+        }
+        if authorizationNeedsLocationRequest
+            != guidance.needsLocationRequest {
+            authorizationNeedsLocationRequest =
+                guidance.needsLocationRequest
+        }
+        // 健康快照同 context 發布（sheet 一行消費）；
+        // 關鍵欄位變化才進診斷 log（不含座標，年齡
+        // 不入閘門鍵免刷屏），log 行由 coordinator
+        // diagnosticText 組裝（pending/awaiting/
+        // epoch/服務現值）。
+        let health = authorizationCoordinator.health(
+            context: context)
+        if authorizationHealth != health {
+            authorizationHealth = health
+        }
+        let healthLogKey =
+            "\(String(describing: health.roadAuthorizationIssue))"
+            + "|\(health.motionState)"
+            + "|\(health.locationServicesEnabled)"
+            + "|\(health.pending.map { "\($0)" }.sorted())"
+            + "|\(health.awaiting.map { "\($0)" }.sorted())"
+            + "|\(health.needsSettings)"
+            + "|\(health.needsMotionRequest)"
+            + "|\(health.needsLocationRequest)"
+        if healthLogKey != lastAuthorizationHealthLogKey {
+            lastAuthorizationHealthLogKey = healthLogKey
+            WebDiagnostics.shared.log(
+                authorizationCoordinator.diagnosticText(
+                    context: context))
         }
         if roadAheadEnabled {
             if authorizationCoordinator.pending
@@ -770,6 +1360,17 @@ final class WarningEngine: ObservableObject {
         authorizationCoordinator.handle(
             .explicitMotionRequest,
             context: authorizationContext)
+    }
+
+    /// 「授權定位」明確按鈕：冷啟動 persisted-on＋
+    /// 定位未決定時脫困入口，只送 explicit trigger
+    /// 給協調者（偵測中/背景/awaiting 中只登記
+    /// pending 不跳框，single-flight 同一閘門）；
+    /// 冷啟動本身不自動跳框。
+    func requestLocationAuthorizationFromUser() {
+        authorizationCoordinator
+            .requestLocationAuthorizationFromUser(
+                context: authorizationContext)
     }
 
     /// guidance 設定按鈕：開系統設定（定位/精確
@@ -829,7 +1430,9 @@ final class WarningEngine: ObservableObject {
         didSet {
             UserDefaults.standard.set(depthBackend.rawValue,
                                       forKey: "depthBackend")
-            guard depthBackend != oldValue, !isRunning else { return }
+            guard depthBackend != oldValue else { return }
+            noteModelServingState()
+            guard !isRunning else { return }
             reloadModelsFromStoreIfIdle()
         }
     }
@@ -1112,44 +1715,55 @@ final class WarningEngine: ObservableObject {
     /// 與 pill/chip 不矛盾）。
     var pipStatusText: String { pipDisplayState.fullText }
 
-    /// 車路 pill 單一推導（ContentView 接線消費）：
-    /// text 帶開/降級/在車道/側邊/等待/過期/關，
+    /// 車路 pill 單一推導（Q5，ContentView/PiP
+    /// label 共用 reasons）：badgeText 帶 ⚠ 時必有
+    /// 原因詞（reasons 非空），不出現「⚠ 已查詢」；
     /// level 底色等級（neutral/info/degraded/
     /// unsafe；降級/過期永不白底或綠，info 只代表
-    /// 精確無降級、非安全宣稱），fullText 與
-    /// ContentView roadAheadStatusText 同源語意
-    /// （開關/未偵測/授權/新鮮度/上限說明），整合
-    /// 時 ContentView 改消費本推導取代私有重算。
+    /// 精確無降級、非安全宣稱）。優先序：授權＞
+    /// 過期＞在車道＞地圖不完整＞狀態降級＞原因
+    /// 短詞＞查詢中/已查詢；在車道＋不完整附加
+    /// 不互斥。degraded 定義含 incompleteRelevant
+    /// （可能交決策區），incompleteFar 只進
+    /// sheet/診斷、不進 pill。text 為 badgeText
+    /// 相容別名（Q1 既有消費）。
     struct RoadPillDisplay: Equatable {
-        var text: String
+        var badgeText: String
         var level: PipDisplayKind
+        var reasons: [String]
         var fullText: String
+        var text: String { badgeText }
     }
     var roadPillText: RoadPillDisplay {
+        func make(_ badge: String, _ level: PipDisplayKind,
+                  _ reasons: [String],
+                  _ full: String) -> RoadPillDisplay {
+            RoadPillDisplay(badgeText: badge, level: level,
+                            reasons: reasons, fullText: full)
+        }
         guard roadAheadEnabled else {
-            return RoadPillDisplay(
-                text: "車路 關 ⚙", level: .neutral,
-                fullText: "前方車路：關閉（不查詢地圖、"
+            return make("車路 關 ⚙", .neutral, [],
+                "前方車路：關閉（不查詢地圖、"
                     + "不送座標，雷達顯示維持 6 公尺）")
         }
         let s = roadAheadState
+        // 1) 授權優先（含未偵測時）。
         if s.authorizationIssue != nil {
-            return RoadPillDisplay(
-                text: "車路 開·授權 ⚙", level: .degraded,
-                fullText: s.statusText)
+            return make("⚠ 車路 開·授權 ⚙", .degraded,
+                        ["授權"], s.statusText)
         }
         guard isRunning else {
-            return RoadPillDisplay(
-                text: "車路 開·等待 ⚙", level: .degraded,
-                fullText: "前方車路：已開啟，尚未偵測"
+            return make("車路 開·等待 ⚙", .degraded,
+                        ["等待偵測"],
+                "前方車路：已開啟，尚未偵測"
                     + "（目前不查詢、不送座標，雷達顯示"
                     + "維持 6 公尺；開始偵測後才定位並"
                     + "查詢地圖）")
         }
         if s.status == "off" {
-            return RoadPillDisplay(
-                text: "車路 開·等待 ⚙", level: .degraded,
-                fullText: "前方車路：已開啟，啟動中…"
+            return make("車路 開·等待 ⚙", .degraded,
+                        ["等待查詢"],
+                "前方車路：已開啟，啟動中…"
                     + "（雷達顯示維持 6 公尺）")
         }
         let fresh = ProcessInfo.processInfo.systemUptime
@@ -1159,47 +1773,112 @@ final class WarningEngine: ObservableObject {
             isRunning: true,
             nowUptime: ProcessInfo.processInfo.systemUptime)
             ?? s.statusText
+        // 2) 過期（在車道舊宣稱不沿用）。
         guard fresh else {
-            return RoadPillDisplay(
-                text: "車路 開·過期 ⚙", level: .degraded,
-                fullText: full)
+            return make("⚠ 車路 開·過期 ⚙", .degraded,
+                        ["資料過期"], full)
         }
-        if s.onRoad || s.status == "onRoad" {
-            return RoadPillDisplay(
-                text: "車路 開·在車道 ⚙", level: .unsafe,
-                fullText: full)
+        // degraded 定義（單一處）：不精確/無法定距/
+        // 精度超限/側邊/incompleteRelevant。
+        // incompleteFar 不進 pill（只診斷）。
+        var degradedReasons: [String] = []
+        if s.incompleteRelevant {
+            degradedReasons.append("地圖不完整")
         }
-        let degraded = !s.precise
-            || s.distanceKind == "interval"
+        if !s.precise { degradedReasons.append("定位誤差") }
+        if s.distanceKind == "interval"
             || s.distanceKind == "unknown"
-            || s.distanceKind == "footEdge"
-            || (s.accuracyM ?? 0)
-                > RoadAhead.Parameters.gpsExtendMaxAccuracyM
-            || (s.headingAccuracyDeg ?? .infinity)
-                > RoadAhead.Parameters
-                    .headingExtendMaxAccuracyDeg
-            || s.sideDirection != nil
+            || s.distanceKind == "footEdge" {
+            degradedReasons.append("無法定距")
+        }
+        if (s.accuracyM ?? 0)
+            > RoadAhead.Parameters.gpsExtendMaxAccuracyM {
+            degradedReasons.append("定位精度不足")
+        }
+        if (s.headingAccuracyDeg ?? .infinity)
+            > RoadAhead.Parameters
+                .headingExtendMaxAccuracyDeg {
+            degradedReasons.append("朝向誤差")
+        }
+        if s.sideDirection != nil {
+            degradedReasons.append("側邊車路")
+        }
+        // 3) 在車道（＋不完整附加，不互斥）。
+        if s.onRoad || s.status == "onRoad" {
+            var reasons = ["在車道"]
+            if s.incompleteRelevant {
+                reasons.append("地圖不完整")
+            }
+            return make(
+                "⚠ 車路 開·"
+                    + reasons.joined(separator: "·")
+                    + " ⚙",
+                .unsafe, reasons, full)
+        }
+        // 4) 地圖不完整（relevant）優先於一般降級。
+        if s.incompleteRelevant,
+           s.status != "waiting" {
+            return make("⚠ 車路 開·地圖不完整 ⚙",
+                        .degraded, degradedReasons, full)
+        }
+        // 5) 狀態降級／原因短詞。
         switch s.status {
         case "waiting":
-            return RoadPillDisplay(
-                text: "車路 開·等待 ⚙", level: .degraded,
-                fullText: full)
+            let reason: String
+            switch s.waitingReason {
+            case "locating": reason = "定位中"
+            case "querying": reason = "查詢中"
+            case "backoff": reason = "退避中"
+            case "poorAccuracy": reason = "定位精度不足"
+            case "loadShed": reason = "降載中"
+            default: reason = "等待查詢"
+            }
+            var reasons = degradedReasons
+            if !reasons.contains(reason) {
+                reasons.append(reason)
+            }
+            // incompleteRelevant 在 waiting 亦進 pill。
+            return make(
+                "⚠ 車路 開·"
+                    + (s.incompleteRelevant
+                        ? "地圖不完整" : reason)
+                    + " ⚙",
+                .degraded, reasons, full)
         case "sideRoad":
-            return RoadPillDisplay(
-                text: "車路 開·側邊 ⚙", level: .degraded,
-                fullText: full)
-        case "poorGPS", "headingUnknown", "error":
-            return RoadPillDisplay(
-                text: "車路 開·降級 ⚙", level: .degraded,
-                fullText: full)
+            var reasons = degradedReasons
+            if !reasons.contains("側邊車路") {
+                reasons.append("側邊車路")
+            }
+            return make("⚠ 車路 開·側邊 ⚙", .degraded,
+                        reasons, full)
+        case "poorGPS":
+            return make("⚠ 車路 開·定位差 ⚙", .degraded,
+                        degradedReasons.isEmpty
+                            ? ["定位差"] : degradedReasons,
+                        full)
+        case "headingUnknown":
+            return make("⚠ 車路 開·朝向不明 ⚙",
+                        .degraded,
+                        degradedReasons.isEmpty
+                            ? ["朝向不明"] : degradedReasons,
+                        full)
+        case "error":
+            return make("⚠ 車路 開·查詢失敗 ⚙",
+                        .degraded,
+                        degradedReasons.isEmpty
+                            ? ["查詢失敗"] : degradedReasons,
+                        full)
         default:  // ok / noRoad
-            return degraded
-                ? RoadPillDisplay(
-                    text: "車路 開·降級 ⚙",
-                    level: .degraded, fullText: full)
-                : RoadPillDisplay(
-                    text: "車路 開 ⚙", level: .info,
-                    fullText: full)
+            if !degradedReasons.isEmpty {
+                return make(
+                    "⚠ 車路 開·"
+                        + degradedReasons[0] + " ⚙",
+                    .degraded, degradedReasons, full)
+            }
+            // 6) 已查詢且無降級：無 ⚠（有 ⚠ 必有
+            // 原因詞，不出現「⚠ 已查詢」）。
+            return make("車路 開·已查詢 ⚙", .info, [],
+                        full)
         }
     }
 
@@ -1582,6 +2261,14 @@ final class WarningEngine: ObservableObject {
             self.sideWallTracker.reset()
             self.sideWallSmoothed = SideWallDetector.Pair()
             self.pendingEntries = []
+            self.unknownCoverageBands = []
+            self.unknownMaxContinuousUnknownM = 0
+            self.unknownMaxContinuousUnknownLane = nil
+            self.unknownRejectedWideLaneBlock = false
+            self.unknownSaturatedNear = false
+            self.lastDetectionGeneration = nil
+            self.lastDetectionScorePath = nil
+            self.unknownConfirmation.reset(generation: 0)
         }
         // ready 旗標與已發布狀態窗口期誠實失效；仍在
         // swapping 才動，避免排隊的 Task 在載入完成
@@ -1633,20 +2320,39 @@ final class WarningEngine: ObservableObject {
     private var modelReloadQueued = false
     /// 派工背景成對載入（呼叫端已確認不在飛）：ready
     /// 先誠實清 false，換版窗口不宣稱舊模型就緒。
+    /// F1：首次載入（prepare）亦走此路——全量 hash/
+    /// compile/smoke/cpuOnly 重試全在 utility 背景，
+    /// 主執行緒只派工與回呼更新狀態，不堵首幀。
     private func dispatchModelLoad(
-        needDetector: Bool = true, needDepth: Bool = true) {
+        needDetector: Bool = true, needDepth: Bool = true,
+        origin: String = "background") {
         modelRetryInFlight = true
         modelLoadDispatchID += 1
         let dispatchID = modelLoadDispatchID
         detectorReady = false
         depthReady = false
+        let dispatchedAt = ProcessInfo.processInfo.systemUptime
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
             let loaded = self.loadModels(
                 needDetector: needDetector, needDepth: needDepth)
+            let backgroundMs = Int(
+                (ProcessInfo.processInfo.systemUptime
+                    - dispatchedAt) * 1000)
             Task { @MainActor in
                 self.applyModelLoadResult(
                     loaded, dispatchID: dispatchID)
+                let readyMs = self.prepareUptime > 0
+                    ? Int((ProcessInfo.processInfo.systemUptime
+                        - self.prepareUptime) * 1000) : -1
+                let line = "model load timing origin=\(origin)"
+                    + " backgroundMs=\(backgroundMs)"
+                    + " readyAfterPrepareMs=\(readyMs)"
+                    + " detectorReady=\(self.detectorReady)"
+                    + " depthReady=\(self.depthReady)"
+                    + " mainThreadBlocked=false"
+                Self.log.info("\(line, privacy: .public)")
+                WebDiagnostics.shared.log(line)
             }
         }
     }
@@ -1697,6 +2403,29 @@ final class WarningEngine: ObservableObject {
                   depthBackend != loaded.requestedBackend {
             reloadModelsFromStoreIfIdle()
         }
+        // 閒置橫幅同步（F1 背景載入完成回呼）：載入中
+        // 文案不可在成功/失敗後殘留；偵測中由 publish/
+        // watchdog 降級路徑接管，不在此覆寫。
+        if !isRunning {
+            if detectorReady {
+                if state.bannerText.contains("模型載入中")
+                    || state.bannerText.contains("模型未載入") {
+                    state = WarningState()
+                }
+            } else {
+                state.bannerText = modelRetryInFlight
+                    ? "⚠ 辨識模型載入中，無法確認前方是否安全"
+                    : "⚠ 辨識模型未載入，無法確認前方是否安全"
+                state.nearestSub = modelRetryInFlight
+                    ? "模型背景載入中，不會假裝能偵測"
+                    : "模型載入失敗"
+                        + (detectorLoadFailure.map {
+                            "（\($0)）" } ?? "")
+                        + "，不會假裝能偵測"
+            }
+            updatePiPWarningBanner()
+        }
+        noteModelServingState()
     }
 
     /// 深度後端載入結果 log（成功也要記）：selected（使用者
@@ -1745,8 +2474,11 @@ final class WarningEngine: ObservableObject {
     /// 任一顆再失敗同樣 unload 雙顆，bundled 亦失敗
     /// 回 (false, false) 誠實未就緒，絕不留一顆新版
     /// 配一顆舊版/bundled 服役。
-    /// 全量雜湊+compile 可能數秒，呼叫端須在背景執行緒
-    /// （prepare 首次載入除外，與原 loadBundled 同位置）。
+    /// 全量雜湊+compile+smoke 可能數秒，呼叫端一律須
+    /// 在背景執行緒（F1：prepare 首次載入亦走
+    /// dispatchModelLoad 背景派工，主執行緒不同步呼叫
+    /// 本函式）。已在此殼確認的下載元件與 bundled 只
+    /// 做介面驗證免 smoke；pending/殼試用必 smoke。
     nonisolated func loadModels(needDetector: Bool = true,
                                 needDepth: Bool = true)
         -> ModelLoadResult {
@@ -1793,7 +2525,8 @@ final class WarningEngine: ObservableObject {
                 .verifiedInstalledModels(components: [.detector]) {
                 detectorOK = detector.load(
                     modelURL: downloaded.detectorURL,
-                    version: "downloaded-\(downloaded.version)")
+                    version: "downloaded-\(downloaded.version)",
+                    interfaceOnly: downloaded.isConfirmed(.detector))
                 if detectorOK {
                     // detector 已證明即 confirm 該元件：
                     // 之後 bundled 相對深度失敗不撤銷此
@@ -1809,10 +2542,11 @@ final class WarningEngine: ObservableObject {
                 downloaded.lease?.release()
             }
             if !detectorOK {
-                detectorOK = detector.loadBundled()
+                detectorOK = detector.loadBundled(
+                    interfaceOnly: true)
             }
             let depthOK = depth.loadBundled(
-                backend: chosenBackend)
+                backend: chosenBackend, interfaceOnly: true)
             guard detectorOK, depthOK else {
                 detector.unload()
                 depth.unload()
@@ -1843,9 +2577,11 @@ final class WarningEngine: ObservableObject {
             // depth 首次嘗試已由 verified 記 attempted：
             // 成功雙 confirm，失敗/crash 下一程序隔離。
             let detectorOK = detector.load(
-                modelURL: downloaded.detectorURL, version: version)
+                modelURL: downloaded.detectorURL, version: version,
+                interfaceOnly: downloaded.isConfirmed(.detector))
             let depthOK = depth.load(
-                modelURL: downloaded.depthURL, version: version)
+                modelURL: downloaded.depthURL, version: version,
+                interfaceOnly: downloaded.isConfirmed(.depth))
             if detectorOK, depthOK {
                 ModelStore.confirmVersionHealthy(
                     downloaded.version,
@@ -1872,8 +2608,8 @@ final class WarningEngine: ObservableObject {
         // unload 雙顆回 (false, false)：成功的那顆
         // bundled 不得單獨服役、更不得與先前殘留
         // 的下載版混搭，誠實未就緒等 watchdog 重試。
-        let detectorOK = detector.loadBundled()
-        let depthOK = depth.loadBundled()
+        let detectorOK = detector.loadBundled(interfaceOnly: true)
+        let depthOK = depth.loadBundled(interfaceOnly: true)
         guard detectorOK, depthOK else {
             detector.unload()
             depth.unload()
@@ -2047,6 +2783,11 @@ final class WarningEngine: ObservableObject {
     private var lastMotionRestartAt: Date = .distantPast
     /// 模型背景重載進行中旗標（watchdog 用，主執行緒存取）。
     private var modelRetryInFlight = false
+    /// 啟動耗時診斷（F1）：prepare 起點/首幀時刻
+    /// （systemUptime）；handleFrame 非隔離讀寫，
+    /// busyLock 保護首幀一次性標記。
+    nonisolated(unsafe) private var prepareUptime: TimeInterval = 0
+    nonisolated(unsafe) private var firstFrameUptime: TimeInterval = 0
     /// watchdog 重試節流（第2輪A P1-19）：模型/通道載入失敗
     /// 定期重試，不是一次失敗永久降級。
     private var lastModelRetryAt: Date = .distantPast
@@ -2223,6 +2964,27 @@ final class WarningEngine: ObservableObject {
     /// truncated 不含此因而完全沉默。存在即降級＋擋
     /// 方向（落差可能在任一側漏檢），同上生命週期。
     nonisolated(unsafe) private var unknownDropOffUnevaluable = false
+    /// Q5/Q6 掃描記帳快取（同生命週期）：分帶覆蓋、
+    /// 連續 unknown、被拒寬塊/近距飽和，隨 publish
+    /// 進 CoverageAssessment/降級揭露。
+    nonisolated(unsafe) private var unknownCoverageBands:
+        [DepthEstimator.DepthCoverageBand] = []
+    nonisolated(unsafe) private var unknownMaxContinuousUnknownM:
+        Double = 0
+    nonisolated(unsafe) private var unknownMaxContinuousUnknownLane:
+        String? = nil
+    nonisolated(unsafe) private var unknownRejectedWideLaneBlock =
+        false
+    nonisolated(unsafe) private var unknownSaturatedNear = false
+    /// Q6 世代/score-path 切換偵測（inferenceQueue）：
+    /// 切換即清 tracks/snapshot/pending/saturation，
+    /// 舊確認不沿用；late results 另以 generation 把關。
+    nonisolated(unsafe) private var lastDetectionGeneration: Int?
+    nonisolated(unsafe) private var lastDetectionScorePath: String?
+    nonisolated(unsafe) private var unknownConfirmation =
+        DistinctCaptureConfirmation()
+    nonisolated(unsafe) private var lastProcessFrameT:
+        TimeInterval?
     /// 側牆平滑器與最近平滑結果（inferenceQueue 存取）：
     /// 每張新深度圖更新一次，同圖多幀不重複計入 5 幀窗。
     nonisolated(unsafe) private var sideWallTracker = SideWallTracker()
@@ -2237,7 +2999,8 @@ final class WarningEngine: ObservableObject {
     nonisolated(unsafe) private var pendingEntries:
         [(superClass: SuperClass, bbox: CGRect, count: Int,
           t: TimeInterval, firstT: TimeInterval,
-          firstArea: Double)] = []
+          firstArea: Double,
+          confirmation: DistinctCaptureConfirmation)] = []
     /// fps 上限節流（busyLock 保護）：推論再快也不超過上限，
     /// 省電/降熱；過熱時上限再降（見 handleFrame）。
     nonisolated(unsafe) private var lastAcceptedFrameUptime: TimeInterval = 0
@@ -2383,10 +3146,22 @@ final class WarningEngine: ObservableObject {
             self.refreshAuthorizationGuidance()
             self.refreshAutoSpeedIdleStatusText()
         }
+        // probe 完成/錯誤回報協調者：仍未決定即退回
+        // pending＋probe 失敗，awaiting 即時解除、
+        // 「授權步態」重試按鈕恢復（不卡 awaiting
+        // 等逾時）；已授權/已拒絕清該項。SpeedFusion
+        // 隨後另發 onMotionStateChange 刷新文案。
+        speedFusion.onMotionProbeFinished = { [weak self] in
+            guard let self else { return }
+            self.authorizationCoordinator
+                .noteMotionProbeFinished(
+                    context: self.authorizationContext)
+        }
         // 冷啟動 persisted-on：不自動跳授權框、不登記
         // pending；guidance 純推導（拒絕/精確關閉有
-        // 設定按鈕、motion notDetermined 有「授權
-        // 步態」按鈕打破跨 session 迴圈）。
+        // 設定按鈕、定位未決定有「授權定位」按鈕、
+        // motion notDetermined 有「授權步態」按鈕，
+        // 皆打破跨 session 迴圈）。
         if roadAheadEnabled {
             roadAheadService.refreshAuthorizationGuidance()
         }
@@ -2410,6 +3185,10 @@ final class WarningEngine: ObservableObject {
         // 冷啟動文案由 guidance 推導，不寫死。
         refreshAutoSpeedIdleStatusText()
         refreshSettingsSnapshot()
+        // Q6：deferred retry 設定（啟動掃 retained
+        // staging；回前景/停止偵測再觸發）。
+        configureModelDeferredRetry()
+        noteModelServingState()
         // 生命週期 fail-closed 觀察者在 init 就裝（不依賴
         // ContentView 掛載/scenePhase）：inactive 暫停、
         // 背景暫停＋armed 洩漏清理＋no-start watchdog、
@@ -2756,6 +3535,8 @@ final class WarningEngine: ObservableObject {
     func prepare() {
         guard !prepared else { return }
         prepared = true
+        let prepareStart = ProcessInfo.processInfo.systemUptime
+        prepareUptime = prepareStart
         camera.onInterruption = { [weak self] interrupted, reason in
             Task { @MainActor in
                 guard let self else { return }
@@ -2864,14 +3645,21 @@ final class WarningEngine: ObservableObject {
         // PiP 事件接線在 pipController() lazy 建立時完成
         // （預設關不建 controller）；生命週期觀察者在 init
         // 已裝，不依賴 prepare/ContentView 掛載。
-        // 下載版優先、bundled 備援（loadModels）；失敗保留
-        // 舊模型（第4輪A P1-2）：ready 反映「有可用模型」，
-        // 不可因重載失敗把能用的偵測/深度宣稱未載入。
-        let loadedModels = loadModels()
-        detectorReady = loadedModels.detector && detector.isReady
-        detectorLoadFailure = detectorReady
-            ? nil : detector.lastLoadFailureReason
-        depthReady = loadedModels.depth && depth.isReady
+        // F1：首次模型載入走背景派工，不在主執行緒同步
+        // loadModels（全量 hash/compile/smoke/cpuOnly
+        // 重試堵首幀被 watchdog 殺/全黑閃退）。ready
+        // 誠實 false、UI 先顯示，完成回呼
+        // applyModelLoadResult 更新狀態。已載入且後端
+        // 相符（reload 先行）只同步旗標不重載；在飛不
+        // 重複派工。
+        if detector.isReady, depth.isReady,
+           depth.loadedBackend == depthBackend {
+            detectorReady = true
+            detectorLoadFailure = nil
+            depthReady = true
+        } else if !modelRetryInFlight {
+            dispatchModelLoad(origin: "prepare")
+        }
         // P0 #10：震動運行中失效（被系統停掉/播放失敗）立即回報降級，
         // 不等下一幀 publish 才撤綠；每幀 degraded 清單另持續呈現。
         haptics.setFailureHandler { [weak self] in
@@ -2933,12 +3721,27 @@ final class WarningEngine: ObservableObject {
             }
         }
         if !detectorReady {
-            state.bannerText = "⚠ 辨識模型未載入，無法確認前方是否安全"
-            state.nearestSub = "模型載入失敗"
-                + (detectorLoadFailure.map { "（\($0)）" } ?? "")
-                + "，不會假裝能偵測"
+            // 載入中與載入失敗分明：背景載入未完成只
+            // 誠實標載入中，不宣稱失敗、更不宣稱就緒。
+            state.bannerText = modelRetryInFlight
+                ? "⚠ 辨識模型載入中，無法確認前方是否安全"
+                : "⚠ 辨識模型未載入，無法確認前方是否安全"
+            state.nearestSub = modelRetryInFlight
+                ? "模型背景載入中，不會假裝能偵測"
+                : "模型載入失敗"
+                    + (detectorLoadFailure.map { "（\($0)）" } ?? "")
+                    + "，不會假裝能偵測"
             updatePiPWarningBanner()
         }
+        let prepareMs = Int(
+            (ProcessInfo.processInfo.systemUptime
+                - prepareStart) * 1000)
+        let line = "prepare timing prepareMs=\(prepareMs)"
+            + " modelLoadInFlight=\(modelRetryInFlight)"
+            + " detectorReady=\(detectorReady)"
+            + " depthReady=\(depthReady)"
+        Self.log.info("\(line, privacy: .public)")
+        WebDiagnostics.shared.log(line)
     }
 
     /// stop/start 姿態清理（P0）：舊 session 的樣本環與
@@ -3036,6 +3839,14 @@ final class WarningEngine: ObservableObject {
         if !arWallEnabled,
            depth.loadedBackend != depthBackend {
             reloadModelsFromStoreIfIdle()
+        } else if !arWallEnabled, !modelRetryInFlight,
+                  !detectorReady
+                    || (depthOn && !depthReady) {
+            // F1：啟動偵測時模型未 ready（prepare 背景
+            // 載入失敗/未派工）只背景補派工、誠實降級
+            // 等待，不同步堵主執行緒；在飛不重複派工，
+            // 完成回呼更新 ready，watchdog 另節流重試。
+            dispatchModelLoad(origin: "start")
         }
         camera.prepare()   // 授權後重試組裝（prepare 成功才 latch）
         // P0 #10：prepare latch 後震動偶發失敗永不重試是假通道；
@@ -3130,6 +3941,7 @@ final class WarningEngine: ObservableObject {
             refreshSettingsSnapshot()
             degradedReasons = ["ARKit 牆面模式：YOLO/深度/PiP 已暫停，未偵測到平面不代表無牆"]
             directionBlockedReasons = degradedReasons
+            noteDetectionRunningState(true)
             arWallSessionActive = true
             arWallTrackingNormal = false
             arWallLastReadingUptime = nil
@@ -3141,6 +3953,7 @@ final class WarningEngine: ObservableObject {
         }
         camera.start()
         isRunning = true
+        noteDetectionRunningState(true)
         refreshSettingsSnapshot()
         // PiP 開關開啟才武裝浮窗（關閉時完全不建 controller）；
         // armPiPIfEnabled 先啟用多工相機、attach PiP preview
@@ -3313,8 +4126,10 @@ final class WarningEngine: ObservableObject {
         RunLoop.main.add(watchdogTimer, forMode: .common)
         watchdog = watchdogTimer
         if !detectorReady {
-            applyNotReady("辨識模型未載入"
-                + (detectorLoadFailure.map { "：\($0)" } ?? ""))
+            applyNotReady(modelRetryInFlight
+                ? "辨識模型載入中"
+                : "辨識模型未載入"
+                    + (detectorLoadFailure.map { "：\($0)" } ?? ""))
         } else {
             state = WarningState(level: .degraded,
                                  bannerText: "⚠ 偵測啟動中，等待第一幀結果",
@@ -3404,6 +4219,7 @@ final class WarningEngine: ObservableObject {
         // 清 armed 洩漏、背景保留路徑 refresh 暫停卡片），
         // failed/dismissed 文案保留。
         guard isRunning else {
+            noteDetectionRunningState(false)
             speedFusion.stop()
             roadAheadService.stop()
             // 未在跑重複 stop 亦清姿態：殘留樣本/tilt 不可
@@ -3456,6 +4272,8 @@ final class WarningEngine: ObservableObject {
         if !previewFrozen { previewFrozen = true }   // 串流已停，維持遮罩
         lastDangerAt = .distantPast
         isRunning = false
+        // 停止偵測觸發 retained staging deferred retry。
+        noteDetectionRunningState(false)
         refreshSettingsSnapshot()
         // 使用者主動停止/切背景（suspendForBackground 走 stop）不發
         // 暫停或恢復訊號：停止是使用者自己的動作，不是警告失效。
@@ -3536,6 +4354,14 @@ final class WarningEngine: ObservableObject {
             self.sideWallTracker.reset()
             self.sideWallSmoothed = SideWallDetector.Pair()
             self.pendingEntries = []
+            self.unknownCoverageBands = []
+            self.unknownMaxContinuousUnknownM = 0
+            self.unknownMaxContinuousUnknownLane = nil
+            self.unknownRejectedWideLaneBlock = false
+            self.unknownSaturatedNear = false
+            self.lastDetectionGeneration = nil
+            self.lastDetectionScorePath = nil
+            self.unknownConfirmation.reset(generation: 0)
             self.frameTimes = []   // fps 不跨 session 沿用（P1-5）
         }
     }
@@ -4045,8 +4871,27 @@ final class WarningEngine: ObservableObject {
                   _ kind: PiPRoadLabelKind,
                   short: String? = nil)
             -> PipRoadDisplay {
-            PipRoadDisplay(
-                label: label, shortLabel: short ?? label,
+            // Q5：PiP label 消費 roadPill 同組 reason
+            // （incompleteRelevant 附加不互斥；
+            // incompleteFar 不進 label）。有標籤才
+            // 附加，無標籤（精確無路）不因 far 噪音；
+            // relevant 時精確無路亦須明示不完整。
+            var label = label
+            var short = short ?? label
+            var kind = kind
+            if s.incompleteRelevant {
+                if label == nil {
+                    label = "車路地圖不完整·未提示≠無路"
+                    short = "車路不完整"
+                } else if !(label?.contains("不完整")
+                            ?? false) {
+                    label = (label ?? "") + "·地圖不完整"
+                    short = (short ?? "") + "·不完整"
+                }
+                if kind == .info { kind = .degraded }
+            }
+            return PipRoadDisplay(
+                label: label, shortLabel: short,
                 fullText: label == nil ? nil : s.statusText,
                 kind: kind, expiresAtUptime: expires,
                 fresh: true)
@@ -4219,35 +5064,21 @@ final class WarningEngine: ObservableObject {
         guard pipEnabled, let pip,
               pipPhase == .armed || pipPhase == .active
         else { return }
-        // 走廊覆蓋閘門（藍帶宣稱）：gateReady 只代表傾角
-        // 閘門通過，降級中（深度關閉/過期/未掃描、盲區
-        // 過大、未校準、fps 過慢等 degradedReasons 非空）
-        // 仍為 true——只看它 PiP 會畫滿藍帶暗示走廊已全
-        // 偵測。藍帶另須：無降級＋深度開且新鮮＋盲區
-        // ≤danger 半徑＋可見橫向範圍在 danger 距離覆蓋
-        // ±coverageHalf、3m/6m 覆蓋走廊半寬（逐側帶號，
-        // roll 側偏不漏判；算不出即不宣稱）。
+        // 走廊覆蓋閘門（藍帶宣稱，Q5 單一真相）：
+        // coverageReadyNow = publish CoverageAssessment
+        // 完整覆蓋（幾何 1.2–6m 全平面 ±0.6m＋深度
+        // 分帶無結構性破洞）＋新鮮＋degraded 空。
+        // 主介面/DTO/JS 同 predicate，不在此重算
+        // 幾何（舊版 PiP 只驗 3/6m ±0.3m、publish
+        // 只驗 1.2m，低高度假藍/假綠來源）。
+        // PiPController（Q7）消費 PiPRadarState
+        // .coverageReady 欄位畫實心藍帶；false 時
+        // visible-unconfirmed 斜紋由顯示層處理。
+        // caution/danger 障礙存在不擋藍帶（覆蓋
+        // 完整仍可藍，障礙標記中斷呈現）。
         let pipGeo = geometrySnapshot()
         let pipTiltDeg = tiltDeg, pipRollDeg = rollDeg
-        func visibleCovers(_ distM: Double,
-                           _ halfM: Double) -> Bool {
-            guard let range = pipGeo.visibleLatRangeM(
-                atForwardM: distM, tiltDeg: pipTiltDeg,
-                rollDeg: pipRollDeg) else { return false }
-            return range.left <= -halfM && range.right >= halfM
-        }
-        let coverageReady = state.gateReady && isRunning
-            && stateAgeMs <= 700
-            && degradedReasons.isEmpty
-            && depthOn && depthFresh
-            && blindZoneM.isFinite && blindZoneM > 0
-            && blindZoneM <= GroundGeometry.dangerDistM
-            && visibleCovers(GroundGeometry.dangerDistM,
-                             GroundGeometry.coverageHalfWidthM)
-            && visibleCovers(3.0,
-                             GroundGeometry.corridorHalfWidthM)
-            && visibleCovers(6.0,
-                             GroundGeometry.corridorHalfWidthM)
+        let coverageReady = coverageReadyNow
         // 可見地面多邊形（同 WebBridge bev.visiblePolygon
         // 逐列 0.2m 保守內縮、封頂 6m）：PiP 藍帶與距離圈
         // 裁到此環內，不以矩形藍帶假覆蓋近盲區/roll 側邊
@@ -4741,6 +5572,10 @@ final class WarningEngine: ObservableObject {
         // 當下仍 inactive，取消了又卡 inactive 會無到期停。
         if UIApplication.shared.applicationState == .active {
             cancelInactiveGrace()
+            // Q6 回前景：deferred retry 掃 retained
+            // staging（偵測中 ModelStore 內部不搶）。
+            configureModelDeferredRetry()
+            noteModelServingState()
         }
         if isRunning {
             if pipBackgroundContinuationActive
@@ -5232,6 +6067,28 @@ final class WarningEngine: ObservableObject {
             generation: currentGeneration(),
             cameraGeneration: info.generation,
             launchEpoch: info.launchEpoch)
+        // 首幀耗時（F1 一次性）：prepare 後多久收到首幀、
+        // 當下模型 ready 與否，查證 UI/首幀不被載入堵住。
+        busyLock.lock()
+        let isFirstFrame = firstFrameUptime == 0
+        if isFirstFrame {
+            firstFrameUptime =
+                ProcessInfo.processInfo.systemUptime
+        }
+        let firstFrameAt = firstFrameUptime
+        let prepareAt = prepareUptime
+        busyLock.unlock()
+        if isFirstFrame {
+            let line = "first frame timing"
+                + " afterPrepareMs="
+                + "\(prepareAt > 0 ? Int((firstFrameAt - prepareAt) * 1000) : -1)"
+                + " detectorReady=\(detector.isReady)"
+                + " depthReady=\(depth.isReady)"
+            Self.log.info("\(line, privacy: .public)")
+            Task { @MainActor in
+                WebDiagnostics.shared.log(line)
+            }
+        }
         busyLock.lock()
         if inferenceBusy { busyLock.unlock(); return }
         // fps 上限：推論再快也不超過 12fps（步行警告不需要更高，
@@ -5527,6 +6384,19 @@ final class WarningEngine: ObservableObject {
             }
             return
         }
+        // Q6 late-result generation 把關：batch 世代
+        // 與 Detector 現行世代不符（推論中換模型/
+        // path）整批丟棄，不進追蹤（Detector 內亦
+        // 把關，此為警告層第二道）。
+        if let detectedBatch,
+           detectedBatch.generation != detector.loadGeneration {
+            Task { @MainActor in
+                guard self.currentGeneration() == frame.generation,
+                      self.isRunning else { return }
+                self.applyNotReady("模型切換中，警告暫停")
+            }
+            return
+        }
         guard let detectedBatch else {
             // P0：推論失敗 != 前方無障礙，fail-closed。舊 generation 的
             // 失敗也不可打掉新 session 的狀態。
@@ -5605,6 +6475,62 @@ final class WarningEngine: ObservableObject {
         // 候選過多截斷再 OR 進來，不可沉默，隨 publish
         // 降級+擋方向。
         var obstacleSaturated = detectedBatch.saturated
+            || detectedBatch.detections.contains(where: \.saturated)
+        // Q6 generation/backend/score-path 切換清
+        // tracks/pending/unknown/saturation（深度
+        // snapshot 由 beginModelSwap 清）：舊模型
+        // 確認/遲滯不沿用到新世代，本幀候選以
+        // provisional/新 track 重新確認。
+        if let lastGen = lastDetectionGeneration,
+           lastGen != detectedBatch.generation
+            || (lastDetectionScorePath != nil
+                && lastDetectionScorePath
+                    != detectedBatch.scorePath) {
+            tracks = []
+            pendingEntries = []
+            unknownTracks = []
+            unknownCoast = []
+            unknownCached = []
+            unknownScanSaturated = false
+            unknownLaneUnevaluableLeft = false
+            unknownLaneUnevaluableRight = false
+            unknownSidePlaneBlockedLeft = false
+            unknownSidePlaneBlockedRight = false
+            unknownDropOffUnevaluable = false
+            unknownCoverageBands = []
+            unknownRejectedWideLaneBlock = false
+            unknownSaturatedNear = false
+            unknownConfirmation.reset(
+                generation: detectedBatch.generation)
+        }
+        lastDetectionGeneration = detectedBatch.generation
+        lastDetectionScorePath = detectedBatch.scorePath
+        // 幀間隔（遲滯時間天花板用）：低 fps 時
+        // 幀數門檻換算時間上限，不砍相機幀率。
+        let frameInterval = lastProcessFrameT.map {
+            now - $0
+        } ?? 0.1
+        lastProcessFrameT = now
+        func effectiveFrames(_ frames: Int,
+                             ceilingSeconds: Double) -> Int {
+            guard frameInterval > 0.05,
+                  frameInterval.isFinite else {
+                return max(1, frames)
+            }
+            return min(max(1, frames),
+                       max(1, Int(ceil(
+                           ceilingSeconds / frameInterval))))
+        }
+        // trigger 3 幀在 4fps = 0.75s 延遲：天花板
+        // 0.45s → 2 幀；cancel 5 幀天花板 0.9s
+        // （與 coastSeconds 同窗）；熱參數仍為上限，
+        // 高 fps 行為不變。
+        let effectiveTriggerFrames = effectiveFrames(
+            snap.hot.warningTriggerFrames,
+            ceilingSeconds: 0.45)
+        let effectiveCancelFrames = effectiveFrames(
+            snap.hot.warningCancelFrames,
+            ceilingSeconds: TrackingConfig.coastSeconds)
         // P0 #6：盲區與傾角感知過濾下限同源於本幀 geo，迴圈外算一次。
         // 最遠保留 10m（v24 distMax）：7–10m 先建歷史，
         // 快速接近目標進警告區時已有 track，不冷啟動遲到。
@@ -6052,29 +6978,28 @@ final class WarningEngine: ObservableObject {
             let predicted = track.kalman?.predictedBox(at: now)
                 ?? track.bbox
             for (ci, cand) in candidates.enumerated() {
-                let sameClass = cand.det.superClass == track.superClass
-                    || (!track.fineLabel.isEmpty
-                        && cand.det.fineLabel == track.fineLabel)
-                let centerDist = hypot(
-                    Double(cand.det.bbox.midX - predicted.midX),
-                    Double(cand.det.bbox.midY - predicted.midY))
-                var v = max(iou(predicted, cand.det.bbox),
-                            iou(track.bbox, cand.det.bbox) * 0.9)
-                // IoS 只在中心接近時計入，避免小框落在寬車框內
-                // 被誤併為同一物。
-                // IoU 尺寸/類別（第5輪P1）：中心門檻隨框
-                // 尺寸縮放（大框中心可移更多）；跨類別分數
-                // 折減，貪婪排序不讓異類強重疊搶走同類配對。
-                let centerTol = 0.2 + 0.5 * max(
-                    Double(predicted.width),
-                    Double(cand.det.bbox.width))
-                if centerDist <= centerTol {
-                    v = max(v, ios(predicted, cand.det.bbox) * 0.65)
+                // Q6 TrackAssociationPolicy（provisional/
+                // track 共用）：IoS 只准同 fine label＋
+                // 面積比＋中心接近；同 superclass 異
+                // fine 只看 IoU；跨類別不靠 containment
+                // 搶 track。預測框為主、原框折減為輔。
+                let predictedScore =
+                    TrackAssociationPolicy.associationScore(
+                        trackBox: predicted,
+                        trackFineLabel: track.fineLabel,
+                        trackSuperClass: track.superClass,
+                        detection: cand.det)
+                let rawScore =
+                    TrackAssociationPolicy.associationScore(
+                        trackBox: track.bbox,
+                        trackFineLabel: track.fineLabel,
+                        trackSuperClass: track.superClass,
+                        detection: cand.det)
+                let v = max(predictedScore ?? 0,
+                            (rawScore ?? 0) * 0.9)
+                if v >= TrackingConfig.iouThreshold {
+                    pairs.append((v, ti, ci))
                 }
-                if !sameClass { v *= 0.85 }
-                let threshold = sameClass
-                    ? TrackingConfig.iouThreshold : 0.45
-                if v >= threshold { pairs.append((v, ti, ci)) }
             }
         }
         pairs.sort { $0.iou > $1.iou }
@@ -6187,7 +7112,7 @@ final class WarningEngine: ObservableObject {
                     // 且非豁免（danger/裁切/貼臉/極近）時等級壓
                     // clear——障礙仍進清單擋車道/擋綠，只延遲
                     // 聲震警告，不延遲存在。danger 永不被遲滯壓。
-                    if seenCount < snap.hot.warningTriggerFrames,
+                    if seenCount < effectiveTriggerFrames,
                        lvl == .caution,
                        !cand.bottomClipped, !cand.det.tooClose,
                        cand.det.superClass != .vehicle,
@@ -6277,7 +7202,10 @@ final class WarningEngine: ObservableObject {
                         _ p: (superClass: SuperClass, bbox: CGRect,
                               count: Int, t: TimeInterval,
                               firstT: TimeInterval,
-                              firstArea: Double)) -> Double? {
+                              firstArea: Double,
+                              confirmation:
+                                DistinctCaptureConfirmation))
+                            -> Double? {
                         let v = iou(p.bbox, cand.det.bbox)
                         if v >= 0.45
                             || (p.superClass == cand.det.superClass
@@ -6330,7 +7258,22 @@ final class WarningEngine: ObservableObject {
                                 cand.det, nearM: nearEvidenceM)
                             continue
                         }
-                        pendingEntries[idx].count += 1
+                        // Q6 confirmation 只認 distinct
+                        // captureT：同圖重送不灌計數，
+                        // generation 切換重置。
+                        guard pendingEntries[idx].confirmation
+                            .register(
+                                captureT: captureNow,
+                                generation:
+                                    detectedBatch.generation)
+                        else {
+                            emitProvisional(
+                                seenCount:
+                                    pendingEntries[idx].count)
+                            continue
+                        }
+                        pendingEntries[idx].count =
+                            pendingEntries[idx].confirmation.count
                         pendingEntries[idx].bbox = cand.det.bbox
                         pendingEntries[idx].t = now
                         // 連續 triggerFrames 幀確認才建 track
@@ -6340,8 +7283,8 @@ final class WarningEngine: ObservableObject {
                         // （danger 鄰域須有 coast 保護，不等 3 幀）。
                         guard pendingEntries[idx].count
                                 >= (lowConfidenceClipped
-                                    ? min(2, snap.hot.warningTriggerFrames)
-                                    : snap.hot.warningTriggerFrames) else {
+                                    ? min(2, effectiveTriggerFrames)
+                                    : effectiveTriggerFrames) else {
                             emitProvisional(
                                 seenCount: pendingEntries[idx].count)
                             continue
@@ -6351,11 +7294,17 @@ final class WarningEngine: ObservableObject {
                         seedFirstArea = pendingEntries[idx].firstArea
                         pendingEntries.remove(at: idx)
                     } else {
+                        var confirmation =
+                            DistinctCaptureConfirmation()
+                        confirmation.register(
+                            captureT: captureNow,
+                            generation: detectedBatch.generation)
                         pendingEntries.append((
                             cand.det.superClass, cand.det.bbox, 1,
                             now, now,
                             Double(cand.det.bbox.width
-                                   * cand.det.bbox.height)))
+                                   * cand.det.bbox.height),
+                            confirmation))
                         emitProvisional()
                         continue
                     }
@@ -6445,7 +7394,7 @@ final class WarningEngine: ObservableObject {
                             || cand.det.tooClose
                             || cand.bottomClipped {
                             emitProvisional(
-                                seenCount: snap.hot.warningTriggerFrames)
+                                seenCount: effectiveTriggerFrames)
                         }
                     }
                     if let victim {
@@ -6486,7 +7435,7 @@ final class WarningEngine: ObservableObject {
                 if seedHits > 1 {
                     for _ in 1..<seedHits {
                         track.hysteresis.observeSeen(
-                            triggerFrames: snap.hot.warningTriggerFrames,
+                            triggerFrames: effectiveTriggerFrames,
                             immediate: false)
                     }
                 }
@@ -6935,14 +7884,44 @@ final class WarningEngine: ObservableObject {
             // 聲震等級；豁免立即觸發 = danger/貼臉/裁切/近距
             // (≤3.5m)/實測短 TTC，遲滯永不遲到危險。未啟動時
             // caution 壓 clear，障礙仍在清單擋車道/擋綠/雷達。
-            let hysteresisImmediate = level == .danger
-                || cand.det.superClass == .vehicle
-                || cand.det.tooClose || cand.bottomClipped
-                || (dist ?? 99) <= 3.5
-                || (ttcIsMeasured && (ttc ?? 99) <= 2.0)
+            // Q6 VehicleHysteresisPolicy：車輛須走廊內
+            // ＋距離/TTC＋closing/growing＋信心才
+            // immediate，停放車不豁免；非車輛維持
+            // danger/貼臉/裁切/近距/短 TTC 豁免。
+            let areaNowForPolicy = Double(
+                cand.det.bbox.width * cand.det.bbox.height)
+            let growingForPolicy = track.firstArea > 0
+                && areaNowForPolicy > track.firstArea * 1.25
+                || track.scaleRate > 0.05
+            let vehicleImmediate =
+                VehicleHysteresisPolicy.immediate(
+                    fineLabel: cand.det.fineLabel,
+                    superClass: cand.det.superClass,
+                    inCorridor: inCorridor,
+                    distanceM: dist,
+                    ttcSeconds: ttcIsMeasured ? ttc : nil,
+                    closing: closingRate > 0.3,
+                    growing: growingForPolicy,
+                    confidence: cand.det.score,
+                    enterThreshold: Self
+                        .effectiveEnterThreshold(
+                            cand.det, hot: snap.hot),
+                    tooClose: cand.det.tooClose
+                        || cand.bottomClipped)
+            let hysteresisImmediate = vehicleImmediate
+                || (cand.det.superClass != .vehicle
+                    && (level == .danger
+                        || cand.det.tooClose
+                        || cand.bottomClipped
+                        || (dist ?? 99) <= 3.5
+                        || (ttcIsMeasured
+                            && (ttc ?? 99) <= 2.0)))
+            // distinct captureT 版：同圖重送不增計數。
             let warningActive = track.hysteresis.observeSeen(
-                triggerFrames: snap.hot.warningTriggerFrames,
-                immediate: hysteresisImmediate)
+                triggerFrames: effectiveTriggerFrames,
+                immediate: hysteresisImmediate,
+                captureT: captureNow,
+                generation: detectedBatch.generation)
             if !warningActive, level == .caution {
                 level = .clear
             }
@@ -7100,15 +8079,18 @@ final class WarningEngine: ObservableObject {
         where !emittedTrackIDs.contains(tracks[ti].id) {
             // 每個 evaluable 幀未關聯即記一消失幀（遲滯取消計數）。
             tracks[ti].hysteresis.observeMissed(
-                cancelFrames: snap.hot.warningCancelFrames)
+                cancelFrames: effectiveCancelFrames)
             let track = tracks[ti]
             // 發出上限取預測/取消兩參數大者：cancel>predict 時
             // 警告撐到取消幀、predict>cancel 時取消後只剩
             // 預測存在（等級壓 clear，見 append 前），兩參數
             // 各自有效、互不遮蔽。
+            // predict 幀數由下方 coastSeconds 時間
+            // 天花板封頂（低 fps 不拉長鬼影），cancel
+            // 用 effectiveCancelFrames 時間換算。
             guard track.hysteresis.missedFrames
                     <= max(snap.hot.predictMissFrames,
-                           snap.hot.warningCancelFrames),
+                           effectiveCancelFrames),
                   now - track.lastSeen
                     <= TrackingConfig.coastSeconds,
                   var coasted = track.lastObstacle else { continue }
@@ -7222,7 +8204,7 @@ final class WarningEngine: ObservableObject {
             // 即使預測撐框未到期也只剩 clear 存在標記。
             if !track.hysteresis.active,
                track.hysteresis.missedFrames
-                   > snap.hot.warningCancelFrames,
+                   > effectiveCancelFrames,
                coasted.level == .caution {
                 coasted.level = .clear
             }
@@ -7448,10 +8430,37 @@ final class WarningEngine: ObservableObject {
                 // 車道淨空檢查為部分緩解）。
                 let sideLaneInsufficient = !scan.laneEvaluableLeft
                     || !scan.laneEvaluableRight
+                // Q6 消費 rejectedWideLaneBlock/
+                // saturatedNear/saturated：被拒寬塊與
+                // 近距飽和進飽和揭露，不沉默當淨空。
                 let otherScanSaturated = scan.hasDropOffCandidate
                     || scan.stripRemainderDiscarded
+                    || scan.rejectedWideLaneBlock
+                    || scan.saturatedNear
                     || unknowns.count >= 8
                     || (scan.truncated && !sideLaneInsufficient)
+                if !scan.coverageBands.isEmpty {
+                    unknownCoverageBands = scan.coverageBands
+                    unknownMaxContinuousUnknownM =
+                        scan.maxContinuousUnknownM
+                    unknownMaxContinuousUnknownLane =
+                        scan.maxContinuousUnknownLane
+                }
+                if scan.evaluable {
+                    unknownRejectedWideLaneBlock =
+                        scan.rejectedWideLaneBlock
+                    unknownSaturatedNear = scan.saturatedNear
+                    // confirmation 只認 distinct
+                    // captureT（掃描閘門外第二道）。
+                    _ = unknownConfirmation.register(
+                        captureT: scan.captureT,
+                        generation: scan.generation)
+                } else if scan.rejectedWideLaneBlock
+                    || scan.saturatedNear {
+                    unknownRejectedWideLaneBlock = true
+                    unknownSaturatedNear =
+                        unknownSaturatedNear || scan.saturatedNear
+                }
                 if scan.evaluable {
                     unknownScanSaturated = otherScanSaturated
                     unknownLaneUnevaluableLeft =
@@ -8021,6 +9030,15 @@ final class WarningEngine: ObservableObject {
                          sidePlaneBlockedRight:
                              unknownSidePlaneBlockedRight,
                          dropOffUnevaluable: unknownDropOffUnevaluable,
+                         coverageBands: unknownCoverageBands,
+                         maxContinuousUnknownM:
+                             unknownMaxContinuousUnknownM,
+                         maxContinuousUnknownLane:
+                             unknownMaxContinuousUnknownLane,
+                         rejectedWideLaneBlock:
+                             unknownRejectedWideLaneBlock,
+                         depthSaturatedNear:
+                             unknownSaturatedNear,
                          frameTilt: snap.tilt, frameRoll: snap.roll,
                          frameYaw: snap.yaw,
                          frameYawRate: snap.yawRate,
@@ -8516,6 +9534,12 @@ final class WarningEngine: ObservableObject {
                          sidePlaneBlockedLeft: Bool = false,
                          sidePlaneBlockedRight: Bool = false,
                          dropOffUnevaluable: Bool = false,
+                         coverageBands:
+                             [DepthEstimator.DepthCoverageBand] = [],
+                         maxContinuousUnknownM: Double = 0,
+                         maxContinuousUnknownLane: String? = nil,
+                         rejectedWideLaneBlock: Bool = false,
+                         depthSaturatedNear: Bool = false,
                          frameTilt: Double? = nil,
                          frameRoll: Double? = nil,
                          frameYaw: Double? = nil,
@@ -8669,8 +9693,12 @@ final class WarningEngine: ObservableObject {
                 ? "手機後仰，後鏡頭沒有朝向路面，警告暫停"
                 : effTilt < 50 ? "角度太低，請把手機立起來，警告暫停"
                 : "角度太直，警告暫停"
-            degradedReasons = [reason]
-            directionBlockedReasons = [reason]
+            setDegradedItems(DegradedReasonClassifier.items(
+                texts: [reason],
+                directionBlockedTexts: [reason]))
+            coverageAssessment = CoverageAssessment(
+                degraded: degradedReasonItems,
+                directionBlocked: degradedReasonItems)
             sideWalls = SideWallDetector.Pair()
             warnTargetId = nil; nearestId = nil
             state = WarningState(level: .degraded,
@@ -8684,6 +9712,7 @@ final class WarningEngine: ObservableObject {
             // 清鎖，鎖保留至自然到期。
             expireDirectionLockIfStale()
             updatePiPWarningBanner()   // 傾角降級同步浮窗橫幅
+            noteAccessibilityDegradedState()
             // P0 #9：轉入暫停發一次非視覺訊號（內把關不重發）。
             signalPausedIfNeeded()
             return
@@ -8783,9 +9812,9 @@ final class WarningEngine: ObservableObject {
         // 落差不可評估可能任一側漏檢，降級＋全擋方向。
         let laneScanUsable = depthOn && depthFreshNow
             && depthScanEvaluable && depthScanned
-        let effectiveLaneBlockedLeft = laneScanUsable
+        var effectiveLaneBlockedLeft = laneScanUsable
             && laneBlockedLeft
-        let effectiveLaneBlockedRight = laneScanUsable
+        var effectiveLaneBlockedRight = laneScanUsable
             && laneBlockedRight
         // TierA/TierB 側平面（右牆維修 A）：只擋該側閃避，
         // 不進 degraded 清單（不擋綠、不降級）——側牆
@@ -8804,6 +9833,85 @@ final class WarningEngine: ObservableObject {
         if laneScanUsable, dropOffUnevaluable {
             degraded.append("落差偵測無法評估，路面落差可能漏檢")
             directionBlocked.append("落差偵測無法評估")
+        }
+        // Q5 CoverageAssessment 單一真相（publish
+        // 每幀）：幾何 1.2m 起每 0.6m 平面驗 ±0.6m
+        // 至 6m（與 PiP 一致且不低於現行標準），
+        // 任一平面不可算/覆蓋不足擋綠擋藍；文案講
+        // 最遠可評估距離＋處置。方向不 blanket 擋：
+        // warnTarget 分支依目標/驗證平面分級。
+        // 車路永不進本評估、不讀 rangeM=10。
+        var assessment = CoverageAssessment(
+            geometry: publishGeo.coverageAssessment(
+                tiltDeg: tilt, rollDeg: roll),
+            depthBands: laneScanUsable ? coverageBands : [],
+            maxContinuousUnknownM: maxContinuousUnknownM,
+            maxContinuousUnknownLane: maxContinuousUnknownLane,
+            depthBackendName: actualBackendName,
+            tiltDeg: tilt,
+            assessedAtUptime:
+                ProcessInfo.processInfo.systemUptime)
+        if !assessment.geometryCovered6m {
+            let maxText = String(
+                format: "%.1f", assessment.maxEvaluableGroundM)
+            degraded.append(
+                "前方覆蓋不足：最遠可評估距離約\(maxText)公尺，"
+                + "未覆蓋至6公尺，不給綠燈/實心藍帶"
+                + (noGreenMode
+                    ? "（目前高度為 no-green 模式，警告照常）"
+                    : "")
+                + "，請提高手機、調整角度或修正高度設定")
+        }
+        // Q5 深度分帶結構性破洞：中央縱帶/遠帶整段
+        // 無效擋綠（結構性洞、非門檻值調整，60% 閘
+        // 維持）；側帶破洞擋該側方向＋降級。結果
+        // 結構化回傳哪帶哪側，文案講明。shadow 記帳：
+        // backend×tilt×分帶分佈變化時進 log，供日後
+        // 門檻決策，不盲改門檻。
+        if laneScanUsable, !coverageBands.isEmpty {
+            let holes = assessment.structuralHoles
+            if !holes.isEmpty {
+                let holeText = holes.map { band in
+                    let laneName = band.lane == "left" ? "左"
+                        : band.lane == "right" ? "右" : "中央"
+                    return "\(laneName)車道"
+                        + "\(String(format: "%.1f", band.nearM))"
+                        + "–\(String(format: "%.1f", band.farM))公尺帶"
+                }.joined(separator: "、")
+                degraded.append(
+                    "深度分帶覆蓋不足（\(holeText)），"
+                    + "該區可能有未列入障礙物，不給綠燈")
+                if holes.contains(where: { $0.lane == "left" }) {
+                    effectiveLaneBlockedLeft = true
+                }
+                if holes.contains(where: { $0.lane == "right" }) {
+                    effectiveLaneBlockedRight = true
+                }
+            }
+            let shadowKey = actualBackendName
+                + "|\(Int(tilt.rounded()))|"
+                + coverageBands.map {
+                    "\($0.lane):\(Int($0.nearM * 10)):"
+                    + "\($0.coverage.map { Int($0 * 100) } ?? -1)"
+                }.joined(separator: ",")
+                + "|unk\(String(format: "%.1f", maxContinuousUnknownM))"
+                + (maxContinuousUnknownLane ?? "-")
+            if shadowKey != lastCoverageShadowKey {
+                lastCoverageShadowKey = shadowKey
+                Self.log.info(
+                    "depth coverage shadow \(shadowKey, privacy: .public)")
+            }
+        }
+        // Q6 飽和揭露：被拒寬塊/近距飽和明示。
+        if laneScanUsable, rejectedWideLaneBlock {
+            degraded.append(
+                "前方寬塊阻擋被拒絕判讀，該側不可判淨空，部分可能未列入")
+            directionBlocked.append("障礙物過多或近距目標未確認")
+        }
+        if laneScanUsable, depthSaturatedNear {
+            degraded.append(
+                "近距深度飽和，近距離障礙可能未列入")
+            directionBlocked.append("障礙物過多或近距目標未確認")
         }
         if !yawMeasured {
             degraded.append("轉向未量測，橫向位置可能偏差")
@@ -8966,6 +10074,29 @@ final class WarningEngine: ObservableObject {
             $0.dist == nil || ($0.dist ?? 99) <= 6
         }
 
+        // Q5 composeSub 共用：四分支＋danger 停留
+        // 全走此組裝，degraded 非空必附降級、
+        // directionBlocked 非空必附擋方向，不因
+        // 分支（side caution 等）遺漏。等級不因
+        // 降級掩蓋警告，聲震不變。
+        func composeSub(_ parts: [String]) -> String {
+            var out = parts.filter { !$0.isEmpty }
+            if !directionBlocked.isEmpty {
+                let text = directionBlocked
+                    .joined(separator: "、")
+                    + "，不給閃避方向"
+                if !out.contains(where: {
+                    $0.contains("不給閃避方向")
+                }) { out.append(text) }
+            }
+            for reason in degraded
+            where !out.contains(where: {
+                $0.contains(reason)
+            }) {
+                out.append(reason)
+            }
+            return out.joined(separator: " · ")
+        }
         var level: WarningLevel
         var banner: String
         var arrow = "↑", title = "", distance = "", sub = ""
@@ -9024,6 +10155,23 @@ final class WarningEngine: ObservableObject {
                 directionBlocked.append(
                     "新障礙確認中，保守停下")
             }
+            // Q5 方向分級：覆蓋不足不 blanket 擋——
+            // 目標與閃避驗證平面（target+1m）在
+            // maxEvaluableGroundM 與中央深度分帶
+            // 覆蓋內、且該側覆蓋通過時可給方向；
+            // 超出才擋。側別幾何覆蓋不足逐側擋。
+            if assessment.coverageBlocksDirection(
+                targetDistM: target.dist) {
+                directionBlocked.append(
+                    "前方覆蓋不足，目標超出可評估距離")
+            }
+            let verifyPlaneM = (target.dist ?? 6) + 1.0
+            let geoLeftBlocked =
+                assessment.geometry.leftCoveredThroughM
+                    < verifyPlaneM
+            let geoRightBlocked =
+                assessment.geometry.rightCoveredThroughM
+                    < verifyPlaneM
             direction = !directionBlocked.isEmpty ? "stop"
                 : resolveAvoidDirection(
                     fresh: avoidDirection(
@@ -9031,9 +10179,11 @@ final class WarningEngine: ObservableObject {
                         frameTilt: frameTilt ?? tilt,
                         frameRoll: frameRoll ?? roll,
                         laneBlockedLeft: effectiveLaneBlockedLeft
-                            || effectiveSidePlaneBlockedLeft,
+                            || effectiveSidePlaneBlockedLeft
+                            || geoLeftBlocked,
                         laneBlockedRight: effectiveLaneBlockedRight
-                            || effectiveSidePlaneBlockedRight),
+                            || effectiveSidePlaneBlockedRight
+                            || geoRightBlocked),
                     urgent: urgent)
             if !directionBlocked.isEmpty {
                 // P0：一幀 blocked 不可清鎖——次幀立即反向會
@@ -9049,13 +10199,6 @@ final class WarningEngine: ObservableObject {
             // P0 #10：警告中 degraded 清單不顯示，震動失效須在此明示，
             // 否則使用者以為震動通道還在、只剩聲音/畫面卻不自知。
             var subParts = [target.ttcText, target.srcText, avoid]
-            if !directionBlocked.isEmpty {
-                subParts.append(
-                    directionBlocked.joined(separator: "、")
-                    + "，不給閃避方向")
-            }
-            // 警告中 degraded 理由不截斷（第5輪P1）。
-            subParts.append(contentsOf: degraded)
             if vibrationOn, !haptics.isReady {
                 subParts.append("震動不可用，請靠聲音與畫面")
             }
@@ -9063,7 +10206,8 @@ final class WarningEngine: ObservableObject {
                let reason = sound.degradationReason {
                 subParts.append(reason)
             }
-            sub = subParts.filter { !$0.isEmpty }.joined(separator: " · ")
+            // 警告中 degraded 理由不截斷（第5輪P1）。
+            sub = composeSub(subParts)
         } else if let side = sideTarget {
             // 走廊外 caution：橫幅提醒但不給閃避方向、不發方向
             // 聲震（direction 維持 nil，下方走 resetGate 分支）；
@@ -9073,33 +10217,36 @@ final class WarningEngine: ObservableObject {
             arrow = Self.arrowOf(lat: side.lat, bearing: side.bearing)
             title = "\(side.label) \(Self.dirOf(lat: side.lat, bearing: side.bearing))"
             distance = side.distRangeText
-            sub = [side.ttcText, side.srcText, "不在正前方走廊，不給閃避方向"]
-                .filter { !$0.isEmpty }.joined(separator: " · ")
+            sub = composeSub(
+                [side.ttcText, side.srcText,
+                 "不在正前方走廊，不給閃避方向"])
         } else if let near = nearest {
             level = (degraded.isEmpty && !corridorPresent) ? .clear : .degraded
+            // degraded 非空不組 clear 肯定文案。
             banner = corridorPresent
-                ? "⚠ 偵測中，前方有障礙物，仍請自己看路"
+                ? (degraded.isEmpty
+                    ? "⚠ 偵測中，前方有障礙物，仍請自己看路"
+                    : "⚠ 偵測中，前方未全覆蓋且有障礙物，仍請自己看路")
                 : degraded.isEmpty
                 ? "✓ 偵測中，沒有立即警告，仍請自己看路"
-                : "⚠ 偵測中，但\(degraded.joined(separator: "、"))，仍請自己看路"
+                : "⚠ 偵測中，但前方未全覆蓋（\(degraded.joined(separator: "、"))），仍請自己看路"
             arrow = Self.arrowOf(lat: near.lat, bearing: near.bearing)
             title = "\(near.label) \(Self.dirOf(lat: near.lat, bearing: near.bearing))"
             distance = near.distRangeText
-            sub = ([near.ttcText, near.srcText] + degraded)
-                .filter { !$0.isEmpty }
-                .joined(separator: " · ")
+            sub = composeSub([near.ttcText, near.srcText])
             if sub.isEmpty { sub = "仍請自己看路" }
         } else {
             level = degraded.isEmpty ? .clear : .degraded
             banner = degraded.isEmpty
                 ? "✓ 偵測中，沒有立即警告，仍請自己看路"
-                : "⚠ 偵測中，但\(degraded.joined(separator: "、"))，仍請自己看路"
-            title = (depthFreshNow && depthScanned
-                     && depthScanEvaluable)
-                ? "沒有偵測到障礙物" : "沒有已知障礙物"
+                : "⚠ 偵測中，但前方未全覆蓋（\(degraded.joined(separator: "、"))），仍請自己看路"
+            title = degraded.isEmpty
+                && depthFreshNow && depthScanned
+                && depthScanEvaluable
+                ? "沒有偵測到障礙物" : "未確認前方淨空"
             sub = degraded.isEmpty
                 ? "細桿遠距可能漏，仍請自己看路"
-                : "\(degraded.joined(separator: "、"))，仍請自己看路"
+                : composeSub(["仍請自己看路"])
         }
 
         // danger 停留階梯降級，不直跳綠：以最後 danger 幀起算
@@ -9128,8 +10275,29 @@ final class WarningEngine: ObservableObject {
             sub = [sub, "危險剛解除"].filter { !$0.isEmpty }
                 .joined(separator: " · ")
         }
-        degradedReasons = degraded
-        directionBlockedReasons = directionBlocked
+        // danger 停留分支亦附降級＋擋方向（composeSub）。
+        if level >= .caution, !degraded.isEmpty
+            || !directionBlocked.isEmpty {
+            sub = composeSub([sub])
+        }
+        // Q5 結構化同步：同 id 去重合併、severity
+        // 排序；字串欄由 items 衍生，兩欄同源。
+        let degradedItems = DegradedReasonClassifier.items(
+            texts: degraded,
+            directionBlockedTexts: directionBlocked)
+        degraded = degradedItems.map(\.text)
+        directionBlocked = degradedItems
+            .filter(\.blocksDirection).map(\.text)
+        assessment.degraded = degradedItems
+        assessment.directionBlocked = degradedItems
+            .filter(\.blocksDirection)
+        assessment.coverageReady = assessment.geometryCovered6m
+            && assessment.structuralHoles.isEmpty
+            && !assessment.depthBands.isEmpty
+            && laneScanUsable && depthFreshNow
+            && degraded.isEmpty
+        coverageAssessment = assessment
+        setDegradedItems(degradedItems)
         state = WarningState(level: level, bannerText: banner,
                              nearestArrow: arrow, nearestTitle: title,
                              nearestDistance: distance, nearestSub: sub,
@@ -9137,6 +10305,7 @@ final class WarningEngine: ObservableObject {
         // PiP 橫幅隨 publish 同步（等級＋文案＋降級理由；
         // 背景續跑時浮窗即時反映，過期由 helper 誠實標示）。
         updatePiPWarningBanner()
+        noteAccessibilityDegradedState()
         // P0 #9：曾發暫停訊號且 gateReady 已連續穩定、且無任何
         // degraded（深度過期/盲區/fps<3/未校準等）才發恢復訊號
         // （上升雙聲+短震）；degraded 時沉默＋畫面降級，不宣稱

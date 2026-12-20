@@ -147,6 +147,12 @@ private func setPending(_ defaults: UserDefaults, slot: String,
     _ = defaults.synchronize()
 }
 
+private func setRawPending(_ defaults: UserDefaults,
+                           _ raw: String) {
+    defaults.set(raw, forKey: HotUpdater.pendingTrialKey)
+    _ = defaults.synchronize()
+}
+
 private func setRawState(_ defaults: UserDefaults, slot: String,
                          version: String) {
     // 模擬狀態被拼湊/備份還原：繞過 writeState 降級防護
@@ -314,6 +320,168 @@ private func phaseNoPending(_ fx: Fixture) {
           "one-shot second call does not burn trial attempt")
 }
 
+private func phaseShellTrial(_ fx: Fixture, suite: String) {
+    // G4 殼試用：舊 state 無 confirmedShell（主程序種
+    // LKG active、無 pending）視同殼變更，首啟合成
+    // pendingTrial 計數 attempt 1；首 ack 只暫定、不記錄
+    // 新殼；attempt>=2 持續確認晉升才記錄 confirmedShell。
+    let d = namedDefaults(suite)
+    check(HotUpdater.confirmedShell(defaults: d) == nil,
+          "shell trial fixture starts without confirmedShell")
+    let outcome = HotUpdater.beginLaunchTrialCheck(
+        shellVersion: fx.shell, shellBuild: "2",
+        bundledVersion: fx.bundled, defaults: d)
+    check(outcome == .trial(version: fx.version, attempt: 1),
+          "shell change synthesizes trial attempt 1")
+    check(HotUpdater.pendingTrial(defaults: d)?.attempts == 1,
+          "shell trial pending persisted attempts 1")
+    check(HotUpdater.confirmHealthy(
+            version: fx.version, shellVersion: fx.shell,
+            shellBuild: "2", bundledVersion: fx.bundled,
+            defaults: d),
+          "shell trial first ack accepted")
+    check(HotUpdater.provisionalConfirm(defaults: d)?.version
+          == fx.version
+          && HotUpdater.confirmedShell(defaults: d) == nil
+          && HotUpdater.pendingTrial(defaults: d) != nil,
+          "shell trial first ack provisional only, "
+          + "new shell not recorded yet")
+    setPending(d, slot: "slotB", version: fx.version,
+               attempts: 2,
+               firstEpoch: Date().timeIntervalSince1970)
+    check(HotUpdater.confirmHealthy(
+            version: fx.version, shellVersion: fx.shell,
+            shellBuild: "2", bundledVersion: fx.bundled,
+            defaults: d),
+          "shell trial sustained confirm accepted")
+    check(HotUpdater.confirmedShell(defaults: d)
+          == .init(slot: "slotB", version: fx.version,
+                   shellVersion: fx.shell, shellBuild: "2"),
+          "promotion records confirmedShell version+build")
+    check(HotUpdater.pendingTrial(defaults: d) == nil
+          && HotUpdater.lastKnownGood(defaults: d)
+            == .init(slot: "slotB", version: fx.version),
+          "shell trial promotion clears pending, keeps LKG")
+}
+
+private func phaseShellConfirmed(_ fx: Fixture, suite: String) {
+    // 同殼（版號+build 皆同）重啟不再合成試用。
+    let d = namedDefaults(suite)
+    check(HotUpdater.beginLaunchTrialCheck(
+            shellVersion: fx.shell, shellBuild: "2",
+            bundledVersion: fx.bundled, defaults: d)
+          == .noPending,
+          "confirmed shell relaunch does not re-trial")
+    check(HotUpdater.pendingTrial(defaults: d) == nil
+          && HotUpdater.readState(defaults: d).version
+            == fx.version,
+          "confirmed shell keeps active pack, no pending")
+}
+
+private func phaseShellChange(_ fx: Fixture, suite: String) {
+    // build 變更（同版號）亦視同殼變更重新試用。
+    let d = namedDefaults(suite)
+    check(HotUpdater.beginLaunchTrialCheck(
+            shellVersion: fx.shell, shellBuild: "3",
+            bundledVersion: fx.bundled, defaults: d)
+          == .trial(version: fx.version, attempt: 1),
+          "shell build change re-trials active pack")
+    check(HotUpdater.pendingTrial(defaults: d)?.attempts == 1
+          && HotUpdater.confirmedShell(defaults: d)?.shellBuild
+            == "2",
+          "build-change trial pending, old confirmedShell kept")
+}
+
+private func phaseShellExhaust(_ fx: Fixture, suite: String) {
+    // 殼試用耗盡（主程序已把 attempts 設至上限）：自動
+    // 回退 bundled、撤銷耗盡版 LKG 證明、記耗盡不記失敗。
+    let d = namedDefaults(suite)
+    check(HotUpdater.beginLaunchTrialCheck(
+            shellVersion: fx.shell, shellBuild: "3",
+            bundledVersion: fx.bundled, defaults: d)
+          == .autoRolledBack(from: fx.version, to: "bundled"),
+          "shell trial exhaustion auto-rolls back to bundled")
+    check(HotUpdater.readState(defaults: d).version == "bundled"
+          && HotUpdater.pendingTrial(defaults: d) == nil,
+          "shell exhaustion clears pending, state bundled")
+    check(HotUpdater.lastKnownGood(defaults: d) == nil,
+          "shell exhaustion invalidates LKG proof")
+    check(HotUpdater.trialExhaustionCount(
+            fx.version, defaults: d) == 1
+          && !HotUpdater.isFailedVersion(
+                fx.version, defaults: d),
+          "shell exhaustion recorded, not packFault")
+}
+
+private func phaseCorruptPending(_ fx: Fixture, suite: String) {
+    // corrupt pending（attempts 非數字）：清記錄、退
+    // bundled、最高已裝證據保留、quarantine 解除。
+    let d = namedDefaults(suite)
+    check(HotUpdater.pendingTrial(defaults: d) == nil
+          && HotUpdater.corruptStateKeys(defaults: d)
+            .contains(HotUpdater.pendingTrialKey),
+          "corrupt pending fixture is quarantined pre-check")
+    check(HotUpdater.beginLaunchTrialCheck(
+            shellVersion: fx.shell, shellBuild: "2",
+            bundledVersion: fx.bundled, defaults: d)
+          == .autoRolledBack(from: fx.version, to: "bundled"),
+          "corrupt pending clears and retreats to bundled")
+    check(d.object(forKey: HotUpdater.pendingTrialKey) == nil
+          && HotUpdater.readState(defaults: d).version
+            == "bundled",
+          "corrupt pending record removed, state bundled")
+    check(HotUpdater.corruptStateKeys(defaults: d).isEmpty,
+          "corrupt pending quarantine lifted after clear")
+    check(HotUpdater.highestInstalledRecord(defaults: d)?
+            .version == fx.version,
+          "corrupt pending evidence kept in highestInstalled")
+    check(!HotUpdater.isFailedVersion(fx.version, defaults: d),
+          "corrupt pending is not packFault")
+}
+
+private func phaseHugePending(_ fx: Fixture) {
+    // 竄改 attempts=Int.max + firstEpoch 巨大：解析 clamp、
+    // begin 耗盡回退，不 overflow/Int() trap。
+    let d = freshDefaults()
+    setRawState(d, slot: "slotB", version: fx.version)
+    setRawPending(d, "slotB|\(fx.version)|\(Int.max)|1e30")
+    let parsed = HotUpdater.pendingTrial(defaults: d)
+    check(parsed?.attempts
+          == HotUpdater.pendingTrialAttemptsCap,
+          "huge attempts clamped at parse")
+    check(parsed?.firstEpoch
+          == HotUpdater.pendingTrialFirstEpochCap,
+          "huge firstEpoch clamped at parse")
+    check(HotUpdater.beginLaunchTrialCheck(
+            shellVersion: fx.shell, shellBuild: "2",
+            bundledVersion: fx.bundled, defaults: d)
+          == .autoRolledBack(from: fx.version, to: "bundled"),
+          "huge attempts exhausts without overflow trap")
+}
+
+private func phaseEpochPending(_ fx: Fixture) {
+    // firstEpoch 非有限只丟棄 epoch，記錄本體照常計數。
+    let d = freshDefaults()
+    setRawState(d, slot: "slotB", version: fx.version)
+    setRawPending(d, "slotB|\(fx.version)|1|inf")
+    let parsed = HotUpdater.pendingTrial(defaults: d)
+    check(parsed?.attempts == 1 && parsed?.firstEpoch == 0,
+          "non-finite firstEpoch discarded, record kept")
+    check(HotUpdater.corruptStateKeys(defaults: d).isEmpty,
+          "non-finite firstEpoch is not corrupt quarantine")
+    check(HotUpdater.beginLaunchTrialCheck(
+            shellVersion: fx.shell, shellBuild: "2",
+            bundledVersion: fx.bundled, defaults: d)
+          == .trial(version: fx.version, attempt: 2),
+          "epoch-discarded pending still counts trial")
+    let persisted = HotUpdater.pendingTrial(defaults: d)
+    check(persisted?.attempts == 2
+          && (persisted?.firstEpoch ?? 0) > 0
+          && (persisted?.firstEpoch ?? .infinity)
+            <= HotUpdater.pendingTrialFirstEpochCap,
+          "trial rewrite persists sane firstEpoch")
+}
+
 private func phaseReinstall(_ fx: Fixture,
                             transientSuite: String,
                             exhaustedSuite: String) {
@@ -365,6 +533,29 @@ struct HotUpdateStateCheck {
                 phaseTrial(fx)
             case "nopending":
                 phaseNoPending(fx)
+            case "shelltrial", "shellconfirmed",
+                 "shellchange", "shellexhaust",
+                 "corruptpending":
+                guard idx + 2 < args.count else {
+                    fatal("--phase \(args[idx + 1]) needs a suite")
+                }
+                let suite = args[idx + 2]
+                switch args[idx + 1] {
+                case "shelltrial":
+                    phaseShellTrial(fx, suite: suite)
+                case "shellconfirmed":
+                    phaseShellConfirmed(fx, suite: suite)
+                case "shellchange":
+                    phaseShellChange(fx, suite: suite)
+                case "shellexhaust":
+                    phaseShellExhaust(fx, suite: suite)
+                default:
+                    phaseCorruptPending(fx, suite: suite)
+                }
+            case "hugepending":
+                phaseHugePending(fx)
+            case "epochpending":
+                phaseEpochPending(fx)
             case "reinstall":
                 guard idx + 3 < args.count else {
                     fatal("--phase reinstall needs two suites")
@@ -736,6 +927,11 @@ struct HotUpdateStateCheck {
                   && HotUpdater.provisionalConfirm(
                         defaults: d) == nil,
                   "promotion clears pending+provisional")
+            check(HotUpdater.confirmedShell(defaults: d)?.version
+                  == v
+                  && HotUpdater.confirmedShell(defaults: d)?
+                    .shellVersion == fx.shell,
+                  "promotion records confirmedShell (G4)")
             check(HotUpdater.everActivatedVersions(defaults: d)
                     .contains(v),
                   "promotion records everActivated")
@@ -833,10 +1029,83 @@ struct HotUpdateStateCheck {
                   "packFault version reinstall blocked")
         }
 
+        // --- pendingTrial clamp 解析（主程序，不燒 one-shot）---
+        do {
+            let d = freshDefaults()
+            setRawPending(d, "slotB|\(v)|999|-5")
+            check(HotUpdater.pendingTrial(defaults: d)?.attempts
+                  == HotUpdater.pendingTrialAttemptsCap
+                  && HotUpdater.pendingTrial(defaults: d)?
+                    .firstEpoch == 0,
+                  "pendingTrial clamps attempts, discards "
+                  + "negative firstEpoch")
+            setRawPending(d, "slotB|\(v)|1|nan")
+            check(HotUpdater.pendingTrial(defaults: d)?
+                    .firstEpoch == 0
+                  && HotUpdater.corruptStateKeys(defaults: d)
+                    .isEmpty,
+                  "pendingTrial discards NaN firstEpoch, "
+                  + "not corrupt")
+            setRawPending(d, "slotB|\(v)|-1|123")
+            check(HotUpdater.pendingTrial(defaults: d) == nil
+                  && HotUpdater.corruptStateKeys(defaults: d)
+                    .contains(HotUpdater.pendingTrialKey),
+                  "pendingTrial negative attempts is corrupt")
+        }
+
         // --- beginLaunchTrialCheck 子程序（計數/一次性）---
         runPhase("trial", extra: [],
                  distPath: distPath, markerPath: markerPath)
         runPhase("nopending", extra: [],
+                 distPath: distPath, markerPath: markerPath)
+
+        // --- G4 殼試用/corrupt 子程序（共享 suite 跨程序）---
+        let shellSuite = "ci.hotupdate-state-check."
+            + UUID().uuidString
+        suiteNames.append(shellSuite)
+        do {
+            // 舊 state：LKG active、無 pending、無
+            // confirmedShell（殼升級首啟視同殼變更）。
+            let d = namedDefaults(shellSuite)
+            setRawState(d, slot: "slotB", version: v)
+            d.set("slotB|\(v)",
+                  forKey: HotUpdater.lastKnownGoodKey)
+            d.set([v], forKey: HotUpdater.everActivatedKey)
+            _ = d.synchronize()
+            HotUpdater.recordHighestInstalled(
+                version: v, canonicalHash: hash, defaults: d)
+        }
+        runPhase("shelltrial", extra: [shellSuite],
+                 distPath: distPath, markerPath: markerPath)
+        runPhase("shellconfirmed", extra: [shellSuite],
+                 distPath: distPath, markerPath: markerPath)
+        runPhase("shellchange", extra: [shellSuite],
+                 distPath: distPath, markerPath: markerPath)
+        do {
+            let d = namedDefaults(shellSuite)
+            setPending(d, slot: "slotB", version: v,
+                       attempts: HotUpdater.maxTrialLaunches,
+                       firstEpoch: now)
+        }
+        runPhase("shellexhaust", extra: [shellSuite],
+                 distPath: distPath, markerPath: markerPath)
+        let corruptSuite = "ci.hotupdate-state-check."
+            + UUID().uuidString
+        suiteNames.append(corruptSuite)
+        do {
+            let d = namedDefaults(corruptSuite)
+            setRawState(d, slot: "slotB", version: v)
+            d.set("slotB|\(v)",
+                  forKey: HotUpdater.lastKnownGoodKey)
+            d.set([v], forKey: HotUpdater.everActivatedKey)
+            _ = d.synchronize()
+            setRawPending(d, "slotB|\(v)|notanint|123")
+        }
+        runPhase("corruptpending", extra: [corruptSuite],
+                 distPath: distPath, markerPath: markerPath)
+        runPhase("hugepending", extra: [],
+                 distPath: distPath, markerPath: markerPath)
+        runPhase("epochpending", extra: [],
                  distPath: distPath, markerPath: markerPath)
 
         // --- beginLaunchTrialCheck 耗盡自動回退（主程序

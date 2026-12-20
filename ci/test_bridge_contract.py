@@ -81,6 +81,7 @@ INDEX_HTML = ROOT / "WebUI" / "index.html"
 EXPECTED_TYPES = {
     "ready", "ack", "start", "stop", "toggleMute",
     "settingsOpen", "settingsClose", "settings", "clearSettings",
+    "openNativeControl",
 }
 EXPECTED_SETTING_KEYS = {
     "phoneHeightM", "longEdgeFovDeg", "depthScale", "walkSpeed",
@@ -552,14 +553,24 @@ class BridgeContractTest(unittest.TestCase):
         top_keys, top_encoded = swift_coding_keys(
             self.bridge_swift, "WebUIPayload")
         js_top = set(re.findall(r"\bp\.(\w+)", self.js))
-        js_top |= set(re.findall(r'"(\w+)" in p\b', self.js))
+        js_top |= set(re.findall(r'"(\w+)" in p(?![\w.])',
+                                 self.js))
         self.assertGreaterEqual(len(top_keys), 40,
                                 "WebUIPayload CodingKeys 只抽到 %d 個"
                                 % len(top_keys))
         self.assertEqual(top_encoded, top_keys,
                          "WebUIPayload encode() forKey 與 CodingKeys 不符"
                          "（宣告了但沒編碼，JS 永遠讀不到）")
-        self.assertEqual(js_top, top_keys,
+        # Q5 已落地 roadAheadEnabled（頂層）與
+        # bev.coverageReady，兩邊全等不再 pending。
+        # F2 起 degradedReasons/degradedReasonTexts
+        # （頂層）與 bev.maxCoveredM JS 已消費
+        # （validate sanitize＋banner/sub/green/coverage
+        # 把關），pending 集合清空、全等不放寬。
+        pending_top = set()
+        pending_bev = set()
+        self.assertEqual(js_top - pending_top,
+                         top_keys - pending_top,
                          "JS 讀的 p.* 欄位與 Swift 編碼欄位不符"
                          "（JS 讀不存在欄位得 undefined，或 Swift 送了"
                          "JS 從不讀的欄位——兩邊有一邊改名沒跟上）")
@@ -569,8 +580,10 @@ class BridgeContractTest(unittest.TestCase):
         js_bev = set(re.findall(r"\bbevP\.(\w+)", self.js))
         js_bev |= set(re.findall(r"\bp\.bev\.(\w+)", self.js))
         js_bev |= set(re.findall(r'"(\w+)" in bevP\b', self.js))
+        js_bev |= set(re.findall(r'"(\w+)" in p\.bev\b', self.js))
         self.assertEqual(bev_encoded, bev_keys)
-        self.assertEqual(js_bev, bev_keys,
+        self.assertEqual(js_bev - pending_bev,
+                         bev_keys - pending_bev,
                          "JS 讀的 bev 欄位與 Swift BEV 編碼欄位不符")
 
         obs_keys, obs_encoded = swift_coding_keys(
@@ -936,7 +949,9 @@ class DtoFieldContractTest(unittest.TestCase):
                 "rangeM": "Double", "corridorHalfM": "Double",
                 "hfovDeg": "Double", "blindZoneM": "Double",
                 "gateReady": "Bool",
-                "visiblePolygon": "[[Double]]?"},
+                "visiblePolygon": "[[Double]]?",
+                "coverageReady": "Bool",
+                "maxCoveredM": "Double"},
             "struct SideWallDTO: Encodable": {
                 "hasWall": "Bool", "distanceM": "Double?",
                 "confidence": "Double"},
@@ -1158,6 +1173,14 @@ class BridgeValidationBehaviorTest(unittest.TestCase):
             "  return {valid: valid,"
             "    roadStatus: (p && p.roadAhead)"
             "      ? p.roadAhead.status : null,"
+            "    depthBackend: (p && 'depthBackend' in p)"
+            "      ? p.depthBackend : null,"
+            "    superClass: (p && p.obstacles &&"
+            "      p.obstacles[0]) ? p.obstacles[0].superClass"
+            "      : null,"
+            "    authorizationIssue: (p && p.roadAhead)"
+            "      ? (p.roadAhead.authorizationIssue ?? null)"
+            "      : null,"
             "    segments: (p && p.roadAhead &&"
             "      Array.isArray(p.roadAhead.segments))"
             "      ? p.roadAhead.segments.length : null};"
@@ -1292,10 +1315,40 @@ class BridgeValidationBehaviorTest(unittest.TestCase):
                     [[-1, 2], [1, 2], [1, 5], [-1, 5]],
                     [[0, 0], [0, 0], [0, 0]]])),
              True, "ok", 1),
-            ("road_authorization_unknown_downgrades",
+            # Q2 第9項：display-only 未知枚舉欄位級降級，
+            # 不整層 waiting（authorizationIssue 清 null，
+            # status/段保留）
+            ("road_authorization_unknown_field_downgrade",
              mut(lambda p: p["roadAhead"].update(
                  authorizationIssue="bogus")),
-             True, "waiting", 0),
+             True, "ok", 1),
+            # Q2 第8項：depthBackend 畸形 sentinel，不整包
+            # stale；未知名稱放行（不白名單）
+            ("depth_backend_nonstring_sentinel",
+             mut(lambda p: p.update(depthBackend=123)),
+             True, "ok", 1),
+            ("depth_backend_empty_sentinel",
+             mut(lambda p: p.update(depthBackend="")),
+             True, "ok", 1),
+            ("depth_backend_long_sentinel",
+             mut(lambda p: p.update(depthBackend="x" * 65)),
+             True, "ok", 1),
+            ("depth_backend_unknown_name_ok",
+             mut(lambda p: p.update(
+                 depthBackend="FutureDepthV9")),
+             True, "ok", 1),
+            ("depth_backend_missing_ok",
+             mut(lambda p: p.pop("depthBackend")),
+             True, "ok", 1),
+            # Q2 第9項：superClass 未知→unknown，不整包
+            ("superclass_unknown_downgrade",
+             mut(lambda p: p["obstacles"][0].update(
+                 superClass="bicycle")),
+             True, "ok", 1),
+            ("superclass_nonstring_downgrade",
+             mut(lambda p: p["obstacles"][0].update(
+                 superClass=7)),
+             True, "ok", 1),
             ("ttc_seconds_out", mut(lambda p: p.update(
                 dangerTtcSeconds=11)), False, None, None),
         ]
@@ -1310,6 +1363,24 @@ class BridgeValidationBehaviorTest(unittest.TestCase):
             if want_segments is not None:
                 self.assertEqual(got["segments"],
                                  want_segments, name)
+        by_name = {c[0]: r for c, r in zip(cases, results)}
+        for name in ("depth_backend_nonstring_sentinel",
+                     "depth_backend_empty_sentinel",
+                     "depth_backend_long_sentinel"):
+            self.assertEqual(by_name[name]["depthBackend"],
+                             "未知後端（格式異常）", name)
+        self.assertEqual(
+            by_name["depth_backend_unknown_name_ok"]
+            ["depthBackend"], "FutureDepthV9")
+        self.assertIsNone(
+            by_name["depth_backend_missing_ok"]["depthBackend"])
+        for name in ("superclass_unknown_downgrade",
+                     "superclass_nonstring_downgrade"):
+            self.assertEqual(by_name[name]["superClass"],
+                             "unknown", name)
+        self.assertIsNone(
+            by_name["road_authorization_unknown_field_downgrade"]
+            ["authorizationIssue"])
 
 
 
@@ -1334,7 +1405,20 @@ class BridgeRoadSemanticBehaviorTest(unittest.TestCase):
             "var textMeasureCache = Object.create(null);"
             "var textMeasureCacheSize = 0;"
             "var domRectCache = Object.create(null);",
+            # Q2 harness 全域：深度圖齡錨點、GL 狀態、
+            # drawBev stub（context restored 重繪計數）
+            "var depthAnchorSeq = 1, depthAgeAtReceiptMs = 0,"
+            " depthReceivedMono = 0;",
+            "var gl3d = null, glProg = null, glBuf = null,"
+            " gl3dFailed = false, glContextLost = false,"
+            " last = null, staleShown = false,"
+            " drawBevCalls = 0;"
+            "function drawBev(p) { drawBevCalls++; }",
         ]
+        for name in ("DETECT_CAP_M", "CORRIDOR_HALF"):
+            m = re.search(r"var %s = [0-9.]+;" % name, js)
+            self.assertIsNotNone(m, "bridge.js 缺 %s" % name)
+            parts.append(m.group(0))
         for name in ("ROAD_STATUSES", "ROAD_WAITING_REASONS",
                      "ROAD_AUTHORIZATION_ISSUES",
                      "ROAD_DISTANCE_KINDS",
@@ -1354,14 +1438,46 @@ class BridgeRoadSemanticBehaviorTest(unittest.TestCase):
                 "function sanitizeRoadAhead(ra, bevRangeM)",
                 "function smoothedRoadNearTextM(nearest, nowMs)",
                 "function roadStatusLabel(ra)",
+                "function roadStatusHasDegradedTag(text)",
+                "function roadStatusDegraded(ra, text)",
                 "function roadEdgesOf(clipped, rangeM)",
+                "function polygonAreaAbs(poly)",
+                "function corridorHalfOf(p)",
+                "function depthAgeLiveMs(p)",
+                "function depthFreshEffective(p)",
+                "function depthBackendName(p)",
+                "function depthBackendKind(p)",
+                "function calibrationOk(p)",
+                "function nativeVisiblePolygon(p)",
+                "function degradedReasonItems(p)",
+                "function sanitizeDegradedReasons(p)",
+                "function roadAttributionText(ra)",
+                "function roadLegendRect(ctx, w, h, ra, roadDrawn)",
+                "function drawTopLegend(ctx, w, y, lines)",
+                "function degradedShortReason(p)",
+                "function effectiveBannerText(p, ds)",
+                "function shortBannerText(p, ds, landscape)",
+                "function effectiveNearestTitle(p, ds)",
+                "function effectiveNearestSub(p, ds)",
+                "function directionBlockedText(p)",
+                "function visibleCoverageOk(vis)",
+                "function coverageReadyOf(p, vis)",
+                "function clipPolygonToRect(poly, minX, maxX,"
+                " minY, maxY)",
+                "function visibleRowRuns(vis)",
                 "function visibleStripQuads(vis)",
+                "function visibleRunRings(vis)",
+                "function corridorPolysOf(vis, corridorHalf,"
+                " detectM)",
+                "function handleGLContextLost(e)",
+                "function handleGLContextRestored()",
                 "function triangulatePolygon(poly)",
                 "function labelRectsOverlap(a, b)",
                 "function reserveLabelRect(placed, x, y, w, h, prio)",
                 "function placeLabelCenter(placed, cx, cy, tw, th,"
                 " w, h,",
                 "function createStaleAnnounceGate()",
+                "function announceDecision(key, lastKey, recent,",
                 "function fitRoadCapsuleText(ctx, w, ra, dt)"):
             parts.append(js_function(js, anchor))
         # smoothed 狀態變數（函式本體外宣告）
@@ -1460,8 +1576,9 @@ check("fakeHeadingPrecise", out.statusText.indexOf("無法定距") >= 0 &&
   out.statusText.indexOf("地圖不完整") >= 0, out);
 out = san(wc({status:"poorGPS",
   statusText:"誤差大，前方入路約 5 公尺區間"}));
-check("poorGPSWithErrorLabelKept",
-  out.statusText.indexOf("區間") >= 0, out);
+check("poorGPSSinglePointRewrittenDespiteTag",
+  out.statusText.indexOf("無法定距") >= 0 &&
+  out.statusText.indexOf("約 5 公尺") < 0, out);
 out = san(base({statusText:"前方入路約 9 公尺"}));
 check("textDistMismatch", out.nearestRoadM === null &&
   out.statusText.indexOf("無法定距") >= 0, out);
@@ -1631,9 +1748,9 @@ function check(name, cond, extra) {
 }
 var vis = {rows: [
   {dist: 0.4, left: -0.2, right: 0.8},
-  {dist: 2, left: -1.5, right: 0.6},
-  {dist: 4, left: -0.5, right: 2.5},
-  {dist: 6, left: -2, right: 3}]};
+  {dist: 0.6, left: -1.5, right: 0.6},
+  {dist: 0.8, left: -0.5, right: 2.5},
+  {dist: 1.0, left: -2, right: 3}]};
 var quads = visibleStripQuads(vis);
 check("stripQuads", quads && quads.length === 3);
 check("stripNoOverflow", quads.every(function (q, i) {
@@ -1664,6 +1781,551 @@ console.log(fail ? "FAILURES " + fail : "ALL PASS");
 process.exit(fail ? 1 : 0);
 """)
 
+    def test_q2_matrix_blacklist_precision_enums(self):
+        # Q2 第1/2/3/9項：status×kind 矩陣只清顯示欄、
+        # 單點黑名單排除區間/腳邊/定位誤差、uncertainty
+        # ×accuracy 交叉、display-only 未知枚舉欄位級
+        # 降級、補句 status ok 閘、冪等。
+        self._run(r"""
+var seg = [[-1,2],[1,2],[1,8],[-1,8]];
+function base(o) {
+  var r = {status:"ok", displayRangeM:10, nearestRoadM:5,
+    onRoad:false, sideRoad:false, accuracyM:1,
+    displayNearestM:5, uncertaintyM:1,
+    distanceKind:"integer", sideDirection:null,
+    sideShallow:null, widthSource:"width",
+    nearestWidthM:7, waitingReason:null, retryInS:null,
+    authorizationIssue:null,
+    statusText:"前方入路約 5 公尺，請留意", segments:[seg]};
+  Object.assign(r, o || {}); return r;
+}
+var cleared = {displayRangeM:6, nearestRoadM:null,
+  widthSource:null, nearestWidthM:null, segments:[]};
+function wc(o) { return base(Object.assign({}, cleared, o)); }
+var fail = 0;
+function check(name, cond, out) {
+  if (!cond) { fail++; console.log("FAIL", name,
+    JSON.stringify(out)); }
+}
+function san(r) {
+  return sanitizeRoadAhead(JSON.parse(JSON.stringify(r)),
+                           r.displayRangeM);
+}
+var out = san(base());
+check("okIntegerKept", out.distanceKind === "integer" &&
+  out.displayNearestM === 5 &&
+  out.statusText.indexOf("約 5 公尺") >= 0, out);
+// 矩陣：waiting/error/headingUnknown/noRoad
+out = san(wc({status:"waiting", waitingReason:"querying",
+  retryInS:9, authorizationIssue:"denied",
+  statusText:"前方入路約 5 公尺·地圖不完整"}));
+check("waitingMatrix", out.status === "waiting" &&
+  out.distanceKind === "unknown" &&
+  out.displayNearestM === null &&
+  out.waitingReason === "querying" && out.retryInS === 9 &&
+  out.authorizationIssue === "denied" &&
+  out.statusText.indexOf("無法定距") >= 0 &&
+  out.statusText.indexOf("地圖不完整") >= 0 &&
+  out.statusText.indexOf("約 5") < 0, out);
+var twice = sanitizeRoadAhead(
+  JSON.parse(JSON.stringify(out)), out.displayRangeM);
+check("matrixIdempotent", twice.distanceKind === "unknown" &&
+  twice.statusText === out.statusText &&
+  twice.waitingReason === "querying", twice);
+out = san(wc({status:"error", distanceKind:"interval",
+  authorizationIssue:"denied",
+  statusText:"前方入路約 3–5 公尺"}));
+check("errorMatrixIntervalRewritten",
+  out.status === "error" && out.distanceKind === "unknown" &&
+  out.displayNearestM === null &&
+  out.authorizationIssue === "denied" &&
+  out.statusText.indexOf("無法定距") >= 0, out);
+out = san(wc({status:"headingUnknown"}));
+check("headingMatrix", out.distanceKind === "unknown" &&
+  out.displayNearestM === null, out);
+out = san(base({status:"noRoad", nearestRoadM:null,
+  widthSource:null, nearestWidthM:null, segments:[],
+  statusText:"前方入路約 5 公尺，未提示不代表無路口"}));
+check("noRoadMatrix", out.status === "noRoad" &&
+  out.distanceKind === "unknown" &&
+  out.displayNearestM === null &&
+  out.statusText.indexOf("約 5") < 0, out);
+// poorGPS 合法組合與黑名單排除
+out = san(wc({status:"poorGPS", distanceKind:"interval",
+  displayNearestM:5, uncertaintyM:3, accuracyM:8,
+  statusText:"附近可能有車路，前方入路約 3–5 公尺"}));
+check("poorGPSIntervalKept", out.distanceKind === "interval" &&
+  out.displayNearestM === 5 &&
+  out.statusText.indexOf("3–5") >= 0, out);
+out = san(wc({status:"poorGPS", distanceKind:"interval",
+  displayNearestM:5, uncertaintyM:3, accuracyM:8,
+  statusText:"前方入路可能在腳邊至 5 公尺"}));
+check("poorGPSFootIntervalKept",
+  out.statusText.indexOf("腳邊至 5 公尺") >= 0, out);
+out = san(wc({status:"poorGPS", onRoad:true,
+  distanceKind:"onRoad", displayNearestM:5,
+  statusText:"可能已在車道上（定位誤差約7公尺，僅供參考）"}));
+check("poorGPSOnRoadErrorKept",
+  out.distanceKind === "onRoad" &&
+  out.displayNearestM === null &&
+  out.statusText.indexOf("定位誤差約7公尺") >= 0, out);
+out = san(wc({status:"poorGPS", sideRoad:true,
+  distanceKind:"sideOnly", displayNearestM:5,
+  sideDirection:"left", sideShallow:false,
+  statusText:"左側前方可能有車路邊緣，僅供參考"}));
+check("poorGPSSideOnlyKept", out.distanceKind === "sideOnly" &&
+  out.displayNearestM === null &&
+  out.sideDirection === "left", out);
+out = san(wc({status:"poorGPS", distanceKind:"unknown",
+  displayNearestM:null,
+  statusText:"最近邊約 5 公尺·地圖不完整"}));
+check("blacklistNearestEdge",
+  out.statusText.indexOf("無法定距") >= 0 &&
+  out.statusText.indexOf("地圖不完整") >= 0 &&
+  out.statusText.indexOf("約 5") < 0, out);
+// sideRoad / onRoad 矩陣
+out = san(base({status:"sideRoad", sideRoad:true,
+  nearestRoadM:null, widthSource:null, nearestWidthM:null,
+  segments:[], sideDirection:"right", sideShallow:true}));
+check("sideRoadIntegerClearedSideKept",
+  out.distanceKind === "unknown" &&
+  out.displayNearestM === null &&
+  out.sideDirection === "right" &&
+  out.statusText.indexOf("約 5") < 0, out);
+out = san(base({status:"sideRoad", sideRoad:true,
+  nearestRoadM:null, widthSource:null, nearestWidthM:null,
+  segments:[], distanceKind:"sideOnly",
+  displayNearestM:null, sideDirection:"right",
+  statusText:"右側前方有車路邊緣，請留意"}));
+check("sideRoadSideOnlyKept",
+  out.distanceKind === "sideOnly", out);
+out = san(base({status:"onRoad", onRoad:true,
+  nearestRoadM:0, sideDirection:"left", sideShallow:false,
+  segments:[[[-1,-0.4],[1,-0.4],[1,4],[-1,4]]]}));
+check("onRoadIntegerSideCleared",
+  out.distanceKind === "unknown" &&
+  out.displayNearestM === null &&
+  out.sideDirection === null, out);
+out = san(base({status:"onRoad", onRoad:true,
+  nearestRoadM:0, distanceKind:"footEdge",
+  segments:[[[-1,-0.4],[1,-0.4],[1,4],[-1,4]]],
+  statusText:"車路邊已在腳邊或身旁（未判定在車道上）"}));
+check("onRoadFootEdgeDisplayNull",
+  out.distanceKind === "footEdge" &&
+  out.displayNearestM === null, out);
+// ok 其餘 kind 與舊殼缺欄
+out = san(base({distanceKind:"interval", uncertaintyM:3,
+  statusText:"前方入路約 3–5 公尺"}));
+check("okIntervalKept", out.distanceKind === "interval" &&
+  out.statusText.indexOf("3–5") >= 0, out);
+out = san(base({distanceKind:"unknown",
+  displayNearestM:null}));
+check("okUnknownSingleRewritten",
+  out.statusText.indexOf("無法定距") >= 0, out);
+out = san(base({distanceKind:"footEdge",
+  statusText:"車路邊已在腳邊或身旁（未判定在車道上）"}));
+check("okFootEdgeKept", out.distanceKind === "footEdge" &&
+  out.displayNearestM === 5, out);
+var oldShell = base();
+["displayNearestM","uncertaintyM","distanceKind",
+ "sideDirection","sideShallow"].forEach(function (k) {
+  delete oldShell[k];
+});
+out = san(oldShell);
+check("oldShellMissingDisplayFields",
+  out.status === "ok" &&
+  out.statusText.indexOf("約 5 公尺") >= 0, out);
+out = san(base({distanceKind:"onRoad"}));
+check("okOnRoadKindCleared", out.distanceKind === "unknown" &&
+  out.displayNearestM === null, out);
+out = san(base({distanceKind:"sideOnly"}));
+check("okSideOnlyKindCleared",
+  out.distanceKind === "unknown" &&
+  out.displayNearestM === null, out);
+// 精度交叉
+out = san(base({uncertaintyM:1.4, accuracyM:3}));
+check("uncertaintyCrossDowngrade",
+  out.distanceKind === "interval" &&
+  out.statusText.indexOf("無法定距") >= 0, out);
+out = san(base({uncertaintyM:1.4, accuracyM:1.5}));
+check("uncertaintyCrossBoundaryKept",
+  out.distanceKind === "integer", out);
+out = san(base({uncertaintyM:null, accuracyM:1}));
+check("integerNoUncertaintyUnknown",
+  out.distanceKind === "unknown" &&
+  out.displayNearestM === null, out);
+// 未知枚舉欄位級降級
+out = san(base({distanceKind:"banana"}));
+check("unknownKindFieldDowngrade", out.status === "ok" &&
+  out.distanceKind === "unknown" &&
+  out.displayNearestM === null &&
+  out.segments.length === 1 &&
+  out.statusText.indexOf("無法定距") >= 0, out);
+out = san(base({sideDirection:"banana", sideShallow:true}));
+check("unknownSideFieldDowngrade", out.status === "ok" &&
+  out.sideDirection === null && out.sideShallow === null,
+  out);
+out = san(wc({status:"waiting", waitingReason:"banana",
+  distanceKind:null, displayNearestM:null, statusText:""}));
+check("unknownWaitingReasonSynthesized",
+  out.status === "waiting" && out.waitingReason === null &&
+  out.statusText.length > 0, out);
+out = san(base({widthSource:"banana"}));
+check("unknownWidthSourceFieldDowngrade",
+  out.status === "ok" && out.widthSource === null &&
+  out.nearestWidthM === null, out);
+out = san(wc({status:"waiting", waitingReason:"querying",
+  authorizationIssue:"banana", distanceKind:null,
+  displayNearestM:null,
+  statusText:"前方車路：地圖查詢中"}));
+check("unknownAuthFieldDowngrade",
+  out.status === "waiting" &&
+  out.authorizationIssue === null, out);
+// 補句 status ok 閘
+roadNearShown = null; roadNearCandidateDir = 0;
+var labelPoor = roadStatusLabel({status:"poorGPS",
+  statusText:"定位誤差大", nearestRoadM:5,
+  displayNearestM:5, distanceKind:"integer",
+  onRoad:false});
+check("supplementGatePoorGPS",
+  labelPoor.indexOf("前方入路約") < 0, labelPoor);
+roadNearShown = null; roadNearCandidateDir = 0;
+var labelOk = roadStatusLabel({status:"ok",
+  statusText:"前方車路", nearestRoadM:5,
+  displayNearestM:5, distanceKind:"integer",
+  onRoad:false});
+check("supplementOk", labelOk.indexOf("前方入路約 5 公尺") >= 0,
+  labelOk);
+console.log(fail ? "FAILURES " + fail : "ALL PASS");
+process.exit(fail ? 1 : 0);
+""")
+
+    def test_q2_gap_edge_capsule_label(self):
+        # Q2 第4/5/6/11項：gap runs、edge 邊界歸屬、
+        # 膠囊結構化降級＋關鍵詞 fitting、label fallback
+        # prio。
+        self._run(r"""
+var fail = 0;
+function check(name, cond, extra) {
+  if (!cond) { fail++; console.log("FAIL", name, extra); }
+}
+function row(d) { return {dist:d, left:-1, right:1}; }
+var visGap = {rows:[row(0.4), row(0.6), row(2), row(2.2),
+                    row(5)]};
+var quads = visibleStripQuads(visGap);
+check("gapRunsQuads", quads && quads.length === 2 &&
+  quads[0][0][1] === 0.4 && quads[0][2][1] === 0.6 &&
+  quads[1][0][1] === 2 && quads[1][2][1] === 2.2,
+  JSON.stringify(quads));
+var polys = corridorPolysOf(visGap, 0.3, 6);
+check("gapCorridorPerRun", polys.length === 2 &&
+  polys.every(function (p) {
+    return Math.abs(polygonAreaAbs(p) - 0.12) < 1e-9;
+  }), JSON.stringify(polys));
+check("isolatedRowNoQuad",
+  visibleStripQuads({rows:[row(1), row(3)]}).length === 0);
+// edge 邊界：最近點恰 3 不得 deep、恰 6 必須 pale
+var e3 = roadEdgesOf([[0,3],[1,3],[1,10],[0,10]], 10);
+check("edgeAt3NotDeep", e3.some(function (e) {
+  return Math.abs(e.a[1] - 3) < 0.01 && e.grade >= 1;
+}) && e3.every(function (e) {
+  var d = Math.hypot(e.a[0], e.a[1]);
+  return d < 3 - 1e-6 || e.grade >= 1;
+}), JSON.stringify(e3));
+var e6 = roadEdgesOf([[0,6],[1,6],[1,10],[0,10]], 10);
+check("edgeAt6Pale", e6.some(function (e) {
+  return Math.abs(e.a[1] - 6) < 0.01 && e.grade === 2;
+}), JSON.stringify(e6));
+var eLong = roadEdgesOf([[0,0],[0,10],[1,10],[1,0]], 10);
+check("edgeLongGrades", [0,1,2].every(function (g) {
+  return eLong.some(function (e) { return e.grade === g; });
+}), JSON.stringify(eLong));
+// 膠囊降級結構化＋原文 fallback
+check("capsuleDegradedInterval",
+  roadStatusDegraded({status:"ok",
+    distanceKind:"interval"}, "前方入路約 3–5 公尺"));
+check("capsuleDegradedUnknown",
+  roadStatusDegraded({status:"ok",
+    distanceKind:"unknown"}, "前方車路"));
+check("capsuleDegradedUncertainty",
+  roadStatusDegraded({status:"ok", distanceKind:"integer",
+    uncertaintyM:2, accuracyM:1}, "前方入路約 5 公尺"));
+check("capsuleDegradedAccuracy",
+  roadStatusDegraded({status:"ok", distanceKind:"integer",
+    uncertaintyM:1, accuracyM:6}, "前方入路約 5 公尺"));
+check("capsuleNotDegraded",
+  !roadStatusDegraded({status:"ok", distanceKind:"integer",
+    uncertaintyM:1, accuracyM:3}, "前方入路約 5 公尺"));
+check("capsuleDegradedOldShellTag",
+  roadStatusDegraded({status:"ok"}, "誤差大·前方車路"));
+// fitting 不截降級關鍵詞、允許 3 行
+var ctx = {font:"", measureText:function (t) {
+  return {width:t.length * 12}; }};
+var longRa = {status:"waiting", waitingReason:"backoff",
+  retryInS:9, authorizationIssue:null, nearestRoadM:null,
+  onRoad:false,
+  statusText:"前方車路：地圖查詢退避中，道路層已縮回" +
+    " 6 公尺，未提示不代表無路口，請自己看路並留意" +
+    "前方路口與車流變化"};
+var fit = fitRoadCapsuleText(ctx, 200, longRa, 1);
+check("fitKeepsDegradeKeywords", fit &&
+  fit.text.indexOf("退避") >= 0 &&
+  fit.text.indexOf("縮回") >= 0 &&
+  fit.lines.length <= 3 && fit.degraded === true,
+  fit && fit.text);
+var queryRa = {status:"waiting", waitingReason:"querying",
+  retryInS:null, authorizationIssue:null,
+  nearestRoadM:null, onRoad:false,
+  statusText:"前方車路：地圖查詢中，雷達顯示維持" +
+    " 6 公尺，未提示不代表無路口，請自己看路並留意" +
+    "前方路口與車流變化與側邊車輛"};
+var fit2 = fitRoadCapsuleText(ctx, 180, queryRa, 1);
+check("fitKeepsQueryingKeyword", fit2 &&
+  fit2.text.indexOf("查詢中") >= 0 &&
+  fit2.text.indexOf("維持") >= 0 &&
+  fit2.lines.length <= 3, fit2 && fit2.text);
+// label fallback：danger 不蓋 danger 盒、可蓋圖例
+var placed = [{x:100, y:93, w:40, h:14, prio:1}];
+var pos = placeLabelCenter(placed, 120, 100, 40, 14,
+                           300, 300, 1);
+check("dangerLabelAvoidsDangerBox",
+  !(pos[0] === 120 && pos[1] === 100), pos.join(","));
+var placedLegend = [{x:90, y:90, w:60, h:20, prio:9}];
+var posLegend = placeLabelCenter(placedLegend, 120, 100,
+                                 40, 14, 300, 300, 1);
+check("dangerLabelCoversLegend",
+  posLegend[0] === 120 && posLegend[1] === 100,
+  posLegend.join(","));
+var placedFull = [{x:0, y:0, w:300, h:300, prio:5}];
+placeLabelCenter(placedFull, 150, 150, 40, 14, 300, 300, 1);
+check("labelFallbackPrioRecorded",
+  placedFull[placedFull.length - 1].prio === 1,
+  JSON.stringify(placedFull));
+console.log(fail ? "FAILURES " + fail : "ALL PASS");
+process.exit(fail ? 1 : 0);
+""")
+
+    def test_q2_effective_blue_announce_gl(self):
+        # Q2 第7/12/13/14項：effectiveBanner、藍帶
+        # coverageReady/鏡像/多邊形複驗、announce 節流、
+        # GL context lost/restored、nativeControlSub
+        # 中性與傾角單繪靜態契約。
+        js_raw = BRIDGE_JS.read_text(encoding="utf-8")
+        for needle in ("webglcontextlost",
+                       "webglcontextrestored",
+                       "isContextLost",
+                       "車路與背景控制",
+                       "roadAheadEnabled",
+                       "coverageReady",
+                       "走廊未全覆蓋",
+                       "未確認前方淨空",
+                       "tiltChipRect(w, h)"):
+            self.assertIn(needle, js_raw)
+        self.assertNotIn("2D 角度膠囊", js_raw)
+        self.assertGreaterEqual(js_raw.count("tiltChipRect(w, h)"), 2)
+        self._run(r"""
+var fail = 0;
+function check(name, cond, extra) {
+  if (!cond) { fail++; console.log("FAIL", name, extra); }
+}
+function visRows(maxD, half) {
+  var rows = [];
+  for (var d = 0.4; d <= maxD + 0.001; d += 0.2) {
+    var dist = Math.round(d * 10) / 10;
+    rows.push({dist:dist, left:-half, right:half});
+  }
+  return {rows:rows, nearD:0.4, coverageOk:null};
+}
+function payload(o) {
+  var p = {seq:1, level:"clear", isRunning:true,
+    gateReady:true, detectorReady:true, cameraReady:true,
+    gyroReady:true, fps:30, blindZoneM:0.5, tiltDeg:70,
+    tiltValid:true, rollDeg:0, hfovDeg:60,
+    depthReady:true, depthFresh:true, depthAgeMs:0,
+    soundReady:true, vibrationReady:true, muted:false,
+    muteRemaining:0, wakeLockHeld:true,
+    geometryCalibrated:true, depthScaleCalibrated:true,
+    depthBackend:"YOLO26n-depth",
+    bannerText:"✓ 偵測中，沒有立即警告，仍請自己看路",
+    nearestTitle:"沒有偵測到障礙物", nearestSub:"",
+    settings:{phoneHeightM:1.2, depthOn:true,
+      soundOn:true, vibrationOn:true},
+    bev:{rangeM:6, corridorHalfM:0.3, hfovDeg:60,
+      blindZoneM:0.5, gateReady:true}};
+  Object.assign(p, o || {}); return p;
+}
+var vis6 = visRows(6, 1);
+delete vis6.coverageOk;
+check("visibleCoverageOk", visibleCoverageOk(vis6));
+check("visibleCoverageShort",
+  !visibleCoverageOk(visRows(3, 1)));
+var visNarrow = visRows(6, 0.1);
+delete visNarrow.coverageOk;
+check("visibleCoverageNarrow",
+  !visibleCoverageOk(visNarrow));
+// effective banner
+var pDeg = payload({depthFresh:false});
+var effText = effectiveBannerText(pDeg, {eff:"degraded"});
+check("effectiveBannerDegraded",
+  effText.indexOf("未全覆蓋（深度未確認）") >= 0 &&
+  effText.indexOf("✓") < 0 &&
+  effText.indexOf("沒有立即警告") < 0, effText);
+check("effectiveBannerCautionKept",
+  effectiveBannerText(payload({
+    bannerText:"⚠ 注意 — 停下"}), {eff:"caution"}) ===
+    "⚠ 注意 — 停下");
+check("effectiveTitleDegraded",
+  effectiveNearestTitle(pDeg, {eff:"degraded"}) ===
+    "未確認前方淨空");
+check("effectiveSubCautionAppends",
+  effectiveNearestSub(payload({depthFresh:false,
+    nearestSub:"接近中"}), {eff:"caution"})
+    .indexOf("未全覆蓋（深度未確認）") >= 0);
+check("directionBlocked",
+  directionBlockedText({nearestSub:
+    "前方阻擋，請停下，不給閃避方向"})
+    .indexOf("不給閃避方向") >= 0);
+// 藍帶 coverageReady 欄與鏡像
+var pCov = payload();
+pCov.bev.coverageReady = true;
+check("coverageReadyFieldTrue",
+  coverageReadyOf(pCov, vis6));
+pCov.bev.coverageReady = false;
+check("coverageReadyFieldFalse",
+  !coverageReadyOf(pCov, vis6));
+pCov.bev.coverageReady = true;
+check("coverageReadyPolygonReverify",
+  !coverageReadyOf(pCov, visRows(3, 1)));
+var pMirror = payload();
+check("coverageMirrorOldShell",
+  coverageReadyOf(pMirror, vis6));
+check("coverageMirrorDepthStale",
+  !coverageReadyOf(payload({depthFresh:false}), vis6));
+check("coverageMirrorDegradedLevel",
+  !coverageReadyOf(payload({level:"degraded"}), vis6));
+// Q5 結構化降級消費 + banner 短版 + legend 右欄
+var pQ5 = payload({level:"degraded",
+  degradedReasons:[
+    {id:"uncalibrated", severity:3, short:"未校準",
+     text:"距離未校準，僅供參考", blocksDirection:false},
+    {id:"coverage", severity:5, short:"覆蓋不足",
+     text:"前方覆蓋不足，不給閃避方向",
+     blocksDirection:true}],
+  degradedReasonTexts:["距離未校準，僅供參考",
+    "前方覆蓋不足，不給閃避方向", "額外降級說明"]});
+check("degradedItemsUnionCount",
+  degradedReasonItems(pQ5).length === 3,
+  JSON.stringify(degradedReasonItems(pQ5)));
+check("degradedShortNativeFirst",
+  degradedShortReason(pQ5) === "覆蓋不足");
+check("directionBlockedStructured",
+  directionBlockedText(pQ5).indexOf("不給閃避方向") >= 0);
+var shortDeg = shortBannerText(pQ5, {eff:"degraded",
+  green:false}, false);
+check("shortBannerDegradedCount",
+  shortDeg.indexOf("未全覆蓋") >= 0 &&
+  shortDeg.indexOf("等3項") >= 0, shortDeg);
+var shortDanger = shortBannerText(payload({
+  nearestTitle:"往左閃避", degradedReasons:[
+    {id:"x", severity:1, short:"未校準", text:"未校準",
+     blocksDirection:false}]}),
+  {eff:"danger", green:false}, true);
+check("shortBannerDangerLandscape",
+  shortDanger === "⚠ 危險·往左閃避·降級1項", shortDanger);
+check("shortBannerClearGreen",
+  shortBannerText(payload(), {eff:"clear", green:true},
+    false).indexOf("✓") === 0);
+check("shortBannerClearNotGreenNoSafeClaim",
+  shortBannerText(payload({depthFresh:false}),
+    {eff:"clear", green:false}, false).indexOf("✓") < 0);
+// maxCoveredM 把關藍帶
+var pCovShort = payload();
+pCovShort.bev.coverageReady = true;
+pCovShort.bev.maxCoveredM = 4.2;
+check("coverageMaxCoveredShortBlocks",
+  !coverageReadyOf(pCovShort, vis6));
+var pCovFull = payload();
+pCovFull.bev.coverageReady = true;
+pCovFull.bev.maxCoveredM = 6;
+check("coverageMaxCoveredFullOk",
+  coverageReadyOf(pCovFull, vis6));
+var pCovDeg = payload({degradedReasons:[
+  {id:"x", severity:1, short:"未校準", text:"未校準",
+   blocksDirection:false}]});
+pCovDeg.bev.coverageReady = true;
+pCovDeg.bev.maxCoveredM = 6;
+check("coverageDegradedBlocksBlue",
+  !coverageReadyOf(pCovDeg, vis6));
+// sanitize 畸形換 sentinel 不丟棄
+var pBad = {degradedReasons:"nope",
+  degradedReasonTexts:[123]};
+sanitizeDegradedReasons(pBad);
+check("sanitizeDegradedSentinel",
+  pBad.degradedReasons.length === 1 &&
+  pBad.degradedReasons[0].blocksDirection === true &&
+  pBad.degradedReasonTexts.length === 1);
+// legend 兩行右欄：x>=ego+16、寬不足只留歸屬不截斷
+function fakeCtx() {
+  return {font:"", fillStyle:"", textAlign:"",
+    textBaseline:"", drawn:[],
+    measureText:function (t) {
+      var size = parseFloat(this.font) || 10;
+      return {width: t.length * size * 0.6}; },
+    fillRect:function () {},
+    fillText:function (t, x, y) {
+      this.drawn.push({t:t, x:x, y:y}); }};
+}
+var lctx = fakeCtx();
+var lrect = roadLegendRect(lctx, 390, 400,
+  {attribution:"© OpenStreetMap contributors"}, true);
+check("legendRightColumnX", lrect.x >= 390 / 2 + 16,
+  JSON.stringify(lrect));
+check("legendTwoLines", lrect.lines.length === 2 &&
+  lrect.lines[1].indexOf("OpenStreetMap") >= 0,
+  JSON.stringify(lrect.lines));
+var lctxNarrow = fakeCtx();
+var lrectNarrow = roadLegendRect(lctxNarrow, 200, 400,
+  {attribution:"© OpenStreetMap contributors"}, true);
+check("legendNarrowAttributionOnly",
+  lrectNarrow.lines.length === 1 &&
+  lrectNarrow.lines[0] ===
+    "© OpenStreetMap contributors" &&
+  lrectNarrow.x >= 200 / 2 + 16,
+  JSON.stringify(lrectNarrow));
+var tctx = fakeCtx();
+var trect = drawTopLegend(tctx, 390, 8,
+  ["亮區=可見·暗區=未覆蓋", "藍帶60cm"]);
+check("topLegendRightColumn",
+  trect && trect.x >= 390 / 2 + 16 &&
+  trect.w <= 390 / 2 - 28 + 0.001,
+  JSON.stringify(trect));
+// announce 節流
+check("announceSameKeyUrgentBlocked",
+  !announceDecision("k", "k", false, true, true, 5000, 0));
+check("announceFirstEntryNotBlocked",
+  announceDecision("k", "old", true, true, true, 5000, 4900));
+check("announceUrgentRecentMerged",
+  !announceDecision("k", "old", true, false, true, 5000, 0));
+check("announceUrgentMinInterval",
+  !announceDecision("k", "old", false, false, true, 500, 0) &&
+  announceDecision("k", "old", false, false, true, 1500, 0));
+check("announceNonUrgentRecent",
+  !announceDecision("k", "old", true, true, false, 5000, 0));
+// GL context lost/restored
+var prevented = false;
+gl3d = {}; glProg = {}; glBuf = {}; gl3dFailed = true;
+handleGLContextLost({preventDefault:function () {
+  prevented = true; }});
+check("glLost", prevented && glContextLost &&
+  gl3d === null && glProg === null && !gl3dFailed);
+last = {seq:1}; staleShown = false; drawBevCalls = 0;
+handleGLContextRestored();
+check("glRestored", !glContextLost && drawBevCalls === 1 &&
+  !gl3dFailed);
+console.log(fail ? "FAILURES " + fail : "ALL PASS");
+process.exit(fail ? 1 : 0);
+""")
+
     def test_privacy_copy_consistency(self):
         js_raw = BRIDGE_JS.read_text(encoding="utf-8")
         html = INDEX_HTML.read_text(encoding="utf-8")
@@ -1687,11 +2349,303 @@ process.exit(fail ? 1 : 0);
         self.assertIsNotNone(m)
         const_text = "".join(re.findall(r'"([^"]*)"', m.group(1)))
         self.assertIn(const_text, html)
-        for needle in ("關閉自動步速", "前方車路", "PiP", "AR 牆"):
+        for needle in ("預覽小窗開", "PiP 浮窗關",
+                       "自動步速關", "前方車路關",
+                       "AR 牆面關", "深度模型 YOLO26n-depth"):
             self.assertIn(needle, const_text)
         self.assertIn(
             '"偵測中不可清除設定，請先停止偵測。"'
             " + CLEAR_SETTINGS_HINT", js_raw)
+
+
+class UiLayoutContractTest(unittest.TestCase):
+    """UI 版面幾何契約（Q1）：單一幾何真相
+    （--preview-w/--chrome-h/--actions-h）＋明確
+    讓位優先序（緊急停止 > globalBanner > pill >
+    hero/banner > preview > radar 高度，radar 唯一
+    flex 吸收者）。以公式完整性＋數值預算驗算錨定
+    行為，不用 raw needle 假綠：公式被改小/覆蓋
+    規則回歸/寫死座標回歸即紅。"""
+
+    @staticmethod
+    def _css_vars(css, dark=False):
+        """抽 :root 變數（dark=True 抽深色 media 內
+        :root），值正規化空白後回 dict。"""
+        if dark:
+            start = css.index(
+                "@media (prefers-color-scheme:dark)")
+            css = css[start:]
+        root = css[css.index(":root{"):]
+        depth = 0
+        end = 0
+        for i, ch in enumerate(root):
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = i
+                    break
+        body = root[:end]
+        body = re.sub(r"/\*.*?\*/", "", body, flags=re.S)
+        out = {}
+        for name, value in re.findall(
+                r"(--[\w-]+)\s*:\s*([^;]+);", body):
+            out[name] = re.sub(r"\s+", "", value)
+        return out
+
+    def test_ui_layout_contract(self):
+        css = (ROOT / "WebUI" / "style.css").read_text(
+            encoding="utf-8")
+        html = INDEX_HTML.read_text(encoding="utf-8")
+        js = BRIDGE_JS.read_text(encoding="utf-8")
+        content = (ROOT / "App" / "ContentView.swift").read_text(
+            encoding="utf-8")
+        preview = (ROOT / "App" / "PreviewOverlay.swift").read_text(
+            encoding="utf-8")
+        tokens = (ROOT / "tokens.css").read_text(
+            encoding="utf-8")
+        css_code = re.sub(r"\s+", "", re.sub(
+            r"/\*.*?\*/", "", css, flags=re.S))
+
+        # 全版灰底同值、無氛圍漸層、語意字色定版值
+        self.assertIn("--canvas:#E8E8E6", css)
+        self.assertIn("#E8E8E6", content)
+        self.assertIn("--atmosphere-scenic:none", css)
+        self.assertNotIn("radial-gradient(50vw", css)
+        for needle in ("--danger:#A83A24", "--amber:#7C5514",
+                       "--ink-2:#4A4A4F", "--ok:#2F6245"):
+            self.assertIn(needle, css)
+
+        # tokens 同步：style.css 執行副本與 tokens.css
+        # 設計來源共用變數（淺/深）值必須一致；style
+        # 專屬變數（語意 ink/bg、幾何 var）不在此列。
+        shared = ["--canvas", "--well", "--hairline",
+                  "--glass-panel", "--glass-clear", "--rim",
+                  "--rim-gradient", "--ink", "--ink-2",
+                  "--ink-3", "--ink-on-glow", "--amber",
+                  "--glow", "--mist", "--glass-blur",
+                  "--shadow-panel", "--shadow-chip",
+                  "--radius-ribbon", "--radius-tile",
+                  "--radius-panel", "--radius-hero",
+                  "--radius-full", "--focus-ring",
+                  "--press-scale", "--press-opacity"]
+        for dark in (False, True):
+            style_vars = self._css_vars(css, dark=dark)
+            token_vars = self._css_vars(tokens, dark=dark)
+            for name in shared:
+                if name in token_vars:
+                    self.assertEqual(
+                        style_vars.get(name),
+                        token_vars[name],
+                        f"{'dark' if dark else 'light'} {name}")
+        # 深色語意色不得沿用淺色深紅/深綠
+        dark_vars = self._css_vars(css, dark=True)
+        self.assertEqual(dark_vars.get("--danger"), "#F0A08E")
+        self.assertEqual(dark_vars.get("--ok"), "#8FD0A8")
+
+        # 單一幾何真相：三 var 公式完整（數值錨定）
+        light = self._css_vars(css)
+        self.assertEqual(
+            light["--preview-w"],
+            "clamp(108px,calc(36vw-8.64px),144px)")
+        self.assertEqual(light["--dt-hero"],
+                         "min(var(--dt-scale,1),1.5)")
+        self.assertEqual(light["--dt-banner"],
+                         "min(var(--dt-scale,1),1.35)")
+        self.assertEqual(light["--dt-actions"],
+                         "min(var(--dt-scale,1),1.5)")
+        self.assertEqual(
+            light["--chrome-h"],
+            "max(52px,calc(52px+(var(--dt-hero)-1)*34px))")
+        self.assertEqual(
+            light["--actions-h"],
+            "calc(66px+(var(--dt-actions)-1)*36px)")
+        # 小寬/橫向只改 var 值，讓位規則全站一處
+        self.assertIn("@media(max-width:359.5px)", css_code)
+        self.assertIn("--preview-w:88px", css_code)
+        self.assertIn("--preview-w:82.5px", css_code)
+        self.assertEqual(
+            css_code.count(
+                ".wrap.preview-on.hero,.wrap.preview-on"
+                ".banner{"),
+            1, "preview 讓位規則只能一處（cascade P0）")
+        self.assertIn(
+            "padding-right:calc(var(--preview-w)+20px)",
+            css_code)
+        self.assertNotIn("padding-right:103px", css_code)
+        self.assertNotIn(
+            "clamp(108px,calc(36vw-8.64px),144px)+20px",
+            css_code)
+        # body 頂部預留讀 --chrome-h，不寫死 52
+        self.assertIn(
+            "env(safe-area-inset-top,0px)+var(--chrome-h)",
+            css_code)
+        self.assertNotIn(
+            "env(safe-area-inset-top,0px)+52px", css_code)
+        # prompt 區容納預覽公式以 var 推導
+        self.assertIn(
+            "min-height:calc(var(--preview-w)*4/3+8px"
+            "-var(--chrome-h))", css_code)
+
+        # sheet bottom 只讀 --actions-h，寫死值全刪
+        self.assertIn(
+            "bottom:calc(var(--actions-h)+16px)", css_code)
+        for banned in ("bottom:82px", "bottom:132px",
+                       "bottom:72px", "top:124px",
+                       "padding-right:118px"):
+            self.assertNotIn(banned, css_code)
+        self.assertIn(
+            "calc(116px+(var(--dt-actions)-1)*48px)",
+            css_code, "橫向 actions 兩列高公式")
+
+        # BEV 相對下限、radar flex 吸收、按鈕高地板
+        self.assertIn(
+            "min-height:calc(clamp(150px,38dvh,300px)"
+            "/var(--dt-hero))", css_code)
+        self.assertNotIn("min-height:260px", css_code)
+        self.assertIn(
+            ".actions.floating-actions.btn{min-height:54px",
+            css_code)
+        self.assertIn(
+            ".actions.floating-actions.btn{min-height:48px",
+            css_code)
+        # banner/nearest-sub 不截斷尾端
+        self.assertNotIn("-webkit-line-clamp", css_code)
+        self.assertIn("var(--dt-banner)", css_code)
+        self.assertIn("var(--dt-hero)", css_code)
+        # top-stack 入流堆疊（global 上 intent 下）
+        self.assertIn('class="top-stack"', html)
+        self.assertLess(html.index('id="globalBanner"'),
+                        html.index('id="intentNotice"'))
+        self.assertIn(".top-stack{position:absolute",
+                      css_code)
+        self.assertIn("bev-low-note", html)
+        self.assertIn("@container(max-height:230px)",
+                      css_code)
+
+        # 幾何預算驗算（手算五組，公式同上）：
+        # preview_w(W,landscape)、chrome(dt)、
+        # actions(dt,landscape)、pill avail 分級。
+        def preview_w(w, landscape=False):
+            if landscape:
+                return 82.5
+            if w < 360:
+                return 88
+            return min(max(0.36 * (w - 24), 108), 144)
+
+        def chrome_h(dt):
+            return max(52, 52 + (min(dt, 1.5) - 1) * 34)
+
+        def actions_h(dt, landscape=False):
+            if landscape:
+                return 116 + (min(dt, 1.5) - 1) * 48
+            return 66 + (min(dt, 1.5) - 1) * 36
+
+        # 320x568：預覽 88、pill avail（無 chip）
+        # 320-24-108=188 中級；有 chip(88+18) avail
+        # 82 緊湊且右緣 118+82=200 < 預覽左緣 220。
+        self.assertEqual(preview_w(320), 88)
+        self.assertEqual(320 - 24 - (88 + 20), 188)
+        self.assertEqual(320 - 24 - 106 - 108, 82)
+        self.assertLess(12 + 106 + 82, 320 - 12 - 88)
+        # 320 高度：chrome52+prompt130+bev下限
+        # clamp(150,216,300)+actions66+gaps24<=568
+        self.assertLessEqual(
+            chrome_h(1) + 130 + 216 + actions_h(1) + 24, 568)
+        # 375x667 / 393x852 預覽寬公式
+        self.assertAlmostEqual(preview_w(375), 126.36, 1)
+        self.assertAlmostEqual(preview_w(393), 132.84, 1)
+        self.assertLessEqual(
+            chrome_h(1) + 140 + 253 + actions_h(1) + 24, 667)
+        # 568x320 橫向：chrome52+wrap260+底8=320，
+        # actions116、prompt 144、sheet bottom 132
+        self.assertEqual(320 - chrome_h(1) - 8, 260)
+        self.assertEqual(actions_h(1, landscape=True), 116)
+        self.assertEqual(260 - 116 - 6, 138)
+        # DT max（dt=2 封頂分級）：chrome69、
+        # actions84、banner 倍率 1.35 不全乘 2
+        self.assertEqual(chrome_h(2), 69)
+        self.assertEqual(actions_h(2), 84)
+        # DT max 393x852：prompt 約 300（hero dt1.5
+        # 兩行+sub 兩行+banner 三行 dt1.35），bev
+        # 下限 300/1.5=200，實際 radar 約 376。
+        self.assertLessEqual(
+            chrome_h(2) + 300 + 200 + actions_h(2) + 24, 852)
+        # DT max 小螢幕 375x667：bev 下限 253/1.5
+        # 約 169，停止鈕不被擠出。
+        self.assertLessEqual(
+            chrome_h(2) + 300 + 169 + actions_h(2) + 24, 667)
+
+        # 原生 pill：無 96 地板、分級門檻、lineLimit 2
+        self.assertIn("maxWidth: max(52, avail)", content)
+        self.assertNotIn("max(\n                                96,",
+                         content)
+        self.assertIn("avail >= 220", content)
+        self.assertIn("avail >= 150", content)
+        self.assertIn(".lineLimit(2)", content)
+        self.assertIn("min(pillFontSize, 19.5)", content)
+        self.assertIn("min(pipChipWidth, 88)", content)
+        self.assertIn("min(pipChipHeight, 56)", content)
+        # 預覽小寬讓位 + chip 左下 + × 觸控 44
+        self.assertIn("CGSize(width: 88, height: 117)",
+                      preview)
+        self.assertIn("CGSize(width: 104, height: 139)",
+                      preview)
+        self.assertIn("CGSize(width: 82.5, height: 110)",
+                      preview)
+        self.assertIn(".overlay(alignment: .bottomLeading)",
+                      preview)
+        self.assertIn("minWidth: 44, minHeight: 44", preview)
+
+        # sheet 條件保留 + 預覽抑制含 activeSheet
+        self.assertIn("closeSheetsForInterrupt", content)
+        self.assertIn("engine.pipArmedOrActive", content)
+        self.assertIn("sheetIntentBeforeInterrupt", content)
+        self.assertIn("|| activeSheet != nil", content)
+        # Q6/Q8 接線
+        for needle in ("ModelStore.deferredInstallStatus()",
+                       "ModelStore.confirmStatus",
+                       "ModelStore.lastSmokeDegradation",
+                       "outcome.userMessage",
+                       "webDiag.exportPreview(",
+                       "webDiag.purgeDiagnostics()",
+                       "ExportOptions.minimal"):
+            self.assertIn(needle, content)
+        # 死碼 diag 已移除、診斷入口含「診斷」
+        self.assertNotIn("diagControlSheet", content)
+        self.assertNotIn("case control, diag", content)
+        self.assertIn('DisclosureGroup("診斷 log")', content)
+        self.assertIn("狀態與診斷", html)
+        # 入口語意：aria-haspopup、控制詞、兩段確認
+        self.assertIn('aria-haspopup="dialog"', html)
+        self.assertIn("⚙控制", content)
+        self.assertIn("clear-settings-confirm", html)
+        self.assertIn("確認清除已存設定", html)
+        self.assertIn("預覽小窗開、警告聲音開、震動開", html)
+        # 車路守衛：incomplete 進 pill、無 ⚠已查詢
+        self.assertIn("incompleteRelevant", content)
+        self.assertIn('"資料不完整"', content)
+        # Web 原生入口只送事件、不持有開關真相
+        self.assertIn('id="btnNativeControl"', html)
+        self.assertIn("背景與車路（原生控制）", html)
+        self.assertIn('send({ type: "openNativeControl" })', js)
+        self.assertIn("ResizeObserver", js)
+        # 圖例深灰面（不與頁面灰混淆）
+        self.assertIn("深灰面=車路", js)
+        # 提示區 + 無框 banner 左色條
+        self.assertIn('class="prompt-zone"', html)
+        self.assertIn("border-left:5px solid var(--amber)", css)
+        self.assertIn("background:transparent", css)
+        for banned in ("nativeStatusStrip", "pipRunningPill",
+                       "roadRunningPill", "private var pipPillText"):
+            self.assertNotIn(banned, content)
+        for needle in ("private var controlPill",
+                       "private var controlSheet",
+                       "engine.pipDisplayState",
+                       "engine.roadPillText",
+                       "safeAreaInset(edge: .bottom"):
+            self.assertIn(needle, content)
 
 
 class PiPStateContractTest(unittest.TestCase):
@@ -1761,7 +2715,15 @@ class PiPStateContractTest(unittest.TestCase):
             "roadLabelShort": ("String?", "nil"),
             "roadFullText": ("String?", "nil"),
             "roadLabelKind": ("PiPRoadLabelKind", ".degraded"),
-            "roadExpiresAtUptime": ("TimeInterval?", "nil")})
+            "roadExpiresAtUptime": ("TimeInterval?", "nil"),
+            # Q5 單調/連續時鐘錨點與車路精確語意：預設
+            # nil = 未收到/未知，不可預設成即時/精確。
+            "receivedContinuous": ("TimeInterval?", "nil"),
+            "receivedUptime": ("TimeInterval?", "nil"),
+            "roadExpiresAtContinuous": ("TimeInterval?",
+                                        "nil"),
+            "roadPrecise": ("Bool?", "nil"),
+            "roadDistanceKind": ("String?", "nil")})
         obstacle = swift_struct_fields(
             self.pip, "struct PiPRadarObstacle", 4)
         self.assertEqual(
@@ -1846,22 +2808,34 @@ class PiPStateContractTest(unittest.TestCase):
         body = self._body(
             "func updateWarning(text: String, "
             "level: WarningLevel)")
-        # 空字串拒絕：降級過期文案且不刷新 lastWarningAt
-        # （空 clear 不得假綠、不得續命舊狀態）
+        # 空字串拒絕：降級過期文案且不刷新警告錨點
+        # （空 clear 不得假綠、不得續命舊狀態）。錨點
+        # 已改 stampWarningAnchor()（連續時鐘），空分支
+        # 不得呼叫它、也不得殘留舊 lastWarningAt 賦值。
         empty_branch = body[body.index("guard !trimmed.isEmpty"):]
         empty_branch = empty_branch[:empty_branch.index(
-            "lastWarningAt = Date()")]
+            "stampWarningAnchor()")]
         self.assertIn("warningLevel = .degraded", empty_branch)
         self.assertIn("warningIsExpired = true", empty_branch)
+        self.assertNotIn("stampWarningAnchor", empty_branch)
         self.assertNotIn("lastWarningAt", empty_branch)
+        self.assertNotIn("lastWarningAt = Date()", body)
         # 等級變化立即套用、同等級高頻合併尾緣
         self.assertIn("levelChanged || elapsed", body)
         self.assertIn("pendingWarning = (text: text", body)
         radar = self._body("func updateRadar(_ state:")
-        # 單調時刻不補章：nil 幀原樣存入，draw/VO 以
-        # isLiveAt 年齡把關非即時，不洗成即時。
-        self.assertIn("let stamped = state", radar)
+        # 單調時刻不補章：updatedAtUptime 原樣存入，
+        # draw/VO 以 isLiveAt 年齡把關非即時，不洗成
+        # 即時。Q5 後 stamped 改 var 以便 nil 時補
+        # received/roadExpires 連續錨點——只准 nil 補、
+        # 不准覆寫既有錨點或 updatedAtUptime。
+        self.assertIn("var stamped = state", radar)
         self.assertNotIn("stamped.updatedAtUptime =", radar)
+        self.assertIn("if stamped.receivedContinuous == nil",
+                      radar)
+        self.assertIn(
+            "if stamped.roadExpiresAtContinuous == nil,",
+            radar)
         self.assertIn("let at = updatedAtUptime", self.pip_code)
         self.assertIn("current?.callVC.applyRadar(stamped)",
                       radar)

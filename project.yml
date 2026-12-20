@@ -9,7 +9,7 @@ name: Pedestrian
 options:
   bundleIdPrefix: com.howard
   deploymentTarget:
-    iOS: "18.0"          # PiP 浮窗運行時開關首次預設關、持久化；開啟切背景/鎖屏嘗試浮起續跑（不保證），關閉/不支援多工相機（含 profile 未含 multitasking-camera-access entitlement）降級暫停
+    iOS: "18.0"          # PiP 浮窗運行時開關首次預設關、持久化；開啟切背景/鎖屏嘗試浮起續跑（不保證），關閉/多工相機 runtime 讀回不支援或未啟用降級暫停（entitlement 文案單一真相 PiPCapabilityState.canonicalText：profile 是否含 multitasking-camera-access 為 unknown、待簽名 profile 確認，不宣稱須含或不需）
   xcodeVersion: "16.4"               # 與 CI 釘版 Xcode 一致，勿單邊改
   minimumXcodeGenVersion: "2.49.1"   # 與 CI 釘版 XcodeGen 一致
   generateEmptyDirectories: true
@@ -21,8 +21,13 @@ settings:
     # 勿直接升 6.0。全檔只能定義一次；CI 以 -showBuildSettings 斷言實際值 5.0，
     # ci/static_checks.py 亦斷言單一來源。
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.1.3"        # 全檔只能定義一次（CI 斷言單一來源並與 Info.plist 比對）
-    CURRENT_PROJECT_VERSION: "1"        # 本機預設；CI 以 run_number*100+run_attempt 注入（rerun 不撞號），勿靠改這裡升版
+    MARKETING_VERSION: "0.1.4"        # 全檔只能定義一次（CI 斷言單一來源並與 Info.plist 比對）
+    # build number 遞增機制：CI 以 run_number*100+run_attempt
+    # 注入覆寫本值（rerun 不撞號，static_checks 斷言公式）。
+    # 本機預設 2：v1.40 交付 IPA 的 CFBundleVersion 為 1，
+    # 本版（0.1.4）本機/未注入 build 至少以 2 與其區分；
+    # 非 CI 交付每版須再遞增本預設，勿重用舊值冒充新版。
+    CURRENT_PROJECT_VERSION: "2"
     TARGETED_DEVICE_FAMILY: "1"        # iPhone only；project 層與 target 層（下方 settings.base）須各明示一處、值皆 "1"：只寫 project 層時交付 IPA 實測 UIDeviceFamily=[1,2] 被 target 預設蓋掉（A6），ci/static_checks.py 斷言恰兩處
     ENABLE_PREVIEWS: NO
     # warning 不得抑制：CI archive log 的 Swift warning 致命化
@@ -45,7 +50,7 @@ targets:
       - path: WebUI                    # 顯示層（index.html/style.css/bridge.js）
         type: folder                   # folder reference 保留 WebUI/ 結構進 bundle，
                                        # 含 version.json bundle 版號標記（現行
-                                       # 2026.12.21-42，與包版號同格式 seq>=1；
+                                       # 2026.12.21-47，與包版號同格式 seq>=1；
                                        # 熱更新包版號嚴格大於標記才勝出，
                                        # CI allowlist 恰四檔斷言）
         buildPhase: resources          # WebUILoader 以 subdirectory: "WebUI" 找 index.html
@@ -115,7 +120,7 @@ targets:
         CFBundleDisplayName: 行人障礙警告
         CFBundleIdentifier: $(PRODUCT_BUNDLE_IDENTIFIER)
         CFBundleShortVersionString: $(MARKETING_VERSION)
-        CFBundleVersion: $(CURRENT_PROJECT_VERSION)   # CI 注入 build number（github.run_number）
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)   # CI 注入 build number（run_number*100+run_attempt）；本機預設 2（v1.40 為 1，見上方 CURRENT_PROJECT_VERSION 註解）
         LSRequiresIPhoneOS: true   # 安裝鍵明示（CI bundle/IPA 斷言恰 true；須與 App/Info.plist 片段一致）
         # iPhone only 明示（A6）：與 TARGETED_DEVICE_FAMILY "1"
         # （project/target 兩層）及 App/Info.plist 片段逐值一致，
@@ -123,7 +128,17 @@ targets:
         # 成 [1,2]（iPhone+iPad）與斷言不一致、verify_ipa 紅。
         UIDeviceFamily:
           - 1
+        # Launch 不再全黑（F4）：介面為 Q1 全版淺灰底
+        # #E8E8E6 且 ContentView 強制 .light；此處明示
+        # UIUserInterfaceStyle=Light，讓空 UILaunchScreen
+        # 在系統深色模式亦以淺色（白）底呈現、不落黑底，
+        # 與灰底內容同色系且可區分（launch 白、內容灰）。
+        # 精確 #E8E8E6 launch 底色需 asset catalog 色票
+        # 供 UILaunchScreen.UIColorName 引用，現行
+        # Assets.xcassets 無色票，不假稱已精確同色。
+        # 須與 App/Info.plist 片段逐值一致。
         UILaunchScreen: {}
+        UIUserInterfaceStyle: Light
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations:
@@ -142,10 +157,13 @@ targets:
         # 啟用成功時相機與偵測繼續、浮窗顯示警告橫幅，資格
         # 齊備時鎖屏亦可能續跑；收起浮窗即暫停偵測，不支援
         # 多工相機/浮起失敗降級暫停、回前景不自動恢復。
-        # 簽名條件：本專案不附 entitlements 檔，自簽
-        # provisioning profile 須含
-        # multitasking-camera-access entitlement，否則多工
-        # 相機啟用失敗、降級暫停。不是通話；非通話 App 宣告
+        # Entitlement 單一真相 PiPCapabilityState.
+        # canonicalText：多工相機以 runtime 讀回為準；
+        # 本專案不附 entitlements 檔，簽名 profile 是否
+        # 含 multitasking-camera-access 為 unknown
+        # （App 內無法驗證，待 Howard 簽名 profile
+        # 確認），不宣稱須含或不需；缺失/未啟用只降級
+        # PiP 暫停、不 crash。不是通話；非通話 App 宣告
         # voip 上架審核高風險（Guideline 2.5.4），前提是自用
         # 側載（p12/Ad Hoc/TestFlight 內部）；上架版須移除
         # voip 並停用 PiP 浮窗。背景/鎖屏續跑耗電/發熱未真機
@@ -160,10 +178,13 @@ targets:
         TARGETED_DEVICE_FAMILY: "1"   # iPhone only，target 層明示（A6 根因修復）：只在 project 層定義時交付 IPA 的 UIDeviceFamily 實測為 [1,2]，與 workflow/verify_ipa 的 [1] 斷言不一致；勿刪、勿改 "1,2"
         DEVELOPMENT_TEAM: ""                                # TODO: 簽名 job 由 workflow 注入
         CODE_SIGN_STYLE: Manual
-        # 不設 CODE_SIGN_ENTITLEMENTS、不附 entitlements 檔：
-        # multitasking-camera-access 須由自簽 profile 本身
-        # 含該 entitlement，否則多工相機啟用失敗、PiP 降級
-        # 暫停（文案已揭露，見上方 UIBackgroundModes 註解）。
+        # 不設 CODE_SIGN_ENTITLEMENTS、不附 entitlements 檔
+        # （待 Howard 簽名 profile 確認，不自行新增）：
+        # profile 是否含 multitasking-camera-access 為
+        # unknown，以 runtime 讀回為準，缺失/未啟用只
+        # 降級 PiP 暫停、不 crash（單一真相
+        # PiPCapabilityState.canonicalText，見上方
+        # UIBackgroundModes 註解）。
         CODE_SIGNING_ALLOWED: YES                           # unsigned job 以參數覆寫 NO
         SWIFT_EMIT_LOC_STRINGS: YES
         # 產物契約明示（CI 逐項斷言）：arm64 only、min iOS 18.0、AppIcon。

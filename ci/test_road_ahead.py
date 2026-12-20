@@ -201,6 +201,9 @@ ROAD_HOLD_S = 3.0
 CACHE_TTL_S = 60.0
 QUERY_RADIUS_M = 30.0
 DISPLAY_ROAD_M = 10.0
+# 空間有效半徑（鏡像 HotParameters.cacheValidRadiusM）：
+# 半徑−顯示=20；判定時再扣 corner excess＋GPS 項
+# （spatial_gps_term_m），判定半徑≈19.46。
 CACHE_VALID_RADIUS_M = QUERY_RADIUS_M - DISPLAY_ROAD_M
 QUERY_MIN_INTERVAL_S = 12.0
 QUERY_MIN_INTERVAL_FLOOR_S = 8.0
@@ -246,8 +249,9 @@ DISTANCE_INTEGER_MAX_UNCERTAINTY_M = 1.5
 DISTANCE_MAX_UNCERTAINTY_M = 6.0
 DISTANCE_MIN_ANGLE_DEG = 10.0
 # course 組（鏡像 RoadAhead.courseStep/watermarkStep）：
-# 進下界1.0且courseAcc≤25或優於羅盤、退上界<0.8或
-# 劣於羅盤且>25、退出容忍2筆/2s；水位未來容忍1s。
+# 進下界1.0且相對品質 courseAcc≤25 且（羅盤缺失或
+# ≤羅盤+5）、退上界<0.8或羅盤改善（>羅盤+10且>15）、
+# 退出容忍2筆/2s；水位未來容忍1s。
 COURSE_ENTER_SPEED_MPS = 1.0
 COURSE_EXIT_SPEED_MPS = 0.8
 COURSE_ENTER_SUSTAIN_S = 1.0
@@ -321,15 +325,93 @@ def bbox_intersects_relevant(box):
         box, -DISPLAY_LAT_M, DISPLAY_LAT_M,
         DISPLAY_FWD_MIN_M, max(DISPLAY_ROAD_M, ROAD_EXIT_M))
 
-def bbox_intersects_decision(box, accuracy_m=0.0):
-    """決策區走廊 fwd[0,exit+acc]/lat±(0.9+acc)
-    或原點 acc 圓（鏡像 intersectsDecisionZone）。"""
+def bbox_intersects_decision(box, accuracy_m=0.0,
+                             heading_accuracy_deg=0.0):
+    """決策區（鏡像 intersectsDecisionZone）：走廊
+    矩形以朝向誤差 θ 旋轉包圍盒 lat 半寬
+    0.9cosθ+exit·sinθ、fwd[-0.9sinθ,
+    exit·cosθ+0.9sinθ] 再以 GPS acc 擴張，或原點
+    acc 圓。heading 未知（None/非有限）保守用
+    半徑 exit+acc 圓盤，不假 Far。"""
     acc = max(accuracy_m, 0.0) \
         if math.isfinite(accuracy_m) else 0.0
-    half = CORRIDOR_HALF + acc
-    return bbox_intersects(box, -half, half, 0.0,
-                           ROAD_EXIT_M + acc) \
+    if heading_accuracy_deg is None or \
+            not math.isfinite(heading_accuracy_deg):
+        return bbox_origin_distance(box) <= \
+            ROAD_EXIT_M + acc
+    theta = math.radians(
+        min(max(heading_accuracy_deg, 0.0), 90.0))
+    if theta >= math.pi / 2 - 1e-12:
+        return bbox_origin_distance(box) <= \
+            ROAD_EXIT_M + acc
+    c, sn = math.cos(theta), math.sin(theta)
+    half = CORRIDOR_HALF * c + ROAD_EXIT_M * sn + acc
+    return bbox_intersects(
+        box, -half, half, -CORRIDOR_HALF * sn - acc,
+        ROAD_EXIT_M * c + CORRIDOR_HALF * sn + acc) \
         or bbox_origin_distance(box) <= acc
+
+def bbox_expand(box, m):
+    d = max(m, 0.0) if math.isfinite(m) else 0.0
+    return (box[0] - d, box[1] + d, box[2] - d, box[3] + d)
+
+def enu_bbox_lower_bound(points, expand_m=0.0):
+    """丟棄下界（鏡像 enuBBoxLowerBound）：全原始點
+    bbox 距查詢中心 − 擴張（中心線半寬×miter；
+    area 環 expand=0）。空/非有限回 None 未知。"""
+    pts = list(points)
+    if not pts or any(not (math.isfinite(x)
+                           and math.isfinite(y))
+                      for x, y in pts):
+        return None
+    box = (min(x for x, _ in pts), max(x for x, _ in pts),
+           min(y for _, y in pts), max(y for _, y in pts))
+    return max(bbox_origin_distance(box)
+               - max(expand_m, 0.0), 0.0)
+
+def stride_deviation(original, kept_indices):
+    """stride 弦偏差實算（鏡像 noteStrideDeviation）：
+    回傳 (最大偏差, 該點距中心)；無省略回 (0, None)。"""
+    max_dev, max_dist = 0.0, None
+    for lo, hi in zip(kept_indices, kept_indices[1:]):
+        if hi <= lo + 1:
+            continue
+        a, b = original[lo], original[hi]
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        len_sq = dx * dx + dy * dy
+        for i in range(lo + 1, hi):
+            pt = original[i]
+            t = (min(max(((pt[0] - a[0]) * dx
+                          + (pt[1] - a[1]) * dy) / len_sq,
+                         0), 1) if len_sq > 0 else 0)
+            dev = math.hypot(pt[0] - (a[0] + t * dx),
+                             pt[1] - (a[1] + t * dy))
+            if dev > max_dev:
+                max_dev = dev
+                max_dist = math.hypot(pt[0], pt[1])
+    return max_dev, max_dist
+
+MAX_TAG_ENTRIES = 64
+MAX_TAG_CHARS = 4096
+
+def tags_state(el):
+    """tags 三態（鏡像 tagsStateOf）：present dict /
+    absent None 鍵缺席以 ("absent", {}) / invalid
+    ("invalid", None)。型別錯誤/超限＝invalid，
+    restriction 可能遺失，隔離＋unknown。"""
+    if "tags" not in el or el.get("tags") is None:
+        return "absent", {}
+    tags = el["tags"]
+    if not isinstance(tags, dict) or any(
+            not isinstance(k, str)
+            or not isinstance(v, str)
+            for k, v in tags.items()):
+        return "invalid", None
+    if len(tags) > MAX_TAG_ENTRIES or sum(
+            len(k) + len(v) for k, v in tags.items()) \
+            > MAX_TAG_CHARS:
+        return "invalid", None
+    return "present", tags
 
 def decision_zone_radius_m(accuracy_m=0.0):
     acc = max(accuracy_m, 0.0) \
@@ -359,37 +441,53 @@ def classify_incomplete(incomplete=False,
         else:
             far = True
     dev = stride_max_deviation_m
-    if dev is not None and math.isfinite(dev) and dev > 0:
-        if dev <= SIMPLIFY_MAX_DEVIATION_M:
+    if dev is not None:
+        # 偏差未知以 inf 編碼：非有限/負值 Relevant，
+        # 不被遠處丟棄洗掉（sticky）。
+        if not math.isfinite(dev) or dev < 0:
+            relevant = True
+        elif dev > 0 and dev <= SIMPLIFY_MAX_DEVIATION_M:
             far = True
-        elif definitely_far(
+        elif dev > 0 and definitely_far(
                 stride_deviation_dist_from_center_m):
             far = True
-        else:
+        elif dev > 0:
             relevant = True
     return far, relevant
 
 def evaluate_dispatch_interval_s(load_interval_s,
                                  last_duration_s):
-    """派工最小間隔（鏡像 evaluateDispatchIntervalS）。"""
+    """派工最小間隔 start-to-start（鏡像
+    evaluateDispatchIntervalS）：max(load,
+    min(2s, 1.5×耗時))，duty≤66%。"""
     load = max(load_interval_s, 0.0) \
         if math.isfinite(load_interval_s) else 0.0
     if not math.isfinite(last_duration_s) \
             or last_duration_s <= 0:
         return load
     return max(load, min(EVALUATE_DISPATCH_MAX_INTERVAL_S,
-                         last_duration_s))
+                         1.5 * last_duration_s))
 
-def evaluation_completion_decision(valid, anchor_age_s,
-                                   has_newer_pending):
+def evaluation_completion_decision(global_gate, local_stale,
+                                   anchor_age_s):
     """完成決策（鏡像 evaluationCompletionDecision）：
-    publish/skip_stale_publish/invalid。"""
-    if not valid:
-        return "invalid"
-    if has_newer_pending and anchor_age_s > \
-            STALE_PROJECTION_ANCHOR_AGE_S:
-        return "skip_stale_publish"
+    publish/publish_degraded/skip_stale/
+    invalid_global/invalid_local；只有 publish 與
+    skip_stale 推進遲滯鏈，invalid 不注入。"""
+    if global_gate:
+        return "invalid_global"
+    if local_stale:
+        return "invalid_local"
+    if anchor_age_s > DEGRADED_PROJECTION_MAX_ANCHOR_AGE_S:
+        return "skip_stale"
+    if anchor_age_s > STALE_PROJECTION_ANCHOR_AGE_S:
+        return "publish_degraded"
     return "publish"
+
+def completion_advances_latches(decision):
+    """鏡像 EvaluationCompletionDecision.advancesLatches。"""
+    return decision in ("publish", "publish_degraded",
+                        "skip_stale")
 
 def ring_has_area(poly):
     """環是否有實質面積（鏡像 RoadAhead.ringHasArea）：
@@ -445,7 +543,10 @@ def centerline_qualifying(polys, max_m=ROAD_EXIT_M,
     者不繼承 latch）、多邊形嚴格跨中心線兩側、
     hi>1e-9 且近端≤max_m。per-poly bbox 預篩
     hits/touches/lat 跨度，idx 以 set 去重。
-    回傳 (near, lo, hi, poly_idx)。"""
+    回傳 (near, lo, hi, contributor_idx,
+    display_idx)：latch/qualified/displayWayNear
+    只認 contributor，touches 只顯示；跨側證據只認
+    contributor 在合併區間 fwd slab 內 lat 範圍。"""
     boxes = bboxes if bboxes is not None \
         and len(bboxes) == len(polys) else \
         [poly_bbox(poly) for poly in polys]
@@ -501,8 +602,16 @@ def centerline_qualifying(polys, max_m=ROAD_EXIT_M,
             if touches:
                 idxs.append(i)
                 idx_set.add(i)
-        lat_lo = min(boxes[i][0] for i in idxs)
-        lat_hi = max(boxes[i][1] for i in idxs)
+        # 跨側證據限 slab 內裁剪 lat（節點在中心線
+        # 時 touches 段 slab 內另一側延伸是真證據；
+        # latch 仍只認 contributor）。
+        lat_lo, lat_hi = math.inf, -math.inf
+        for i in idxs:
+            slab = clip_rect(polys[i], -math.inf, math.inf,
+                             lo, hi)
+            for pt in slab:
+                lat_lo = min(lat_lo, pt[0])
+                lat_hi = max(lat_hi, pt[0])
         if not (lat_lo < 0 and lat_hi > 0):
             continue
         forward_overlap = hi - max(lo, 0.0)
@@ -514,7 +623,8 @@ def centerline_qualifying(polys, max_m=ROAD_EXIT_M,
             if was_latched else CENTERLINE_MIN_OVERLAP_M
         if forward_overlap < threshold - 1e-9:
             continue
-        out.append((max(0.0, lo), lo, hi, idxs))
+        out.append((max(0.0, lo), lo, hi, contributors,
+                    idxs))
     return out
 
 DISPLAY_LAT_M = 10.0
@@ -583,11 +693,14 @@ AREA_CLEAN_WORK_BUDGET = 300_000
 # clean 單 way 子上限/covered 邊測試預算/派工退避
 # （鏡像 Parameters）：巨環不吃光全輪、covered
 # 超支 fail-open 不抑制、慢 evaluate 派工間隔
-# max(load, min(2s, 上次耗時))、舊投影 >1s 不發布。
+# max(load, min(2s, 1.5×上次耗時)) duty≤66%、
+# 舊投影 ≤2s 正常/2–5s 降級發布/>5s 不發布。
 AREA_CLEAN_WORK_PER_WAY = 100_000
 COVERED_WORK_BUDGET = 400_000
 EVALUATE_DISPATCH_MAX_INTERVAL_S = 2.0
-STALE_PROJECTION_ANCHOR_AGE_S = 1.0
+STALE_PROJECTION_ANCHOR_AGE_S = 2.0
+DEGRADED_PROJECTION_MAX_ANCHOR_AGE_S = 5.0
+SPATIAL_INVALID_OVERRIDE_S = 3.0
 AREA_SIMPLIFY_WORK_BUDGET = 180_000
 AREA_SIMPLIFY_WORK_PER_SEGMENT = 60_000
 SIMPLIFY_MAX_DEVIATION_M = 0.3
@@ -797,23 +910,24 @@ def clean_area_polygon(poly):
     return lobes[0] if lobes else []
 
 def clean_area_polygons(poly, budget=None):
-    """area 環清理/退化隔離（鏡像
-    RoadAhead.cleanAreaPolygons）：非有限/超量/去重後
-    <3 點回 []；proper 自交（bowtie）全範圍檢查
-    （空間分格候選邊對＋長邊，舊法 n>160 跳過已除），
-    候選掃描扣工作量預算（budget 為 [剩餘] 可變清單，
-    evaluate 全輪共享），超支 fail-closed 隔離該葉。
-    自觸（重複頂點/頂點落非相鄰邊）拆葉逐葉驗證，
-    壞葉只隔離壞葉；回折尖刺只移除尖點。"""
+    return clean_area_polygons_detailed(poly, budget)[0]
+
+def clean_area_polygons_detailed(poly, budget=None):
+    """area 環清理＋隔離證據（鏡像
+    cleanAreaPolygonsDetailed）：回傳 (lobes,
+    discarded)；discarded=輸入有面積證據而產出
+    減少（整環隔離/壞 lobe/lobe 截斷/預算/非有限/
+    超量），呼叫端以全環 bbox 判級。零面積退化
+    discarded=False。"""
     if budget is None:
         budget = [AREA_CLEAN_WORK_BUDGET]
     if len(poly) > 1024:
-        return []
+        return [], True
     out = []
     for pt in poly:
         if not (math.isfinite(pt[0]) and math.isfinite(pt[1])
                 and abs(pt[0]) <= 1e7 and abs(pt[1]) <= 1e7):
-            return []
+            return [], True
         if out and math.hypot(pt[0] - out[-1][0],
                               pt[1] - out[-1][1]) <= 1e-6:
             continue
@@ -823,7 +937,7 @@ def clean_area_polygons(poly, budget=None):
             out[0][1] - out[-1][1]) <= 1e-6:
         out.pop()
     if len(out) < 3:
-        return []
+        return [], False
     return _clean_lobes(out, 0, budget)
 
 def _edge_grid(pts):
@@ -860,9 +974,11 @@ def _edge_grid(pts):
     return cells, long_edges, set(long_edges), key, keys
 
 def _clean_lobes(ring, depth, budget):
+    def isolated(pts):
+        return [], ring_has_area(pts)
     budget[0] -= len(ring) * 4
     if len(ring) < 3 or depth > 8 or budget[0] < 0:
-        return []
+        return isolated(ring)
     pts = []
     for pt in ring:
         if pts and math.hypot(pt[0] - pts[-1][0],
@@ -879,7 +995,7 @@ def _clean_lobes(ring, depth, budget):
         removed = False
         budget[0] -= len(pts)
         if budget[0] < 0:
-            return []
+            return isolated(pts)
         for i in range(len(pts)):
             a, b = pts[i - 1], pts[i]
             c = pts[(i + 1) % len(pts)]
@@ -900,7 +1016,7 @@ def _clean_lobes(ring, depth, budget):
                 removed = True
                 break
     if len(pts) < 3:
-        return []
+        return isolated(pts)
     n = len(pts)
     # 自觸重複頂點拆葉（量化雜湊 3x3 鄰格）
     seen = {}
@@ -913,11 +1029,14 @@ def _clean_lobes(ring, depth, budget):
                     if j - i > 1 and math.hypot(
                             pts[j][0] - pts[i][0],
                             pts[j][1] - pts[i][1]) <= 1e-6:
-                        return (_clean_lobes(pts[i:j], depth + 1,
-                                             budget)
-                                + _clean_lobes(
-                                    pts[j:] + pts[:i],
-                                    depth + 1, budget))[:16]
+                        left = _clean_lobes(
+                            pts[i:j], depth + 1, budget)
+                        right = _clean_lobes(
+                            pts[j:] + pts[:i], depth + 1, budget)
+                        all_lobes = left[0] + right[0]
+                        return (all_lobes[:16],
+                                left[1] or right[1]
+                                or len(all_lobes) > 16)
         seen.setdefault((cx, cy), []).append(j)
     cells, long_edges, long_set, key_of, keys_of = \
         _edge_grid(pts)
@@ -926,7 +1045,7 @@ def _clean_lobes(ring, depth, budget):
         in_cell = cells.get(key_of(*pts[k]), [])
         budget[0] -= len(in_cell) + len(long_edges)
         if budget[0] < 0:
-            return []
+            return isolated(pts)
         for i in sorted(set(in_cell) | set(long_edges)):
             if i == k or i == (k - 1) % n:
                 continue
@@ -946,11 +1065,14 @@ def _clean_lobes(ring, depth, budget):
                 lobe_a = [pts[k]] + chain((i + 1) % n, k)
                 lobe_b = [pts[k]] + chain((k + 1) % n,
                                           (i + 1) % n)
-                return (_clean_lobes(lobe_a, depth + 1, budget)
-                        + _clean_lobes(lobe_b, depth + 1,
-                                       budget))[:16]
+                left = _clean_lobes(lobe_a, depth + 1, budget)
+                right = _clean_lobes(lobe_b, depth + 1, budget)
+                all_lobes = left[0] + right[0]
+                return (all_lobes[:16],
+                        left[1] or right[1]
+                        or len(all_lobes) > 16)
     if abs(_signed_area2(pts)) <= 2e-6:
-        return []
+        return isolated(pts)
     # proper 自交全範圍檢查（分格候選＋長邊，預算封頂）
     for i in range(n):
         a, b = pts[i], pts[(i + 1) % n]
@@ -968,7 +1090,7 @@ def _clean_lobes(ring, depth, budget):
             budget[0] -= len(long_edges)
             cand.update(e for e in long_edges if e > i)
         if budget[0] < 0:
-            return []
+            return isolated(pts)
         for j in sorted(cand):
             if j == i + 1 or (i == 0 and j == n - 1):
                 continue
@@ -982,8 +1104,8 @@ def _clean_lobes(ring, depth, budget):
                         max(d[1], e[1])) + 1e-12:
                 continue
             if _segments_intersect(a, b, d, e):
-                return []
-    return [pts]
+                return isolated(pts)
+    return [pts], False
 
 def area_principal(poly):
     """area 主軸（鏡像 RoadAhead.areaPrincipal）：回傳
@@ -1107,42 +1229,73 @@ def segment_inside_fraction(a, b, poly, work_budget=None):
 
 def centerline_covered_by_area(a, b, highway, surfaces,
                                work_budget=None,
-                               exhausted=None):
-    """同路雙表示判定（鏡像 RoadAhead
-    .centerlineCoveredByArea）：surfaces 為
-    (poly, highway, axis, aspect, bbox, holes) 清單；
-    邊測試預算超支 fail-open 回 False 並標
-    exhausted[0]=True（寧重複不漏路）。"""
+                               exhausted=None,
+                               half_width_m=0.0,
+                               road_exit_m=ROAD_EXIT_M):
+    """同路雙表示判定（鏡像 Swift
+    centerlineCoveredByArea）：比例以決策子段計
+    （段與決策盒 lat±(0.9+半寬×miter)、
+    fwd[-半寬×miter, exit+半寬×miter] 交集），
+    整段比例不吞前方段。surfaces 為 (poly,
+    highway, axis, aspect, bbox, holes[, eligible])
+    清單；eligible=False（不合格斜交 area）不抑制。
+    ≥0.8 須同等級或對齊；≥0.5/本地 ≥0.25 須
+    同等級＋對齊。預算超支 fail-open 回 False
+    並標 exhausted（onRoad fail-closed 在 evaluate）。"""
     if work_budget is None:
         work_budget = [COVERED_WORK_BUDGET]
     if exhausted is None:
         exhausted = [False]
-    for poly, surf_highway, axis, aspect, bbox, holes \
-            in surfaces:
-        if max(a[0], b[0]) < bbox[0] or \
-                min(a[0], b[0]) > bbox[1] or \
-                max(a[1], b[1]) < bbox[2] or \
-                min(a[1], b[1]) > bbox[3]:
+    expand = max(half_width_m, 0.0) * MITER_LIMIT_RATIO \
+        if math.isfinite(half_width_m) else 0.0
+    lat_half = CORRIDOR_HALF + expand
+    fwd_lo, fwd_hi = -expand, road_exit_m + expand
+    dx0, dy0 = b[0] - a[0], b[1] - a[1]
+    t_lo, t_hi = 0.0, 1.0
+    def clip_t(pp, q):
+        nonlocal t_lo, t_hi
+        if abs(pp) <= 1e-12:
+            return q >= 0
+        r = q / pp
+        if pp < 0:
+            t_lo = max(t_lo, r)
+        else:
+            t_hi = min(t_hi, r)
+        return t_lo <= t_hi
+    if not (clip_t(-dx0, a[0] + lat_half)
+            and clip_t(dx0, lat_half - a[0])
+            and clip_t(-dy0, a[1] - fwd_lo)
+            and clip_t(dy0, fwd_hi - a[1])
+            and t_hi >= t_lo):
+        return False
+    da = (a[0] + t_lo * dx0, a[1] + t_lo * dy0)
+    db = (a[0] + t_hi * dx0, a[1] + t_hi * dy0)
+    for surface in surfaces:
+        poly, surf_highway, axis, aspect, bbox, holes = \
+            surface[:6]
+        eligible = surface[6] if len(surface) > 6 else True
+        if not eligible:
+            continue
+        if max(da[0], db[0]) < bbox[0] or \
+                min(da[0], db[0]) > bbox[1] or \
+                max(da[1], db[1]) < bbox[2] or \
+                min(da[1], db[1]) > bbox[3]:
             continue
         fraction = segment_inside_fraction(
-            a, b, poly, work_budget)
+            da, db, poly, work_budget)
         if fraction is None:
             exhausted[0] = True
             return False
         for hole in holes:
             hole_fraction = segment_inside_fraction(
-                a, b, hole, work_budget)
+                da, db, hole, work_budget)
             if hole_fraction is None:
                 exhausted[0] = True
                 return False
             fraction -= hole_fraction
-        if fraction >= AREA_COVER_INSIDE_FRACTION - 1e-9:
-            return True
-        if fraction < AREA_COVER_LOCAL_FRACTION - 1e-9 or \
-                not highway or \
-                highway.lower() != surf_highway.lower():
+        if fraction < AREA_COVER_LOCAL_FRACTION - 1e-9:
             continue
-        dx, dy = b[0] - a[0], b[1] - a[1]
+        dx, dy = db[0] - da[0], db[1] - da[1]
         if aspect < 1.8:
             aligned = True
         elif axis is None:
@@ -1152,17 +1305,19 @@ def centerline_covered_by_area(a, b, highway, surfaces,
                 abs(axis[0] * dy - axis[1] * dx),
                 abs(axis[0] * dx + axis[1] * dy))) \
                 <= SHALLOW_MAX_DEG + 1e-9
-        if not aligned:
+        same = bool(highway) and \
+            highway.lower() == surf_highway.lower()
+        if fraction >= AREA_COVER_INSIDE_FRACTION - 1e-9 \
+                and (same or aligned):
+            return True
+        if not (same and aligned):
             continue
         if fraction >= AREA_COVER_ALIGNED_FRACTION - 1e-9:
             return True
-        # 本地覆蓋：段上離原點最近點在 area 內（不在
-        # 洞內）才抑制，area 在遠處另一截不吃掉近處
-        # 中心線提示。
         len2 = dx * dx + dy * dy
-        t = (min(max(-(a[0] * dx + a[1] * dy) / len2, 0), 1)
+        t = (min(max(-(da[0] * dx + da[1] * dy) / len2, 0), 1)
              if len2 > 0 else 0)
-        closest = (a[0] + t * dx, a[1] + t * dy)
+        closest = (da[0] + t * dx, da[1] + t * dy)
         work_budget[0] -= len(poly) + sum(
             len(hole) for hole in holes)
         if work_budget[0] < 0:
@@ -1657,7 +1812,9 @@ def evaluate_detail(ways, heading=0.0, angle_state=None,
                     incomplete_relevance_unknown=False,
                     stride_max_deviation_m=None,
                     stride_deviation_dist_from_center_m=None,
-                    user_dist_from_center_m=0.0):
+                    user_dist_from_center_m=0.0,
+                    heading_accuracy_deg=None,
+                    covered_work_budget=None):
     # ways 元素：(enu, width[, is_area[, width_source
     # [, highway[, holes]]]])；area 先掃、中心線後掃
     # （鏡像 Swift evaluateDetailed 順序，同距 area
@@ -1679,13 +1836,25 @@ def evaluate_detail(ways, heading=0.0, angle_state=None,
     records, surfaces = [], []
     seen, seen_keys = set(), set()
     bounded = list(enumerate(ways[:MAX_WAYS]))
+    # 依 bbox 原點距離排序（近→遠，預算先花近處；
+    # 排序只影響優先序，判級用全點 bbox）。
+    def approx_dist(way):
+        pts = way[0][:MAX_POINTS_PER_WAY]
+        if not pts:
+            return math.inf
+        box = (min(x for x, _ in pts), max(x for x, _ in pts),
+               min(y for _, y in pts), max(y for _, y in pts))
+        return bbox_origin_distance(box)
+    bounded.sort(key=lambda item: approx_dist(item[1]))
     ordered = [(i, w) for i, w in bounded
                if len(w) > 2 and w[2]] + \
         [(i, w) for i, w in bounded
          if not (len(w) > 2 and w[2])]
     clean_budget = [AREA_CLEAN_WORK_BUDGET]
     simplify_budget = [AREA_SIMPLIFY_WORK_BUDGET]
-    covered_budget = [COVERED_WORK_BUDGET]
+    covered_budget = [COVERED_WORK_BUDGET
+                      if covered_work_budget is None
+                      else covered_work_budget]
     covered_exhausted = [False]
     covered_cache = {}
     work = {"culled": 0, "covered_checks": 0,
@@ -1703,47 +1872,77 @@ def evaluate_detail(ways, heading=0.0, angle_state=None,
                 stride_deviation_dist_from_center_m,
             user_dist_from_center_m=user_dist_from_center_m,
             accuracy_m=accuracy_m)
-    if len(ways) > MAX_WAYS:
-        incomplete_relevant = True
     edge_budget = [MAX_TOTAL_POINTS]
+    # 預算分級保留：area/centerline 各保留一半
+    # （只有一類時可用全額），不互相餓死。
+    has_centerline = any(not (len(w) > 2 and w[2])
+                         for _i, w in bounded)
+    area_edge_budget = [MAX_TOTAL_POINTS // 2
+                        if has_centerline
+                        else MAX_TOTAL_POINTS]
+    area_edge_used = [0]
     def note_incomplete(box):
         nonlocal incomplete_far, incomplete_relevant
         if box is not None and not \
-                bbox_intersects_decision(box, accuracy_m):
+                bbox_intersects_decision(
+                    box, accuracy_m, heading_accuracy_deg):
             incomplete_far = True
         else:
             incomplete_relevant = True
-    def covered_by_area(key, a, b, highway):
-        nonlocal incomplete_relevant
+    if len(ways) > MAX_WAYS:
+        note_incomplete(None)
+    def full_bbox(enu, holes_enu):
+        # 全點＋全部 holes 串流 bbox（不用 prefix）；
+        # 掃描上限 8192，超限/非有限回 None 未知。
+        pts = []
+        count = 0
+        for ring in [enu] + list(holes_enu):
+            for e, n in ring:
+                count += 1
+                if count > 8192 or not (
+                        math.isfinite(e)
+                        and math.isfinite(n)):
+                    return None
+                pts.append(to_user(e, n, heading))
+        return poly_bbox(pts) if pts else None
+    def covered_by_area(key, a, b, highway, half_width_m):
+        # 回傳 (covered, unknown)；unknown=預算耗盡
+        # fail-open＋Relevant，onRoad fail-closed。
         if key in covered_cache:
             work["covered_cache_hits"] += 1
-            return covered_cache[key]
+            return covered_cache[key], False
         work["covered_checks"] += 1
         result = centerline_covered_by_area(
             a, b, highway, surfaces, covered_budget,
-            covered_exhausted)
+            covered_exhausted, half_width_m=half_width_m)
         if covered_exhausted[0]:
-            incomplete_relevant = True
-        else:
-            covered_cache[key] = result
-        return result
+            note_incomplete(None)
+            return result, True
+        covered_cache[key] = result
+        return result, False
     for way_idx, way in ordered:
         enu, width = way[0], way[1]
         width_source = way[3] if len(way) > 3 else "default"
         highway = way[4] if len(way) > 4 else ""
         if len(way) > 2 and way[2]:
-            if edge_budget[0] <= 0:
-                incomplete_relevant = True
-                break
             if not enu:
-                # 空 area 只跳本 way＋incomplete，
-                # 不擋後續（舊 break 整輪）。
-                incomplete_relevant = True
+                note_incomplete(None)
                 continue
             raw_holes_enu = way[5] if len(way) > 5 else []
             raw_poly = [to_user(e, n, heading)
                         for e, n in enu[:MAX_POINTS_PER_WAY]]
-            raw_box = poly_bbox(raw_poly)
+            raw_box = full_bbox(enu, raw_holes_enu)
+            # 決策區＋邊距外不做 clean（已證明無關）。
+            if raw_box is not None and not \
+                    bbox_intersects_relevant(raw_box) and not \
+                    bbox_intersects_decision(
+                        raw_box, accuracy_m,
+                        heading_accuracy_deg):
+                work["culled"] += 1
+                continue
+            if area_edge_budget[0] <= 0:
+                note_incomplete(raw_box)
+                continue
             if len(raw_holes_enu) > MAX_HOLES_PER_WAY or \
                     sum(len(h) for h in raw_holes_enu) \
                     > MAX_HOLE_POINTS_PER_WAY:
@@ -1752,30 +1951,44 @@ def evaluate_detail(ways, heading=0.0, angle_state=None,
                 continue
             if len(enu) > MAX_POINTS_PER_WAY:
                 note_incomplete(raw_box)
-            edge_budget[0] -= min(len(enu),
-                                  MAX_POINTS_PER_WAY) + sum(
+            way_edge_cost = min(len(enu),
+                                MAX_POINTS_PER_WAY) + sum(
                 len(h) for h in raw_holes_enu)
+            area_edge_budget[0] -= way_edge_cost
+            area_edge_used[0] += way_edge_cost
+            edge_budget[0] -= way_edge_cost
             # clean 單 way 子上限，實際花費回扣共享。
             way_budget = [min(clean_budget[0],
                               AREA_CLEAN_WORK_PER_WAY)]
             way_start = way_budget[0]
-            lobes = clean_area_polygons(raw_poly, way_budget)
+            lobes, discarded = \
+                clean_area_polygons_detailed(
+                    raw_poly, way_budget)
             if way_budget[0] < 0:
                 work["clean_exhausted"] += 1
                 note_incomplete(raw_box)
+            elif discarded:
+                note_incomplete(raw_box)
             if not lobes:
                 clean_budget[0] -= way_start - way_budget[0]
+                if not discarded and raw_box is not None \
+                        and bbox_intersects_decision(
+                            raw_box, accuracy_m,
+                            heading_accuracy_deg):
+                    note_incomplete(raw_box)
                 continue
             holes, hole_invalid = [], False
             for raw_hole_enu in raw_holes_enu:
                 raw_hole = [to_user(e, n, heading)
                             for e, n in raw_hole_enu]
-                cleaned = clean_area_polygons(raw_hole,
-                                              way_budget)
+                cleaned, hole_discarded = \
+                    clean_area_polygons_detailed(
+                        raw_hole, way_budget)
                 if way_budget[0] < 0:
                     work["clean_exhausted"] += 1
                     note_incomplete(raw_box)
-                if not cleaned and ring_has_area(raw_hole):
+                if ring_has_area(raw_hole) and (
+                        not cleaned or hole_discarded):
                     hole_invalid = True
                     break
                 holes += cleaned
@@ -1783,42 +1996,58 @@ def evaluate_detail(ways, heading=0.0, angle_state=None,
             if hole_invalid:
                 note_incomplete(raw_box)
                 continue
-            # 洞歸屬含 centroid（次選首點）的 lobe，
-            # 不套每 lobe；無歸屬/跨 lobe 標 incomplete。
+            # 洞歸屬幾何包含判（centroid 或頂點過半）；
+            # ownerless/跨 lobe/部分在外＝不明：標
+            # incomplete 且洞套所有 bbox 相交 lobe
+            # 扣除（島不是車道，不宣稱 onRoad）。
             holes_by_lobe = [[] for _ in lobes]
             for hole in holes:
                 centroid = _segment_centroid_area(hole)[0]
-                owners = [i for i, lobe in enumerate(lobes)
-                          if point_in_polygon(centroid, lobe)]
-                if not owners and hole:
-                    owners = [i for i, lobe
-                              in enumerate(lobes)
-                              if point_in_polygon(hole[0], lobe)]
-                if not owners:
+                owners, inside_count = [], 0
+                for i, lobe in enumerate(lobes):
+                    cnt = sum(1 for pt in hole
+                              if point_in_polygon(pt, lobe))
+                    inside_count += cnt
+                    if point_in_polygon(centroid, lobe) \
+                            or cnt * 2 >= len(hole):
+                        owners.append(i)
+                uncertain = (not owners or len(owners) > 1
+                             or inside_count < len(hole))
+                if uncertain:
                     note_incomplete(poly_bbox(hole))
+                    hole_box = poly_bbox(hole)
+                    for i, lobe in enumerate(lobes):
+                        if bbox_intersects(
+                                poly_bbox(lobe), hole_box[0],
+                                hole_box[1], hole_box[2],
+                                hole_box[3]):
+                            holes_by_lobe[i].append(hole)
                 else:
-                    if len(owners) > 1:
-                        note_incomplete(poly_bbox(hole))
                     for owner in owners:
                         holes_by_lobe[owner].append(hole)
             for lobe_idx, poly in enumerate(lobes):
                 lobe_holes = holes_by_lobe[lobe_idx]
                 principal = area_principal(poly)
                 box = poly_bbox(poly)
+                inside = bbox_contains_origin(box) and \
+                    contains_origin(poly, lobe_holes)
+                angle = principal[0] if principal \
+                    and principal[1] >= 1.8 else 90.0
+                angle_ok = area_angle_allows(
+                    poly, inside, principal, box)
+                # coverEligible：front/inside/淺角側邊
+                # 證據才抑制；不合格斜交不雙否決。
                 surfaces.append((
                     poly, highway,
                     principal[2] if principal else None,
                     principal[1] if principal else 0,
-                    box, lobe_holes))
+                    box, lobe_holes,
+                    inside or angle_ok))
                 key = (way_idx, -(lobe_idx + 1))
                 seen_keys.add(key)
                 if not bbox_intersects_relevant(box):
                     work["culled"] += 1
                     continue
-                inside = bbox_contains_origin(box) and \
-                    contains_origin(poly, lobe_holes)
-                angle = principal[0] if principal \
-                    and principal[1] >= 1.8 else 90.0
                 hole_in_display = any(
                     bbox_intersects(
                         poly_bbox(hole), -DISPLAY_LAT_M,
@@ -1832,25 +2061,35 @@ def evaluate_detail(ways, heading=0.0, angle_state=None,
                     "bbox": box, "key": key,
                     "width_source": "area", "width_m": None,
                     "angle_deg": angle, "is_area": True,
-                    "front_eligible":
-                        area_angle_allows(
-                            poly, inside, principal, box)
+                    "front_eligible": angle_ok
                         and not shallow_side_only(
                             poly, angle, inside),
                     "inside": inside, "way_idx": way_idx,
-                    "hole_in_display": hole_in_display})
+                    "hole_in_display": hole_in_display,
+                    "covered_unknown": False})
             continue
-        if edge_budget[0] <= 0:
-            incomplete_relevant = True
-            break
+        # centerline 預算保留：總額扣 area 實際用量
+        # （area 已封頂半額，至少半額可用）。
+        centerline_budget = edge_budget
+        if centerline_budget[0] <= 0:
+            note_incomplete(bbox_expand(
+                full_bbox(enu, []) or (0, 0, 0, 0),
+                width / 2 * MITER_LIMIT_RATIO)
+                if full_bbox(enu, []) is not None else None)
+            continue
         point_count = min(len(enu), MAX_POINTS_PER_WAY)
         if point_count < 2:
             continue
+        trunc_box = full_bbox(enu, [])
+        if trunc_box is not None:
+            trunc_box = bbox_expand(
+                trunc_box, width / 2 * MITER_LIMIT_RATIO)
         if len(enu) > MAX_POINTS_PER_WAY:
-            incomplete_relevant = True
-        edge_count = min(point_count - 1, edge_budget[0])
+            note_incomplete(trunc_box)
+        edge_count = min(point_count - 1,
+                         centerline_budget[0])
         if edge_count < point_count - 1:
-            incomplete_relevant = True
+            note_incomplete(trunc_box)
         edge_budget[0] -= edge_count
         # miter 接頭逐段多邊形（彎道外側無楔形缺口）
         pts = [to_user(e, n, heading)
@@ -1881,10 +2120,12 @@ def evaluate_detail(ways, heading=0.0, angle_state=None,
                 continue
             inside = bbox_contains_origin(box) and \
                 contains_origin(poly)
-            if (mode is not None or inside
-                    or overlap > 0) and covered_by_area(
-                        key, a, b, highway):
-                continue
+            covered, covered_unknown = (False, False)
+            if mode is not None or inside or overlap > 0:
+                covered, covered_unknown = covered_by_area(
+                    key, a, b, highway, width / 2)
+                if covered:
+                    continue
             records.append({
                 "poly": poly, "holes": [], "bbox": box,
                 "key": key,
@@ -1895,17 +2136,23 @@ def evaluate_detail(ways, heading=0.0, angle_state=None,
                 "inside": inside, "way_idx": way_idx,
                 "hole_in_display": False,
                 "center_a": a, "center_b": b,
-                "highway": highway})
+                "highway": highway,
+                "covered_unknown": covered_unknown})
     work["records"] = len(records)
     work["covered_exhausted"] = covered_exhausted[0]
     work["covered_budget_left"] = covered_budget[0]
-    depths = [signed_depth_origin(r["poly"], r["holes"],
-                                  r["bbox"]) for r in records]
+    # covered unknown 段不進 onRoad 閂（fail-closed）。
+    depths = [(-2.0 if r.get("covered_unknown")
+               else signed_depth_origin(r["poly"], r["holes"],
+                                        r["bbox"]))
+              for r in records]
     depth = max(depths, default=-2.0)
     trigger_state["on_road_latched"] = update_on_road_latch(
         trigger_state["on_road_latched"], depth)
     on_road = trigger_state["on_road_latched"]
-    raw_inside = any(r["inside"] for r in records)
+    raw_inside = any(r["inside"]
+                     and not r.get("covered_unknown")
+                     for r in records)
     out, nearest = [], None
     def append_candidate(entry):
         # 候選定期封頂（鏡像 Swift appendCandidate）：
@@ -1948,7 +2195,8 @@ def evaluate_detail(ways, heading=0.0, angle_state=None,
             on_road_info = make_info(
                 0.0, angle_deg, width_m, source, way_idx)
     for record in records:
-        if record["inside"]:
+        if record["inside"] and not record.get(
+                "covered_unknown"):
             angle = nearest_edge_angle_deg(record["poly"]) \
                 if record["is_area"] else record["angle_deg"]
             consider(0.0, angle, record["width_m"],
@@ -1971,33 +2219,37 @@ def evaluate_detail(ways, heading=0.0, angle_state=None,
             intervals_cache[ri] = centerline_intervals(
                 record["poly"], record["holes"])
         return intervals_cache[ri]
+    # latch 只認 contributor，touches 只顯示。
     trigger_state["centerline_latched"] = {
         records[front_idx[fi]]["key"]
-        for _near, _lo, _hi, idxs in quals for fi in idxs}
+        for _near, _lo, _hi, contrib, _disp in quals
+        for fi in contrib}
     displayed = set()
     # 鄰段補齊對象：合格/已在路面的中心線 way →
     # 入路距離（鏡像 Swift displayWayNear）。
     display_way_near = {}
-    for near, lo, hi, idxs in quals:
+    for near, lo, hi, contrib, idxs in quals:
         nearest = near if nearest is None else min(nearest, near)
         def entry_diff(fi, lo=lo):
             diffs = [abs(iv[0] - lo)
                      for iv in intervals_of(front_idx[fi])]
             return min(diffs) if diffs else math.inf
-        if idxs:
-            record = records[front_idx[min(idxs,
+        if contrib:
+            record = records[front_idx[min(contrib,
                                            key=entry_diff)]]
             consider(near, entry_angle_deg(
                 record["poly"], lo, record["angle_deg"]),
                 record["width_m"], record["width_source"],
                 record["way_idx"])
-        for fi in idxs:
-            ri = front_idx[fi]
-            record = records[ri]
+        for fi in contrib:
+            record = records[front_idx[fi]]
             if not record["is_area"]:
                 display_way_near[record["way_idx"]] = min(
                     display_way_near.get(
                         record["way_idx"], math.inf), near)
+        for fi in idxs:
+            ri = front_idx[fi]
+            record = records[ri]
             if ri in displayed:
                 continue
             displayed.add(ri)
@@ -2025,7 +2277,8 @@ def evaluate_detail(ways, heading=0.0, angle_state=None,
                     append_candidate((near, clipped_disp,
                                 record["width_source"]))
     for record in records:
-        if record["inside"] and not record["is_area"]:
+        if record["inside"] and not record["is_area"] \
+                and not record.get("covered_unknown"):
             display_way_near[record["way_idx"]] = 0.0
     for ri, record in enumerate(records):
         if not record["inside"] or ri in displayed:
@@ -2061,7 +2314,8 @@ def evaluate_detail(ways, heading=0.0, angle_state=None,
             continue
         if covered_by_area(
                 record["key"], record["center_a"],
-                record["center_b"], record["highway"]):
+                record["center_b"], record["highway"],
+                (record["width_m"] or 0) / 2)[0]:
             continue
         clipped_disp = clip_display(record["poly"])
         if len(clipped_disp) >= 3:
@@ -2101,7 +2355,8 @@ def evaluate_detail(ways, heading=0.0, angle_state=None,
     trigger_state["side_latched"] &= seen_keys
     if on_road or raw_inside:
         nearest = 0.0
-        if on_road_info is None and records:
+        if on_road_info is None and records and \
+                max(depths, default=-2.0) > 0:
             record = records[max(
                 range(len(records)), key=lambda i: depths[i])]
             note_on_road(record["angle_deg"],
@@ -2743,7 +2998,11 @@ def _geometry_score(el):
 def _merged_element(a, b):
     """重複元素合併（鏡像 mergedElement）：優先幾何版，
     tags/members 聯集，衝突 ";" 合併限制優先。回傳
-    (merged, truncated)；members 合併掃描超預算截斷。"""
+    (merged, truncated, invalid)；任一版 tags
+    invalid 或合併超限可能遺失 restriction/分類
+    key＝invalid，不得洗成空 tags。"""
+    invalid = tags_state(a)[0] == "invalid" \
+        or tags_state(b)[0] == "invalid"
     b_wins = _geometry_score(b) > _geometry_score(a)
     out = dict(b if b_wins else a)
     other = a if b_wins else b
@@ -2755,6 +3014,11 @@ def _merged_element(a, b):
             tags[k] = v
     if tags:
         out["tags"] = tags
+    if len(tags) > MAX_TAG_ENTRIES or sum(
+            len(k) + len(v) for k, v in tags.items()) \
+            > MAX_TAG_CHARS:
+        if any(is_restriction_key(k) for k in tags):
+            invalid = True
     if out.get("geometry") is None and other.get("geometry") is not None:
         out["geometry"] = other["geometry"]
     truncated = False
@@ -2783,7 +3047,14 @@ def _merged_element(a, b):
                 index[key] = len(members)
                 members.append(dict(m))
         out["members"] = members
-    return out, truncated
+    return out, truncated, invalid
+
+def is_restriction_key(raw_key):
+    key = next(iter(normalize_tags({raw_key: "x"})), raw_key)
+    return key in ("highway", "area:highway", "type", "area") \
+        or "filter" in key or "access" in key \
+        or key.split(":")[0] in ("motorcycle", "vehicle",
+                                "motor_vehicle")
 
 def _geom_min_dist_sq(geom, user):
     """geometry 為 [(e, n), ...] ENU 點列（鏡像以 lat/lon
@@ -2813,69 +3084,204 @@ def _element_min_dist_sq(el, user):
                 for m in el.get("members") or []),
                default=math.inf)
 
+def _element_lower_bound(el, user, expand_m):
+    """元素全原始點 bbox 距 user − expand 下界；
+    任一 member 無幾何/巢狀回 None 未知。"""
+    geoms = []
+    if el.get("geometry") is not None:
+        geoms = [el["geometry"]]
+    elif el.get("members") is not None:
+        for m in el["members"]:
+            if m.get("type") == "relation" or \
+                    m.get("geometry") is None:
+                return None
+            geoms.append(m["geometry"])
+    else:
+        return None
+    pts = [pt for geom in geoms for pt in geom]
+    if not pts:
+        return None
+    box = (min(x for x, _ in pts) - user[0],
+           max(x for x, _ in pts) - user[0],
+           min(y for _, y in pts) - user[1],
+           max(y for _, y in pts) - user[1])
+    return max(bbox_origin_distance(box)
+               - max(expand_m, 0.0), 0.0)
+
 def select_elements(elements, user=(0.0, 0.0),
                     max_ways=MAX_ELEMENTS,
                     max_relations=MAX_RELATION_ELEMENTS):
-    """parse 元素去重/額度（鏡像 parse 前段）：重複元素
-    合併優先幾何版；way/relation 分開額度先依距離排序
-    再截斷，relation 不吃 way 額度；截到可用幾何標
-    incomplete（刻意忽略的非 multipolygon relation
-    丟棄不算）。回傳 (ways, relations, incomplete,
-    way_tags_by_id)；way_tags_by_id 在截斷前建好供
-    multipolygon 成員 tags 查表。"""
-    deduped, order, incomplete = {}, [], False
+    """parse 元素去重/額度（鏡像 parse 前段）：廉價
+    tags accept 分級提前到配額前（tier0 合格、
+    tier1 無 highway token 可能成員環、tier2 有
+    token 不合格沉默不吃額）；tags invalid 隔離＋
+    incomplete；無幾何 way（out tags）只供查表；
+    父 relation 以成員 ref 交集本地 way 最近距離
+    排名，無交集沉默不佔額、截斷 unknown；area/
+    parent 各保留半額。丟棄以全點 bbox 下界判級
+    （下界在決策半徑外不標，內/未知標）。
+    回傳 (ways, relations, incomplete, tags_by_id)。"""
+    deduped, order = {}, []
+    invalid_keys, truncated_keys = set(), set()
+    incomplete = False
+    def note_dropped(lower_bound):
+        nonlocal incomplete
+        if lower_bound is None or \
+                lower_bound <= ROAD_EXIT_M + CORRIDOR_HALF:
+            incomplete = True
     for el in elements:
         if el.get("type") not in ("way", "relation"):
             continue
         key = (el["type"], el.get("id", 0))
         if key in deduped:
-            deduped[key], truncated = _merged_element(
-                deduped[key], el)
-            incomplete = incomplete or truncated
+            deduped[key], truncated, invalid = \
+                _merged_element(deduped[key], el)
+            if truncated:
+                truncated_keys.add(key)
+                note_dropped(None)
+            if invalid:
+                invalid_keys.add(key)
         else:
             deduped[key] = el
             order.append(key)
-    way_tags_by_id, ways, relations = {}, [], []
+            if tags_state(el)[0] == "invalid":
+                invalid_keys.add(key)
+    way_tags_by_id = {}
+    way_scored, area_cands, parent_cands = [], [], []
+    local_way_dist = {}
     for key in order:
         el = deduped[key]
+        if key in invalid_keys:
+            note_dropped(None)
+            continue
+        _state, tags = tags_state(el)
         if key[0] == "way":
-            way_tags_by_id[el.get("id", 0)] = el.get("tags") or {}
-            ways.append((_element_min_dist_sq(el, user), el))
+            way_tags_by_id[el.get("id", 0)] = tags
+            if el.get("geometry") is None:
+                continue
+            norm = normalize_tags(tags)
+            if accept(tags):
+                tier = 0
+            elif not _tokens(norm.get("highway")) and \
+                    not _tokens(norm.get("area:highway")):
+                tier = 1
+            else:
+                tier = 2
+            dist_sq = _element_min_dist_sq(el, user)
+            way_scored.append((tier, dist_sq, el))
+            if tier < 2:
+                local_way_dist[el.get("id", 0)] = dist_sq
         else:
-            usable = _tokens(normalize_tags(
-                el.get("tags") or {}).get("type")) == ["multipolygon"]
-            relations.append((0 if usable else 1,
-                              _element_min_dist_sq(el, user),
-                              usable, el))
-    ways.sort(key=lambda item: item[0])
-    if len(ways) > max_ways:
-        if any(el.get("geometry") is not None
-               for _, el in ways[max_ways:]):
-            incomplete = True
-        ways = ways[:max_ways]
-    relations.sort(key=lambda item: (item[0], item[1]))
-    if len(relations) > max_relations:
-        if any(usable for _, _, usable, _
-               in relations[max_relations:]):
-            incomplete = True
-        relations = relations[:max_relations]
-    return ([el for _, el in ways],
-            [el for _, _, _, el in relations],
-            incomplete, way_tags_by_id)
+            norm = normalize_tags(tags)
+            is_multi = _tokens(norm.get("type")) == \
+                ["multipolygon"]
+            has_highway = bool(
+                _tokens(norm.get("highway"))
+                or _tokens(norm.get("area:highway")))
+            has_filter = any("filter" in k or "access" in k
+                             or k.split(":")[0] in (
+                                 "motorcycle", "vehicle",
+                                 "motor_vehicle")
+                             for k in norm)
+            if is_multi and has_highway and accept(tags):
+                area_cands.append(el)
+            elif has_filter:
+                parent_cands.append(el)
+            # 無分類無限制 relation 沉默不佔額。
+    way_scored.sort(key=lambda item: (item[0], item[1]))
+    ways = []
+    for tier, _dist, el in way_scored:
+        if len(ways) < max_ways:
+            ways.append(el)
+        elif tier < 2:
+            _state, tags = tags_state(el)
+            norm = normalize_tags(tags)
+            is_area = "area:highway" in norm
+            expand = 0.0 if is_area else 6.5 * MITER_LIMIT_RATIO
+            note_dropped(_element_lower_bound(
+                el, user, expand))
+    parent_scored = []
+    for el in parent_cands:
+        key = ("relation", el.get("id", 0))
+        refs = [m.get("ref") for m in el.get("members") or []
+                if m.get("type") == "way"]
+        hits = [local_way_dist[r] for r in refs
+                if r in local_way_dist]
+        if not hits:
+            if key in truncated_keys:
+                note_dropped(None)
+            continue
+        if key in truncated_keys:
+            note_dropped(None)
+        parent_scored.append((min(hits), el))
+    area_scored = sorted(
+        ((_element_min_dist_sq(el, user), el)
+         for el in area_cands), key=lambda item: item[0])
+    parent_scored.sort(key=lambda item: item[0])
+    area_cap = max_relations // 2 if parent_scored \
+        else max_relations
+    parent_cap = max_relations - area_cap if area_scored \
+        else max_relations
+    relations = []
+    for _dist, el in area_scored:
+        if len([r for r in relations
+                if r in area_cands]) < area_cap:
+            relations.append(el)
+        else:
+            key = ("relation", el.get("id", 0))
+            note_dropped(None if key in truncated_keys
+                         else _element_lower_bound(el, user, 0.0))
+    parent_kept = 0
+    for _dist, el in parent_scored:
+        if parent_kept < parent_cap:
+            relations.append(el)
+            parent_kept += 1
+        else:
+            key = ("relation", el.get("id", 0))
+            if key in truncated_keys:
+                note_dropped(None)
+            else:
+                refs = [m.get("ref")
+                        for m in el.get("members") or []
+                        if m.get("type") == "way"
+                        and m.get("ref") in local_way_dist]
+                bounds = []
+                for ref in refs:
+                    way_el = deduped.get(("way", ref))
+                    if way_el is not None:
+                        bounds.append(_element_lower_bound(
+                            way_el, user,
+                            6.5 * MITER_LIMIT_RATIO))
+                note_dropped(min(bounds)
+                             if bounds and None not in bounds
+                             else None)
+    return ways, relations, incomplete, way_tags_by_id
 
 def resolve_member_tags(member, way_tags_by_id):
-    """multipolygon 成員 tags（鏡像 collect 查表）：out
-    geom 成員無 tags，以 QL 另輸出的成員 way 元素補。"""
-    return member.get("tags") or way_tags_by_id.get(
-        member.get("ref", 0), {})
+    """multipolygon 成員 tags（鏡像 collect 查表）：
+    自帶非空 present 用自帶；invalid 或查表 miss
+    （可能含 restriction）回 None＝relation 隔離，
+    中心線 way 照常。"""
+    state, tags = tags_state(member)
+    if state == "invalid":
+        return None
+    if state == "present" and tags:
+        return tags
+    return way_tags_by_id.get(member.get("ref", 0))
 
 def should_degrade_to_way_only(code, parse_failed,
                                already_way_only,
-                               url_error_code=None):
-    """完整查詢失敗是否改查 way-only（鏡像
+                               url_error_code=None,
+                               retry_after_s=None):
+    """完整查詢失敗是否可立即改查 way-only（鏡像
     shouldDegradeToWayOnly）：200不可用/400/408/504/
-    transport 逾時 -1001 降級；429/離線/其餘不降級；
-    已 way-only 不迴圈。"""
+    transport 逾時 -1001 降級；Retry-After>0 不立即
+    降級重打（同站換站都不行，走退避＋way-only
+    意圖）；429/離線/其餘不降級；已 way-only 不迴圈。"""
+    if (retry_after_s is not None
+            and math.isfinite(retry_after_s)
+            and retry_after_s > 0):
+        return False
     if already_way_only:
         return False
     if code == 200:
@@ -2986,6 +3392,11 @@ def relation_road_rings(tags, members, now=None):
         return []
     segments, inner_segments = [], []
     for role, member_tags, geom in members:
+        if member_tags is None and \
+                _norm_enum(role or "outer") != "inner":
+            # 成員 tags invalid/查表 miss：relation
+            # 隔離（中心線 way 照常，呼叫端標 Relevant）。
+            return []
         if _norm_enum(role or "outer") == "inner":
             if len(geom) >= 2:
                 inner_segments.append(list(geom))
@@ -3030,12 +3441,32 @@ def relation_road_rings(tags, members, now=None):
     rings = stitch(segments)
     holes_by_ring = [[] for _ in rings]
     for hole in stitch(inner_segments):
-        containing = [
-            (abs(_signed_area2(ring)), idx)
-            for idx, ring in enumerate(rings)
-            if point_in_polygon(hole[0], ring)]
-        if containing:
-            holes_by_ring[min(containing)[1]].append(hole)
+        # 幾何包含判（centroid 或頂點過半），不只首點；
+        # ownerless/跨 ring/部分在外套所有 bbox 相交
+        # ring 扣除，島不給 onRoad。
+        centroid = (sum(x for x, _ in hole) / len(hole),
+                    sum(y for _, y in hole) / len(hole))
+        owners, inside_count = [], 0
+        for idx, ring in enumerate(rings):
+            cnt = sum(1 for pt in hole
+                      if point_in_polygon(pt, ring))
+            inside_count += cnt
+            if point_in_polygon(centroid, ring) \
+                    or cnt * 2 >= len(hole):
+                owners.append(idx)
+        uncertain = (not owners or len(owners) > 1
+                     or inside_count < len(hole))
+        if uncertain:
+            hole_box = poly_bbox(hole)
+            for idx, ring in enumerate(rings):
+                if bbox_intersects(poly_bbox(ring),
+                                   hole_box[0], hole_box[1],
+                                   hole_box[2], hole_box[3]):
+                    holes_by_ring[idx].append(hole)
+        elif owners:
+            best = min(owners, key=lambda idx: abs(
+                _signed_area2(rings[idx])))
+            holes_by_ring[best].append(hole)
     return [(ring, holes) for ring, holes
             in zip(rings, holes_by_ring)
             if len(holes) <= MAX_HOLES_PER_WAY
@@ -3048,24 +3479,57 @@ def is_fresh(now, last_success_at):
     return (last_success_at is not None
             and now - last_success_at <= CACHE_TTL_S)
 
-def update_spatial_latch(previous, dist_from_center_m):
+def spatial_gps_term_m(accuracy_m):
+    """空間判定保守項（鏡像 spatialGPSTermM）：GPS
+    誤差封頂 5m＋決策區遠角 corner excess
+    hypot(max(顯示,roadExit),走廊半寬)−顯示≈0.54。"""
+    gps = (min(accuracy_m, GPS_ENTER_ACCURACY_M)
+           if math.isfinite(accuracy_m) and accuracy_m >= 0
+           else GPS_ENTER_ACCURACY_M)
+    corner = max(math.hypot(
+        max(DISPLAY_ROAD_M, ROAD_EXIT_M), CORRIDOR_HALF)
+        - DISPLAY_ROAD_M, 0.0)
+    return gps + corner
+
+def course_usable_for_query(course_accuracy_deg, latched,
+                            loc_age_s):
+    """maybeQuery course 方向品質（鏡像
+    courseUsableForQuery）：定位新鮮且 courseAcc≤25
+    或已入閂（≤45 容忍期）；過期 course 不用。"""
+    return (math.isfinite(loc_age_s)
+            and loc_age_s <= LOC_EXPIRY_S
+            and math.isfinite(course_accuracy_deg)
+            and course_accuracy_deg >= 0
+            and (course_accuracy_deg
+                 <= COURSE_ENTER_MAX_ACCURACY_DEG
+                 or (latched and course_accuracy_deg
+                     <= COURSE_MAX_ACCURACY_DEG)))
+
+def update_spatial_latch(previous, dist_from_center_m,
+                         accuracy_m=0.0):
     """空間有效遲滯（鏡像 updateSpatialLatch）：有效時
-    >20m 才失效，失效後 ≤18m 才恢復，邊界抖動不閃爍。"""
+    >有效半徑−GPS項才失效，失效後 ≤恢復半徑−GPS項
+    才恢復，邊界抖動不閃爍。"""
     if not math.isfinite(dist_from_center_m):
         return False
-    return (dist_from_center_m <= CACHE_VALID_RADIUS_M
+    gps_term = spatial_gps_term_m(accuracy_m)
+    return (dist_from_center_m
+            <= CACHE_VALID_RADIUS_M - gps_term
             if previous else
-            dist_from_center_m <= CACHE_VALID_ENTER_RADIUS_M)
+            dist_from_center_m
+            <= CACHE_VALID_ENTER_RADIUS_M - gps_term)
 
 def cache_valid(now, last_success_at, dist_from_center_m,
-                spatial_latched=True):
+                spatial_latched=True, accuracy_m=0.0):
     """時間未逾 TTL 且空間閂有效，快取幾何才可用。"""
     return (is_fresh(now, last_success_at)
             and update_spatial_latch(spatial_latched,
-                                     dist_from_center_m))
+                                     dist_from_center_m,
+                                     accuracy_m))
 
 def no_road_status(now, last_success_at, dist_from_center_m,
-                   spatial_latched=True, incomplete=False):
+                   spatial_latched=True, incomplete=False,
+                   accuracy_m=0.0):
     """查不到路時的狀態：快取有效且幾何完整才准判
     noRoad；時間/空間過期或 parse 截斷不完整一律
     waiting，不拿舊/截斷幾何假裝沒路。"""
@@ -3073,7 +3537,8 @@ def no_road_status(now, last_success_at, dist_from_center_m,
         return "waiting"
     return ("noRoad" if cache_valid(now, last_success_at,
                                     dist_from_center_m,
-                                    spatial_latched)
+                                    spatial_latched,
+                                    accuracy_m)
             else "waiting")
 
 def apply_query_result(cache, success, now, center, ways):
@@ -3123,10 +3588,11 @@ def prefetch_shift_m(speed_mps, speed_accuracy_mps):
 
 def effective_query_interval_s(load_interval_s, load_floor_s,
                                speed_mps, speed_accuracy_mps,
-                               center_shift_m):
+                               center_shift_m, accuracy_m=0.0):
     """依速度封頂間隔（鏡像 effectiveQueryIntervalS）：
-    移動中間隔≤(shift+20)/速度−延遲預算，下限防429；
-    慢行/靜止/速度不可信不封頂，降載間隔照舊。"""
+    移動中間隔≤(shift+有效半徑−GPS項)/速度−延遲
+    預算，下限防429；慢行/靜止/速度不可信不以速度
+    封頂（達觸發 floor 由排程補）。"""
     if not math.isfinite(load_interval_s):
         return math.inf
     speed = trusted_speed_mps(speed_mps, speed_accuracy_mps)
@@ -3134,7 +3600,8 @@ def effective_query_interval_s(load_interval_s, load_floor_s,
         return load_interval_s
     shift = (min(max(center_shift_m, 0), PREFETCH_MAX_SHIFT_M)
              if math.isfinite(center_shift_m) else 0.0)
-    cap = ((shift + CACHE_VALID_RADIUS_M) / speed
+    cap = ((shift + CACHE_VALID_RADIUS_M
+            - spatial_gps_term_m(accuracy_m)) / speed
            - QUERY_LATENCY_BUDGET_S)
     return min(load_interval_s, max(load_floor_s, cap))
 
@@ -3148,14 +3615,16 @@ def query_schedule(now, last_attempt_at, last_success_at, moved_m,
                    speed_mps=None, speed_accuracy_mps=None,
                    radial_speed_mps=None, center_shift_m=0.0,
                    move_candidate_age_s=0.0,
-                   move_candidate_new_fix=False):
+                   move_candidate_new_fix=False,
+                   spatial_valid=True,
+                   spatial_invalid_age_s=0.0):
     """查詢排程判定（鏡像 queryScheduleDecision）：
     回傳 (should_query, effective_interval_s, trigger_m,
     stationary, moving_confirmed)。到期=無快取/TTL到期/
-    移動達觸發/預測延遲預算內跨空間半徑；閘門=精度/
-    定位年齡≤15s/退避/在途/停查/有效間隔（速度封頂＋
-    空間失效繞過至下限，靜止移動查詢冷卻30s）；未確認
-    移動的觸發須後續新 fix 持續3s（跳點確認）。"""
+    移動達觸發/預測跨空間半徑/空間失效持續≥3s 覆寫
+    靜止觸發；閘門=精度/定位年齡≤15s/退避/在途/停查/
+    有效間隔（速度封頂＋達觸發/空間失效 floor，靜止
+    冷卻30s 保留）；未確認移動須新 fix 持續3s。"""
     stationary = is_stationary(speed_mps, speed_accuracy_mps)
     moving = is_moving_confirmed(speed_mps, speed_accuracy_mps)
     trigger = effective_move_trigger_m(accuracy_m, stationary)
@@ -3166,19 +3635,29 @@ def query_schedule(now, last_attempt_at, last_success_at, moved_m,
     radial = (radial_speed_mps if radial_speed_mps is not None
               else trusted_speed_mps(speed_mps,
                                      speed_accuracy_mps) or 0.0)
+    spatial_radius_m = (CACHE_VALID_RADIUS_M
+                        - spatial_gps_term_m(accuracy_m))
     due_by_prediction = (fresh and moving and radial > 0.5
                          and moved + radial
                          * QUERY_LATENCY_BUDGET_S
-                         >= CACHE_VALID_RADIUS_M)
-    due = (not fresh) or due_by_move or due_by_prediction
+                         >= spatial_radius_m)
+    due_by_spatial = (fresh and not spatial_valid
+                      and math.isfinite(spatial_invalid_age_s)
+                      and spatial_invalid_age_s
+                      >= SPATIAL_INVALID_OVERRIDE_S)
+    due = ((not fresh) or due_by_move or due_by_prediction
+           or due_by_spatial)
     interval = effective_query_interval_s(
         load_interval_s, load_floor_s, speed_mps,
-        speed_accuracy_mps, center_shift_m)
-    if fresh and moved > CACHE_VALID_RADIUS_M and not stationary:
+        speed_accuracy_mps, center_shift_m, accuracy_m)
+    if fresh and not stationary and (
+            due_by_move or moved > spatial_radius_m):
         interval = min(interval, load_floor_s)
-    if stationary and due_by_move:
+    if stationary and (due_by_move or due_by_spatial):
         interval = max(interval, STATIONARY_QUERY_MIN_INTERVAL_S)
-    confirmed = (moving or not due_by_move
+    needs_confirm = due_by_move or (stationary
+                                    and due_by_spatial)
+    confirmed = (moving or not needs_confirm
                  or (move_candidate_new_fix
                      and move_candidate_age_s >= MOVE_CONFIRM_S))
     gates = (not suspended and not task_running
@@ -3362,11 +3841,34 @@ def choose_endpoint(preferred, blocked_until, now,
 def should_decay_penalty(last_attempt_at, now):
     return now - last_attempt_at > STREAK_DECAY_S
 
+def penalty_decay_action(last_attempt_at, now,
+                         global_backoff_remaining_s):
+    """懲罰衰減動作（鏡像 penaltyDecayAction）：衰減
+    重置 streak/endpoint，未到期 global backoff
+    不得清（重啟繞過防護）。回 (reset, clear_global)。"""
+    if not should_decay_penalty(last_attempt_at, now):
+        return (False, False)
+    remaining = (global_backoff_remaining_s
+                 if math.isfinite(global_backoff_remaining_s)
+                 else 0.0)
+    return (True, remaining <= 0)
+
+def waiting_next_query_in_s(interval_in_s, way_only_in_s,
+                            candidate_confirm_in_s,
+                            endpoint_blocked_in_s,
+                            backoff_in_s):
+    """waiting 下次可查秒數（鏡像 waitingNextQueryInS）：
+    各等待項取最大，不低報。"""
+    return max(v if math.isfinite(v) else 0.0
+               for v in (interval_in_s, way_only_in_s,
+                         candidate_confirm_in_s,
+                         endpoint_blocked_in_s, backoff_in_s))
+
 def user_agent(bundle_version):
     clean = "".join(c for c in (bundle_version or "")
                     if (c.isascii() and c.isalnum())
                     or c in ".-")
-    return f"PedestrianAlert/{clean or '0.1.3'} (personal)"
+    return f"PedestrianAlert/{clean or '0.1.4'} (personal)"
 
 
 def update_precise_latch(previous, accuracy_m, heading_accuracy_deg):
@@ -3430,10 +3932,68 @@ def road_display_step(state, nearest_m, precise, anchor,
             prev_id = None
     return (has_road, extended_since, absent_since, prev_id)
 
-def display_basis(anchor, floor):
-    """鏡像 service displayAnchorFloor：hold 錨點基準
-    單調下限，course→羅盤切換錨點倒退不拉長 hold。"""
-    return max(anchor, floor)
+def display_basis(anchor, floor, road_id=None,
+                  prev_road_id=None, hold_s=ROAD_HOLD_S):
+    """鏡像 RoadAhead.displayAnchorBasis：floor 擋錨點
+    倒退拉長 hold，但只同路段身分有效（換路不繼承），
+    基準至多超前錨點 hold_s，floor 不延長 hold。"""
+    if (road_id is not None and prev_road_id is not None
+            and road_id != prev_road_id):
+        return anchor
+    return max(anchor, min(floor, anchor + hold_s))
+
+def advance_latches(previous, updated_trigger, nearest_m,
+                    on_road, road_id, accuracy_m,
+                    heading_accuracy_deg, anchor):
+    """遲滯打包推進（鏡像 RoadAhead.advanceLatches）：
+    previous dict 鍵 trigger/precise/has_road/
+    extended_since/absent_since/road_id/anchor_floor/
+    display_nearest/display_road_id/display_anchor。
+    回 (new dict, precise, has_road, extended, shown)。
+    publish/skip_stale 推進整包注入，invalid 不呼叫。"""
+    latch = dict(previous)
+    latch["trigger"] = updated_trigger
+    latch["precise"] = update_precise_latch(
+        previous["precise"], accuracy_m,
+        heading_accuracy_deg)
+    basis = display_basis(anchor, previous["anchor_floor"],
+                          road_id, previous["road_id"])
+    latch["anchor_floor"] = basis
+    (has_road, extended_since, absent_since,
+     bound_id) = road_display_step(
+        (previous["has_road"], previous["extended_since"],
+         previous["absent_since"], previous["road_id"]),
+        nearest_m, latch["precise"], basis, road_id)
+    latch["has_road"] = has_road
+    latch["extended_since"] = extended_since
+    latch["absent_since"] = absent_since
+    latch["road_id"] = bound_id
+    shown = None
+    if has_road and nearest_m is not None and not on_road:
+        prior = (previous["display_nearest"]
+                 if road_id is not None
+                 and road_id == previous["display_road_id"]
+                 and basis - previous["display_anchor"] <= 6.0
+                 else None)
+        shown = smoothed_display_nearest_m(prior, nearest_m)
+        latch["display_nearest"] = shown
+        latch["display_road_id"] = road_id
+        latch["display_anchor"] = basis
+    else:
+        latch["display_nearest"] = None
+        latch["display_road_id"] = None
+        latch["display_anchor"] = basis
+    return (latch, latch["precise"], has_road,
+            extended_since is not None, shown)
+
+def empty_latch_state():
+    """鏡像 RoadAhead.LatchState 預設值。"""
+    return {"trigger": None, "precise": False,
+            "has_road": False, "extended_since": None,
+            "absent_since": None, "road_id": None,
+            "anchor_floor": -1e9, "display_nearest": None,
+            "display_road_id": None,
+            "display_anchor": -1e9}
 
 def geometry_changed(old_center, old_ways, new_center,
                      new_ways):
@@ -3470,9 +4030,9 @@ def course_step(state, sample, now):
     last_sample_at)，sample=(sample_at, speed,
     speed_accuracy, course, course_accuracy,
     compass_accuracy_deg|None)。進下界≥1.0持續1s且
-    courseAcc≤25或優於羅盤；退上界<0.8/無效/劣於
-    羅盤且>25，容忍2筆/2s；同筆重算不重複計筆；
-    間隔>5s 重置。"""
+    相對品質 courseAcc≤25 且（羅盤缺失或≤羅盤+5）；
+    退上界<0.8/無效/羅盤改善（>羅盤+10且>15），
+    容忍2筆/2s；同筆重算不重複計筆；間隔>5s 重置。"""
     (use_course, candidate_since, exit_streak,
      exit_bad_since, last_sample_at) = state
     (sample_at, speed, speed_accuracy, course,
@@ -3506,9 +4066,8 @@ def course_step(state, sample, now):
                     or speed + speed_accuracy
                     < COURSE_EXIT_SPEED_MPS
                     or (compass is not None
-                        and course_accuracy > compass
-                        and course_accuracy
-                        > COURSE_ENTER_MAX_ACCURACY_DEG))
+                        and course_accuracy > compass + 10
+                        and course_accuracy > 15))
         if not exit_bad:
             return (True, None, 0, None, last_sample_at)
         exit_streak += 1
@@ -3522,8 +4081,8 @@ def course_step(state, sample, now):
                 last_sample_at)
     quality_ok = (
         course_accuracy <= COURSE_ENTER_MAX_ACCURACY_DEG
-        or (compass is not None
-            and course_accuracy < compass))
+        and (compass is None
+             or course_accuracy <= compass + 5))
     if not (speed_valid and course_valid and quality_ok
             and speed - speed_accuracy
             >= COURSE_ENTER_SPEED_MPS):
@@ -3564,23 +4123,66 @@ def callback_drain_order(seqs):
 
 class CallbackMailboxMirror:
     """鏡像 RoadAheadCallbackMailbox：同類只留最新、
-    已排程不重複排程、跨類依序號排空、clear 丟棄。"""
+    已排程不重複排程、跨類依序號排空、clear 丟棄；
+    heading/location failure 拆兩槽（full 不被
+    headingOnly 覆蓋，兩者都套用）；時間閘丟棄
+    failure 前 payload（payload 為 (callback_uptime,
+    value) 時把關）並計數。"""
     def __init__(self):
         self.seq = 0
         self.scheduled = False
         self.pending = {}
+        self.drop_counts = {}
+    def _note_drop(self, reason):
+        self.drop_counts[reason] = \
+            self.drop_counts.get(reason, 0) + 1
     def offer(self, kind, payload):
         self.seq += 1
+        if kind in self.pending:
+            self._note_drop("coalesced" + kind)
         self.pending[kind] = (self.seq, payload)
         if self.scheduled:
             return False
         self.scheduled = True
         return True
+    def offer_failure(self, heading_only, callback_uptime):
+        kind = ("headingFailure" if heading_only
+                else "locationFailure")
+        return self.offer(kind, (callback_uptime, kind))
     def clear(self):
+        for kind in self.pending:
+            self._note_drop("cleared" + kind)
         self.pending = {}
         self.scheduled = False
+    @staticmethod
+    def _payload_time(payload):
+        if (isinstance(payload, tuple) and len(payload) == 2
+                and isinstance(payload[0], (int, float))):
+            return payload[0]
+        return None
     def take(self):
         self.scheduled = False
+        loc_fail = self.pending.get("locationFailure")
+        head_fail = self.pending.get("headingFailure")
+        loc = self.pending.get("location")
+        if loc is not None and loc_fail is not None:
+            loc_t = self._payload_time(loc[1])
+            fail_t = self._payload_time(loc_fail[1])
+            if (loc_t is not None and fail_t is not None
+                    and loc_t <= fail_t):
+                self._note_drop("preFailureLocation")
+                del self.pending["location"]
+        head = self.pending.get("heading")
+        if head is not None:
+            gates = [self._payload_time(f[1])
+                     for f in (loc_fail, head_fail)
+                     if f is not None]
+            gates = [g for g in gates if g is not None]
+            head_t = self._payload_time(head[1])
+            if (head_t is not None and gates
+                    and head_t <= max(gates)):
+                self._note_drop("preFailureHeading")
+                del self.pending["heading"]
         order = callback_drain_order(
             [(kind, seq) for kind, (seq, _p)
              in self.pending.items()])
@@ -4506,12 +5108,16 @@ class RoadAheadGeometry(unittest.TestCase):
         self.assertNotIn("= segs.min", swift)
     def test_road_legend_attribution_edge_grades(self):
         # 第31項後半：OSM 歸屬跟到顯示處（3D/2D/PiP）、
-        # 圖例解釋灰=車路、近/遠邊分級色；裁剪假邊不畫。
+        # 圖例解釋深灰面=車路（全版灰底下不混淆）、近/遠邊分級色；裁剪假邊不畫。
         root = pathlib.Path(__file__).resolve().parent.parent
         bridge = (root / "WebUI/bridge.js").read_text()
         pip = (root / "Sources/PiPController.swift").read_text()
         for needle in ("© OpenStreetMap contributors",
-                       "灰=車路·深邊=近邊·淡邊=遠邊",
+                       # 圖例短版（右欄寬度約束）：深邊<3m、
+                       # 淡邊≥6m 與 ROAD_EDGE_GRADES 分級
+                       # 一致，且只在深灰面實際畫出時宣稱
+                       'var legendLine = roadDrawn ?\n'
+                       '      "深灰面=車路·深邊<3m·淡邊≥6m" : "";',
                        "roadAttributionText", "drawRoadLegend",
                        "roadEdgesOf", "ROAD_EDGE_GRADES"):
             self.assertIn(needle, bridge)
@@ -4526,7 +5132,7 @@ class RoadAheadGeometry(unittest.TestCase):
         self.assertIn('t.indexOf("OpenStreetMap") >= 0', bridge)
         # PiP 同步：圖例/歸屬＋同門檻分級＋裁剪界排除
         for needle in ("© OpenStreetMap contributors",
-                       "灰=車路", "深邊=近邊", "淡邊=遠邊",
+                       "深灰面=車路", "深邊=近邊", "淡邊=遠邊",
                        "drawnEdgeGrades",
                        "nearM <= 3", "nearM <= 6",
                        "onBound(0, -3.8)", "roadDrawn"):
@@ -5699,8 +6305,8 @@ class Expiry(unittest.TestCase):
             now=130.0, last_attempt_at=100.0, last_success_at=100.0,
             moved_m=14.9))
     def test_min_interval_throttles(self):
-        # 空間已失效（moved 50>20）繞過常態12s至下限8s：
-        # 7.9s 擋、8s 放行；未失效的移動觸發仍守12s。
+        # 達移動觸發/空間失效間隔封頂 floor 8s：
+        # 7.9s 擋、8s 放行（速度不可信盲區同此）。
         self.assertFalse(should_query(
             now=107.9, last_attempt_at=100.0, last_success_at=100.0,
             moved_m=50, speed_mps=1.4, speed_accuracy_mps=0.2))
@@ -5708,11 +6314,21 @@ class Expiry(unittest.TestCase):
             now=108.0, last_attempt_at=100.0, last_success_at=100.0,
             moved_m=50, speed_mps=1.4, speed_accuracy_mps=0.2))
         self.assertFalse(should_query(
-            now=111.9, last_attempt_at=100.0, last_success_at=100.0,
+            now=107.9, last_attempt_at=100.0, last_success_at=100.0,
             moved_m=15, speed_mps=1.0, speed_accuracy_mps=0.2))
         self.assertTrue(should_query(
-            now=112.0, last_attempt_at=100.0, last_success_at=100.0,
+            now=108.0, last_attempt_at=100.0, last_success_at=100.0,
             moved_m=15, speed_mps=1.0, speed_accuracy_mps=0.2))
+        # 未達觸發的到期查詢（無快取）仍守常態12s
+        self.assertFalse(should_query(
+            now=111.9, last_attempt_at=100.0,
+            last_success_at=None, moved_m=0, accuracy_m=0.0,
+            speed_mps=1.0, speed_accuracy_mps=0.2))
+        self.assertTrue(should_query(
+            now=112.0, last_attempt_at=100.0,
+            last_success_at=None, moved_m=0, accuracy_m=0.0,
+            speed_mps=1.0, speed_accuracy_mps=0.2))
+
     def test_backoff_and_inflight_block(self):
         self.assertFalse(should_query(
             now=200.0, last_attempt_at=100.0, last_success_at=100.0,
@@ -5771,9 +6387,19 @@ class Expiry(unittest.TestCase):
             now=161.0, last_attempt_at=130.0, last_success_at=100.0,
             moved_m=15.0, backoff_until=145.0))
     def test_spatial_expiry_no_false_no_road(self):
+        # 基礎半徑20，判定扣 corner excess≈0.54
+        # （roadExit/display corner 保守修正）≈19.46。
         self.assertEqual(CACHE_VALID_RADIUS_M, 20.0)
-        self.assertEqual(no_road_status(130.0, 100.0, 20.0), "noRoad")
-        self.assertEqual(no_road_status(130.0, 100.0, 20.1), "waiting")
+        self.assertAlmostEqual(
+            CACHE_VALID_RADIUS_M - spatial_gps_term_m(0.0),
+            19.4615, places=3)
+        self.assertEqual(no_road_status(130.0, 100.0, 19.4), "noRoad")
+        self.assertEqual(no_road_status(130.0, 100.0, 19.5), "waiting")
+        # GPS 誤差5m：半徑再扣5，15m 已空間失效
+        self.assertEqual(no_road_status(
+            130.0, 100.0, 15.0, accuracy_m=5.0), "waiting")
+        self.assertEqual(no_road_status(
+            130.0, 100.0, 14.4, accuracy_m=5.0), "noRoad")
         self.assertEqual(no_road_status(130.0, 100.0, 50.0), "waiting")
         self.assertEqual(no_road_status(130.0, None, 0.0), "waiting")
         # 空間過期同時觸發重查（移動已達15m門檻）
@@ -5821,6 +6447,7 @@ class Expiry(unittest.TestCase):
             "var cacheValidRadiusM: Double {\n"
             "            queryRadiusM - Parameters.displayRoadM\n"
             "        }", swift)
+        self.assertIn("spatialGPSTermM(", swift)
         # (?<!\w) 排除 hotParameters. 的合法 hot 引用
         self.assertIsNone(re.search(
             r"(?<!\w)Parameters\.cacheValidRadiusM", swift))
@@ -5857,16 +6484,19 @@ class QueryScheduleCoverage(unittest.TestCase):
     覆蓋模擬（直線步行、查詢延遲、盲區秒數）。"""
 
     def test_speed_caps_load_interval_floor_8(self):
-        # fair 18s 步速1.4、中心前移8.4：封頂約17.3s，
-        # 觸發（走23.4m）約16.7s 不被間隔拖過失效20m。
+        # fair 18s 步速1.4、中心前移8.4：封頂
+        # (8.4+19.46)/1.4−3≈16.9s。
         fair = effective_query_interval_s(
             18.0, 8.0, 1.4, 0.2, prefetch_shift_m(1.4, 0.2))
-        self.assertAlmostEqual(fair, 17.2857, places=3)
+        self.assertAlmostEqual(fair, 16.9011, places=3)
         self.assertLess(fair, 18.0)
-        # 無前移（方向不明）fair 步速1.25 封頂13s，
-        # 觸發12s 查詢、延遲2s 回來離中心17.5m<20。
+        # 無前移（方向不明）fair 步速1.25 封頂約12.6s。
         self.assertAlmostEqual(effective_query_interval_s(
-            18.0, 8.0, 1.25, 0.2, 0.0), 13.0)
+            18.0, 8.0, 1.25, 0.2, 0.0), 12.5692, places=3)
+        # GPS 誤差項：acc5 半徑扣5，封頂再收緊
+        self.assertAlmostEqual(effective_query_interval_s(
+            18.0, 8.0, 1.25, 0.2, 0.0, accuracy_m=5.0),
+            8.5692, places=3)
         # 高速封頂不破下限8s（防429）；serious 下限12s。
         self.assertEqual(effective_query_interval_s(
             18.0, 8.0, 3.0, 0.2, 10.0), 8.0)
@@ -5889,23 +6519,28 @@ class QueryScheduleCoverage(unittest.TestCase):
         self.assertEqual(prefetch_shift_m(None, None), 0.0)
 
     def test_predicted_spatial_expiry_triggers_early(self):
-        # 離中心14m、徑向2m/s：3s 預算內跨20m，提前查
-        # （未達15m觸發）；朝中心走（徑向負）不誤觸發。
+        # 離中心14m、徑向2m/s：3s 預算內跨有效半徑
+        # 19.46m，提前查（未達15m觸發）；朝中心走
+        # （徑向負）不誤觸發；13.4+6<19.46 不提前。
         base = dict(now=130.0, last_attempt_at=100.0,
                     last_success_at=100.0, moved_m=14.0,
+                    accuracy_m=0.0,
                     speed_mps=2.0, speed_accuracy_mps=0.2)
         self.assertTrue(should_query(radial_speed_mps=2.0, **base))
         self.assertFalse(should_query(radial_speed_mps=-2.0, **base))
         self.assertFalse(should_query(
-            radial_speed_mps=2.0, **{**base, "moved_m": 13.9}))
+            radial_speed_mps=2.0, **{**base, "moved_m": 13.4}))
 
     def test_stationary_jump_thresholds(self):
-        # 靜止（速度上界<0.5）：觸發25m，18m跳點不查；
+        # 靜止（速度上界<0.5）：觸發有效+5≈24.5m，
+        # 18m跳點不查；
         # 30m跳點須新 fix 持續3s 確認＋30s冷卻。
         self.assertTrue(is_stationary(0.1, 0.2))
         self.assertFalse(is_stationary(0.4, 0.2))
         self.assertFalse(is_stationary(None, None))
-        self.assertEqual(effective_move_trigger_m(5.0, True), 25.0)
+        self.assertAlmostEqual(
+            effective_move_trigger_m(5.0, True),
+            STATIONARY_MOVE_TRIGGER_M)
         base = dict(last_success_at=100.0,
                     speed_mps=0.1, speed_accuracy_mps=0.2)
         self.assertFalse(should_query(
@@ -6096,22 +6731,105 @@ class QueryScheduleCoverage(unittest.TestCase):
             "                guidance.needsMotionRequest",
             refresh)
         self.assertNotIn("請至系統設定", refresh)
-        # guidance 純推導本體：兩開關皆關回 nil/雙旗標
-        # false；scope 依開啟開關組成（road=6 公尺、
-        # auto-speed=設定步速），不無條件宣稱兩者。
+        # VoiceOver 與 guidance 同一推導（五元組末欄
+        # voiceOverText），輸入同為 coordinator 現值，
+        # 不是另一份保留文案。
+        voice_over = engine.split(
+            "var authorizationVoiceOverText", 1)[1].split(
+                "private var authorizationContext:", 1)[0]
+        self.assertIn("AuthorizationPlan.guidance(",
+                      voice_over)
+        self.assertIn(
+            "pending: authorizationCoordinator.pending",
+            voice_over)
+        self.assertIn(
+            "awaiting: authorizationCoordinator.awaiting)",
+            voice_over)
+        self.assertIn(".voiceOverText", voice_over)
+        # guidance 純推導本體（Q7 五元組形狀完整錨定：
+        # text/needsSettings/needsMotionRequest/
+        # needsLocationRequest/voiceOverText 順序不可
+        # 換位，decide 以位置對應 Decision 欄位）：
+        # 兩開關皆關與無 parts 皆回全 nil/false 五元組。
         guidance = shared.split(
             "static func guidance(", 1)[1].split(
-                "/// 單一授權協調者", 1)[0]
+                "/// 授權健康快照", 1)[0]
+        for needle in (
+                "context: Context,",
+                "pending: Set<AuthorizationKind>,",
+                "awaiting: Set<AuthorizationKind>)",
+                "-> (text: String?, needsSettings: Bool,",
+                "needsMotionRequest: Bool,",
+                "needsLocationRequest: Bool,",
+                "voiceOverText: String?) {"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, guidance)
+        self.assertLess(
+            guidance.index("needsSettings: Bool,"),
+            guidance.index("needsMotionRequest: Bool,"))
+        self.assertLess(
+            guidance.index("needsMotionRequest: Bool,"),
+            guidance.index("needsLocationRequest: Bool,"))
+        self.assertLess(
+            guidance.index("needsLocationRequest: Bool,"),
+            guidance.index("voiceOverText: String?) {"))
         self.assertLess(
             guidance.index("guard context.roadEnabled"),
             guidance.index("var parts"))
-        self.assertIn("return (nil, false, false, nil)",
-                      guidance)
+        self.assertEqual(
+            guidance.count(
+                "return (nil, false, false, false, nil)"), 2)
+        self.assertNotIn("return (nil, false, false, nil)",
+                         guidance)
+        # 尾端回傳位置對應：needsLocationRequest 在
+        # voiceOver 之前，VO 為同一 text 加前綴。
+        self.assertIn(
+            "return (text, needsSettings, "
+            "needsMotionRequest,\n"
+            "                needsLocationRequest,\n"
+            "                \"授權提示：\" + text)",
+            guidance)
+        # scope 四象限（road×autoSpeed）：road 只講
+        # 6 公尺、auto 只講步速後果且步態已授權時
+        # 不得宣稱設定值；不查詢車路子句只在 road
+        # 開啟時存在（queryClause 條件形狀鎖死）。
         road_scope = guidance.split(
             "if context.roadEnabled {", 1)[1].split(
                 "if context.autoSpeedEnabled {", 1)[0]
         self.assertIn("道路層維持 6 公尺", road_scope)
         self.assertNotIn("步速使用設定值", road_scope)
+        auto_scope = guidance.split(
+            "if context.autoSpeedEnabled {", 1)[1].split(
+                "let scopeText", 1)[0]
+        self.assertIn("context.motionState == .authorized",
+                      auto_scope)
+        self.assertIn("GPS 步速不可用、步態量測仍可用",
+                      auto_scope)
+        self.assertIn("步速使用設定值", auto_scope)
+        self.assertNotIn("道路層維持 6 公尺", auto_scope)
+        self.assertIn(
+            "let queryClause = context.roadEnabled\n"
+            "            ? \"，不查詢車路\" : \"\"",
+            guidance)
+        # 系統定位服務全域關閉先於 locationIssue
+        # 分流：只引導開服務本身，不給授權按鈕
+        # （請求不跳框），不誤稱等授權。
+        self.assertLess(
+            guidance.index(
+                "if !context.locationServicesEnabled {"),
+            guidance.index(
+                "switch context.locationIssue {"))
+        services_off = guidance.split(
+            "if !context.locationServicesEnabled {",
+            1)[1].split(
+                "switch context.locationIssue {", 1)[0]
+        self.assertIn("needsSettings = true", services_off)
+        self.assertIn("系統定位服務已關閉", services_off)
+        self.assertIn("請至系統設定開啟定位服務",
+                      services_off)
+        self.assertIn("scopeText", services_off)
+        self.assertNotIn("needsLocationRequest = true",
+                         services_off)
         # 拒絕/受限/精確關閉：各分支同段內同時立
         # needsSettings 且文案指明去系統設定改哪一項
         # （精確定位/定位授權文案在此推導，不在 View）。
@@ -6121,12 +6839,16 @@ class QueryScheduleCoverage(unittest.TestCase):
         self.assertIn("定位未授權", denied)
         self.assertIn("請至系統設定開啟定位授權", denied)
         self.assertIn("scopeText", denied)
+        self.assertNotIn("needsLocationRequest = true",
+                         denied)
         restricted = guidance.split(
             "case .restricted:", 1)[1].split(
                 "case .reducedAccuracy:", 1)[0]
         self.assertIn("needsSettings = true", restricted)
         self.assertIn("請至系統設定檢查定位限制",
                       restricted)
+        self.assertNotIn("needsLocationRequest = true",
+                         restricted)
         reduced = guidance.split(
             "case .reducedAccuracy:", 1)[1].split(
                 "case .notDetermined:", 1)[0]
@@ -6134,9 +6856,18 @@ class QueryScheduleCoverage(unittest.TestCase):
         self.assertIn("精確定位已關閉", reduced)
         self.assertIn("請至系統設定開啟精確位置", reduced)
         self.assertIn("scopeText", reduced)
+        # precise-off 只有設定路徑：明示 App 內無法
+        # 開啟，不立授權按鈕旗標假裝可就地開啟。
+        self.assertIn("（App 內無法開啟）", reduced)
+        self.assertNotIn("needsLocationRequest = true",
+                         reduced)
         # 未決定不引導設定（系統框還沒跳）：awaiting
-        # 與 pending/偵測中、冷啟動三變體皆明示授權前
-        # 不查詢車路，絕不宣稱立即查詢/定位中。
+        # （等待回應）→pending/偵測中（待停止後請求）
+        # →冷啟動（明確「授權定位」按鈕欄位）三變體
+        # 順序鎖死，皆經 queryClause 明示授權前不查
+        # 詢車路（road 關閉時子句為空），絕不宣稱
+        # 立即查詢/定位中。needsLocationRequest 全
+        # guidance 僅冷啟動此一處立旗標。
         not_determined = guidance.split(
             "case .notDetermined:", 1)[1].split(
                 "case nil:", 1)[0]
@@ -6149,16 +6880,32 @@ class QueryScheduleCoverage(unittest.TestCase):
                 "awaiting.contains(.location)"),
             not_determined.index(
                 "pending.contains(.location)"))
+        self.assertLess(
+            not_determined.index(
+                "pending.contains(.location)"),
+            not_determined.index(
+                "needsLocationRequest = true"))
+        self.assertIn("context.isDetecting",
+                      not_determined)
+        self.assertIn("等待定位授權回應", not_determined)
         self.assertIn("定位授權待停止偵測後請求",
                       not_determined)
-        self.assertGreaterEqual(
-            not_determined.count("不查詢車路"), 3)
+        self.assertIn("定位授權尚未決定：請按",
+                      not_determined)
+        self.assertIn("「授權定位」", not_determined)
+        self.assertEqual(not_determined.count("queryClause"),
+                         3)
+        self.assertEqual(
+            guidance.count("needsLocationRequest = true"), 1)
         self.assertNotIn("立即查詢", guidance)
         self.assertNotIn("定位中", guidance)
         # motion：拒絕/受限立 needsSettings；未決定
-        # 只有 idle（非 awaiting/pending/偵測中）才立
-        # needsMotionRequest 給「授權步態」按鈕，且
-        # 全 guidance 僅此一處立該旗標。
+        # 四變體順序鎖死：awaiting（等待回應）→
+        # probe 失敗且未偵測（恢復「授權步態」重試
+        # 按鈕、不自動重試）→pending/偵測中（待停止
+        # 後請求）→冷啟動 idle（「授權步態」按鈕）。
+        # needsMotionRequest 全 guidance 恰兩處，
+        # 皆在未決定分支的 idle 變體。
         motion = guidance.split(
             "switch context.motionState {", 1)[1]
         motion_denied = motion.split(
@@ -6167,18 +6914,35 @@ class QueryScheduleCoverage(unittest.TestCase):
         self.assertIn("needsSettings = true",
                       motion_denied)
         self.assertIn("「健身與運動」", motion_denied)
+        self.assertNotIn("needsMotionRequest = true",
+                         motion_denied)
         motion_nd = motion.split(
             "case .notDetermined:", 1)[1].split(
                 "case .authorized:", 1)[0]
         self.assertLess(
             motion_nd.index("awaiting.contains(.motion)"),
+            motion_nd.index("context.motionProbeFailed"))
+        self.assertLess(
+            motion_nd.index("context.motionProbeFailed"),
             motion_nd.index("pending.contains(.motion)"))
         self.assertLess(
             motion_nd.index("pending.contains(.motion)"),
-            motion_nd.index("needsMotionRequest = true"))
+            motion_nd.rindex("needsMotionRequest = true"))
+        self.assertIn("等待步態授權回應", motion_nd)
+        probe_failed = motion_nd.split(
+            "context.motionProbeFailed", 1)[1].split(
+                "pending.contains(.motion)", 1)[0]
+        self.assertIn("!context.isDetecting", probe_failed)
+        self.assertIn("needsMotionRequest = true",
+                      probe_failed)
+        self.assertIn("步態授權未完成：請按", probe_failed)
+        self.assertIn("「授權步態」重試", probe_failed)
+        self.assertIn("步態授權待停止偵測後", motion_nd)
         self.assertIn("請按「授權步態」", motion_nd)
         self.assertEqual(
-            guidance.count("needsMotionRequest = true"), 1)
+            motion_nd.count("needsMotionRequest = true"), 2)
+        self.assertEqual(
+            guidance.count("needsMotionRequest = true"), 2)
         # 設定按鈕真的開系統設定：Engine 唯一開啟點，
         # guard openSettingsURLString 成功才 open(url)。
         open_settings = engine.split(
@@ -6233,16 +6997,24 @@ class QueryScheduleCoverage(unittest.TestCase):
             "engine.requestMotionAuthorizationFromUser()",
             motion_btn)
         self.assertIn('Text("授權步態")', motion_btn)
+        # 殘留（F3 回報）：guidance 的
+        # needsLocationRequest／「授權定位」文案已在
+        # plan/coordinator 層錨定（見上與 timing
+        # 測試），但 Engine 尚未發布對應旗標/入口、
+        # ContentView 尚無該按鈕。此處不以缺席斷言
+        # 鎖死待接線狀態，只鎖已接線的設定/步態鈕。
         for banned in ("openSettingsURLString",
                        "requestWhenInUseAuthorization",
                        "前往系統設定開啟精確位置",
                        "前往系統設定開啟定位授權"):
             with self.subTest(banned=banned):
                 self.assertNotIn(banned, view)
-        # 呈現點可達：idle 設定 section 與偵測中車路
-        # sheet 都在車路列後嵌入同一 guidance view。
+        # 呈現點可達：統一控制 sheet 嵌入
+        # nativeToggleSection，車路列後緊跟同一
+        # guidance view（idle/偵測中同一呈現點）。
         toggle_section = content.split(
-            "private var nativeToggleSection: some View {",
+            "private func nativeToggleSection("
+            "foldDisclosure: Bool = false) -> some View {",
             1)[1].split(
                 "private var authorizationGuidanceView",
                 1)[0]
@@ -6250,12 +7022,16 @@ class QueryScheduleCoverage(unittest.TestCase):
             toggle_section.index("roadAheadToggleRow"),
             toggle_section.index(
                 "authorizationGuidanceView"))
-        road_sheet = content.split(
-            "private var roadControlSheet: some View {",
-            1)[1].split("if engine.isRunning {", 1)[0]
+        control_sheet = content.split(
+            "private var controlSheet: some View {",
+            1)[1].split("private var degradedSummarySection",
+                        1)[0]
+        self.assertIn(
+            "nativeToggleSection(foldDisclosure: true)",
+            control_sheet)
         self.assertLess(
-            road_sheet.index("roadAheadToggleRow"),
-            road_sheet.index("authorizationGuidanceView"))
+            control_sheet.index("degradedSummarySection"),
+            control_sheet.index("nativeToggleSection"))
         bridge_swift = (root / "Sources/WebBridge.swift") \
             .read_text()
         self.assertIn("var authorizationIssue: String? = nil",
@@ -6268,16 +7044,16 @@ class QueryScheduleCoverage(unittest.TestCase):
         self.assertIn("精確定位已關閉", js)
 
     def test_spatial_hysteresis_and_precise_latch_kept(self):
-        # 空間閂：20.0 有效、20.1 失效、回19.9 仍失效、
-        # 18.0 恢復；邊界抖動不閃爍。
+        # 空間閂：19.4 有效、19.5 失效、回18.9 仍失效
+        # （遲滯帶）、17.4 恢復；邊界抖動不閃爍。
         latch = True
-        seq = [(20.0, True), (20.1, False), (19.9, False),
-               (18.1, False), (18.0, True), (19.9, True)]
+        seq = [(19.4, True), (19.5, False), (18.9, False),
+               (17.5, False), (17.4, True), (18.9, True)]
         for dist, want in seq:
             latch = update_spatial_latch(latch, dist)
             self.assertEqual(latch, want, dist)
         self.assertEqual(no_road_status(
-            130.0, 100.0, 19.9, spatial_latched=False), "waiting")
+            130.0, 100.0, 18.9, spatial_latched=False), "waiting")
         # waiting 不清 precise 閂：資料回來誤差6.0/18°
         # 在退出門檻內續精確；若被清掉須重進5/15 而降級。
         self.assertTrue(update_precise_latch(True, 6.0, 18.0))
@@ -6359,7 +7135,14 @@ class QueryScheduleCoverage(unittest.TestCase):
                 with self.subTest(load=load, speed=speed):
                     blind, queries = self.simulate_walk(
                         speed, load, load_floor=floor)
-                    self.assertEqual(blind, 0.0)
+                    if load == 36.0 and speed == 2.2:
+                        # serious floor12＋延遲2s＋前移10m
+                        # 在2.2m/s 物理上蓋不滿有效半徑
+                        # 19.46（需間隔≤11.4s）：盲區有界
+                        # ≤0.5s/週期，降載殘留明示。
+                        self.assertLessEqual(blind, 8.0)
+                    else:
+                        self.assertEqual(blind, 0.0)
                     self.assertLessEqual(
                         queries, 180.0 / floor + 1)
 
@@ -6401,7 +7184,7 @@ class QueryScheduleCoverage(unittest.TestCase):
                 "distFromCenterM <= hot.cacheValidEnterRadiusM",
                 # 排程呼叫端完整形狀：漏傳 hot 退回
                 # .defaults，熱半徑即不進排程。
-                "moveCandidateNewFix: candidateAgeS > 0,\n"
+                "spatialInvalidAgeS: spatialInvalidAgeS,\n"
                 "            hot: hotParameters)",
                 "queryIntervalFloorS: 12.0",
                 "static func queryScheduleDecision(",
@@ -6447,9 +7230,8 @@ class QueryScheduleCoverage(unittest.TestCase):
             'var ROAD_WAITING_REASONS = ["locating", "querying",\n'
             '    "backoff", "poorAccuracy", "loadShed"];', js)
         self.assertIn(
-            '("waitingReason" in ra && '
-            'ra.waitingReason != null &&\n'
-            '         ROAD_WAITING_REASONS'
+            'if (ra.waitingReason != null &&\n'
+            '        ROAD_WAITING_REASONS'
             '.indexOf(ra.waitingReason) < 0)', js)
         self.assertIn(
             '("retryInS" in ra && ra.retryInS != null &&\n'
@@ -6729,7 +7511,7 @@ class PrecisionHysteresisAndText(unittest.TestCase):
 
 class CourseHeadingWatermarkCoalesce(unittest.TestCase):
     """course 組：門檻/退出容忍/水位/合併/磁北分流。"""
-    def _enter(self, compass=10.0, course_acc=20.0,
+    def _enter(self, compass=20.0, course_acc=20.0,
                speed=1.4, speed_acc=0.3):
         state = (False, None, 0, None, None)
         for t in (100.0, 101.0):
@@ -6745,28 +7527,37 @@ class CourseHeadingWatermarkCoalesce(unittest.TestCase):
         self.assertFalse(self._enter(speed=1.29)[0])
         state = course_step(
             (False, None, 0, None, None),
-            (100.0, 1.4, 0.3, 90.0, 20.0, 10.0), 100.0)
+            (100.0, 1.4, 0.3, 90.0, 20.0, 20.0), 100.0)
         self.assertFalse(state[0])
         # 同筆重算不算持續（計時器重算不續命進場）
         state = course_step(
-            state, (100.0, 1.4, 0.3, 90.0, 20.0, 10.0), 102.0)
+            state, (100.0, 1.4, 0.3, 90.0, 20.0, 20.0), 102.0)
         self.assertFalse(state[0])
     def test_enter_course_accuracy_25_or_better_than_compass(self):
-        # 45° 粗 course 不拖垮精確羅盤（10°）：不進
+        # 相對品質：courseAcc≤25 且 ≤羅盤+5 才進，
+        # 絕對門檻不降低。
         self.assertFalse(self._enter(course_acc=45.0)[0])
         self.assertFalse(self._enter(course_acc=25.1)[0])
-        # ≤25 進；>25 但優於磁北羅盤（35°）進
-        self.assertTrue(self._enter(course_acc=25.0)[0])
+        # 25° 但羅盤精確（10°）：不拿粗 course 拖垮
+        self.assertFalse(self._enter(
+            compass=10.0, course_acc=25.0)[0])
+        self.assertFalse(self._enter(
+            compass=10.0, course_acc=20.0)[0])
+        # 羅盤相近（20°）25° 進（≤20+5）；磁北羅盤
+        # 誤差含 +25（35°）course 24° 仍可進
         self.assertTrue(self._enter(
+            compass=20.0, course_acc=25.0)[0])
+        self.assertTrue(self._enter(
+            compass=35.0, course_acc=24.0)[0])
+        # 30° 即使優於磁北羅盤也不進（絕對門檻）
+        self.assertFalse(self._enter(
             compass=35.0, course_acc=30.0)[0])
-        # 羅盤缺失只認 ≤25，30 不冒充可用朝向
+        # 羅盤缺失只認 ≤25
         self.assertFalse(self._enter(
             compass=None, course_acc=30.0)[0])
         self.assertTrue(self._enter(
             compass=None, course_acc=25.0)[0])
-        # 硬上限45：優於羅盤50也不可用
-        self.assertFalse(self._enter(
-            compass=50.0, course_acc=46.0)[0])
+
     def test_exit_upper_bound_0_8_not_stuck(self):
         state = self._enter()
         # 上界0.79<0.8 為異常，容忍後退出（舊<0.7卡死）
@@ -6816,27 +7607,35 @@ class CourseHeadingWatermarkCoalesce(unittest.TestCase):
             state, (104.5, 0.0, 0.1, 90.0, 20.0, 10.0), 104.5)
         self.assertFalse(state[0])
     def test_exit_worse_than_compass_only_above_25(self):
-        # 以30優於磁北35進場，羅盤變精確20後劣於且>25：退
-        state = self._enter(compass=35.0, course_acc=30.0)
+        # 羅盤改善退出：courseAcc>羅盤+10 且 >15，
+        # 連續2筆容忍後退。
+        state = self._enter(compass=35.0, course_acc=24.0)
         self.assertTrue(state[0])
         for t in (102.0, 103.0):
             state = course_step(
-                state, (t, 1.4, 0.3, 90.0, 30.0, 20.0), t)
+                state, (t, 1.4, 0.3, 90.0, 24.0, 10.0), t)
         self.assertFalse(state[0])
-        # ≤25 已進者羅盤略精確（10<20）不退，無振盪
-        state = self._enter(compass=10.0, course_acc=20.0)
+        # course 20、羅盤10：20 不 >10+10，不退
+        state = self._enter(compass=20.0, course_acc=20.0)
         for t in (102.0, 103.0, 104.0):
             state = course_step(
                 state, (t, 1.4, 0.3, 90.0, 20.0, 10.0), t)
         self.assertTrue(state[0])
+        # course 16、羅盤5：16>15 且 >15，容忍後退
+        state = self._enter(compass=20.0, course_acc=16.0)
+        for t in (102.0, 103.0):
+            state = course_step(
+                state, (t, 1.4, 0.3, 90.0, 16.0, 5.0), t)
+        self.assertFalse(state[0])
+
     def test_gap_resets_stale_course(self):
         state = self._enter()
         # 間隔>5s 新串流：舊 course 不復活，須重走持續
         state = course_step(
-            state, (107.0, 1.4, 0.3, 90.0, 20.0, 10.0), 107.0)
+            state, (107.0, 1.4, 0.3, 90.0, 20.0, 20.0), 107.0)
         self.assertFalse(state[0])
         state = course_step(
-            state, (108.0, 1.4, 0.3, 90.0, 20.0, 10.0), 108.0)
+            state, (108.0, 1.4, 0.3, 90.0, 20.0, 20.0), 108.0)
         self.assertTrue(state[0])
     def test_watermark_invalid_keeps_watermark(self):
         # 有效100 -> 無效101（清值留水位）-> 舊有效100.5 擋
@@ -7390,18 +8189,18 @@ class StateResetAndLatchBinding(unittest.TestCase):
             "private func resetHysteresisState()", 1)[1] \
             .split("private func latchFailure", 1)[0]
         for needle in ("resetRoadLatch(clearAngleModes: true)",
-                       "isPreciseLatched = false",
+                       "latch.precise = false",
                        "courseState = RoadAhead.CourseState()"):
             self.assertIn(needle, body)
         road_body = swift.split(
             "private func resetRoadLatch(", 1)[1] \
             .split("private func resetHysteresisState", 1)[0]
-        for needle in ("hasRoadLatched = false",
-                       "extendedSince = nil; absentSince = nil",
-                       "latchedRoadID = nil",
-                       "triggerState.resetTriggerLatches()",
-                       "triggerState.angleModes = [:]",
-                       "displayAnchorFloor = -1e9"):
+        for needle in ("latch.hasRoad = false",
+                       "latch.extendedSince = nil",
+                       "latch.latchedRoadID = nil",
+                       "latch.triggerState.resetTriggerLatches()",
+                       "latch.triggerState.angleModes = [:]",
+                       "latch.displayAnchorFloor = -1e9"):
             self.assertIn(needle, road_body)
         # 降級路徑一律呼叫一致重置，不得只清幾項：
         # thermal 暫停/恢復、start/stop、無效定位、
@@ -7412,18 +8211,20 @@ class StateResetAndLatchBinding(unittest.TestCase):
         # service 內手動清閂只剩重置函式本體
         service = swift.split("@MainActor", 1)[1]
         self.assertEqual(
-            service.count("\n        isPreciseLatched = false"), 1)
+            service.count("\n        latch.precise = false"), 1)
         self.assertEqual(
-            service.count("\n        hasRoadLatched = false"), 1)
+            service.count("\n        latch.hasRoad = false"), 1)
         # 無效輸入 force recompute（drain 整批）
         self.assertIn("recompute(force: needsForce)", swift)
         self.assertGreaterEqual(swift.count("needsForce = true"), 3)
         # hold 錨點基準＋閂綁路段＋換幾何重置
         for needle in ("anchor: displayAnchor",
-                       "max(ctx.anchor, ctx.displayAnchorFloor)",
-                       "roadID: ctx.latchedRoadID",
-                       "latchedRoadID = display.roadID",
+                       "displayAnchorBasis(",
+                       "previousRoadID: previous.latchedRoadID",
+                       "latch.latchedRoadID = display.roadID",
                        "struct RoadIdentity",
+                       "struct LatchState",
+                       "static func advanceLatches(",
                        "Set($0.ways) != Set(previousWays)",
                        "resetRoadLatch(clearAngleModes: true)"):
             self.assertIn(needle, swift)
@@ -7573,6 +8374,11 @@ class AreaPolygonRepair(unittest.TestCase):
         import json, shutil, subprocess
         node = shutil.which("node")
         if not node:
+            # REQUIRE_NODE=1（CI/discovery）缺 node 是 fail，
+            # 不得 skip 假綠；本地無旗標才 skip。
+            import os
+            if os.environ.get("REQUIRE_NODE") == "1":
+                self.fail("REQUIRE_NODE=1 but node not in PATH")
             self.skipTest("node unavailable")
         root = pathlib.Path(__file__).resolve().parent.parent
         bridge = (root / "WebUI/bridge.js").read_text()
@@ -7757,7 +8563,9 @@ class OverpassRateLimit(unittest.TestCase):
     def test_jitter_threshold_scales_with_accuracy(self):
         self.assertEqual(effective_move_trigger_m(3.0), 15.0)
         self.assertEqual(effective_move_trigger_m(16.0), 16.0)
-        self.assertEqual(effective_move_trigger_m(20.0), 18.0)
+        self.assertAlmostEqual(
+            effective_move_trigger_m(20.0),
+            CACHE_VALID_RADIUS_M - 2.0)
         self.assertEqual(effective_move_trigger_m(-1), 15.0)
         self.assertEqual(effective_move_trigger_m(float("nan")), 15.0)
         self.assertFalse(should_query(
@@ -8067,7 +8875,12 @@ class ParseRelationGroup(unittest.TestCase):
                 "members": [{"type": "way", "ref": 1,
                              "role": "outer",
                              "geometry": [(0, 0), (10, 0)]}]}
-        for elements in ([body, geom], [geom, body]):
+        local = [{"type": "way", "id": ref,
+                  "tags": {"highway": "residential"},
+                  "geometry": [(-5, 5), (5, 5)]}
+                 for ref in (1, 2)]
+        for elements in ([body, geom] + local,
+                         [geom, body] + local):
             _, relations, incomplete, _ = select_elements(elements)
             self.assertEqual(len(relations), 1)
             self.assertFalse(incomplete)
@@ -8109,19 +8922,21 @@ class ParseRelationGroup(unittest.TestCase):
         ways, rels, incomplete, _ = select_elements(
             [near, mid], max_ways=2, max_relations=4)
         self.assertFalse(incomplete)
-        # 只有不可用 relation 被截：不標不完整
+        # 無限制 route relation 無交集證據：沉默丟棄
+        # 不佔配額、不標不完整（配額買回定案）
         _, rels, incomplete, _ = select_elements(
             relations, max_ways=2, max_relations=4)
-        self.assertEqual(len(rels), 4)
+        self.assertEqual(len(rels), 0)
         self.assertFalse(incomplete)
         # 可用 multipolygon relation 被截：標不完整，
         # 且可用者優先保留
         mps = [{"type": "relation", "id": 200 + i,
-                "tags": {"type": "multipolygon"},
+                "tags": {"type": "multipolygon",
+                         "area:highway": "residential"},
                 "members": [{"type": "way", "ref": 1,
                              "role": "outer",
-                             "geometry": [(0, 20 + i),
-                                          (5, 20 + i)]}]}
+                             "geometry": [(0, 5 + i),
+                                          (5, 5 + i)]}]}
                for i in range(3)]
         _, rels, incomplete, _ = select_elements(
             relations[:5] + mps, max_ways=2, max_relations=2)
@@ -8186,7 +9001,7 @@ class ParseRelationGroup(unittest.TestCase):
                  / "Sources" / "RoadAhead.swift").read_text()
         for needle in (
                 'rel(bw.roads)["type"~"^ *multipolygon *$",i]',
-                "way(r.roads)(around:\(radiusText),",
+                "way(r.roads) out tags qt;",
                 "private func startQuery(",
                 "wayOnly: t < wayOnlyUntil",
                 'phase: "degradedWayOnly"',
@@ -8325,11 +9140,11 @@ class LoadSheddingAndCaps(unittest.TestCase):
                 "data.count <= p.maxResponseBytes",
                 "static let maxRelationElements = 128",
                 "static let degradedWayOnlyCooldownS = 300.0",
-                "mergedElement(\n                    existing, el, indexByKey: &index)",
-                "wayScored.sort { $0.distSq < $1.distSq }",
+                "mergedElement(\n                    existing, el, elementKey: key,",
+                "$0.tier != $1.tier",
                 "relationInheritsRestrictions(", 
                 "shouldDegradeToWayOnly(", 
-                "way(r.roads)(around:\(radiusText),",
+                "way(r.roads) out tags qt;",
                 "degraded=wayOnly",
                 "incompleteNoRoad",
                 "candidates.sort { $0.minDistSq < $1.minDistSq }",
@@ -8638,6 +9453,11 @@ class RangeCrossValidationItem24(unittest.TestCase):
         import json, shutil, subprocess
         node = shutil.which("node")
         if not node:
+            # REQUIRE_NODE=1（CI/discovery）缺 node 是 fail，
+            # 不得 skip 假綠；本地無旗標才 skip。
+            import os
+            if os.environ.get("REQUIRE_NODE") == "1":
+                self.fail("REQUIRE_NODE=1 but node not in PATH")
             self.skipTest("node unavailable")
         root = pathlib.Path(__file__).resolve().parent.parent
         bridge = (root / "WebUI/bridge.js").read_text()
@@ -8662,7 +9482,10 @@ class RangeCrossValidationItem24(unittest.TestCase):
         # 驗證後 sanitizeRoadAhead 另依賴
         # roadIncompleteSuffix/roadTextDistanceM/
         # roadSegmentMinDistM（文案後綴/文案距離/段幾何
-        # 粗驗），漏抽會 ReferenceError——與
+        # 粗驗），validatePayload 另呼叫
+        # sanitizeDegradedReasons（其依賴 isStr/isNum/
+        # isBool 已在清單）與 degradedReasonItems，
+        # 漏抽會 ReferenceError——與
         # test_bridge_contract harness 同清單。
         consts = "".join(re.findall(
             r"var ROAD_\w+ = \[.*?\];", bridge, re.S))
@@ -8680,6 +9503,8 @@ class RangeCrossValidationItem24(unittest.TestCase):
                 "sanitizeRoadSegments", "degradedRoadAhead",
                 "roadIncompleteSuffix", "roadTextDistanceM",
                 "roadSegmentMinDistM",
+                "degradedReasonItems",
+                "sanitizeDegradedReasons",
                 "sanitizeRoadAhead", "validatePayload"))
             + """
 var seq=0;
@@ -9097,12 +9922,21 @@ class WarningIsolationItem28(unittest.TestCase):
         import json, shutil, subprocess
         node = shutil.which("node")
         if not node:
+            # REQUIRE_NODE=1（CI/discovery）缺 node 是 fail，
+            # 不得 skip 假綠；本地無旗標才 skip。
+            import os
+            if os.environ.get("REQUIRE_NODE") == "1":
+                self.fail("REQUIRE_NODE=1 but node not in PATH")
             self.skipTest("node unavailable")
         root = pathlib.Path(__file__).resolve().parent.parent
         bridge = (root / "WebUI/bridge.js").read_text()
+        # greenPrerequisites 另查 degradedReasonItems
+        # （結構化降級非空不給綠；其依賴 isNum 已在
+        # 清單），漏抽會 ReferenceError。
         funcs = ("isNum", "corridorHalfOf", "depthAgeLiveMs",
                  "depthFreshEffective", "depthBackendName",
                  "depthBackendKind", "calibrationOk",
+                 "degradedReasonItems",
                  "nativeVisiblePolygon", "greenPrerequisites")
         # 同上：DETECT_CAP_M/CORRIDOR_HALF 抽 bridge.js
         # var 宣告原文，抽不到即紅（手刻假常數會讓封頂/
@@ -9191,14 +10025,15 @@ console.log(JSON.stringify(out));
         self.assertNotIn("rangeM", vis)
 
     def test_swift_authorization_timing(self):
-        # I4 後時機真相在 AuthorizationPlan.decide 純
-        # 函式＋AuthorizationCoordinator 執行，Engine
-        # 只送 trigger、消費者不自行 request。以下綁
-        # 條件形狀與呼叫關係：偵測中/背景只登記
-        # pending、redeem 點、一次一框、request 實際
-        # 發出才清 pending。不是舊錨點
-        # roadAuthorizationPending/requestAuthorization
-        # IfNeeded 換名。
+        # I4/Q7 後時機真相在 AuthorizationPlan.decide
+        # 純函式＋AuthorizationCoordinator 執行，
+        # Engine 只送 trigger、消費者不自行 request。
+        # 以下綁條件形狀與呼叫關係：偵測中/背景只
+        # 登記 pending、redeem 點、single-flight
+        # 一次一框、awaiting 逾時退 pending、冷啟動
+        # 不跳框、request 實際發出才清 pending。
+        # 不是舊錨點 roadAuthorizationPending/
+        # requestAuthorizationIfNeeded 換名。
         root = pathlib.Path(__file__).resolve().parent.parent
         engine = (root / "Sources/WarningEngine.swift") \
             .read_text()
@@ -9211,43 +10046,160 @@ console.log(JSON.stringify(out));
         self.assertNotIn("roadAuthorizationPending", engine)
         self.assertNotIn("requestAuthorizationIfNeeded",
                          engine + road + content)
+        # --- plan 形狀完整錨定（Q7 簽名） ---
+        # Trigger 七案、Context/Decision 欄位與預設、
+        # 寬限/沉降常數、decide 參數形狀逐項鎖死，
+        # 形狀漂移不得靠鏡像測試默默跟隨。
+        plan = shared.split(
+            "enum AuthorizationPlan {", 1)[1].split(
+                "static func neededKinds(", 1)[0]
+        trigger_cases = (
+            "case coldLaunch", "case consumerEnabled",
+            "case detectionStarted", "case idleRedeem",
+            "case explicitMotionRequest",
+            "case explicitLocationRequest",
+            "case stateChanged")
+        for prev, nxt in zip(trigger_cases,
+                             trigger_cases[1:]):
+            self.assertLess(plan.index(prev),
+                            plan.index(nxt))
+        self.assertIn(
+            "static let awaitingGraceAfterActiveS: "
+            "TimeInterval = 15", plan)
+        self.assertIn(
+            "static let redeemSettleS: TimeInterval = 0.8",
+            plan)
+        context_shape = plan.split(
+            "struct Context:", 1)[1].split(
+                "struct Decision:", 1)[0]
+        for needle in (
+                "var isDetecting: Bool",
+                "var appActive: Bool",
+                "var roadEnabled: Bool",
+                "var autoSpeedEnabled: Bool",
+                "var locationIssue: "
+                "RoadAhead.AuthorizationIssue?",
+                "var motionState: MotionAuthorizationState",
+                "var motionIssue: String?",
+                "var locationServicesEnabled: Bool = true",
+                "var motionProbeFailed: Bool = false"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, context_shape)
+        decision_shape = plan.split(
+            "struct Decision:", 1)[1].split(
+                "static func decide(", 1)[0]
+        decision_fields = (
+            "var pendingAfter: Set<AuthorizationKind>",
+            "var awaitingAfter: Set<AuthorizationKind>",
+            "var requestNow: AuthorizationKind?",
+            "var guidanceText: String?",
+            "var needsSettings: Bool",
+            "var needsMotionRequest: Bool",
+            "var needsLocationRequest: Bool = false",
+            "var voiceOverText: String?",
+            "var expiredAwaiting: "
+            "Set<AuthorizationKind> = []")
+        for prev, nxt in zip(decision_fields,
+                             decision_fields[1:]):
+            self.assertLess(decision_shape.index(prev),
+                            decision_shape.index(nxt))
         # --- decide 純函式分流 ---
         decide = shared.split(
             "static func decide(", 1)[1].split(
                 "static func neededKinds(", 1)[0]
+        for needle in (
+                "trigger: Trigger, context: Context,",
+                "pending: Set<AuthorizationKind>,",
+                "awaiting: Set<AuthorizationKind>,",
+                "awaitingIssuedContinuous:\n"
+                "            [AuthorizationKind: "
+                "TimeInterval] = [:],",
+                "nowContinuous: TimeInterval = 0,",
+                "appBecameActiveContinuous: "
+                "TimeInterval? = nil)",
+                "-> Decision {"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, decide)
         # 入口先以 needed 修剪 pending/awaiting：授權
         # 已決定/兩開關皆關的殘留不留待 redeem。
         self.assertIn("pending.intersection(needed)",
                       decide)
         self.assertIn("awaiting.intersection(needed)",
                       decide)
-        # 冷啟動 persisted-on：清 pending、不請求，
-        # didBecomeActive redeem 無從在 launch 跳框。
+        # awaiting 逾時退 pending（switch 之前判定，
+        # 同輪 redeem 可再兌現）：僅 appActive 且有
+        # becameActive 起點，起算取 issued/becameActive
+        # 較晚者，超過寬限才退；inactive（框還開著）
+        # 不逾時。退回順序 subtract→formUnion 鎖死。
+        expiry = decide.split(
+            "var expiredAwaiting", 1)[1].split(
+                "var requestNow", 1)[0]
+        self.assertIn(
+            "if context.appActive, let becameActive =",
+            expiry)
+        self.assertIn(
+            "let issued = "
+            "awaitingIssuedContinuous[kind]\n"
+            "                    ?? becameActive",
+            expiry)
+        self.assertIn(
+            "nowContinuous - max(issued, becameActive)",
+            expiry)
+        self.assertIn("> awaitingGraceAfterActiveS", expiry)
+        self.assertIn("expiredAwaiting.insert(kind)", expiry)
+        self.assertLess(
+            expiry.index(
+                "awaitingAfter.subtract(expiredAwaiting)"),
+            expiry.index(
+                "pendingAfter.formUnion(expiredAwaiting)"))
+        self.assertLess(
+            decide.index(
+                "pendingAfter.formUnion(expiredAwaiting)"),
+            decide.index(
+                "let singleFlightBlocked = "
+                "!awaitingAfter.isEmpty"))
+        self.assertLess(
+            decide.index("let singleFlightBlocked"),
+            decide.index("switch trigger {"))
+        # 冷啟動 persisted-on：清 pending、不請求、
+        # 不清 awaiting，didBecomeActive redeem 無從
+        # 在 launch 跳框；guidance 按鈕引導（見
+        # guidance 測試）。
         cold = decide.split("case .coldLaunch:", 1)[1] \
             .split("case .consumerEnabled:", 1)[0]
         self.assertIn("pendingAfter = []", cold)
         self.assertNotIn("requestNow =", cold)
-        # 開關關→開：偵測中或非前景只登記全部 needed
-        # 不跳框；閒置前景明確手勢才請求一項，其餘
-        # needed 留 pending（一次一框）。
+        self.assertNotIn("awaitingAfter", cold)
+        self.assertNotIn("singleFlightBlocked", cold)
+        # 開關關→開：偵測中/非前景/single-flight
+        # （awaiting 未決）只登記 needed 扣除
+        # awaiting 者不跳框；閒置前景明確手勢才
+        # 請求一項，其餘 needed 留 pending 並移除
+        # 已請求項（一次一框）。
         consumer = decide.split(
             "case .consumerEnabled:", 1)[1].split(
                 "case .detectionStarted:", 1)[0]
         self.assertLess(
             consumer.index(
                 "if context.isDetecting "
-                "|| !context.appActive {"),
+                "|| !context.appActive\n"
+                "                || singleFlightBlocked {"),
             consumer.index(
-                "pendingAfter.formUnion(needed)"))
+                "pendingAfter.formUnion(\n"
+                "                    needed.subtracting"
+                "(awaitingAfter))"))
         self.assertLess(
-            consumer.index(
-                "pendingAfter.formUnion(needed)"),
+            consumer.index("needed.subtracting(awaitingAfter)"),
             consumer.index(
                 "} else if let kind = "
                 "firstNeeded(needed) {"))
-        self.assertIn("requestNow = kind", consumer)
-        self.assertIn(
-            "needed.subtracting([kind])", consumer)
+        self.assertLess(
+            consumer.index("requestNow = kind"),
+            consumer.index(
+                "needed.subtracting([kind])"))
+        self.assertLess(
+            consumer.index("needed.subtracting([kind])"),
+            consumer.index("pendingAfter.remove(kind)"))
         # 偵測啟動一律 defer：只登記、永不請求（不看
         # isDetecting 當下值，start 內 isRunning 尚未
         # 立起也不得跳框暫停偵測）。
@@ -9257,61 +10209,127 @@ console.log(JSON.stringify(out));
         self.assertIn("pendingAfter.formUnion(needed)",
                       detection)
         self.assertNotIn("requestNow", detection)
-        # redeem：未偵測＋前景＋pending 非空才兌現
-        # 一項並自 pending 移除；偵測中/背景保留。
+        self.assertNotIn("singleFlightBlocked", detection)
+        # redeem：未偵測＋前景＋無 awaiting 未決才
+        # 兌現一項並自 pending 移除；偵測中/背景/
+        # single-flight 保留。probe 失敗的 motion
+        # 自 redeemable 扣除不自動重試，location
+        # 照常兌現（redeemable 形狀鎖死）。
         redeem = decide.split("case .idleRedeem:", 1)[1] \
             .split("case .explicitMotionRequest:", 1)[0]
         self.assertIn(
-            "if !context.isDetecting, context.appActive,",
+            "let redeemable = context.motionProbeFailed\n"
+            "                ? pendingAfter.subtracting"
+            "([.motion])\n"
+            "                : pendingAfter",
             redeem)
-        self.assertIn("firstNeeded(pendingAfter)", redeem)
+        self.assertIn(
+            "if !context.isDetecting, context.appActive,\n"
+            "               !singleFlightBlocked,\n"
+            "               let kind = "
+            "firstNeeded(redeemable) {",
+            redeem)
         self.assertLess(
             redeem.index("requestNow = kind"),
             redeem.index("pendingAfter.remove(kind)"))
         # 「授權步態」明確按鈕：motion 仍 needed 才
-        # 動作，偵測中/背景只登記 pending 不跳框。
+        # 動作，偵測中/背景/single-flight 只登記
+        # pending 不跳框，閒置前景才請求並移除。
         explicit = decide.split(
             "case .explicitMotionRequest:", 1)[1].split(
-                "case .stateChanged:", 1)[0]
+                "case .explicitLocationRequest:", 1)[0]
         self.assertIn("needed.contains(.motion)", explicit)
         self.assertLess(
             explicit.index(
                 "if context.isDetecting "
-                "|| !context.appActive {"),
+                "|| !context.appActive\n"
+                "                    || singleFlightBlocked {"),
             explicit.index(
                 "pendingAfter.insert(.motion)"))
         self.assertLess(
             explicit.index(
                 "pendingAfter.insert(.motion)"),
             explicit.index("requestNow = .motion"))
-        # 狀態變化只修剪（入口 intersection），不請求。
+        self.assertLess(
+            explicit.index("requestNow = .motion"),
+            explicit.index("pendingAfter.remove(.motion)"))
+        # 「授權定位」明確按鈕（冷啟動 persisted-on
+        # 打破迴圈）：形狀與步態鈕對稱，location
+        # 仍 needed 才動作，同受 single-flight 閘門。
+        explicit_loc = decide.split(
+            "case .explicitLocationRequest:", 1)[1].split(
+                "case .stateChanged:", 1)[0]
+        self.assertIn("needed.contains(.location)",
+                      explicit_loc)
+        self.assertLess(
+            explicit_loc.index(
+                "if context.isDetecting "
+                "|| !context.appActive\n"
+                "                    || singleFlightBlocked {"),
+            explicit_loc.index(
+                "pendingAfter.insert(.location)"))
+        self.assertLess(
+            explicit_loc.index(
+                "pendingAfter.insert(.location)"),
+            explicit_loc.index("requestNow = .location"))
+        self.assertLess(
+            explicit_loc.index("requestNow = .location"),
+            explicit_loc.index(
+                "pendingAfter.remove(.location)"))
+        # 狀態變化只修剪（入口 intersection＋逾時），
+        # 不請求；尾段已發出請求者進 awaiting，
+        # guidance 以 pendingAfter/awaitingAfter
+        # 推導並逐欄對應 Decision（含
+        # needsLocationRequest/voiceOver/expired）。
         state_changed = decide.split(
             "case .stateChanged:", 1)[1]
         self.assertNotIn("requestNow =", state_changed)
-        # 已發出請求者進 awaiting，guidance 據此顯示
-        # 等待回應而非待停止後請求。
+        self.assertLess(state_changed.index("break"),
+                        state_changed.index(
+                            "if let requestNow {"))
         self.assertIn("awaitingAfter.insert(requestNow)",
-                      decide)
-        # needed 形狀：location 供 road/auto-speed 共用
-        # 且僅 notDetermined；motion 僅 auto-speed 且
-        # notDetermined（拒絕/精確關閉走設定引導，
-        # 不登記待跳框）。
+                      state_changed)
+        self.assertIn(
+            "let guidance = guidance(\n"
+            "            context: context, "
+            "pending: pendingAfter,\n"
+            "            awaiting: awaitingAfter)",
+            state_changed)
+        for needle in (
+                "pendingAfter: pendingAfter,",
+                "awaitingAfter: awaitingAfter,",
+                "requestNow: requestNow,",
+                "guidanceText: guidance.text,",
+                "needsSettings: guidance.needsSettings,",
+                "needsMotionRequest: "
+                "guidance.needsMotionRequest,",
+                "needsLocationRequest:\n"
+                "                guidance.needsLocationRequest,",
+                "voiceOverText: guidance.voiceOverText,",
+                "expiredAwaiting: expiredAwaiting)"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, state_changed)
+        # needed 形狀：location 供 road/auto-speed
+        # 共用，僅定位服務開啟且 notDetermined；
+        # motion 僅 auto-speed 且 notDetermined
+        # （拒絕/精確關閉/服務關閉走設定引導，
+        # 不登記待跳框）。條件順序鎖死。
         needed = shared.split(
             "static func neededKinds(", 1)[1].split(
                 "private static func firstNeeded(", 1)[0]
-        self.assertIn(
+        needed_order = (
             "if (context.roadEnabled "
-            "|| context.autoSpeedEnabled),", needed)
-        self.assertIn(
+            "|| context.autoSpeedEnabled),",
+            "context.locationServicesEnabled,",
             "context.locationIssue == .notDetermined",
-            needed)
-        self.assertIn("needed.insert(.location)", needed)
-        self.assertIn("if context.autoSpeedEnabled,",
-                      needed)
-        self.assertIn(
+            "needed.insert(.location)",
+            "if context.autoSpeedEnabled,",
             "context.motionState == .notDetermined",
-            needed)
-        self.assertIn("needed.insert(.motion)", needed)
+            "needed.insert(.motion)")
+        for prev, nxt in zip(needed_order,
+                             needed_order[1:]):
+            self.assertLess(needed.index(prev),
+                            needed.index(nxt))
         # 一次一框優先序 location 先於 motion。
         first = shared.split(
             "private static func firstNeeded(", 1)[1] \
@@ -9321,43 +10339,267 @@ console.log(JSON.stringify(out));
         # --- coordinator 執行：issued 才清 pending ---
         coordinator = shared.split(
             "final class AuthorizationCoordinator", 1)[1]
+        # becameActive 起點由 didBecomeActive 觀察者
+        # 以 continuous 時鐘記錄（逾時寬限起算）。
+        init_seg = coordinator.split(
+            "init() {", 1)[1].split(
+                "private func normalized(", 1)[0]
+        self.assertIn(
+            "UIApplication.didBecomeActiveNotification",
+            init_seg)
+        self.assertIn(
+            "self?.appBecameActiveContinuous =\n"
+            "                    ContinuousClock.now()",
+            init_seg)
+        # context 正規化：定位服務/probe 失敗以中心/
+        # 協調者現值覆寫，becameActive 未記錄且
+        # 前景時補記，Engine 建構點不需自填。
+        normalized = coordinator.split(
+            "private func normalized(", 1)[1].split(
+                "func handle(", 1)[0]
+        self.assertIn(
+            "context.locationServicesEnabled =\n"
+            "            SharedLocationAuthorization.shared\n"
+            "                .locationServicesEnabled",
+            normalized)
+        self.assertIn(
+            "context.motionProbeFailed = motionProbeFailed",
+            normalized)
+        self.assertIn(
+            "appBecameActiveContinuous == nil",
+            normalized)
+        # handle：detectionStarted 先遞增 epoch 並
+        # 取消沉降 redeem（退 pending），explicit
+        # motion 先清 probe 失敗 latch，兩者皆在
+        # decide 之前；decide 吃 pending/awaiting/
+        # issued 時刻/continuous 現在/becameActive，
+        # 逾時項清 issued 時刻。idleRedeem 沉降延後
+        # 發出（先登記 awaiting 擋第二框），其餘
+        # requestNow 立即 issue，無請求直接套用
+        # decision；最後 onChange 通知重推導。
         handle = coordinator.split(
             "func handle(", 1)[1].split(
-                "func cancelPending()", 1)[0]
-        # 請求權集中：location 經共用中心、motion 經
-        # 注入 probe，兩路都以 issued Bool 回報。
+                "private func issue(", 1)[0]
+        self.assertIn("let context = normalized(rawContext)",
+                      handle)
+        self.assertLess(
+            handle.index(
+                "if trigger == .detectionStarted {"),
+            handle.index("detectionEpoch += 1"))
+        self.assertLess(
+            handle.index("detectionEpoch += 1"),
+            handle.index(
+                "cancelRedeemSettle(restorePending: true)"))
+        self.assertLess(
+            handle.index(
+                "cancelRedeemSettle(restorePending: true)"),
+            handle.index("AuthorizationPlan.decide("))
+        self.assertLess(
+            handle.index(
+                "if trigger == .explicitMotionRequest {"),
+            handle.index("motionProbeFailed = false"))
+        self.assertLess(
+            handle.index("motionProbeFailed = false"),
+            handle.index("AuthorizationPlan.decide("))
+        for needle in (
+                "trigger: trigger, "
+                "context: normalized(context),",
+                "pending: pending, awaiting: awaiting,",
+                "awaitingIssuedContinuous:\n"
+                "                awaitingIssuedContinuous,",
+                "nowContinuous: ContinuousClock.now(),",
+                "appBecameActiveContinuous:\n"
+                "                appBecameActiveContinuous)"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, handle)
+        self.assertLess(
+            handle.index(
+                "for kind in decision.expiredAwaiting {"),
+            handle.index(
+                "awaitingIssuedContinuous[kind] = nil"))
+        settle_branch = handle.split(
+            "if trigger == .idleRedeem {", 1)[1].split(
+                "} else {", 1)[0]
+        self.assertIn("pending = decision.pendingAfter",
+                      settle_branch)
+        self.assertIn("awaiting = decision.awaitingAfter",
+                      settle_branch)
+        self.assertIn("scheduleRedeemSettle(kind: kind)",
+                      settle_branch)
+        self.assertNotIn(".requestAuthorization()",
+                         settle_branch)
+        self.assertIn("issue(kind, decision: decision)",
+                      handle)
+        self.assertIn("pruneIssuedTimestamps()", handle)
+        self.assertLess(handle.index("onChange?()"),
+                        handle.index("return decision"))
+        # issue：請求權集中，location 經共用中心、
+        # motion 經注入 probe，兩路以 issued Bool
+        # 回報；issued 才套用 decision 並記 issued
+        # 時刻，未發出保留 pending、不進 awaiting
+        # 假裝已請求，motion 未發出立 probe 失敗
+        # latch 恢復按鈕。
+        issue = coordinator.split(
+            "private func issue(", 1)[1].split(
+                "private func scheduleRedeemSettle(", 1)[0]
         self.assertIn(
-            "SharedLocationAuthorization.shared", handle)
-        self.assertIn(".requestAuthorization()", handle)
-        self.assertIn("motionProbe?() ?? false", handle)
-        issued = handle.split("if issued {", 1)[1].split(
+            "issued = SharedLocationAuthorization.shared\n"
+            "                .requestAuthorization()",
+            issue)
+        self.assertIn("issued = motionProbe?() ?? false",
+                      issue)
+        issued = issue.split("if issued {", 1)[1].split(
             "} else {", 1)[0]
         self.assertIn("pending = decision.pendingAfter",
                       issued)
         self.assertIn("awaiting = decision.awaitingAfter",
                       issued)
-        # 未實際發出：該項保留 pending 待 redeem、
-        # 不進 awaiting 假裝已請求。
-        not_issued = handle.split("} else {", 1)[1]
-        self.assertIn(".union([kind])", not_issued)
-        self.assertIn(".subtracting([kind])", not_issued)
-        self.assertIn("onChange?()", handle)
-        # 兩開關皆關取消全部；prune 只修剪不回呼。
+        self.assertIn("awaitingIssuedContinuous[kind] =",
+                      issued)
+        not_issued = issue.split("} else {", 1)[1]
+        self.assertIn(
+            "pending = decision.pendingAfter.union([kind])",
+            not_issued)
+        self.assertIn(
+            "awaiting = decision.awaitingAfter\n"
+            "                .subtracting([kind])",
+            not_issued)
+        self.assertIn(
+            "if kind == .motion { motionProbeFailed = true }",
+            not_issued)
+        # redeem 沉降：redeemSettleS 後 epoch/lifecycle
+        # /awaiting 複核，窗內 start/進背景不發框退回
+        # pending；通過才實際發出，未發出同樣退回
+        # pending（motion 立 probe 失敗），兩路皆
+        # onChange 重推導。
+        settle = coordinator.split(
+            "private func scheduleRedeemSettle(", 1)[1] \
+            .split("private func cancelRedeemSettle(", 1)[0]
+        self.assertIn("AuthorizationPlan.redeemSettleS",
+                      settle)
+        self.assertIn(
+            "guard self.detectionEpoch == epoch,", settle)
+        self.assertIn("AppLifecycleEpoch.shared", settle)
+        self.assertIn("self.awaiting.contains(kind)", settle)
+        self.assertEqual(settle.count("self.pending.insert(kind)"),
+                         2)
+        self.assertEqual(
+            settle.count(".requestAuthorization()"), 1)
+        self.assertIn("self.motionProbe?() ?? false",
+                      settle)
+        self.assertIn("self.motionProbeFailed = true",
+                      settle)
+        self.assertGreaterEqual(settle.count("onChange?()"), 2)
+        # 取消沉降：restorePending 時 awaiting 退回
+        # pending 並清 issued 時刻，不遺失待請求項。
+        cancel_settle = coordinator.split(
+            "private func cancelRedeemSettle(", 1)[1] \
+            .split("func noteMotionProbeFinished(", 1)[0]
+        self.assertIn("redeemSettleTask?.cancel()",
+                      cancel_settle)
+        self.assertIn(
+            "if restorePending, let kind = redeemSettleKind,",
+            cancel_settle)
+        self.assertIn("awaiting.remove(kind)", cancel_settle)
+        self.assertIn("pending.insert(kind)", cancel_settle)
+        # probe 完成回報：仍 notDetermined＋auto 開
+        # 退回 pending＋probe 失敗（按鈕恢復、不卡
+        # awaiting），已決定清 pending/latch。
+        # 殘留（F3 回報）：SpeedFusion 已呼叫
+        # onMotionProbeFinished，但 Engine 尚未賦值
+        # 接到此入口；此處只鎖 coordinator 形狀，
+        # 不以缺席斷言鎖死待接線狀態。
+        note_probe = coordinator.split(
+            "func noteMotionProbeFinished(", 1)[1].split(
+                "func requestLocationAuthorizationFromUser(",
+                1)[0]
+        self.assertIn("awaiting.remove(.motion)", note_probe)
+        self.assertIn(
+            "if context.motionState == .notDetermined,\n"
+            "           context.autoSpeedEnabled {",
+            note_probe)
+        self.assertIn("pending.insert(.motion)", note_probe)
+        self.assertIn("motionProbeFailed = true", note_probe)
+        self.assertIn("pending.remove(.motion)", note_probe)
+        self.assertIn("motionProbeFailed = false", note_probe)
+        self.assertIn("onChange?()", note_probe)
+        # 明確「授權定位」入口只送 explicit trigger
+        # 給 handle，不直接跳框（Engine/ContentView
+        # 呈現接線殘留見 guidance 測試註記）。
+        loc_entry = coordinator.split(
+            "func requestLocationAuthorizationFromUser(",
+            1)[1].split("func health(", 1)[0]
+        self.assertIn(
+            "handle(.explicitLocationRequest, "
+            "context: context)", loc_entry)
+        self.assertNotIn(".requestAuthorization()", loc_entry)
+        # health 快照純推導：不跳框、不登記 pending、
+        # start 永不被授權擋（欄位預設 false 且
+        # 全 shared/engine 無立 true 處）。
+        health_shape = shared.split(
+            "struct AuthorizationHealth:", 1)[1].split(
+                "/// 單一授權協調者", 1)[0]
+        for needle in (
+                "var pending: Set<AuthorizationKind>",
+                "var awaiting: Set<AuthorizationKind>",
+                "var awaitingAgeContinuousS: Double?",
+                "var needsLocationRequest: Bool",
+                "var voiceOverText: String?",
+                "var startBlockedByAuthorization: "
+                "Bool = false"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, health_shape)
+        health = coordinator.split(
+            "func health(", 1)[1].split(
+                "func voiceOverText(", 1)[0]
+        self.assertIn("AuthorizationPlan.guidance(", health)
+        self.assertIn("pending: pending,", health)
+        self.assertIn("awaiting: awaiting)", health)
+        self.assertNotIn(".requestAuthorization()", health)
+        self.assertNotIn("handle(", health)
+        self.assertNotIn("startBlockedByAuthorization",
+                         health)
+        self.assertEqual(
+            shared.count("startBlockedByAuthorization"), 2)
+        self.assertNotIn(
+            "startBlockedByAuthorization = true",
+            shared + engine)
+        # 兩開關皆關取消全部（含沉降/issued/latch）；
+        # prune 只修剪不回呼，motion 已決定清 latch。
         cancel = coordinator.split(
             "func cancelPending()", 1)[1].split(
                 "func prune(", 1)[0]
+        self.assertIn(
+            "cancelRedeemSettle(restorePending: false)",
+            cancel)
         self.assertIn("pending = []", cancel)
         self.assertIn("awaiting = []", cancel)
-        prune = coordinator.split("func prune(", 1)[1]
+        self.assertIn("awaitingIssuedContinuous = [:]",
+                      cancel)
+        self.assertIn("motionProbeFailed = false", cancel)
+        self.assertIn("onChange?()", cancel)
+        prune = coordinator.split(
+            "func prune(", 1)[1].split(
+                "private func pruneIssuedTimestamps(", 1)[0]
+        self.assertIn("let context = normalized(rawContext)",
+                      prune)
+        self.assertIn(
+            "let needed = AuthorizationPlan.neededKinds"
+            "(context)", prune)
         self.assertIn("pending.formIntersection(needed)",
                       prune)
         self.assertIn("awaiting.formIntersection(needed)",
                       prune)
+        self.assertIn(
+            "if context.motionState != .notDetermined {",
+            prune)
         self.assertNotIn("onChange", prune)
         # 全 App 唯一 location 跳框點在共用中心且只限
         # notDetermined，guard 先於 request、發出回
-        # true 協調者才清 pending；消費者/View 不得
-        # 直接 request。
+        # true 協調者才清 pending；中心請求呼叫恰
+        # 兩處且皆在 coordinator 內（立即 issue＋
+        # redeem 沉降發出），消費者/View 不得直接
+        # request。
         request = shared.split(
             "func requestAuthorization() -> Bool {",
             1)[1].split(
@@ -9377,7 +10619,15 @@ console.log(JSON.stringify(out));
             shared.count(
                 "requestWhenInUseAuthorization()"), 1)
         self.assertEqual(
-            shared.count(".requestAuthorization()"), 1)
+            shared.count(".requestAuthorization()"), 2)
+        self.assertEqual(
+            coordinator.count(".requestAuthorization()"), 2)
+        self.assertEqual(
+            shared.split(
+                "final class AuthorizationCoordinator",
+                1)[0].count(".requestAuthorization()"), 0)
+        self.assertEqual(
+            shared.count("motionProbe?() ?? false"), 2)
         for src in (engine, road, content, speed):
             self.assertNotIn(
                 "requestWhenInUseAuthorization()", src)
@@ -9394,6 +10644,12 @@ console.log(JSON.stringify(out));
                 "== .notDetermined"),
             probe.index("pedometer.queryPedometerData("))
         self.assertIn("else { return false }", probe)
+        # probe 完成/錯誤回呼在 query 之後發出（供
+        # coordinator 退回 pending 恢復按鈕；Engine
+        # 賦值接線殘留見 note_probe 註記）。
+        self.assertLess(
+            probe.index("pedometer.queryPedometerData("),
+            probe.index("self.onMotionProbeFinished?()"))
         self.assertEqual(
             speed.count("queryPedometerData("), 1)
         self.assertEqual(
@@ -9613,13 +10869,14 @@ console.log(JSON.stringify(out));
             "private func completeEvaluation(", 1)[1]
         complete = complete.split(
             "private func finishEvaluation(", 1)[0]
-        for needle in ("generation == ctx.generation",
-                       "evaluationEpoch == ctx.epoch",
-                       "currentAuthorizationIssue() == nil",
-                       "appliedLoad?.suspended != true",
+        for needle in ("generation != ctx.generation",
+                       "evaluationEpoch != ctx.epoch",
+                       "currentAuthorizationIssue() != nil",
+                       "appliedLoad?.suspended == true",
                        "cacheTTLS", "anchorAge",
                        "$0.seq == evaluationSeq",
-                       "pending.triggerState = decision == .publish"):
+                       "pending.latch = latch",
+                       "refreshLoadParams()"):
             self.assertIn(needle, complete)
         # 任一遲滯重置作廢在途/pending evaluate
         reset = service.split(
@@ -10470,7 +11727,7 @@ class EvaluatePerfIncompleteDispatchI2(unittest.TestCase):
         exhausted = [False]
         covered = centerline_covered_by_area(
             (-30, 12), (30, 12), "residential", surfaces,
-            budget, exhausted)
+            budget, exhausted, half_width_m=6.5)
         self.assertFalse(covered)  # fail-open 不漏路
         self.assertTrue(exhausted[0])
         spent = COVERED_WORK_BUDGET - budget[0]
@@ -10575,27 +11832,50 @@ class EvaluatePerfIncompleteDispatchI2(unittest.TestCase):
                      for i in range(MAX_HOLES_PER_WAY + 1)]
         far_area = ([(46, 46), (54, 46), (54, 54), (46, 54)],
                     0, True, "area", "residential", far_holes)
-        result = evaluate_detail([far_area])
-        self.assertTrue(result["incomplete_far"])
+        result = evaluate_detail(
+            [far_area], heading_accuracy_deg=0.0)
+        # 決策區＋邊距外已證明無關：跳過 clean 且
+        # 沉默（不假 Far 也不 Relevant，不擋 noRoad）
+        self.assertFalse(result["incomplete_far"])
         self.assertFalse(result["incomplete_relevant"])
 
     def test_dispatch_interval_and_completion_decision(self):
+        # duty 退避 start-to-start：1.5×耗時、封頂2s
         self.assertEqual(
             evaluate_dispatch_interval_s(0.2, 0.05), 0.2)
         self.assertEqual(
-            evaluate_dispatch_interval_s(0.2, 1.0), 1.0)
+            evaluate_dispatch_interval_s(0.2, 1.0), 1.5)
         self.assertEqual(
             evaluate_dispatch_interval_s(0.2, 5.0), 2.0)
         self.assertEqual(
             evaluate_dispatch_interval_s(1.0, 0.5), 1.0)
+        # 分級：≤2 正常、2–5 降級、>5 skip；
+        # global/local invalid 優先於錨點分級
         self.assertEqual(evaluation_completion_decision(
-            True, 0.5, True), "publish")
+            False, False, 0.5), "publish")
         self.assertEqual(evaluation_completion_decision(
-            True, 2.0, True), "skip_stale_publish")
+            False, False, 2.0), "publish")
         self.assertEqual(evaluation_completion_decision(
-            True, 2.0, False), "publish")
+            False, False, 3.0), "publish_degraded")
         self.assertEqual(evaluation_completion_decision(
-            False, 0.1, True), "invalid")
+            False, False, 5.0), "publish_degraded")
+        self.assertEqual(evaluation_completion_decision(
+            False, False, 5.1), "skip_stale")
+        self.assertEqual(evaluation_completion_decision(
+            True, False, 0.1), "invalid_global")
+        self.assertEqual(evaluation_completion_decision(
+            False, True, 0.1), "invalid_local")
+        self.assertEqual(evaluation_completion_decision(
+            True, True, 9.0), "invalid_global")
+        for decision, advances in (
+                ("publish", True),
+                ("publish_degraded", True),
+                ("skip_stale", True),
+                ("invalid_global", False),
+                ("invalid_local", False)):
+            self.assertEqual(
+                completion_advances_latches(decision),
+                advances)
 
     def test_pending_priority_and_backoff_wiring(self):
         swift = (pathlib.Path(__file__).resolve().parent.parent
@@ -10603,11 +11883,16 @@ class EvaluatePerfIncompleteDispatchI2(unittest.TestCase):
         complete = swift.split(
             "private func completeEvaluation(", 1)[1].split(
             "private func finishEvaluation(", 1)[0]
-        # pending 先取走、舊投影注入 latch、pending
-        # 先派不被 recompute 插隊、失效同輸入退避
+        # refresh 先行、再取 pending 算決策；整包
+        # latch 注入 pending；invalid 不注入
+        self.assertLess(
+            complete.index("refreshLoadParams()"),
+            complete.index("var pending ="))
         self.assertLess(complete.index("var pending ="),
                         complete.index("let decision ="))
-        self.assertIn(": updatedTriggerState", complete)
+        self.assertIn("pending.latch = latch", complete)
+        self.assertIn("advanceLatches(", complete)
+        self.assertIn("case .invalid(let reason):", complete)
         self.assertLess(
             complete.index("dispatchEvaluation(pending)"),
             complete.index("recompute(force: true)"))
@@ -10643,7 +11928,8 @@ class EvaluatePerfIncompleteDispatchI2(unittest.TestCase):
             [contributor, touches], keys=["a", "b"],
             latched={"a"})
         self.assertEqual(len(quals), 1)
-        self.assertIn(1, quals[0][3])  # touches 併入顯示
+        self.assertEqual(quals[0][3], [0])  # contributor
+        self.assertIn(1, quals[0][4])  # touches 只顯示
 
     def test_hole_assigned_to_owning_lobe_only(self):
         # T 自觸兩 lobe（下 fwd2-6、上 fwd6-10），
@@ -10655,6 +11941,552 @@ class EvaluatePerfIncompleteDispatchI2(unittest.TestCase):
             [(ring, 0, True, "area", "residential", [hole])])
         self.assertAlmostEqual(result["nearest"], 2.0)
         self.assertTrue(result["segs"])
+
+
+class Q3IncompleteCoveredRegression(unittest.TestCase):
+    """Q3 幾何 incomplete/covered 回歸：封死假
+    noRoad/onRoad（下界誠實、未知 sticky、決策子段
+    covered、tags 隔離、配額買回）。"""
+
+    def test_no_bare_incomplete_assignment_static(self):
+        swift = (pathlib.Path(__file__).resolve().parent.parent
+                 / "Sources" / "RoadAhead.swift").read_text()
+        # 裸賦值只准在 noteDropped/noteIncomplete 定義處
+        # 各一處；其餘一律走下界/bbox 判級，不得洗 Far。
+        self.assertEqual(swift.count("incomplete = true"), 1)
+        self.assertEqual(
+            swift.count("incompleteRelevant = true"), 1)
+        self.assertEqual(swift.count("incompleteFar = true"), 1)
+        self.assertNotIn("centerSq", swift)
+        self.assertIn("way(r.roads) out tags qt;", swift)
+
+    def test_u_shape_protrusion_truncated_relevant(self):
+        # U 型/長 way 前綴全在遠處、尾段凸出進決策區
+        # 被截：全點 bbox 判級 Relevant，不假 Far。
+        enu = [(50.0 + i * 0.01, 50.0) for i in range(299)] \
+            + [(-5.0, 5.0), (5.0, 5.0)]
+        result = evaluate_detail(
+            [(enu, 6.0, False, "default", "residential")],
+            heading_accuracy_deg=0.0)
+        self.assertTrue(result["incomplete_relevant"])
+        self.assertFalse(result["incomplete_far"])
+
+    def test_area_prefix_far_tail_near_relevant(self):
+        ring = [(50.0, 50.0), (54.0, 50.0), (54.0, 54.0),
+                (50.0, 54.0)] * 80 + [(-4.0, 3.0), (4.0, 3.0),
+                                       (4.0, 9.0), (-4.0, 9.0)]
+        result = evaluate_detail(
+            [(ring, 0, True, "area", "residential", [])],
+            heading_accuracy_deg=0.0)
+        self.assertTrue(result["incomplete_relevant"])
+
+    def test_trunk_half_width_lower_bound(self):
+        expand = 13.0 / 2 * MITER_LIMIT_RATIO
+        far_bound = enu_bbox_lower_bound(
+            [(30.0, 0.0), (40.0, 0.0)], expand)
+        self.assertAlmostEqual(far_bound, 13.75)
+        self.assertEqual(classify_incomplete(
+            incomplete=True,
+            dropped_nearest_dist_from_center_m=far_bound),
+            (True, False))
+        near_bound = enu_bbox_lower_bound(
+            [(25.0, 0.0), (40.0, 0.0)], expand)
+        self.assertAlmostEqual(near_bound, 8.75)
+        self.assertEqual(classify_incomplete(
+            incomplete=True,
+            dropped_nearest_dist_from_center_m=near_bound),
+            (False, True))
+        # area 環不扣半寬：bbox 距離即下界
+        self.assertAlmostEqual(enu_bbox_lower_bound(
+            [(30.0, 0.0), (40.0, 0.0)], 0.0), 30.0)
+
+    def test_unknown_sticky_not_washed_by_far_drop(self):
+        far, relevant = classify_incomplete(
+            incomplete=True,
+            dropped_nearest_dist_from_center_m=100.0,
+            relevance_unknown=True)
+        self.assertTrue(relevant)
+        self.assertFalse(far)
+        # stride 偏差未知（inf 編碼）同樣 sticky
+        self.assertEqual(classify_incomplete(
+            stride_max_deviation_m=math.inf), (False, True))
+        # stride 偏差實算：省略點到弦最大偏差
+        dev, dist = stride_deviation(
+            [(0.0, 0.0), (3.0, 4.0), (10.0, 0.0)], [0, 2])
+        self.assertAlmostEqual(dev, 4.0)
+        self.assertAlmostEqual(dist, 5.0)
+
+    def test_heading_accuracy_wedge_relevant(self):
+        box = (3.0, 4.0, 4.0, 6.0)
+        self.assertFalse(bbox_intersects_decision(box, 0.0, 0.0))
+        self.assertTrue(bbox_intersects_decision(box, 0.0, 20.0))
+        # heading 未知保守圓盤，不假 Far
+        self.assertTrue(bbox_intersects_decision(box, 0.0, None))
+        holes = [[(2.5, 4.5), (3.0, 4.5), (3.0, 5.0)]
+                 for _ in range(MAX_HOLES_PER_WAY + 1)]
+        area = ([(2.0, 4.0), (4.0, 4.0), (4.0, 6.0),
+                 (2.0, 6.0)], 0, True, "area",
+                "residential", holes)
+        result = evaluate_detail(
+            [area], heading_accuracy_deg=20.0)
+        self.assertTrue(result["incomplete_relevant"])
+        result = evaluate_detail(
+            [area], heading_accuracy_deg=0.0)
+        self.assertTrue(result["incomplete_far"])
+        self.assertFalse(result["incomplete_relevant"])
+
+    def test_bowtie_isolated_near_relevant_not_no_road(self):
+        bowtie = [(-4.0, 2.0), (4.0, 10.0), (4.0, 2.0),
+                  (-4.0, 10.0)]
+        lobes, discarded = clean_area_polygons_detailed(
+            bowtie, budget=[0])
+        self.assertEqual(lobes, [])
+        self.assertTrue(discarded)
+        # 近決策區整環隔離（超量）標 Relevant，不宣稱
+        # noRoad；零面積退化環 discarded=False。
+        ring = bowtie * 300
+        result = evaluate_detail(
+            [(ring, 0, True, "area", "residential", [])],
+            heading_accuracy_deg=0.0)
+        self.assertIsNone(result["nearest"])
+        self.assertTrue(result["incomplete_relevant"])
+        _lobes, discarded = clean_area_polygons_detailed(
+            [(0.0, 5.0), (1.0, 5.0), (2.0, 5.0)])
+        self.assertFalse(discarded)
+
+    def test_covered_behind_80pct_front_retained(self):
+        # 長段 80% 身後在 area 內、前方跨走廊：
+        # 決策子段比例為 0，不得整段抑制。
+        behind = [(-5.0, -40.0), (5.0, -40.0), (5.0, -8.0),
+                  (-5.0, -8.0)]
+        surfaces = [(behind, "residential", (0.0, 1.0), 3.2,
+                     poly_bbox(behind), [], True)]
+        self.assertFalse(centerline_covered_by_area(
+            (0.0, -40.0), (0.0, 10.0), "residential",
+            surfaces, half_width_m=2.0))
+        result = evaluate_detail([
+            (behind, 0, True, "area", "residential", []),
+            ([(-9.0, 5.0), (9.0, 5.0)], 6.0, False,
+             "default", "residential")])
+        self.assertAlmostEqual(result["nearest"], 2.0)
+
+    def test_diagonal_area_no_double_veto(self):
+        # 不合格斜交 area（eligible=False）即使全覆蓋
+        # 也不抑制中心線。
+        poly = [(-5.0, -5.0), (5.0, -5.0), (5.0, 15.0),
+                (-5.0, 15.0)]
+        surfaces = [(poly, "residential", (0.0, 1.0), 2.0,
+                     poly_bbox(poly), [], False)]
+        self.assertFalse(centerline_covered_by_area(
+            (0.0, 0.0), (0.0, 10.0), "residential",
+            surfaces, half_width_m=2.0))
+        # 同幾何 eligible 且同等級全覆蓋才抑制
+        surfaces[0] = surfaces[0][:6] + (True,)
+        self.assertTrue(centerline_covered_by_area(
+            (0.0, 0.0), (0.0, 10.0), "residential",
+            surfaces, half_width_m=2.0))
+
+    def test_covered_unknown_on_road_fail_closed(self):
+        side = ([(-5.0, 2.0), (5.0, 2.0), (5.0, 5.0),
+                 (-5.0, 5.0)], 0, True, "area",
+                "residential", [])
+        road = ([(0.0, -5.0), (0.0, 5.0)], 6.0, False,
+                "default", "residential")
+        result = evaluate_detail(
+            [side, road], covered_work_budget=0)
+        self.assertTrue(result["incomplete_relevant"])
+        self.assertFalse(result["on_road"])
+
+    def test_tags_invalid_isolated_and_member_miss(self):
+        bad = {"type": "way", "id": 1, "tags": ["highway"],
+               "geometry": [(-5.0, 5.0), (5.0, 5.0)]}
+        good = {"type": "way", "id": 2,
+                "tags": {"highway": "residential"},
+                "geometry": [(-5.0, 6.0), (5.0, 6.0)]}
+        ways, _rels, incomplete, tags_by_id = \
+            select_elements([bad, good])
+        self.assertEqual([w["id"] for w in ways], [2])
+        self.assertTrue(incomplete)
+        self.assertNotIn(1, tags_by_id)
+        self.assertIsNone(resolve_member_tags(
+            {"ref": 99}, tags_by_id))
+        self.assertIsNone(resolve_member_tags(
+            {"ref": 2, "tags": "bad"}, tags_by_id))
+        # 成員 tags 不明 relation 隔離，中心線照常
+        self.assertEqual(relation_road_rings(
+            {"type": "multipolygon",
+             "area:highway": "residential"},
+            [("outer", None,
+              [(-5.0, 3.0), (5.0, 3.0), (5.0, 9.0),
+               (-5.0, 9.0), (-5.0, 3.0)])]), [])
+
+    def test_quota_ineligible_and_parent_no_intersection(self):
+        footways = [{"type": "way", "id": 100 + i,
+                     "tags": {"highway": "footway"},
+                     "geometry": [(-5.0, 3.0), (5.0, 3.0)]}
+                    for i in range(20)]
+        road = {"type": "way", "id": 2,
+                "tags": {"highway": "residential"},
+                "geometry": [(-5.0, 20.0), (5.0, 20.0)]}
+        ways, _rels, incomplete, _ = select_elements(
+            footways + [road], max_ways=1)
+        self.assertEqual([w["id"] for w in ways], [2])
+        self.assertFalse(incomplete)
+        parent = {"type": "relation", "id": 7,
+                  "tags": {"type": "route",
+                           "motorcycle": "no"},
+                  "members": [{"type": "way", "ref": 999,
+                               "role": ""}]}
+        _ways, rels, incomplete, _ = select_elements(
+            [parent, road])
+        self.assertEqual(rels, [])
+        self.assertFalse(incomplete)
+
+    def test_ownerless_hole_no_on_road(self):
+        # 洞跨 lobe/歸屬不明套相交 lobe 扣除，島上
+        # 不宣稱 onRoad 且標 Relevant。
+        ring = [(-4.0, -4.0), (4.0, -4.0), (4.0, 4.0),
+                (-4.0, 4.0)]
+        hole = [(-1.0, -1.0), (6.0, -1.0), (6.0, 1.0),
+                (-1.0, 1.0)]
+        result = evaluate_detail(
+            [(ring, 0, True, "area", "residential", [hole])],
+            heading_accuracy_deg=0.0)
+        self.assertFalse(result["on_road"])
+        self.assertTrue(result["incomplete_relevant"])
+
+
+class Q4StateDispatchQuery(unittest.TestCase):
+    """Q4 狀態/派工/查詢：duty 退避、完成決策分級、
+    LatchState 打包、backoff 重啟、Retry-After
+    way-only、速度不可信 floor、靜止死區、course
+    相對品質、failure 信箱不對稱。"""
+
+    @staticmethod
+    def swift():
+        return (pathlib.Path(__file__).resolve().parent.parent
+                / "Sources" / "RoadAhead.swift").read_text()
+
+    def test_duty_cap_simulation(self):
+        # start-to-start 模擬：耗時≤1.33s duty≤66%；
+        # 更慢封頂2s（投影不被 completion+耗時拖死）。
+        for duration in (0.1, 0.35, 0.5, 1.0, 1.33):
+            interval = evaluate_dispatch_interval_s(
+                0.2, duration)
+            starts = [i * interval for i in range(20)]
+            busy = sum(duration for _ in starts)
+            span = starts[-1] + interval
+            self.assertLessEqual(busy / span, 0.67, duration)
+        self.assertEqual(
+            evaluate_dispatch_interval_s(0.2, 3.0), 2.0)
+        # recompute 節流與 duty 拆開：recompute 只
+        # load 間隔，duty 只在 dispatch 閘門。
+        swift = self.swift()
+        recompute = swift.split(
+            "private func recompute(force:", 1)[1].split(
+                "private func recomputeNow()", 1)[0]
+        self.assertIn(
+            "let effectiveInterval = load.recomputeIntervalS",
+            recompute)
+        self.assertNotIn("evaluateDispatchIntervalS", recompute)
+        dispatch = swift.split(
+            "private func dispatchEvaluation(", 1)[1].split(
+                "private func scheduleEvaluationWakeup(", 1)[0]
+        self.assertIn("evaluateDispatchIntervalS", dispatch)
+        # dispatch 入口 guard running/gen/epoch/seq
+        for needle in ("guard running, ctx.generation == generation",
+                       "ctx.epoch == evaluationEpoch",
+                       "ctx.seq == evaluationSeq",
+                       'reason: "superseded"'):
+            self.assertIn(needle, dispatch)
+
+    def test_refresh_order_critical_no_pending_dispatch(self):
+        swift = self.swift()
+        complete = swift.split(
+            "private func completeEvaluation(", 1)[1].split(
+                "private func finishEvaluation(", 1)[0]
+        # 先 refreshLoadParams 再取 pending 算 valid：
+        # critical 轉換先清 pending/epoch。
+        self.assertLess(
+            complete.index("refreshLoadParams()"),
+            complete.index("var pending ="))
+        self.assertLess(
+            complete.index("var pending ="),
+            complete.index("let decision ="))
+        # globalGate 分支丟 pending＋force recompute，
+        # 不派 pending；派 pending 只 publish/skip/local
+        global_branch = complete.split(
+            "case .globalGate:", 1)[1].split(
+                "case .localStale:", 1)[0]
+        self.assertNotIn("dispatchEvaluation(pending)",
+                         global_branch)
+        self.assertIn("recompute(force: true)", global_branch)
+        self.assertEqual(
+            complete.count("dispatchEvaluation(pending)"), 3)
+        # valid 含目前 spatial/center/ways 一致性
+        for needle in ("spatialCurrentlyValid",
+                       "ctx.centerLat", "ctx.lastSuccessAt",
+                       "lastSuccessAt != ctx.lastSuccessAt"):
+            self.assertIn(needle, complete)
+
+    def test_skip_advances_latch_chain_invalid_no_inject(self):
+        # skip/publish 同走 advance_latches 整包推進：
+        # 第一輪進路延伸，第二輪退出帶借閂續存。
+        latch = empty_latch_state()
+        latch, precise, has_road, extended, shown = \
+            advance_latches(latch, "trig1", 5.0, False,
+                            (1, False), 3.0, 10.0, 100.0)
+        self.assertTrue(precise and has_road and extended)
+        self.assertEqual(shown, 5.0)
+        self.assertEqual(latch["trigger"], "trig1")
+        latch2, _p, has_road2, extended2, _s = \
+            advance_latches(latch, "trig2", 10.2, False,
+                            (1, False), 3.0, 10.0, 101.0)
+        self.assertTrue(has_road2 and extended2)
+        # 換路段不借舊閂：新路 10.2 須重進 9.5
+        _l, _p, has_road3, _e, _s = advance_latches(
+            latch, "trig3", 10.2, False, (2, False),
+            3.0, 10.0, 101.0)
+        self.assertFalse(has_road3)
+        # invalid 不推進、不注入（決策層＋接線層）
+        self.assertFalse(completion_advances_latches(
+            evaluation_completion_decision(True, False, 0.1)))
+        swift = self.swift()
+        complete = swift.split(
+            "private func completeEvaluation(", 1)[1].split(
+                "private func finishEvaluation(", 1)[0]
+        invalid_branch = complete.split(
+            "case .invalid(let reason):", 1)[1]
+        self.assertNotIn("pending.latch", invalid_branch)
+        self.assertNotIn("advanceLatches(", invalid_branch)
+        self.assertEqual(
+            complete.count("pending.latch = latch"), 2)
+
+    def test_old_projection_grading(self):
+        self.assertEqual(evaluation_completion_decision(
+            False, False, 2.0), "publish")
+        self.assertEqual(evaluation_completion_decision(
+            False, False, 4.9), "publish_degraded")
+        self.assertEqual(evaluation_completion_decision(
+            False, False, 5.1), "skip_stale")
+        swift = self.swift()
+        finish = swift.split(
+            "private func finishEvaluation(", 1)[1].split(
+                "private func waitingInfo(", 1)[0]
+        # 降級發布：無 polygon/無距離/waiting 文案/
+        # 錨點不洗新鮮度
+        for needle in ("if degraded {", "s.segments = []",
+                       "s.nearestRoadM = nil",
+                       's.status = "waiting"',
+                       "投影資料較舊",
+                       "s.updatedUptime = ctx.anchor"):
+            self.assertIn(needle, finish)
+        # skip 無 pending 主動 waiting+recompute(force)
+        complete = swift.split(
+            "private func completeEvaluation(", 1)[1].split(
+                "private func finishEvaluation(", 1)[0]
+        skip_branch = complete.split(
+            "case .skipStale:", 1)[1].split(
+                "case .invalid(let reason):", 1)[0]
+        self.assertIn("投影資料過期，等待新輸入", skip_branch)
+        self.assertIn("recompute(force: true)", skip_branch)
+        self.assertIn("pending.latch = latch", skip_branch)
+
+    def test_global_backoff_restart_not_bypassed(self):
+        # 重啟 lastAttempt 未持久化恆衰減：streak 可
+        # 重置，未到期 global backoff 不得清。
+        self.assertEqual(
+            penalty_decay_action(-1e9, 1000.0, 120.0),
+            (True, False))
+        self.assertEqual(
+            penalty_decay_action(-1e9, 1000.0, 0.0),
+            (True, True))
+        self.assertEqual(
+            penalty_decay_action(900.0, 1000.0, 120.0),
+            (False, False))
+        swift = self.swift()
+        decay = swift.split(
+            "private func applyPenaltyDecay()", 1)[1].split(
+                "private func startPathMonitor()", 1)[0]
+        self.assertIn("penaltyDecayAction(", decay)
+        self.assertIn(
+            "guard action.clearGlobalBackoff else { return }",
+            decay)
+        # consume-once marker 持久化＋record 只延長
+        for needle in ("persistedGlobalBackoffConsumed",
+                       '"consumed": persistedGlobalBackoffConsumed',
+                       "backoffUntil = max(backoffUntil,"):
+            self.assertIn(needle, swift)
+
+    def test_retry_after_no_degrade_requery(self):
+        # Retry-After>0 不立即降級（同站換站都不行）
+        self.assertFalse(should_degrade_to_way_only(
+            400, False, False, retry_after_s=60.0))
+        self.assertFalse(should_degrade_to_way_only(
+            504, False, False, retry_after_s=5.0))
+        self.assertFalse(should_degrade_to_way_only(
+            200, True, False, retry_after_s=5.0))
+        self.assertTrue(should_degrade_to_way_only(
+            400, False, False, retry_after_s=0.0))
+        self.assertTrue(should_degrade_to_way_only(
+            400, False, False))
+        swift = self.swift()
+        # 走 handleQueryFailure 後設 way-only 意圖，
+        # notBefore=退避到期；floor 未滿延後意圖；
+        # load snapshot floor 傳入 startQuery。
+        self.assertIn(
+            "self.wayOnlyNotBefore = self.backoffUntil",
+            swift)
+        self.assertIn(
+            "self.wayOnlyNotBefore =\n"
+            "                            self.lastAttemptAt + loadFloorS",
+            swift)
+        self.assertIn("loadFloorS: load.queryIntervalFloorS",
+                      swift)
+        self.assertIn("pendingWayOnlyIntent", swift)
+
+    def test_spatial_invalid_3s_recovers_stationary(self):
+        base = dict(last_success_at=170.0, moved_m=19.0,
+                    accuracy_m=0.0,
+                    speed_mps=0.1, speed_accuracy_mps=0.2,
+                    spatial_valid=False,
+                    move_candidate_age_s=3.0,
+                    move_candidate_new_fix=True)
+        # 遲滯帶 19m 未達靜止觸發 24.5：失效<3s 不查
+        self.assertFalse(should_query(
+            now=200.0, last_attempt_at=100.0,
+            spatial_invalid_age_s=2.9, **base))
+        # 持續≥3s＋候選確認＋冷卻滿：恢復查詢
+        self.assertTrue(should_query(
+            now=200.0, last_attempt_at=100.0,
+            spatial_invalid_age_s=3.0, **base))
+        # 候選未確認不查；冷卻30s 未滿不查
+        self.assertFalse(should_query(
+            now=200.0, last_attempt_at=100.0,
+            spatial_invalid_age_s=3.0,
+            **{**base, "move_candidate_age_s": 0.0,
+               "move_candidate_new_fix": False}))
+        self.assertFalse(should_query(
+            now=129.0, last_attempt_at=100.0,
+            spatial_invalid_age_s=3.0,
+            **{**base, "last_success_at": 100.0}))
+        self.assertTrue(should_query(
+            now=130.0, last_attempt_at=100.0,
+            spatial_invalid_age_s=3.0,
+            **{**base, "last_success_at": 100.0}))
+        # 靜止觸發本身不降低
+        self.assertEqual(
+            effective_move_trigger_m(0.0, True), 25.0)
+
+    def test_course_relative_quality_and_query_gate(self):
+        # 磁北羅盤（含+25）course24 可進；精確羅盤
+        # 擋粗 course；絕對門檻不降低（見 course 組）。
+        self.assertTrue(course_usable_for_query(25.0, False, 1.0))
+        self.assertFalse(course_usable_for_query(30.0, False, 1.0))
+        self.assertTrue(course_usable_for_query(30.0, True, 1.0))
+        self.assertFalse(course_usable_for_query(20.0, False, 6.0))
+        self.assertTrue(course_usable_for_query(20.0, False, 5.0))
+        swift = self.swift()
+        maybe = swift.split(
+            "private func maybeQuery(", 1)[1].split(
+                "private func startQuery(", 1)[0]
+        self.assertIn("courseUsableForQuery(", maybe)
+        self.assertIn("latched: courseState.useCourse", maybe)
+
+    def test_failure_mailbox_asymmetry(self):
+        # full 不被 headingOnly 覆蓋，兩者都套用
+        box = CallbackMailboxMirror()
+        box.offer_failure(False, 100.0)
+        box.offer_failure(True, 101.0)
+        kinds = [k for k, _p in box.take()]
+        self.assertEqual(
+            kinds, ["locationFailure", "headingFailure"])
+        box = CallbackMailboxMirror()
+        box.offer_failure(True, 100.0)
+        box.offer_failure(False, 101.0)
+        kinds = [k for k, _p in box.take()]
+        self.assertEqual(
+            kinds, ["headingFailure", "locationFailure"])
+        # 時間閘：failure 前 location 丟棄計數，
+        # failure 後新 location 保留恢復
+        box = CallbackMailboxMirror()
+        box.offer("location", (99.0, "old"))
+        box.offer_failure(False, 100.0)
+        kinds = [k for k, _p in box.take()]
+        self.assertEqual(kinds, ["locationFailure"])
+        self.assertEqual(
+            box.drop_counts.get("preFailureLocation"), 1)
+        box = CallbackMailboxMirror()
+        box.offer_failure(False, 100.0)
+        box.offer("location", (101.0, "new"))
+        kinds = [k for k, _p in box.take()]
+        self.assertEqual(kinds, ["locationFailure", "location"])
+        # heading 受兩種 failure 把關；location 不受
+        # headingFailure 把關（不對稱）
+        box = CallbackMailboxMirror()
+        box.offer("heading", (99.0, "old"))
+        box.offer("location", (99.0, "loc"))
+        box.offer_failure(True, 100.0)
+        kinds = [k for k, _p in box.take()]
+        self.assertEqual(kinds, ["location", "headingFailure"])
+        self.assertEqual(
+            box.drop_counts.get("preFailureHeading"), 1)
+        # Swift 接線：兩槽＋時間閘計數＋anchor 不推
+        swift = self.swift()
+        for needle in ("locationFailure", "headingFailure",
+                       "preFailureLocation",
+                       "preFailureHeading",
+                       "headingFailureAt"):
+            self.assertIn(needle, swift)
+
+    def test_untrusted_speed_floor_and_waiting_retry(self):
+        # 速度不可信達觸發：間隔封頂 floor，查詢在
+        # 空間失效前發出（不推導位移速度）。
+        schedule = query_schedule(
+            now=200.0, last_attempt_at=100.0,
+            last_success_at=150.0, moved_m=15.0,
+            load_interval_s=18.0, load_floor_s=8.0,
+            move_candidate_age_s=3.0,
+            move_candidate_new_fix=True)
+        self.assertEqual(schedule[1], 8.0)
+        self.assertTrue(schedule[0])
+        # waiting retryIn 取最大項不低報
+        self.assertEqual(waiting_next_query_in_s(
+            5.0, 42.0, 3.0, 10.0, 0.0), 42.0)
+        self.assertEqual(waiting_next_query_in_s(
+            5.0, 0.0, 0.0, 0.0, 0.0), 5.0)
+        swift = self.swift()
+        waiting = swift.split(
+            "private func waitingInfo(", 1)[1].split(
+                "private func emit(", 1)[0]
+        self.assertIn("waitingNextQueryInS(", waiting)
+        self.assertIn("wayOnlyNotBefore - netNow", waiting)
+
+    def test_cheap_p2_wiring(self):
+        swift = self.swift()
+        # pendingState generation 把關
+        self.assertIn("pendingStateGeneration == generation",
+                      swift)
+        self.assertIn("pendingStaleGeneration", swift)
+        # failure/heading/expired 文案「資料過期」一致
+        for needle in ("定位失敗，資料過期",
+                       "朝向資料過期或不明",
+                       "定位資料過期"):
+            self.assertIn(needle, swift)
+        # hold floor 身分綁定＋不延長 hold
+        self.assertEqual(display_basis(
+            100.0, 110.0, road_id=(1, False),
+            prev_road_id=(1, False)), 103.0)
+        self.assertEqual(display_basis(
+            100.0, 110.0, road_id=(2, False),
+            prev_road_id=(1, False)), 100.0)
+        # query TTL 自到達起算註明＋critical 取消在途
+        self.assertIn("cache TTL 自回應到達起算", swift)
+        refresh = swift.split(
+            "private func refreshLoadParams()", 1)[1].split(
+                "func start()", 1)[0]
+        self.assertIn("transport.cancel(); task = nil",
+                      refresh)
 
 
 if __name__ == "__main__":

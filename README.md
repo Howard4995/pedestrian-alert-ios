@@ -3,7 +3,7 @@
 > 狀態（2026-12-20）：**已有 CI unsigned IPA 經 Howard 自簽安裝真機的紀錄，
 > PiP 基本浮起經 Howard 真機回報正常**（見下）；但其後模型介面驗證
 > （`Int.min` 哨兵）、Native 介面改版與模型下載等變更**尚未經新版 IPA
-> 真機確認**，熱更新已部署至公開 dist repo（目前 dist `2026.12.21-47`、bundle 標記 `2026.12.21-42`、殼 0.1.3），真機套用仍待裝置回報，不可宣稱整體已完成或可上架。
+> 真機確認**，熱更新已部署至公開 dist repo（目前 dist `2026.12.21-48`、bundle 標記 `2026.12.21-47`、殼 0.1.4），真機套用仍待裝置回報，不可宣稱整體已完成或可上架。
 > 定位：自用優先。**實際分發路徑只有一條：CI 產 unsigned IPA，Howard 下載後
 > 用自己的 p12/profile 自簽安裝**（CI 不持有任何簽名 secret；沒有 signed /
 > Ad Hoc / TestFlight job，那些只是 `CI.md` 裡未實作的未來設計）。殼每次更新
@@ -31,7 +31,7 @@
 > **未完成捲尺校準前永不給綠色 clear**（幾何與深度尺度任一未校準即恆降級；
 > 且校準宣稱入口尚無 UI/捲尺流程接線，見「已知限制」）。
 >
-> 釘版一覽（升版須同步程式/CI/文件）：App 版本 `MARKETING_VERSION 0.1.3`
+> 釘版一覽（升版須同步程式/CI/文件）：App 版本 `MARKETING_VERSION 0.1.4`
 > （`project.yml` 單一來源，CI 斷言與 Info.plist 一致；本機 build 預設 1，
 > CI build number = `run_number*100 + run_attempt`）、Bundle ID
 > `com.howard.pedestrian`、Deployment Target / MinimumOSVersion iOS 18.0、
@@ -62,7 +62,7 @@ pedestrian-native/
 ├── Models/                    內建 CoreML 模型（隨 repo 提交、CI 逐檔驗雜湊）
 ├── ci/                        模型轉換/驗證腳本、icon、privacy manifest、佔位 ExportOptions
 ├── hotupdate/                 熱更新打包工具 + 發版/金鑰文件（已部署公開 dist repo，見下）
-├── hotupdate-dist/            熱更新通道（已部署公開 dist repo）：根 manifest.json + 三檔，packs/2026.12.21-47/ 為目前 dist 存檔；三檔與現行 WebUI 同步
+├── hotupdate-dist/            熱更新通道（已部署公開 dist repo）：根 manifest.json + 三檔，packs/2026.12.21-48/ 為目前 dist 存檔；三檔與現行 WebUI 一致（minShell 0.1.4）
 ├── App/
 │   ├── PedestrianApp.swift    @main 入口
 │   ├── ContentView.swift      WKWebView 宿主 + 載入失敗原生備援
@@ -72,7 +72,7 @@ pedestrian-native/
 │   ├── index.html             狀態帶 / BEV / 巨字 / 三按鈕 / 設定 sheet（CSP 鎖遠端）
 │   ├── style.css              原型 CSS 原樣
 │   ├── bridge.js              只顯示 WarningState 快照、回傳按鈕/設定事件，無警告邏輯
-│   └── version.json           bundle 版號標記 2026.12.21-42（dash 格式、seq≥1；首包 2026.12.20-1 為歷史、目前 dist 2026.12.21-47 勝出）
+│   └── version.json           bundle 版號標記 2026.12.21-47（dash 格式、seq≥1；首包 2026.12.20-1 為歷史、dist -48（minShell 0.1.4）高於標記勝出）
 └── Sources/
     ├── CameraSession.swift    AVCaptureSession（1280×720）+ 影格輸出；PiP 開啟且支援多工相機時背景續跑，否則切背景停相機降級暫停
     ├── PiPController.swift    PiP 視訊預覽浮窗+警告橫幅（編入正式 build，運行時開關預設關；收起即暫停偵測）
@@ -116,10 +116,10 @@ pedestrian-native/
   退 bundled。App 呼叫端已接線（啟動試啟動檢查、偵測閘門、
   停止後切槽、UI ready 後健康確認與專屬文案，見
   `hotupdate/README.md` §5.9），但試啟動接線未真機驗證。
-  內建版標記 `WebUI/version.json` = `2026.12.21-42`
+  內建版標記 `WebUI/version.json` = `2026.12.21-47`
   （dash 格式、seq≥1），首包 `2026.12.20-1` 為歷史，目前 dist
-  `2026.12.21-47`（`parameters {}`、minShell 0.1.3）三檔與現行
-  WebUI 同步，dist 根與 packs 存檔已跑 `verify-dist`。殼內重播下限
+  `2026.12.21-48`（`parameters {}`、minShell 0.1.4）高於
+  bundle 標記勝出、三檔與現行 WebUI 一致。新 WebUI 依賴殼 0.1.4 才有的 `openNativeControl` 橋接，故 UI dist 的 minShell 必須隨殼升 0.1.4；bundle 標記已升至 `2026.12.21-47`，現有 dist -48（minShell 0.1.4）高於 bundle 標記 -47 勝出，三檔與現行 WebUI 一致。舊殼 0.1.3 收到 -48 會以 minShell 不相容拒絕並繼續使用內建 UI，文案提示更新 App；降版/重裝舊殼路徑未驗。model pack 的 IO 契約未變，minShell 獨立維持 0.1.3，不隨 UI 升版。殼內重播下限
   `minimumPackVersion = "2026.12.20-1"`。包內容恰 WebUI 三檔
   （不齊 pack/verify 硬擋）+ 白名單參數（整組取代；包絡
   vehicle 0.45–0.70 / person 0.35–0.60 / dangerTtc 1.5–2.2 /
@@ -219,7 +219,7 @@ pedestrian-native/
    PiP 開啟時切背景浮起視訊預覽窗續跑（不支援多工相機降級暫停）。
 6. **熱更新（已部署公開 dist repo）**：完整發版流程 = 本機
    `hotupdate.py pack`（seed 在 repo 外 0600/目錄 0700，工具硬擋
-   三檔不齊、版號 <2026.12.20-1 或 ≤bundle 標記 2026.12.21-42、改名 seed 簽入、
+   三檔不齊、版號 <2026.12.20-1 或 ≤bundle 標記 2026.12.21-47、改名 seed 簽入、
    pubkey 不符殼內錨；env seed 預設拒）→ `verify` packs 存檔
    （無 `--files-root` 須明加 `--signature-only`，發版不可用）→
    複製三檔 + manifest 到 `hotupdate-dist/` 根（三檔先、manifest
@@ -284,6 +284,30 @@ pedestrian-native/
   量測）；開關文案與本文件都應明示此代價，不可只講好處。
   PiP 基本浮起已真機回報正常；預覽/橫幅細節、還原、收起即
   暫停、鎖屏與耗電保活仍待逐項真機確認（見下清單）。
+
+- **效能降載（load-shed）順序與殘留**：熱/電量壓力下先 shed
+  非安全項，camera/inference 最後，順序固定為
+  PiP 預覽 → JS redraw → 診斷 log 寫入 → road query →
+  relative depth（DA2/DA3）→ GPS accuracy 要求；
+  相機幀率**不砍**（無 profiling 證據不猜，砍幀會直接
+  影響警告時機；hysteresis 幀數時間化由其他批次評估，
+  本批只記錄殘留）。診斷 persist 維持 5 秒節流 + 目錄/
+  備份旗標只設一次、同步寫（改非同步有清除後復活的
+  隱私競態，不做）。
+- **下載通道隱私**：熱更新下載 ephemeral session、無
+  cookie、Accept-Language 固定 `en`、User-Agent 最小化
+  （`PedestrianAlert`）、無 Referer/裝置識別參數、
+  cache-bust 為分鐘 bucket 非唯一 ID；託管伺服器
+  （GitHub raw / Overpass）仍會看到 IP 位址與請求
+  時間並可能依其政策記錄，App 無法控制。429 backoff
+  deadline/host 持久化（重啟不繞過限流），只存
+  deadline 與 host，不存座標。診斷 7 天 TTL 在啟動
+  還原、log 寫入、面板開啟、匯出前一致 prune；
+  verifyDiag 四鍵同 TTL/上限，「清除 log」一併清；
+  OSLog 只記失敗代碼（private）且無法由 App 刪除，
+  清除承諾範圍以此為界。匯出預設最小（不含 map 行/
+  roadSummary/document URL UUID 路徑），擴充欄位須
+  經預覽確認。
 
 ## 真機待驗證清單（除 PiP 基本浮起外，驗完才可改口）
 
@@ -400,7 +424,7 @@ CoreHaptics、語音、熱更新器。網頁原型已驗證的規則（寬幅焦
   是未實作的未來設計，不是現行流程。
 - **更新路徑**：殼更新 = 新 unsigned IPA + Howard 重新自簽安裝（無法免除）；
   介面/參數熱更新已接通本機（Ed25519 驗簽、A/B 槽、失敗退回），但尚未
-  公開 dist repo（目前 dist `2026.12.21-47`，真機套用待驗證），
+  公開 dist repo（目前 dist `2026.12.21-48`，真機套用待驗證），
   介面/參數免重簽且不碰警告邏輯；模型下載通道恰雙 YOLO 模型
   （DA2/DA3 bundled-only），換 YOLO 模型發 model manifest、不重簽殼，
   內建模型保留備援。

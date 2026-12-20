@@ -86,6 +86,50 @@ final class CameraSession: NSObject {
         let generation: Int
         let launchEpoch: Int
         let receivedUptime: TimeInterval
+        /// 接收 continuous 錨點（Q7 paired anchor）：
+        /// PTS 擷取時刻不改，年齡取 PTS/uptime/
+        /// continuous 較大者，睡眠不洗白舊幀。
+        var receivedContinuous: TimeInterval = 0
+        var lifecycleEpoch: Int = 0
+    }
+
+    /// 相機授權分流（Q7-4）：denied 可至設定開啟；
+    /// restricted 受系統/家長控制限制，設定路徑與
+    /// 文案不同，不得一律稱「被拒絕去設定開啟」。
+    enum CameraAuthorizationIssue: Equatable {
+        case notDetermined, denied, restricted
+        var needsSettings: Bool { self != .notDetermined }
+        var guidanceText: String {
+            switch self {
+            case .notDetermined:
+                return "等待相機授權"
+            case .denied:
+                return "相機授權未開啟，請至系統設定開啟"
+                    + "相機權限後回 App，將自動重試；"
+                    + "若未恢復請停止再重新啟動"
+            case .restricted:
+                return "相機受系統限制（可能為家長控制"
+                    + "或裝置管理政策），請至系統設定"
+                    + "檢查限制後回 App，將自動重試；"
+                    + "若未恢復請停止再重新啟動"
+            }
+        }
+    }
+
+    /// 目前相機授權問題（nil=已授權）；settings 按鈕
+    /// 語意與 auto-recovery 文案同源（prepare 在
+    /// desiredRunning 且已授權時自動重試 launch）。
+    var cameraAuthorizationIssue: CameraAuthorizationIssue? {
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized: return nil
+        case .notDetermined: return .notDetermined
+        case .denied: return .denied
+        case .restricted: return .restricted
+        @unknown default: return .restricted
+        }
+    }
+    var cameraAuthorizationNeedsSettings: Bool {
+        cameraAuthorizationIssue?.needsSettings ?? false
     }
 
     /// 相容既有 PreviewOverlay 的直接掛載點。警告（第5輪 P1）：
@@ -307,6 +351,7 @@ final class CameraSession: NSObject {
     private var currentLaunchEpochMirror = 0
     private var lastQualifiedFramePtsSeconds: Double = -.infinity
     private var lastQualifiedFrameReceivedUptime: TimeInterval = -.infinity
+    private var lastQualifiedFrameReceivedContinuous: TimeInterval = -.infinity
     /// 目前 FOV 驗證狀態（intentLock 鏡像，公開屬性讀取）。
     private var fieldOfViewStatusMirror: FieldOfViewStatus =
         .unknown("相機尚未組裝")
@@ -365,6 +410,8 @@ final class CameraSession: NSObject {
             && verifiedLaunchEpoch == currentLaunchEpochMirror
             && hostNowSeconds() - lastQualifiedFramePtsSeconds < 0.7
             && uptimeNow() - lastQualifiedFrameReceivedUptime < 0.7
+            && ContinuousClock.now()
+                - lastQualifiedFrameReceivedContinuous < 0.7
     }
 
     /// session 是否真的在跑且有合格幀（P0-1/P1-4 誠實 ready）：
@@ -467,6 +514,8 @@ final class CameraSession: NSObject {
         verifiedLaunchEpoch = epoch
         lastQualifiedFramePtsSeconds = ptsSeconds
         lastQualifiedFrameReceivedUptime = uptimeNow()
+        lastQualifiedFrameReceivedContinuous =
+            ContinuousClock.now()
         intentLock.unlock()
     }
 
@@ -478,6 +527,7 @@ final class CameraSession: NSObject {
         verifiedLaunchEpoch = nil
         lastQualifiedFramePtsSeconds = -.infinity
         lastQualifiedFrameReceivedUptime = -.infinity
+        lastQualifiedFrameReceivedContinuous = -.infinity
         intentLock.unlock()
     }
 
@@ -490,8 +540,12 @@ final class CameraSession: NSObject {
         intentLock.lock()
         let pts = lastQualifiedFramePtsSeconds
         let received = lastQualifiedFrameReceivedUptime
+        let receivedCont =
+            lastQualifiedFrameReceivedContinuous
         intentLock.unlock()
-        return max(hostNowSeconds() - pts, uptimeNow() - received)
+        return max(hostNowSeconds() - pts,
+                   uptimeNow() - received,
+                   ContinuousClock.now() - receivedCont)
     }
 
     /// 最近合格幀年齡毫秒（無合格幀回大值，fail-closed 判凍結）。
@@ -582,6 +636,38 @@ final class CameraSession: NSObject {
         // 回前景途中先是 inactive，didBecomeActive 才 active；
         // 此空窗不可 launch（授權未決定期間除外）。
         setAppStateMirror(.inactive)
+        invalidateStaleFrameOnWake()
+    }
+
+    /// 喚醒先失效（Q7-2）：回前景先以 continuous 年齡
+    /// 判舊幀過期，過期先撤銷驗證＋遮罩，新鮮幀到達
+    /// 才解除，不閃現舊綠色/舊預覽。PiP 背景續跑且
+    /// 幀持續新鮮者年齡小，不誤殺。
+    private func invalidateStaleFrameOnWake() {
+        guard currentIntent().desired,
+              lastQualifiedFrameAge() >= 0.7 else { return }
+        invalidateFrameVerification()
+        let gen = currentIntent().generation
+        queue.async { [weak self] in
+            guard let self, self.isCurrent(gen),
+                  self.lastQualifiedFrameAge() >= 0.7
+            else { return }
+            self.emit(interrupted: true,
+                      reason: "結果已過期，等待新畫面",
+                      generation: gen, previewFrozen: true)
+        }
+    }
+
+    /// 診斷 log 欄位（Q7-6）。
+    var diagnosticText: String {
+        "camera gen=\(currentGeneration)"
+            + " launchEpoch=\(currentLaunchEpoch)"
+            + " appState=\(appStateSnapshot().rawValue)"
+            + " frameAgeCont="
+            + String(format: "%.2f", lastQualifiedFrameAge())
+            + " authIssue="
+            + String(describing: cameraAuthorizationIssue)
+            + " " + AppLifecycleEpoch.shared.diagnosticText
     }
 
     @objc private func appWillResignActive() {
@@ -590,6 +676,7 @@ final class CameraSession: NSObject {
 
     @objc private func appDidBecomeActive() {
         setAppStateMirror(.active)
+        invalidateStaleFrameOnWake()
         // 回前景（含 PiP 收回主預覽）：串流若在 PiP 下未中斷
         // 不會重 launch，在此重套全部預覽 connection，防轉場
         // 期間系統重置旋轉/鏡像後主預覽幾何悄悄漂移。
@@ -1339,7 +1426,7 @@ final class CameraSession: NSObject {
                 self.requestAuthorizationLocked(generation: gen)
                 return
             default:
-                let reason = "相機授權被拒絕，請到設定開啟後停止再重新啟動"
+                let reason = self.cameraAuthorizationIssue?.guidanceText ?? "相機授權未開啟"
                 if case .failed(let current) = self.state,
                    current == reason { return }
                 self.state = .failed(reason)
@@ -1676,7 +1763,7 @@ final class CameraSession: NSObject {
         case .notDetermined:
             requestAuthorizationLocked(generation: gen)
         default:
-            let reason = "相機授權被拒絕，請到設定開啟後停止再重新啟動"
+            let reason = self.cameraAuthorizationIssue?.guidanceText ?? "相機授權未開啟"
             state = .failed(reason)
             emit(interrupted: true, reason: reason, generation: gen)
         }
@@ -1707,7 +1794,7 @@ final class CameraSession: NSObject {
             // 不會跑空 session。
             launchLocked(generation: gen)
         } else {
-            let reason = "相機授權被拒絕，請到設定開啟後停止再重新啟動"
+            let reason = self.cameraAuthorizationIssue?.guidanceText ?? "相機授權未開啟"
             state = .failed(reason)
             emit(interrupted: true, reason: reason, generation: gen)
         }
@@ -1767,7 +1854,7 @@ final class CameraSession: NSObject {
             requestAuthorizationLocked(generation: gen)
             return
         default:
-            let reason = "相機授權被拒絕，請到設定開啟後停止再重新啟動"
+            let reason = self.cameraAuthorizationIssue?.guidanceText ?? "相機授權未開啟"
             state = .failed(reason)
             emit(interrupted: true, reason: reason, generation: gen)
             return
@@ -2624,7 +2711,7 @@ final class CameraSession: NSObject {
             case .applicationIsNotAuthorizedToUseDevice, .applicationIsNotAuthorized:
                 // 授權問題重啟無用：failed 誠實回報，去設定開啟後
                 // 停止再啟動（或 prepare 重試）即可恢復。
-                let reason = "相機授權被拒絕，請到設定開啟後停止再重新啟動"
+                let reason = self.cameraAuthorizationIssue?.guidanceText ?? "相機授權未開啟"
                 self.clearSystemInterruptedLocked(resetBackoff: false)
                 self.state = .failed(reason)
                 self.emit(interrupted: true, reason: reason, generation: gen)
@@ -2927,7 +3014,11 @@ extension CameraSession: AVCaptureVideoDataOutputSampleBufferDelegate {
         }
         let info = FrameInfo(pts: pts, ptsSeconds: ptsSeconds,
                              generation: gen, launchEpoch: epoch,
-                             receivedUptime: uptimeNow())
+                             receivedUptime: uptimeNow(),
+                             receivedContinuous:
+                                ContinuousClock.now(),
+                             lifecycleEpoch:
+                                AppLifecycleEpoch.shared.current)
         if let onFrameStamped {
             onFrameStamped(buffer, info)
         } else {

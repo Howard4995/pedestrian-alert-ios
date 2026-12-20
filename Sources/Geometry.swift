@@ -337,6 +337,21 @@ struct GroundGeometry {
     static let coverageHalfWidthM: Double = 0.6
     /// 可評估 forward 上限（公尺）： 超過此值一律 nil，不外推。
     static let maxEvaluableForwardM: Double = 50
+    /// 地面射線最小俯角（度，Q5）：groundPoint 與
+    /// visibleLatRangeM 共用同一守衛，不放寬。俯角
+    /// 小於此值時地面交點對姿態誤差極端敏感，
+    /// 距離 d 處地面俯角 atan(h/d) < 8° 即不可評估，
+    /// 即 d > h/tan(8°) 一律 nil——低高度時 6m 地面
+    /// 本就不可評估，不可以 roll 邊界交線繞過。
+    static let minGroundDepressionDeg: Double = 8
+    /// 覆蓋驗證平面（公尺）：1.2m 起每 0.6m 抽驗至
+    /// 6m，roll 下不假設單調、任一平面失敗即覆蓋
+    /// 不完整（Q5 單一真相，publish/PiP/DTO 共用）。
+    static let coveragePlanesM: [Double] = [
+        1.2, 1.8, 2.4, 3.0, 3.6, 4.2, 4.8, 5.4, 6.0]
+    /// 偵測覆蓋宣稱上限（公尺）：綠色/藍帶只宣稱
+    /// 到此距離；車路顯示 rangeM=10 永不進此判定。
+    static let coverageClaimM: Double = 6.0
 
     var config: GeometryConfig
     /// 幾何降級原因（nil = 校準驗證成立且 FOV 無異常），供
@@ -480,7 +495,8 @@ struct GroundGeometry {
         guard let r = ray(u: u, v: v, tiltDeg: tiltDeg, rollDeg: rollDeg),
               r.up < 0 else { return nil }
         let depression = atan2(-r.up, r.forward) * 180 / .pi
-        guard depression >= 8, r.forward > 0 else { return nil }
+        guard depression >= Self.minGroundDepressionDeg,
+              r.forward > 0 else { return nil }
         let t = config.safePhoneHeightM / -r.up
         let fwd = t * r.forward, lat = t * r.right
         guard fwd.isFinite, lat.isFinite, fwd > 0,
@@ -850,6 +866,16 @@ struct GroundGeometry {
               isEvaluable,
               let tilt = effectiveTiltDeg(rawTiltDeg: tiltDeg),
               Self.acceptedTiltRangeDeg.contains(tilt) else { return nil }
+        // Q5 俯角守衛（堵 roll fallback）：d 處地面
+        // 俯角 atan(h/d) 小於 minGroundDepressionDeg
+        // 時整段地面不可評估。舊版 roll≠0 時 edgeLat
+        // 以畫面邊緣交線反解出 lat，低高度（h=0.8、
+        // 6m 俯角約 7.6°）仍回可見範圍假覆蓋；
+        // groundPoint 早有 8° 守衛，此處同源補上，
+        // 不放寬 8°。
+        guard d <= config.safePhoneHeightM
+                / tan(Self.minGroundDepressionDeg * .pi / 180)
+        else { return nil }
         switch config.effectiveFOVKnowledge {
         case .unknown, .mismatched: return nil
         case .hardwareVerified, .calibrated, .assumed: break
@@ -892,6 +918,69 @@ struct GroundGeometry {
               abs(left) <= Self.maxEvaluableForwardM,
               abs(right) <= Self.maxEvaluableForwardM else { return nil }
         return (left: left, right: right)
+    }
+
+    /// 幾何覆蓋評估（Q5 單一真相）：逐平面驗
+    /// visibleLatRangeM 覆蓋 ±coverageHalfWidthM
+    /// （±0.6m，與 PiP 藍帶一致且不低於現行
+    /// publish 1.2m 標準；3m/6m 舊 PiP 只驗
+    /// ±0.3m 走廊半寬，本評估統一 ±0.6m 更嚴）。
+    /// maxEvaluableGroundM = 自 1.2m 起連續通過的
+    /// 最遠平面（中間平面失敗即截斷，roll 下不
+    /// 假設單調、遠平面偶然通過不橋接中間缺口）；
+    /// left/rightThroughM 同理逐側連續通過距離，
+    /// 供方向分級（該側覆蓋通過才可往該側閃）。
+    struct CoverageAssessment: Equatable {
+        var geometryCovered3m: Bool = false
+        var geometryCovered6m: Bool = false
+        var maxEvaluableGroundM: Double = 0
+        var leftCoveredThroughM: Double = 0
+        var rightCoveredThroughM: Double = 0
+        var firstFailingPlaneM: Double? = nil
+        /// 全部平面（1.2–6m）皆覆蓋 ±0.6m。
+        var isComplete: Bool { geometryCovered6m }
+    }
+    func coverageAssessment(tiltDeg: Double,
+                            rollDeg: Double = 0)
+        -> CoverageAssessment {
+        var result = CoverageAssessment()
+        var contiguous = true
+        var leftContiguous = true
+        var rightContiguous = true
+        for plane in Self.coveragePlanesM {
+            let range = visibleLatRangeM(
+                atForwardM: plane, tiltDeg: tiltDeg,
+                rollDeg: rollDeg)
+            let leftOK = range.map {
+                $0.left <= -Self.coverageHalfWidthM
+            } ?? false
+            let rightOK = range.map {
+                $0.right >= Self.coverageHalfWidthM
+            } ?? false
+            if leftContiguous, leftOK {
+                result.leftCoveredThroughM = plane
+            } else { leftContiguous = false }
+            if rightContiguous, rightOK {
+                result.rightCoveredThroughM = plane
+            } else { rightContiguous = false }
+            if leftOK, rightOK {
+                if contiguous {
+                    result.maxEvaluableGroundM = plane
+                }
+                if plane == 3.0 {
+                    result.geometryCovered3m = contiguous
+                }
+                if plane == Self.coverageClaimM {
+                    result.geometryCovered6m = contiguous
+                }
+            } else {
+                if result.firstFailingPlaneM == nil {
+                    result.firstFailingPlaneM = plane
+                }
+                contiguous = false
+            }
+        }
+        return result
     }
 
     /// 走廊盲區（保守語意，降級判定用）：畫面下緣地面交點中

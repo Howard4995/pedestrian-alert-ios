@@ -9,7 +9,9 @@ DepthAnything V2/V3 為 bundled-only，不重轉：缺席/損壞直接 fail。
 
 --skip-hash：僅供 CI 重轉產物（雜湊必然與 bundled 不同）。跳過雜湊
 比對，但仍做結構檢查；搭配 --require-io 時強制 I/O 驗證，coremltools
-缺席也直接失敗（不假裝驗過）。
+缺席也直接失敗（不假裝驗過）。實際 I/O 不符（coremltools 在場驗出）
+不論有無 --require-io 一律 exit 1；只有 coremltools 缺席且雜湊已驗
+才是 warning（--skip-hash 又未驗 I/O = 什麼都沒驗，同樣 exit 1）。
 --require-io：以 coremltools 讀 model spec，斷言介面符合 Swift 端契約
 （Detector 640 + coordinates/confidence 兩路 multiArray；YOLO 深度
 768 + 恰一路 multiArray 輸出，名稱不限——bundled 深度模型實際輸出名為
@@ -30,7 +32,7 @@ exit 1（fail-closed，不假綠）：雜湊已落地不代表模型可提交，
 須在有 coremltools 的環境跑 --require-io 通過（CI 另以
 ci/verify_model_io.swift 以 CoreML 本體驗）才算完成換模型。
 """
-import hashlib, json, re, sys
+import hashlib, json, re, sys, unicodedata
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -236,6 +238,13 @@ def _spec_string_vectors(spec) -> list:
     return vectors
 
 
+def canonical_label(label: str) -> str:
+    """標籤 canonicalization（鏡像 Detector.canonicalLabel）：
+    trim whitespacesAndNewlines + Unicode NFC + lowercase。"""
+    return unicodedata.normalize(
+        "NFC", label.strip().lower()).strip()
+
+
 def _class_label_errors(model: str, spec, expected: list) -> list:
     """classLabels 須恰為 expected 順序（比對鏡像 Detector：
     lower + strip 後逐一相等，CI 不比真機嚴也不鬆）。
@@ -244,7 +253,7 @@ def _class_label_errors(model: str, spec, expected: list) -> list:
     矛盾即拒，不退 metadata。"""
     vectors = _spec_string_vectors(spec)
     for vec in vectors:
-        if [v.strip().lower() for v in vec] == expected:
+        if [canonical_label(v) for v in vec] == expected:
             return []
     if not any(len(v) == len(expected) for v in vectors):
         try:
@@ -254,12 +263,15 @@ def _class_label_errors(model: str, spec, expected: list) -> list:
         if names:
             pairs = re.findall(r"(\d+)\s*:\s*'([^']*)'", names)
             if [int(k) for k, _ in pairs] == list(range(len(expected))) \
-                    and [v.strip().lower() for _, v in pairs] == expected:
+                    and [canonical_label(v) for _, v in pairs] == expected:
                 return []
     # 診斷：有同長向量時指出第一個不符位置，否則列出找到的長度。
     for vec in vectors:
         if len(vec) == len(expected):
-            norm = [v.strip().lower() for v in vec]
+            norm = [canonical_label(v) for v in vec]
+            if len(set(norm)) != len(norm):
+                return [f"{model}: classLabels duplicate after "
+                        "canonicalization; Detector would reject"]
             idx = next(i for i, (a, b) in enumerate(zip(norm, expected))
                        if a != b)
             return [f"{model}: classLabels not COCO-80 in order "
@@ -565,6 +577,27 @@ def verify_io(models_dir: Path = ROOT / "Models", only=None) -> list:
     return errors
 
 
+def io_errors_are_fatal(args, io_errors) -> bool:
+    """I/O 錯誤是否致命（不得 warning + exit 0 假綠）。
+
+    - --require-io：任何 I/O 問題（含 coremltools 缺席）致命。
+    - 實際 I/O 不符（coremltools 在場驗出介面錯誤）：永遠
+      致命——驗出了壞模型還 exit 0 是假綠。
+    - 唯一 warning 情境：coremltools 缺席、I/O 未驗，且
+      雜湊已驗（bundled 路徑另由 verify_model_io.swift 以
+      CoreML 本體驗）；--skip-hash 又未驗 I/O = 什麼都沒驗，
+      致命。
+    """
+    if not io_errors:
+        return False
+    if "--require-io" in args:
+        return True
+    only_missing = all("not installed" in e for e in io_errors)
+    if not only_missing:
+        return True
+    return "--skip-hash" in args
+
+
 def main() -> int:
     args = set(sys.argv[1:])
     unknown = args - {"--write", "--skip-hash", "--require-io"}
@@ -637,13 +670,14 @@ def main() -> int:
                   "ci/model_hashes.json")
     io_errors = verify_io()
     if io_errors:
-        # --require-io 時任何 I/O 問題（含 coremltools 缺席）都致命；
-        # 未要求時只印警告，bundled 路徑的 I/O 由 ci/verify_model_io.swift
-        # 在 runner 上以 CoreML 本體驗（不需 pip coremltools）。
-        level = "error" if "--require-io" in args else "warning"
+        # 致命判定見 io_errors_are_fatal：實際 I/O 不符永遠
+        # exit 1；只有 coremltools 缺席 + 雜湊已驗才是
+        # warning（bundled 路徑另由 verify_model_io.swift 驗）。
+        fatal = io_errors_are_fatal(args, io_errors)
+        level = "error" if fatal else "warning"
         for err in io_errors:
             print(f"::{level}::model I/O: {err}")
-        if "--require-io" in args:
+        if fatal:
             fail = True
     elif "--require-io" in args:
         print("Model I/O verified (names/types/input sizes match Swift side)")

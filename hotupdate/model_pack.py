@@ -8,7 +8,10 @@ Ed25519 key whose public half is the shell trust anchor
 (HotUpdater.publicKeyBase64). Content contract differs: files are
 exactly the two .mlpackage bundles' 6 files under model/, and
 parameters must be empty. UI hot-update packs still refuse model
-files; the two channels never mix.
+files; the two channels never mix. Model pack minShell stays
+0.1.3 independently: the model IO contract did not change
+when the UI shell moved to 0.1.4 for openNativeControl, so
+do not bump model min-shell with UI releases.
 
 Hosting: the source repo is private, so its release assets are not
 fetchable unauthenticated. Publish to a PUBLIC dist repo's GitHub
@@ -21,7 +24,7 @@ which redirects to the asset host; the shell allowlists that
 redirect host and trusts only signature + per-file SHA-256.
 
 Usage:
-  model_pack.py pack --version 2026.12.20-1 --min-shell 0.1.0 \
+  model_pack.py pack --version 2026.12.20-1 --min-shell 0.1.3 \
       --key ~/workspace/pedestrian-hotupdate-keys/seed.b64 \
       --pubkey ~/workspace/pedestrian-hotupdate-keys/public.b64 \
       --out model-dist/
@@ -39,10 +42,12 @@ import argparse
 import base64
 import json
 import os
+import re
 import shutil
 import stat
 import sys
 import tempfile
+import unicodedata
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -96,6 +101,37 @@ NMS_WANT_DEFAULTS = {"iouThreshold": 0.5,
 # ArrayFeatureType.ArrayDataType float values
 # (MLMultiArrayDataType: 0x10000 | bits).
 _FLOAT_ARRAY_TYPES = {0x10000 | 16, 0x10000 | 32, 0x10000 | 64}
+
+
+COCO_CLASS_LABELS = [
+    "person", "bicycle", "car", "motorcycle", "airplane", "bus",
+    "train", "truck", "boat", "traffic light", "fire hydrant",
+    "stop sign", "parking meter", "bench", "bird", "cat", "dog",
+    "horse", "sheep", "cow", "elephant", "bear", "zebra",
+    "giraffe", "backpack", "umbrella", "handbag", "tie",
+    "suitcase", "frisbee", "skis", "snowboard", "sports ball",
+    "kite", "baseball bat", "baseball glove", "skateboard",
+    "surfboard", "tennis racket", "bottle", "wine glass", "cup",
+    "fork", "knife", "spoon", "bowl", "banana", "apple",
+    "sandwich", "orange", "broccoli", "carrot", "hot dog",
+    "pizza", "donut", "cake", "chair", "couch", "potted plant",
+    "bed", "dining table", "toilet", "tv", "laptop", "mouse",
+    "remote", "keyboard", "cell phone", "microwave", "oven",
+    "toaster", "sink", "refrigerator", "book", "clock", "vase",
+    "scissors", "teddy bear", "hair drier", "toothbrush",
+]
+
+
+def canonical_label(label: str) -> str:
+    """Mirror Detector.canonicalLabel: trim + NFC + lower."""
+    return unicodedata.normalize(
+        "NFC", label.strip().lower()).strip()
+
+
+def class_labels_canonical_ok(labels) -> bool:
+    canon = [canonical_label(v) for v in labels]
+    return canon == COCO_CLASS_LABELS \
+        and len(set(canon)) == len(canon)
 
 
 def asset_name(path: str) -> str:
@@ -427,6 +463,7 @@ def _model_io_errors(manifest_path: Path, mlmodel_path: Path,
                         f"{label}: NMS input {thr!r} must be "
                         "optional double")
         errors += _nms_errors(data, label)
+        errors += _detector_label_errors(data, label)
     # Outputs.
     out_names = [name for name, _t, _o in outputs]
     if kind == "detector":
@@ -458,6 +495,27 @@ def _model_io_errors(manifest_path: Path, mlmodel_path: Path,
                     f"expected [.., {MODEL_INPUT_SIDES['depth']}, "
                     f"{MODEL_INPUT_SIDES['depth']}] (wrong imgsz?)")
     return errors
+
+
+def _detector_label_errors(data: bytes, label: str):
+    """Detector classLabels/names must canonicalize to
+    COCO-80 in order (mirror Detector.canonicalLabel);
+    non-canonical labels are normalized, duplicates or
+    wrong order refuse pack/verify."""
+    strings = [m.group(0).decode("utf-8", "ignore")
+               for m in re.finditer(rb"[\x20-\x7e]{2,}", data)]
+    canon = [canonical_label(v) for v in strings]
+    for i in range(len(canon) - 79):
+        if canon[i:i + 80] == COCO_CLASS_LABELS:
+            return []
+    for text in strings:
+        pairs = re.findall(r"(\d+)\s*:\s*'([^']*)'", text)
+        if [int(k) for k, _ in pairs] == list(range(80)) \
+                and class_labels_canonical_ok(
+                    [v for _, v in pairs]):
+            return []
+    return [f"{label}: classLabels/names not COCO-80 in "
+            "canonical order; Detector would reject"]
 
 
 def _enforce_model_io(errors, test_key: bool) -> None:

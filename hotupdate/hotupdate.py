@@ -18,7 +18,7 @@ Usage:
   # argv). The pipe carries the seed.b64 base64 text:
   age -d ~/pedestrian-hotupdate-keys/seed.b64.age | \
   hotupdate.py pack --src pack/ --version <newer-than-bundled> \
-      --min-shell 0.1.0 --params params.json \
+      --min-shell 0.1.4 --params /tmp/hotupdate-params.json \
       --seed-stdin \
       --pubkey ~/pedestrian-hotupdate-keys/public.b64 \
       --out hotupdate-dist/packs/
@@ -26,7 +26,7 @@ Usage:
   # fd instead of stdin. --key <seed.b64> 0600-in-0700 remains
   # for a plaintext file Howard chooses to keep; never CI/chat.)
   hotupdate.py pack --src pack/ --version <newer-than-bundled> \
-      --min-shell 0.1.0 --params params.json \
+      --min-shell 0.1.4 --params /tmp/hotupdate-params.json \
       --key ~/pedestrian-hotupdate-keys/seed.b64 \
       --pubkey ~/pedestrian-hotupdate-keys/public.b64 \
       --out hotupdate-dist/packs/
@@ -167,7 +167,7 @@ MAX_COMPONENT_CHARS = 128
 # pack refuses it instead of failing silently on device. Update
 # this constant with every shell release; pack/verify cross-check
 # it against ../project.yml so drift fails loudly.
-CURRENT_SHELL_VERSION = "0.1.3"
+CURRENT_SHELL_VERSION = "0.1.4"
 # Tool location anchors: the shell source / project file /
 # bundled marker are resolved relative to THIS script
 # (../Sources/HotUpdate.swift, ../project.yml,
@@ -1321,6 +1321,15 @@ def cmd_pack(args):
         die("--out must not be inside --src or contain --src")
     params = {}
     if args.params:
+        # params 檔放 --src 內會被 collect_files 當一般
+        # .json 資源簽進包（多餘檔案、參數雙份真相）：
+        # 硬拒，範例一律把 params 放 src 外。
+        params_resolved = Path(args.params).resolve()
+        if params_resolved == src_resolved or \
+                src_resolved in params_resolved.parents:
+            die("--params file must live OUTSIDE --src "
+                "(inside src it would be packed as a resource "
+                "file); move it out, e.g. /tmp/hotupdate-params.json")
         params = _load_json_bounded(args.params, MAX_PARAMS_BYTES,
                                     "params")
         if not isinstance(params, dict):
@@ -1754,7 +1763,7 @@ def main():
     p.add_argument("--version", required=True,
                    help="YYYY.MM.DD-<seq>, must exceed the bundled "
                         "version in ../WebUI/version.json")
-    p.add_argument("--min-shell", required=True, help="e.g. 0.1.0")
+    p.add_argument("--min-shell", required=True, help="e.g. 0.1.4 (current UI shell; model pack stays 0.1.3)")
     p.add_argument("--params", help="JSON object of whitelisted parameters")
     p.add_argument("--key", help="seed.b64 path (0600 file in a "
                                  "0700 directory, outside the repo)")

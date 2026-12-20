@@ -9,7 +9,8 @@
      JS -> 原生：window.webkit.messageHandlers.native.postMessage({type, ...})
        type: ready {gen} | ack {seq, gen, render} | start | stop | toggleMute |
              settingsOpen | settingsClose | settings {values:{...}} |
-             clearSettings（單一定版，無別名）
+             clearSettings | openNativeControl（單一定版，無別名；
+             openNativeControl 只開原生控制 sheet，JS 不持有開關真相）
      原生 -> JS：window.PedestrianUI.render(payload)   // 10Hz 快照，見 WebBridge.swift
        render 經 latest-only coalescing 只畫最新 pending；處理完
        經雙 requestAnimationFrame 回 ack{seq,gen,render} 並推進
@@ -66,8 +67,15 @@
         .getPropertyValue("--dt-scale"));
       v = isFinite(raw) && raw > 0 ? clamp(raw, 0.5, 2) : 1;
     } catch (e) { v = 1; }
-    if (dtScaleCache != null && v !== dtScaleCache)
+    if (dtScaleCache != null && v !== dtScaleCache) {
       clearMeasureCaches();
+      /* dt 變化改變巨字可用級距：rAF 重算 fit
+         （scheduleFitNearest 定義在後，函式宣告
+         hoisting；首次載入 dtScaleCache 為 null
+         不觸發）。 */
+      if (typeof scheduleFitNearest === "function")
+        scheduleFitNearest();
+    }
     dtScaleCache = v; dtScaleCacheAt = nowMs;
     return v;
   }
@@ -90,11 +98,19 @@
      覆寫點一律用常數，不再各寫一份漂移。 */
   var IMAGE_PRIVACY_TEXT = "影像不上傳；若前方車路開啟，" +
     "偵測中查詢座標會送至 Overpass（見設定說明）";
+  /* 與 index.html #clearSettingsHint canonical 字串逐字
+     同步（Q1 定版：實際重置值逐項列明，預覽小窗是開、
+     PiP 浮窗是關，兩者不可混寫）；改一邊必須改另一邊，
+     privacy copy 契約測試把關。 */
   var CLEAR_SETTINGS_HINT =
-    "清除已存設定會把深度模型重置為 YOLO26n-depth（預設），" +
-    "關閉自動步速與前方車路（保存的開關狀態一併重置為關），" +
-    "關閉預覽小窗（PiP）與 AR 牆面顯示，並撤銷幾何與深度" +
-    "校準、還原其他設定。";
+    "清除後實際重置值：預覽小窗開、警告聲音開、震動開、" +
+    "深度輔助開、深度模型 YOLO26n-depth；PiP 浮窗關、" +
+    "AR 牆面關、自動步速關、前方車路關；手持高度 1.10 " +
+    "公尺、長邊視野角 60°、步速 1.4 公尺/秒、深度尺度 " +
+    "1.00 倍、傾角偏差 0，並撤銷幾何與深度校準。清除" +
+    "設定不會清除診斷 log，診斷 log 請於原生控制面板以" +
+    "「清除 log」清除。偵測中不可清除；展開本區後再點" +
+    "下方按鈕才會送出清除。";
   var CLEAR_SETTINGS_RUNNING_HINT =
     "偵測中不可清除設定，請先停止偵測。" + CLEAR_SETTINGS_HINT;
   /* VoiceOver hint(aria-describedby 目標)依狀態改寫:同文案不重寫,
@@ -317,9 +333,14 @@
        validate。原生合法段數遠低於此（顯示封頂 24）。 */
     if (Array.isArray(ra.segments) && ra.segments.length > 128)
       return degradedRoadAhead();
-    /* 型別：status 白名單、statusText 必為字串（原生
-       trunc 100；缺欄/型別錯/超長不當空文案吞掉）、
-       其餘欄位帶了須合型別與原生 clamp 範圍。 */
+    /* 型別：status 白名單嚴格（未知 status 整層降級）、
+       statusText 必為字串（原生 trunc 100；缺欄/型別錯/
+       超長不當空文案吞掉）、數值欄帶了須合原生 clamp
+       範圍。display-only 枚舉（distanceKind/
+       sideDirection/waitingReason/widthSource/
+       authorizationIssue）未知值不整層陪葬，下方逐欄
+       降級（Q2 共識第9項）：新殼新增枚舉值時舊介面
+       只丟該顯示欄，段/膠囊/引導照常。 */
     if (ROAD_STATUSES.indexOf(ra.status) < 0 ||
         !isStr(ra.statusText) || ra.statusText.length > 100 ||
         (ra.displayRangeM !== 6 && ra.displayRangeM !== 10) ||
@@ -336,31 +357,60 @@
         ("uncertaintyM" in ra && ra.uncertaintyM != null &&
          (!isNum(ra.uncertaintyM) || ra.uncertaintyM < 0 ||
           ra.uncertaintyM > 1000)) ||
-        ("distanceKind" in ra && ra.distanceKind != null &&
-         ROAD_DISTANCE_KINDS.indexOf(ra.distanceKind) < 0) ||
-        ("sideDirection" in ra && ra.sideDirection != null &&
-         ROAD_SIDE_DIRECTIONS.indexOf(ra.sideDirection) < 0) ||
         ("sideShallow" in ra && ra.sideShallow != null &&
          !isBool(ra.sideShallow)) ||
         ("onRoad" in ra && !isBool(ra.onRoad)) ||
         ("sideRoad" in ra && !isBool(ra.sideRoad)) ||
-        ("widthSource" in ra && ra.widthSource != null &&
-         ROAD_WIDTH_SOURCES.indexOf(ra.widthSource) < 0) ||
         ("nearestWidthM" in ra && ra.nearestWidthM != null &&
          (!isNum(ra.nearestWidthM) || ra.nearestWidthM < 0 ||
           ra.nearestWidthM > 60)) ||
-        ("waitingReason" in ra && ra.waitingReason != null &&
-         ROAD_WAITING_REASONS.indexOf(ra.waitingReason) < 0) ||
-        ("authorizationIssue" in ra &&
-         ra.authorizationIssue != null &&
-         ROAD_AUTHORIZATION_ISSUES
-           .indexOf(ra.authorizationIssue) < 0) ||
         ("retryInS" in ra && ra.retryInS != null &&
          (!isNum(ra.retryInS) ||
           Math.floor(ra.retryInS) !== ra.retryInS ||
           ra.retryInS < 0 || ra.retryInS > 300)) ||
         !Array.isArray(ra.segments))
       return degradedRoadAhead();
+    /* display-only 未知枚舉逐欄降級（冪等）：
+       distanceKind 未知→"unknown"＋display 清空（不可
+       清 null：null 是舊殼缺欄語意，膠囊補句會再印
+       單點）；sideDirection 未知→null 連 shallow；
+       waitingReason/authorizationIssue 未知→null，
+       空文案時補中性句不讓膠囊無聲消失；
+       widthSource 未知→null 連寬度數值（無來源的
+       寬度不可宣稱）。 */
+    if (ra.distanceKind != null &&
+        ROAD_DISTANCE_KINDS.indexOf(ra.distanceKind) < 0) {
+      /* off 全欄清空語意：未知 kind 直接清 null，
+         不以 "unknown" 殘留顯示宣稱觸發整層降級。 */
+      ra.distanceKind = ra.status === "off" ? null : "unknown";
+      ra.displayNearestM = null;
+    }
+    if (ra.sideDirection != null &&
+        ROAD_SIDE_DIRECTIONS.indexOf(ra.sideDirection) < 0) {
+      ra.sideDirection = null;
+      ra.sideShallow = null;
+    }
+    if (ra.sideDirection == null) ra.sideShallow = null;
+    if (ra.waitingReason != null &&
+        ROAD_WAITING_REASONS.indexOf(ra.waitingReason) < 0) {
+      ra.waitingReason = null;
+      if (ra.status === "waiting" && !ra.statusText)
+        ra.statusText = "前方車路：等待定位或地圖查詢，" +
+          "雷達顯示維持 6 公尺，未提示不代表無路口";
+    }
+    if (ra.authorizationIssue != null &&
+        ROAD_AUTHORIZATION_ISSUES
+          .indexOf(ra.authorizationIssue) < 0) {
+      ra.authorizationIssue = null;
+      if (ra.status === "error" && !ra.statusText)
+        ra.statusText = "前方車路：定位或地圖查詢失敗，" +
+          "雷達顯示維持 6 公尺，未提示不代表無路口";
+    }
+    if (ra.widthSource != null &&
+        ROAD_WIDTH_SOURCES.indexOf(ra.widthSource) < 0) {
+      ra.widthSource = null;
+      ra.nearestWidthM = null;
+    }
     /* 退化段先逐段隔離（第20項），語意檢查以存活段為準：
        畸形段被丟後其餘欄位一致者不整層陪葬。 */
     var segments = sanitizeRoadSegments(ra.segments);
@@ -420,7 +470,6 @@
       (ra.widthSource == null || ra.status === "ok" ||
         ra.status === "onRoad" || ra.status === "poorGPS") &&
       (ra.nearestWidthM == null || ra.widthSource != null) &&
-      (ra.sideShallow == null || ra.sideDirection != null) &&
       (ra.status !== "off" || (!extended && !hasSeg &&
         nearest == null && ra.onRoad !== true &&
         ra.sideRoad !== true && ra.accuracyM == null &&
@@ -445,28 +494,95 @@
     if ((ra.status === "ok" || ra.status === "onRoad") &&
         nearest != null && nearest > 12)
       return degradedRoadAhead();
-    /* 結構化顯示語意：integer 須 uncertainty≤1.5，否則
-       降 interval 並換降級句不印單點；display 與 raw
-       差 >1.5 清顯示欄（不整層陪葬）。 */
-    if (ra.distanceKind === "integer" &&
-        !(ra.uncertaintyM != null && ra.uncertaintyM <= 1.5)) {
-      ra.distanceKind = "interval";
+    /* status×kind 矩陣（Q2 共識第1項）：矩陣不合只清
+       顯示欄（kind→"unknown"、displayNearestM→null、
+       side 不合清 null），保留段/膠囊/waitingReason/
+       retryInS/authorizationIssue 引導，不整層降級。
+       舊殼全缺欄（kind/display/side 皆 null）合法；
+       WebBridge 降級產物（integer→interval、display
+       清空 kind→unknown、onRoad/sideOnly display
+       null）皆在矩陣內。矩陣（kind 非 null 時）：
+       waiting/error/headingUnknown/noRoad 只 unknown
+       且 display null；poorGPS interval/unknown/
+       onRoad/sideOnly（onRoad/sideOnly display null）；
+       sideRoad 只 sideOnly＋sideDirection、display
+       null；onRoad 只 onRoad/footEdge/unknown 且
+       display null、side 清空；ok integer/interval/
+       unknown/footEdge。降級後 kind="unknown" 第二次
+       validate 仍同值，冪等。 */
+    var kindAllowed = {
+      waiting: ["unknown"], error: ["unknown"],
+      headingUnknown: ["unknown"], noRoad: ["unknown"],
+      poorGPS: ["interval", "unknown", "onRoad", "sideOnly"],
+      sideRoad: ["sideOnly", "unknown"],
+      onRoad: ["onRoad", "footEdge", "unknown"],
+      ok: ["integer", "interval", "unknown", "footEdge"]
+    }[ra.status];
+    if (ra.distanceKind != null && kindAllowed &&
+        kindAllowed.indexOf(ra.distanceKind) < 0) {
+      ra.distanceKind = "unknown";
       ra.displayNearestM = null;
-      if (/前方入路約\s*\d+(?:\.\d+)?\s*公尺/
-            .test(ra.statusText) &&
-          ra.statusText.indexOf("誤差") < 0 &&
-          ra.statusText.indexOf("區間") < 0 &&
-          ra.statusText.indexOf("無法定距") < 0)
-        ra.statusText = "前方車路：距離誤差大，無法定距，" +
-          "未提示不代表無路口" +
-          roadIncompleteSuffix(ra.statusText);
     }
+    if (["waiting", "error", "headingUnknown", "noRoad",
+         "sideRoad", "onRoad"].indexOf(ra.status) >= 0 ||
+        ra.distanceKind === "onRoad" ||
+        ra.distanceKind === "sideOnly")
+      ra.displayNearestM = null;
+    if (["waiting", "error", "headingUnknown", "noRoad",
+         "onRoad"].indexOf(ra.status) >= 0) {
+      ra.sideDirection = null;
+      ra.sideShallow = null;
+    }
+    /* integer 精度交叉（Q2 共識第3項）：uncertainty
+       缺失或 >1.5、或 uncertainty 與 accuracy 皆有值
+       且 uncertainty < accuracy−0.1（不確定度不可能
+       小於定位誤差本身，半套/竄改）→ 降 interval
+       （uncertainty≤6，原生區間上限）或 unknown，
+       單點文案下方黑名單改寫；不整層降級。不收緊
+       precise accuracy>7、nearest>12 門檻（遲滯帶/
+       舊殼整數化合法，見上）。 */
+    if (ra.distanceKind === "integer" &&
+        (!(ra.uncertaintyM != null &&
+           ra.uncertaintyM <= 1.5) ||
+         (ra.accuracyM != null &&
+          ra.uncertaintyM < ra.accuracyM - 0.1))) {
+      ra.distanceKind = (ra.uncertaintyM != null &&
+          ra.uncertaintyM <= 6) ? "interval" : "unknown";
+      if (ra.distanceKind === "unknown")
+        ra.displayNearestM = null;
+    }
+    /* display 與 raw 差 >1.5 清顯示欄（不整層陪葬）。 */
     if (ra.displayNearestM != null && nearest != null &&
         Math.abs(ra.displayNearestM - nearest) > 1.5) {
       ra.displayNearestM = null;
       if (ra.distanceKind === "integer" ||
           ra.distanceKind === "interval")
         ra.distanceKind = "unknown";
+    }
+    /* 單點文案黑名單（Q2 共識第2項）：（前方入路|
+       入路|最近邊）約N公尺，在 kind 明示非 integer
+       或 status 非 ok（降級集）時命中，只換距離子句
+       為無法定距語意，保留降級標籤與「·地圖不完整」
+       等後綴。不做 statusText 模板白名單（會誤殺
+       合法組合與版本差）。排除形狀天然不命中：
+       區間「約 lo–hi 公尺」數字後不是公尺、「可能
+       在腳邊至 hi 公尺」無約N、onRoad「定位誤差約
+       N公尺」前綴不在黑名單。舊殼 kind 缺欄＋ok＋
+       單點文案合法不改。改寫後無單點形狀，冪等。 */
+    if ((ra.distanceKind != null &&
+         ra.distanceKind !== "integer") ||
+        ra.status !== "ok") {
+      ra.statusText = ra.statusText.replace(
+        /(?:前方入路|入路|最近邊)約\s*\d+(?:\.\d+)?\s*公尺(?:區間)?/g,
+        "前方入路距離無法定距");
+      /* waiting/error/headingUnknown/noRoad 連區間
+         距離宣稱都不成立（矩陣只 unknown）：區間子句
+         一併改無法定距；poorGPS/ok 的合法區間保留。 */
+      if (["waiting", "error", "headingUnknown", "noRoad"]
+            .indexOf(ra.status) >= 0)
+        ra.statusText = ra.statusText.replace(
+          /(?:前方入路|入路|最近邊)(?:約\s*\d+(?:\.\d+)?\s*[–—~-]\s*\d+(?:\.\d+)?\s*公尺|可能在腳邊至\s*\d+(?:\.\d+)?\s*公尺)/g,
+          "前方入路距離無法定距");
     }
     /* 文案語意：只換文案、不整層陪葬（段/距離幾何另驗）。
        合成句皆保守降級語意且冪等（雙重 validate 第二次
@@ -478,17 +594,6 @@
         ra.statusText.indexOf("未提示不代表") < 0) {
       ra.statusText = "前方車路：前方未提示車路，" +
         "未提示不代表無路口" + suffix;
-    } else if ((ra.status === "poorGPS" ||
-                ra.status === "headingUnknown") &&
-               /前方入路約\s*\d+(?:\.\d+)?\s*公尺/
-                 .test(ra.statusText) &&
-               ra.statusText.indexOf("誤差") < 0 &&
-               ra.statusText.indexOf("區間") < 0 &&
-               ra.statusText.indexOf("無法定距") < 0) {
-      ra.statusText = "前方車路：" +
-        (ra.status === "poorGPS" ? "定位誤差大" :
-         "方向誤差大") +
-        "，無法定距，未提示不代表無路口" + suffix;
     } else {
       var textDist = roadTextDistanceM(ra.statusText);
       var distRef = ra.displayNearestM != null ?
@@ -652,7 +757,10 @@
     /* nearest 是中心線入路距離：補句說「前方入路」，
        不說「最近邊」；文案已含入路/最近邊（舊殼）/
        側邊弱提示時不重複補距離，側邊不假報距離。 */
+    /* 補句只准 status==="ok"（Q2 共識第1項）：降級
+       狀態即使殘留 nearest/display 也不補單點距離。 */
     if (nearest != null && nearest >= 1.5 &&
+        ra.status === "ok" &&
         ra.onRoad !== true && text.indexOf("入路") < 0 &&
         text.indexOf("最近邊") < 0 &&
         text.indexOf("側") < 0 &&
@@ -725,17 +833,26 @@
     }
     return text;
   }
-  /* 降級判定：status 非 ok，或文案帶前置降級標籤
-     （precise 但在精度遲滯帶內/不確定度大時 status
-     仍 ok/onRoad，靠標籤判降級色，不白底假精確）。 */
+  /* 降級判定（Q2 共識第6項）：結構化欄位＋原文判定，
+     fitting 前算好，不看截斷後文案（截斷砍掉標籤
+     不得洗白膠囊色）。status 非 ok、kind interval/
+     unknown、uncertainty>1.5、accuracy>5、原文降級
+     標籤任一成立即降級色；關鍵字保留為舊殼缺結構
+     欄位時的 fallback。 */
   function roadStatusHasDegradedTag(text) {
     var t = typeof text === "string" ? text : "";
     return t.indexOf("誤差") >= 0 || t.indexOf("磁北") >= 0 ||
-      t.indexOf("無法定距") >= 0;
+      t.indexOf("無法定距") >= 0 ||
+      t.indexOf("未全覆蓋") >= 0;
   }
   function roadStatusDegraded(ra, text) {
     if (!ra) return false;
     if (ra.status !== "ok") return true;
+    if (ra.distanceKind === "interval" ||
+        ra.distanceKind === "unknown") return true;
+    if (isNum(ra.uncertaintyM) && ra.uncertaintyM > 1.5)
+      return true;
+    if (isNum(ra.accuracyM) && ra.accuracyM > 5) return true;
     return roadStatusHasDegradedTag(
       typeof text === "string" ? text : ra.statusText);
   }
@@ -759,7 +876,7 @@
      原生一直有送、顯示處卻沒畫，只在設定說明出現——
      地圖資料畫在哪、歸屬就跟到哪（3D/2D 雷達右下角，
      PiP 同步）。欄位缺失/畸形（舊殼）退回固定文案，
-     不讓任意字串上畫面。灰面實際畫出才宣稱「灰=車路」，
+     不讓任意字串上畫面。深灰面實際畫出才宣稱「深灰面=車路」（全版灰底 #E8E8E6 下避免與頁面灰混淆），
      只有膠囊（waiting/降級）時只顯示歸屬。 */
   var ROAD_ATTRIBUTION = "© OpenStreetMap contributors";
   function roadAttributionText(ra) {
@@ -768,23 +885,80 @@
     return (t.length <= 64 &&
       t.indexOf("OpenStreetMap") >= 0) ? t : ROAD_ATTRIBUTION;
   }
-  /* 圖例實測 rect（標籤 reserve 用同一矩形，不再用
-     w/2 猜測）：低價值圖例，danger 標籤不被它推離
-     障礙（reserve 帶低優先，見 placeLabelCenter），
-     繪製序在障礙標籤之前讓位。 */
+  /* 圖例實測 rect（標籤 reserve 用同一矩形）：低價值
+     圖例，danger 標籤不被它推離障礙（reserve 帶低
+     優先，見 placeLabelCenter），繪製序在障礙標籤
+     之前讓位。兩行右欄（Q1 殘留）：第一行灰面/邊
+     圖例、第二行 OSM 歸屬，整欄靠右下、左緣恆
+     ≥ egoX+16（ego=w/2，不蓋 ego 與走廊中心），
+     欄寬上限 maxW=w/2−28；寬不足以完整放下圖例行
+     時只留 OSM 歸屬一行（歸屬不可截斷、不可省略，
+     圖例可丟），字級只在 10→8 間微縮、不截字。 */
   function roadLegendRect(ctx, w, h, ra, roadDrawn) {
-    var text = (roadDrawn ?
-      "灰=車路·深邊=近邊·淡邊=遠邊 " : "") +
-      roadAttributionText(ra);
+    var egoX = w / 2;
+    var maxW = Math.max(0, w / 2 - 28);
+    var attribution = roadAttributionText(ra);
+    /* 圖例行縮至右欄 maxW 可容納的短版（深邊=近邊
+       <3m、淡邊=遠邊 ≥6m，語意與 ROAD_EDGE_GRADES
+       分級一致）；仍放不下（極窄）才整行丟棄。 */
+    var legendLine = roadDrawn ?
+      "深灰面=車路·深邊<3m·淡邊≥6m" : "";
     var size = 10;
-    ctx.font = size + "px 'PingFang TC',sans-serif";
-    while (measureTextWidth(ctx, text) > w - 20 && size > 8) {
-      size -= 0.5;
-      ctx.font = size + "px 'PingFang TC',sans-serif";
+    function fits(text, atSize) {
+      ctx.font = atSize + "px 'PingFang TC',sans-serif";
+      return measureTextWidth(ctx, text) + 10 <= maxW;
     }
-    var tw = measureTextWidth(ctx, text);
-    return { x: w - tw - 14, y: h - 22, w: tw + 10, h: 17,
-             text: text, size: size };
+    while (size > 8 &&
+           ((legendLine && !fits(legendLine, size)) ||
+            !fits(attribution, size)))
+      size -= 0.5;
+    var lines = [];
+    if (legendLine && fits(legendLine, size))
+      lines.push(legendLine);
+    /* 歸屬恆留：即使 maxW 仍不足（極窄），整行完整
+       畫出靠右，不截斷；此時欄寬以歸屬實測為準，
+       左緣仍守 ego+16（右緣可貼邊）。 */
+    lines.push(attribution);
+    ctx.font = size + "px 'PingFang TC',sans-serif";
+    var tw = 0;
+    lines.forEach(function (line) {
+      tw = Math.max(tw, measureTextWidth(ctx, line));
+    });
+    var rectW = tw + 10;
+    var x = Math.max(egoX + 16, w - rectW - 4);
+    var lineH = size + 4;
+    var rectH = lines.length * lineH + 4;
+    return { x: x, y: h - rectH - 4, w: rectW, h: rectH,
+             lines: lines, size: size, lineH: lineH };
+  }
+  /* 頂部覆蓋圖例同守右欄約束（Q1 殘留）：兩行
+     （可見/未覆蓋一行、藍帶狀態一行）、左緣
+     ≥ egoX+16、欄寬 ≤ w/2−28；單行仍超寬時整行
+     不畫（不截斷假裝完整，降級狀態另有 banner/
+     sub 揭露），不蓋 ego/走廊中心。回傳 rect 供
+     標籤 reserve（同矩形）。 */
+  function drawTopLegend(ctx, w, y, lines) {
+    var maxW = Math.max(0, w / 2 - 28);
+    ctx.font = "11px 'PingFang TC',sans-serif";
+    var kept = lines.filter(function (line) {
+      return line &&
+        measureTextWidth(ctx, line) + 12 <= maxW;
+    });
+    if (!kept.length) return null;
+    var tw = 0;
+    kept.forEach(function (line) {
+      tw = Math.max(tw, measureTextWidth(ctx, line));
+    });
+    var lw = tw + 12, lh = kept.length * 15 + 5;
+    var x = Math.max(w / 2 + 16, w - lw - 6);
+    ctx.fillStyle = "rgba(255,255,255,.78)";
+    ctx.fillRect(x, y, lw, lh);
+    ctx.fillStyle = "rgba(60,70,80,.95)";
+    ctx.textAlign = "left"; ctx.textBaseline = "middle";
+    kept.forEach(function (line, i) {
+      ctx.fillText(line, x + 6, y + 10 + i * 15);
+    });
+    return { x: x, y: y, w: lw, h: lh };
   }
   function drawRoadLegend(ctx, w, h, ra, roadDrawn, rect) {
     var r = rect || roadLegendRect(ctx, w, h, ra, roadDrawn);
@@ -793,7 +967,10 @@
     ctx.fillRect(r.x, r.y, r.w, r.h);
     ctx.fillStyle = "rgba(60,70,80,.95)";
     ctx.textAlign = "left"; ctx.textBaseline = "middle";
-    ctx.fillText(r.text, r.x + 5, r.y + 9);
+    r.lines.forEach(function (line, i) {
+      ctx.fillText(line, r.x + 5,
+        r.y + 2 + r.lineH * i + r.lineH / 2);
+    });
     return r;
   }
   /* 路緣分級（第31項後半）：每邊以「邊上離自己最近點」
@@ -827,13 +1004,18 @@
         Math.abs(b[axis] - bound) <= 1e-9;
     }
     function gradeOf(a, b) {
+      /* 切分後子段最近點定級（不改中點/最遠點）；
+         邊界歸屬（Q2 共識第5項）：最近點恰等於切點
+         歸較遠級——dMin>=3 不得 deep、>=6 必須 pale，
+         [6,10] 段不看起來像 [3,6]。1e-6 epsilon 吸收
+         內插浮點差，圖例「深<3m·淡≥6m」與此一致。 */
       var dx = b[0] - a[0], dy = b[1] - a[1];
       var len2 = dx * dx + dy * dy;
       var t = len2 > 0 ?
         clamp(-(a[0] * dx + a[1] * dy) / len2, 0, 1) : 0;
       var d = Math.hypot(a[0] + t * dx, a[1] + t * dy);
-      return d <= ROAD_EDGE_GRADES[0].maxM ? 0 :
-        d <= ROAD_EDGE_GRADES[1].maxM ? 1 : 2;
+      return d < ROAD_EDGE_GRADES[0].maxM - 1e-6 ? 0 :
+        d < ROAD_EDGE_GRADES[1].maxM - 1e-6 ? 1 : 2;
     }
     for (var i = 0; i < clipped.length; i++) {
       var a = clipped[i],
@@ -880,18 +1062,30 @@
      尺寸/字級變了才重測，resize/DT 變化清表。座標與
      canvas 同一 overlay 座標系（offsetParent 為 bevWrap，
      canvas 亦在其內左上對齊）。量不到回 null。 */
-  function speedChipRect(w, h) {
-    var chip = $("speedChip");
+  function domChipRect(id, w) {
+    var chip = $(id);
     if (!chip) return null;
-    var key = "speedChip|" + chip.textContent + "|" + w +
+    var key = id + "|" + chip.textContent + "|" + w +
       "|" + dtScale();
     if (domRectCache[key]) return domRectCache[key];
     if (!(chip.offsetHeight > 0)) return null;
     var r = { x: chip.offsetLeft, y: chip.offsetTop,
               w: chip.offsetWidth, h: chip.offsetHeight };
-    domRectCache = Object.create(null);
+    if (Object.keys(domRectCache).length >= 64)
+      domRectCache = Object.create(null);
     domRectCache[key] = r;
     return r;
+  }
+  function speedChipRect(w, h) {
+    return domChipRect("speedChip", w);
+  }
+  /* DOM 傾角膠囊實測 rect（Q2 共識第11項）：傾角只
+     畫 DOM 版（tiltOverlay），canvas 不再雙繪角度
+     膠囊；標籤避讓登記 DOM 實測 rect，比照步速。
+     未偵測時 overlay 隱藏（offsetHeight=0）回 null，
+     idle 不顯示角度（兩路徑一致，見 renderBody）。 */
+  function tiltChipRect(w, h) {
+    return domChipRect("tiltOverlay", w);
   }
   /* DT 膠囊文案 fitting（第21-32項）：優先保留降級標籤
      ＋狀態＋距離/授權引導，先砍 retry/寬度來源/歸屬段；
@@ -902,8 +1096,16 @@
   function fitRoadCapsuleText(ctx, w, ra, dt) {
     var text = roadStatusLabel(ra);
     if (!text) return null;
+    /* 降級色 fitting 前以結構化＋原文算好（第6項），
+       截斷後文案不參與判定。 */
+    var degraded = roadStatusDegraded(ra, text);
     ctx.font = "700 " + (12 * dt) + "px 'PingFang TC',sans-serif";
     var maxTextW = Math.max(40, w - 16 - 16 * dt);
+    /* fitting 不得截掉降級關鍵詞（第6項）：含關鍵詞
+       的段永遠保留，截斷時關鍵詞字元受保護，必要
+       時允許 3 行。 */
+    var DEGRADE_KEYWORDS = ["暫停", "縮回", "維持",
+      "降級", "退避", "定位中", "查詢中", "未全覆蓋"];
     function segLow(seg) {
       return seg.indexOf("秒後重試") >= 0 ||
         seg.indexOf("寬度來源") >= 0 ||
@@ -913,7 +1115,7 @@
         seg.indexOf("©") >= 0;
     }
     function segKeep(seg) {
-      return /誤差|無法定距|磁北|入路|公尺|系統設定|授權|未提示不代表|地圖不完整/
+      return /誤差|無法定距|磁北|入路|公尺|系統設定|授權|未提示不代表|地圖不完整|暫停|縮回|維持|降級|退避|定位中|查詢中|未全覆蓋/
         .test(seg);
     }
     if (measureTextWidth(ctx, text) > maxTextW) {
@@ -934,6 +1136,68 @@
     }
     function truncateMiddle(t, maxW) {
       if (measureTextWidth(ctx, t) <= maxW) return t;
+      /* 降級關鍵詞保護：逐字移除離關鍵詞最遠的非
+         關鍵詞字元（以 … 標記），關鍵詞本身永不截
+         掉；無關鍵詞走下方保頭尾。 */
+      var spans = [];
+      DEGRADE_KEYWORDS.forEach(function (kw) {
+        var at = t.indexOf(kw);
+        while (at >= 0) {
+          spans.push([at, at + kw.length]);
+          at = t.indexOf(kw, at + kw.length);
+        }
+      });
+      if (spans.length) {
+        var chars = t.split("");
+        var keep = chars.map(function (_, idx) {
+          return spans.some(function (sp) {
+            return idx >= sp[0] && idx < sp[1];
+          });
+        });
+        var guard = chars.length * 2;
+        while (measureTextWidth(ctx, chars.join("")) > maxW &&
+               guard-- > 0) {
+          var worst = -1, worstDist = -1;
+          for (var ci = 0; ci < chars.length; ci++) {
+            if (keep[ci] || chars[ci] === "…") continue;
+            var dMin = Infinity;
+            spans.forEach(function (sp) {
+              dMin = Math.min(dMin,
+                Math.abs(ci - sp[0]), Math.abs(ci - sp[1]));
+            });
+            if (dMin > worstDist) {
+              worstDist = dMin; worst = ci;
+            }
+          }
+          if (worst < 0) break;
+          if (chars[worst - 1] === "…" ||
+              chars[worst + 1] === "…")
+            chars.splice(worst, 1), keep.splice(worst, 1);
+          else chars[worst] = "…";
+          /* spans 座標隨 splice 漂移：重算保護旗標以
+             關鍵詞原文位置為準（… 不在關鍵詞內）。 */
+          var joined = chars.join("");
+          keep = chars.map(function () { return false; });
+          DEGRADE_KEYWORDS.forEach(function (kw) {
+            var at2 = joined.indexOf(kw);
+            while (at2 >= 0) {
+              for (var ki = at2; ki < at2 + kw.length; ki++)
+                keep[ki] = true;
+              at2 = joined.indexOf(kw, at2 + kw.length);
+            }
+          });
+          spans = [];
+          DEGRADE_KEYWORDS.forEach(function (kw) {
+            var at3 = joined.indexOf(kw);
+            while (at3 >= 0) {
+              spans.push([at3, at3 + kw.length]);
+              at3 = joined.indexOf(kw, at3 + kw.length);
+            }
+          });
+          if (!spans.length) break;
+        }
+        return chars.join("");
+      }
       /* 尾段是保留段（授權/距離）時整段保留，只截前段，
          不把「系統設定」截成「…統設定」。 */
       var sepAt = t.lastIndexOf(" · ");
@@ -959,28 +1223,64 @@
       return t.slice(0, h2) + "…" +
         (t2 > 0 ? t.slice(t.length - t2) : "");
     }
+    function wrapBest(t, maxLines) {
+      /* 依 ·/，斷點找最平衡切分（maxLines 2 或 3）；
+         找不到斷點才逐字均分。score=最寬行寬。 */
+      var best = null;
+      function consider(lines) {
+        if (lines.some(function (l) { return !l; })) return;
+        var score = Math.max.apply(null, lines.map(
+          function (l) { return measureTextWidth(ctx, l); }));
+        if (!best || score < best.score)
+          best = { score: score, lines: lines };
+      }
+      function clean(s) {
+        return s.replace(/^[·，、\s]+/, "")
+          .replace(/[·，、\s]+$/, "");
+      }
+      if (maxLines === 2) {
+        for (var i = 4; i < t.length - 3; i++) {
+          if ("·，、 ".indexOf(t[i]) < 0) continue;
+          consider([clean(t.slice(0, i)),
+                    clean(t.slice(i + 1))]);
+        }
+      } else {
+        for (var a = 4; a < t.length - 7; a++) {
+          if ("·，、 ".indexOf(t[a]) < 0) continue;
+          for (var b = a + 4; b < t.length - 3; b++) {
+            if ("·，、 ".indexOf(t[b]) < 0) continue;
+            consider([clean(t.slice(0, a)),
+                      clean(t.slice(a + 1, b)),
+                      clean(t.slice(b + 1))]);
+          }
+        }
+      }
+      if (!best) {
+        var per = Math.ceil(t.length / maxLines), ls = [];
+        for (var k = 0; k < maxLines; k++)
+          ls.push(t.slice(k * per, (k + 1) * per));
+        consider(ls.filter(function (l) { return l; }));
+      }
+      return best;
+    }
     var lines;
     if (measureTextWidth(ctx, text) <= maxTextW) {
       lines = [text];
     } else {
-      /* 兩行 wrap：先依 ·/，斷點找最平衡切分，找不到
-         才逐字切；每行仍過寬才保頭尾截斷。 */
-      var best = null;
-      for (var i = 4; i < text.length - 3; i++) {
-        if ("·，、 ".indexOf(text[i]) < 0) continue;
-        var l1 = text.slice(0, i).replace(/[·，、\s]+$/, "");
-        var l2 = text.slice(i + 1).replace(/^[·，、\s]+/, "");
-        if (!l1 || !l2) continue;
-        var score = Math.max(measureTextWidth(ctx, l1),
-                             measureTextWidth(ctx, l2));
-        if (!best || score < best.score)
-          best = { score: score, lines: [l1, l2] };
+      var best2 = wrapBest(text, 2);
+      var chosen = best2;
+      /* 兩行仍須截斷且文案含降級關鍵詞：允許 3 行
+         （第6項），3 行放得下或更窄就用 3 行，關鍵
+         詞不靠截斷保護硬擠。 */
+      var hasKeyword = DEGRADE_KEYWORDS.some(function (kw) {
+        return text.indexOf(kw) >= 0;
+      });
+      if (best2.score > maxTextW && hasKeyword) {
+        var best3 = wrapBest(text, 3);
+        if (best3 && best3.score < best2.score)
+          chosen = best3;
       }
-      if (!best) {
-        var cut = Math.ceil(text.length / 2);
-        best = { lines: [text.slice(0, cut), text.slice(cut)] };
-      }
-      lines = best.lines.map(function (line) {
+      lines = chosen.lines.map(function (line) {
         return truncateMiddle(line, maxTextW);
       });
     }
@@ -989,7 +1289,8 @@
     }));
     return { lines: lines, text: lines.join("\n"),
              w: Math.min(textW + 16 * dt, w - 16),
-             h: Math.ceil((lines.length * 15 + 7) * dt) };
+             h: Math.ceil((lines.length * 15 + 7) * dt),
+             degraded: degraded };
   }
   /* 膠囊矩形先算後畫：偵測上限標籤與目標 pill 都要避讓它，
      2D/3D 共用同一矩形與同一圖層序（膠囊次頂、pill 最頂）。 */
@@ -1003,7 +1304,7 @@
     var y = chip ? chip.y + chip.h + 4 : ROAD_CAPSULE_Y;
     return { x: 8, y: y, w: fit.w, h: fit.h, text: fit.text,
              lines: fit.lines, dt: dt,
-             degraded: roadStatusDegraded(ra, fit.text) };
+             degraded: fit.degraded };
   }
   function drawRoadStatusCapsule(ctx, w, ra, rect) {
     var r = rect || roadCapsuleRect(ctx, w, ra);
@@ -1058,25 +1359,38 @@
     var offs = [[0,0],[0,-16],[0,16],[0,-32],[0,32],
       [-tw/2-8,-16],[tw/2+8,-16],[-tw/2-8,16],[tw/2+8,16],
       [0,-48],[0,48]];
-    var best = null;
+    /* fallback 評分（Q2 共識第11項）：全撞時不盲取
+       原位，依重疊對象優先序計罰——danger 標籤可蓋
+       圖例（prio>=9 罰 0）不可蓋 danger/target 盒
+       （prio 0/1 重罰）；fallback rect 帶 prio 登記，
+       後續標籤避讓看得到。不全 reserve、不丟標籤。 */
+    function overlapPenalty(r) {
+      var penalty = 0;
+      for (var j = 0; j < placed.length; j++) {
+        var pp = placed[j].prio == null ? 5 : placed[j].prio;
+        if (labelPrio != null && labelPrio <= 1 && pp >= 9)
+          continue;
+        if (!labelRectsOverlap(r, placed[j])) continue;
+        penalty += pp <= 0 ? 100 : pp === 1 ? 50 :
+          pp === 2 ? 10 : pp === 3 ? 5 : pp >= 9 ? 1 : 2;
+      }
+      return penalty;
+    }
+    var best = null, bestPenalty = Infinity;
     for (var i = 0; i < offs.length; i++) {
       var x = clamp(cx + offs[i][0], tw / 2 + 2,
                     Math.max(tw / 2 + 2, w - tw / 2 - 2));
       var y = clamp(cy + offs[i][1], th / 2 + 2,
                     Math.max(th / 2 + 2, h - th / 2 - 2));
       var r = { x: x - tw / 2, y: y - th / 2, w: tw, h: th };
-      if (!best) best = [x, y, r];
-      var hit = false;
-      for (var j = 0; j < placed.length; j++) {
-        /* 低價值圖例（prio>=9）讓位：danger/target 標籤
-           不被圖例推離障礙，圖例繪製序在標籤之前被蓋。 */
-        if (labelPrio != null && labelPrio <= 1 &&
-            placed[j].prio >= 9) continue;
-        if (labelRectsOverlap(r, placed[j])) { hit = true; break; }
-      }
-      if (!hit) { r.prio = labelPrio; placed.push(r);
+      var penalty = overlapPenalty(r);
+      if (penalty === 0) { r.prio = labelPrio; placed.push(r);
                   return [x, y]; }
+      if (penalty < bestPenalty) {
+        bestPenalty = penalty; best = [x, y, r];
+      }
     }
+    best[2].prio = labelPrio;
     placed.push(best[2]);
     return [best[0], best[1]];
   }
@@ -1191,6 +1505,326 @@
       p.depthScaleCalibrated === true &&
       depthBackendKind(p) === "metric";
   }
+  /* 結構化降級清單（Q5 DTO 消費，F2）：原生
+     degradedReasons[{id,severity,short,text,
+     blocksDirection}] 為真相，degradedReasonTexts
+     為字串相容欄。validatePayload 先 sanitize（畸形
+     換 sentinel 降級項，不丟棄假裝無降級）；本函式
+     再防禦性正規化供未經 validate 的路徑（harness/
+     stale 合成包）共用：結構化優先、texts 中未被
+     結構化涵蓋者補成項目（計數取聯集，不少報），
+     severity 高→低排序。舊殼兩欄皆缺回 []，JS 前置
+     檢查照舊把關，不因缺欄假裝無降級。 */
+  function degradedReasonItems(p) {
+    var items = [], seenText = Object.create(null);
+    var raw = p && Array.isArray(p.degradedReasons) ?
+      p.degradedReasons : [];
+    raw.slice(0, 32).forEach(function (it) {
+      if (!it || typeof it !== "object" ||
+          Array.isArray(it)) return;
+      var text = typeof it.text === "string" ?
+        it.text.slice(0, 500) : "";
+      var short = typeof it.short === "string" &&
+        it.short ? it.short.slice(0, 100) :
+        (text ? text.slice(0, 24) : "降級原因未明");
+      items.push({
+        id: typeof it.id === "string" ? it.id.slice(0, 64)
+          : "unknown",
+        severity: isNum(it.severity) ? it.severity : 0,
+        short: short, text: text || short,
+        blocksDirection: it.blocksDirection === true });
+      if (text) seenText[text] = true;
+    });
+    var texts = p && Array.isArray(p.degradedReasonTexts) ?
+      p.degradedReasonTexts : [];
+    texts.slice(0, 32).forEach(function (t) {
+      if (typeof t !== "string" || !t || seenText[t])
+        return;
+      seenText[t] = true;
+      items.push({ id: "text", severity: 0,
+        short: t.slice(0, 24), text: t.slice(0, 500),
+        blocksDirection: false });
+    });
+    items.sort(function (a, b) {
+      return b.severity - a.severity; });
+    return items;
+  }
+  /* validate 用 sanitize：欄位缺失（舊殼）不動；帶了
+     就必須合規，畸形不整包 stale 蓋掉警告、也不丟棄
+     降級證據——換 sentinel 項（blocksDirection=true、
+     高 severity）誠實降級，雙重 validate 冪等。 */
+  function sanitizeDegradedReasons(p) {
+    var sentinel = { id: "formatError", severity: 9,
+      short: "降級原因格式異常",
+      text: "降級原因格式異常，前方未全覆蓋，請自己看路",
+      blocksDirection: true };
+    if ("degradedReasons" in p) {
+      if (!Array.isArray(p.degradedReasons) ||
+          p.degradedReasons.length > 32) {
+        p.degradedReasons = [sentinel];
+      } else {
+        p.degradedReasons = p.degradedReasons.map(
+          function (it) {
+            return (it && typeof it === "object" &&
+              !Array.isArray(it) &&
+              isStr(it.id) && it.id && it.id.length <= 64 &&
+              isNum(it.severity) &&
+              Math.floor(it.severity) === it.severity &&
+              it.severity >= 0 && it.severity <= 10 &&
+              isStr(it.short) && it.short &&
+              it.short.length <= 100 &&
+              isStr(it.text) && it.text &&
+              it.text.length <= 500 &&
+              isBool(it.blocksDirection)) ? it : sentinel;
+          });
+      }
+    }
+    if ("degradedReasonTexts" in p) {
+      if (!Array.isArray(p.degradedReasonTexts) ||
+          p.degradedReasonTexts.length > 32 ||
+          p.degradedReasonTexts.some(function (t) {
+            return !isStr(t) || !t || t.length > 500;
+          }))
+        p.degradedReasonTexts = [sentinel.text];
+    }
+  }
+  /* 降級短詞（Q2 共識第12項）：JS 前置條件不成立時
+     的結構化原因短詞，供 effectiveBanner/巨字卡/VO
+     共用；全成立回 null。只看結構化欄位，不解析
+     原生文案猜原因（文案版本差不誤判）。Q5 結構化
+     清單非空時以原生最高 severity 短詞為準（原生
+     真相優先於 JS 鏡像推測）；清單空/缺欄才走 JS
+     前置檢查（JS 更嚴時仍誠實降級）。 */
+  function degradedShortReason(p) {
+    /* 未啟動的原生降級項（「尚未開始偵測」）不冒充
+       覆蓋降級短詞；偵測中才以原生結構化短詞為準。 */
+    if (!p.isRunning) return "警告未啟動";
+    var items = degradedReasonItems(p);
+    if (items.length) return items[0].short;
+    var s = p.settings || {};
+    if (!p.gateReady) return "警告未啟動";
+    if (!p.detectorReady || !p.cameraReady || !p.gyroReady)
+      return "感測未就緒";
+    if (!(isNum(p.fps) && p.fps >= 3)) return "幀率過低";
+    if (!(isNum(p.blindZoneM) && p.blindZoneM > 0 &&
+          p.blindZoneM <= 1.2)) return "盲區過大";
+    if (!(isNum(p.tiltDeg) && p.tiltDeg >= 50 &&
+          p.tiltDeg <= 90 && p.tiltValid === true &&
+          isNum(p.rollDeg) && Math.abs(p.rollDeg) <= 25))
+      return "傾角超出範圍";
+    if (s.depthOn !== true || p.depthReady !== true ||
+        !depthFreshEffective(p)) return "深度未確認";
+    if (s.soundOn !== true || p.soundReady !== true ||
+        p.muted !== false || p.muteRemaining !== 0 ||
+        s.vibrationOn !== true || p.vibrationReady !== true)
+      return "警告通道未全開";
+    if (!calibrationOk(p)) return "未校準";
+    if (p.wakeLockHeld !== true) return "可能自動鎖屏";
+    var vis = nativeVisiblePolygon(p);
+    if (!vis || vis.invalid || vis.coverageOk !== true)
+      return "前方覆蓋不足";
+    return null;
+  }
+  /* effectiveBannerText 單一函式（第12項）：橫幅/
+     globalBanner/巨字卡/VO 共用。eff=degraded 且
+     原文含「沒有立即警告/✓」是假安全（JS 前置不
+     成立卻印綠色語意），合成降級句；caution/danger
+     原文保留（降級附在 sub/VO，見下）。 */
+  function effectiveBannerText(p, ds) {
+    var text = p.bannerText || "";
+    if (ds && ds.eff === "degraded" &&
+        (text.indexOf("沒有立即警告") >= 0 ||
+         text.indexOf("✓") >= 0)) {
+      var reason = degradedShortReason(p) || "前方未全覆蓋";
+      return "⚠ 偵測中，但前方未全覆蓋（" + reason +
+        "），仍請自己看路";
+    }
+    return text;
+  }
+  /* 主畫面 banner 短版（Q1 殘留）：只留等級＋動作＋
+     降級項數，一行可讀完、不靠截斷；完整理由不丟——
+     globalBanner（sheet 開時）/VO/巨字 sub/sheet
+     狀態列帶全文。動作由結構化阻擋與原生標題方向詞
+     推導（往左/往右/停下），推不出時給保守動作
+     （危險=停下、注意=放慢確認），不編造方向。
+     橫向（寬>高）版面矮、banner 欄窄，再縮成
+     「等級·動作·降級N」防橫向溢出換行擠壓雷達。 */
+  function shortBannerText(p, ds, landscape) {
+    var items = degradedReasonItems(p);
+    var count = items.length;
+    var title = (p.nearestTitle || "") + " " +
+      (p.nearestSub || "");
+    var blocked = items.some(function (it) {
+      return it.blocksDirection; }) ||
+      title.indexOf("不給閃避方向") >= 0 ||
+      title.indexOf("前方阻擋") >= 0;
+    var action = blocked ? "停下" :
+      title.indexOf("往左") >= 0 ? "往左閃避" :
+      title.indexOf("往右") >= 0 ? "往右閃避" :
+      title.indexOf("停下") >= 0 ? "停下" : null;
+    var eff = ds ? ds.eff : p.level;
+    var degradedSuffix = count > 0 ?
+      (landscape ? "·降級" + count + "項" :
+        "（降級" + count + "項）") : "";
+    if (eff === "danger")
+      return landscape ?
+        "⚠ 危險·" + (action || "停下") + degradedSuffix :
+        "⚠ 危險 — " + (action || "停下確認") +
+          degradedSuffix;
+    if (eff === "caution")
+      return landscape ?
+        "⚠ 注意·" + (action || "放慢") + degradedSuffix :
+        "⚠ 注意 — " + (action || "放慢確認") +
+          degradedSuffix;
+    if (!p.isRunning)
+      return landscape ? "尚未開始·按下方啟動" :
+        "尚未開始 — 按下方啟動鏡頭";
+    if (eff === "notReady" || !p.gateReady)
+      return landscape ?
+        "⚠ 未就緒·自己看路" + degradedSuffix :
+        "⚠ 警告未就緒 — 請自己看路" + degradedSuffix;
+    if (ds && ds.green)
+      return landscape ? "✓ 偵測中·沒有立即警告" :
+        "✓ 偵測中 — 沒有立即警告，仍請自己看路";
+    /* degraded，或 clear 但綠色前置不成立（ds.green
+       false）：短版同樣不給安全宣稱。 */
+    var reason = degradedShortReason(p);
+    return landscape ?
+      "⚠ 未全覆蓋·自己看路" + degradedSuffix :
+      "⚠ 前方未全覆蓋 — 請自己看路" +
+        (reason ? "（" + reason +
+          (count > 1 ? " 等" + count + "項" : "") + "）" :
+          degradedSuffix);
+  }
+  /* 巨字卡 degraded：安全宣稱標題改「未確認前方
+     淨空」；障礙標題（降級中仍有已知障礙）保留。 */
+  function effectiveNearestTitle(p, ds) {
+    var title = p.nearestTitle || "";
+    if (ds && ds.eff === "degraded" &&
+        /沒有.*障礙|無障礙|前方暢通|前方淨空|沒有立即警告/
+          .test(title))
+      return "未確認前方淨空";
+    return title;
+  }
+  /* caution/danger/degraded 的 sub 附降級短詞：
+     原文已含原因/降級字樣不重複。 */
+  function effectiveNearestSub(p, ds) {
+    var sub = p.nearestSub || "";
+    if (!ds || (ds.eff !== "caution" &&
+        ds.eff !== "danger" && ds.eff !== "degraded"))
+      return sub;
+    var reason = degradedShortReason(p);
+    if (!reason || sub.indexOf(reason) >= 0 ||
+        sub.indexOf("未全覆蓋") >= 0)
+      return sub;
+    /* pill/sub 帶降級項數（主畫面 banner 短版同數）；
+       完整理由在 globalBanner/VO/sheet 狀態列。 */
+    var count = degradedReasonItems(p).length;
+    var note = "前方未全覆蓋（" + reason +
+      (count > 1 ? " 等" + count + "項" : "") + "）";
+    return sub ? sub + " · " + note : note;
+  }
+  /* 方向阻擋短詞（VO 附播）：Q5 結構化
+     blocksDirection 為真相優先；缺欄退回原生 sub
+     的阻擋語意抽短詞，不整段重播 sub。 */
+  function directionBlockedText(p) {
+    if (degradedReasonItems(p).some(function (it) {
+          return it.blocksDirection; }))
+      return "不給閃避方向，請停下確認";
+    var sub = (p && p.nearestSub) || "";
+    if (sub.indexOf("前方阻擋") >= 0)
+      return "前方阻擋，請停下，不給閃避方向";
+    if (sub.indexOf("不給閃避方向") >= 0)
+      return "不給閃避方向，請停下確認";
+    return "";
+  }
+  /* 可見列覆蓋複驗（第12項）：多邊形到達 6m（容差
+     一列 0.2m）且 3/6m 列覆蓋 ±0.3m（列間內插，
+     跨 gap>0.3m 不內插橋接）。nativeVisiblePolygon
+     內聯同一判定產 coverageOk（green 用，抽函式
+     harness 相容）；本函式供藍帶/重建 vis 用。 */
+  function visibleCoverageOk(vis) {
+    if (!vis || vis.invalid) return false;
+    if (vis.coverageOk != null) return vis.coverageOk === true;
+    var rows = vis.rows;
+    if (!rows && vis.left && vis.right &&
+        vis.left.length === vis.right.length)
+      rows = vis.left.map(function (pt, idx) {
+        return { dist: pt.dist, left: pt.lat,
+                 right: vis.right[idx].lat };
+      });
+    if (!Array.isArray(rows) || rows.length < 2) return false;
+    if (rows[rows.length - 1].dist < DETECT_CAP_M - 0.2 - 1e-9)
+      return false;
+    function covers(d) {
+      for (var i = 0; i < rows.length; i++) {
+        if (Math.abs(rows[i].dist - d) <= 1e-9)
+          return rows[i].left <= -0.3 + 1e-9 &&
+            rows[i].right >= 0.3 - 1e-9;
+        if (i + 1 < rows.length &&
+            rows[i].dist < d && d < rows[i + 1].dist) {
+          if (rows[i + 1].dist - rows[i].dist > 0.3 + 1e-9)
+            return false;
+          var t = (d - rows[i].dist) /
+            (rows[i + 1].dist - rows[i].dist);
+          var left = rows[i].left +
+            (rows[i + 1].left - rows[i].left) * t;
+          var right = rows[i].right +
+            (rows[i + 1].right - rows[i].right) * t;
+          return left <= -0.3 + 1e-9 && right >= 0.3 - 1e-9;
+        }
+      }
+      return false;
+    }
+    return covers(3) && covers(6);
+  }
+  /* 藍帶覆蓋閘（第12項）：DTO bev.coverageReady
+     存在時以它為準（===true 才實心藍，缺欄/畸形
+     fail-closed）並仍做多邊形複驗；欄位尚不存在
+     （舊殼/Q5 未落地）時鏡像 PiP 條件，避免藍帶
+     全滅：isRunning&&gateReady&&無降級理由&&深度
+     新鮮&&盲區合格&&多邊形到達 6m 且 3/6m 列覆蓋
+     ±0.3m。無降級理由以結構化欄位鏡像（level 非
+     degraded/notReady、感測/fps/傾角/警告通道成立、
+     sub 無降級關鍵詞），不要求校準（PiP
+     coverageReady 不含校準，green 才要求）。 */
+  function coverageReadyOf(p, vis) {
+    if (!visibleCoverageOk(vis)) return false;
+    /* Q5 bev.maxCoveredM 消費：欄位存在時連續覆蓋
+       須達 6m（容差一列 0.2m，與多邊形複驗同規格）
+       才准實心藍；畸形/不足一律 fail-closed，不以
+       coverageReady=true 單欄洗藍。舊殼缺欄不擋
+       （多邊形複驗＋下方鏡像把關）。結構化降級
+       非空同樣不給實心藍（原生 coverageReady 本就
+       要求 degraded 空，JS 複驗防半套快照）。 */
+    if (p.bev && "maxCoveredM" in p.bev &&
+        !(isNum(p.bev.maxCoveredM) &&
+          p.bev.maxCoveredM >= DETECT_CAP_M - 0.2 - 1e-9 &&
+          p.bev.maxCoveredM <= DETECT_CAP_M + 1e-9))
+      return false;
+    if (degradedReasonItems(p).length) return false;
+    if (p.bev && "coverageReady" in p.bev)
+      return p.bev.coverageReady === true;
+    var s = p.settings || {};
+    var sub = (p.nearestSub || "") + (p.bannerText || "");
+    return p.isRunning === true && p.gateReady === true &&
+      p.level !== "degraded" && p.level !== "notReady" &&
+      p.detectorReady === true && p.cameraReady === true &&
+      p.gyroReady === true &&
+      isNum(p.fps) && p.fps >= 3 &&
+      isNum(p.tiltDeg) && p.tiltDeg >= 50 && p.tiltDeg <= 90 &&
+      p.tiltValid === true &&
+      isNum(p.rollDeg) && Math.abs(p.rollDeg) <= 25 &&
+      s.depthOn === true && p.depthReady === true &&
+      depthFreshEffective(p) &&
+      isNum(p.blindZoneM) && p.blindZoneM > 0 &&
+      p.blindZoneM <= 1.2 &&
+      s.soundOn === true && p.soundReady === true &&
+      p.muted === false && p.muteRemaining === 0 &&
+      s.vibrationOn === true && p.vibrationReady === true &&
+      !/深度輔助已關閉|靜音中|震動不可用|震動已關閉|警告聲音已關閉|覆蓋不足|未全覆蓋/
+        .test(sub);
+  }
   function greenPrerequisites(p) {
     var s = p.settings;
     if (!s || typeof s !== "object") return false;
@@ -1203,6 +1837,16 @@
        延伸 >6m 時 rangeM=6 判 invalid、rangeM=10 卻
        通過，道路層可間接決定綠燈資格。 */
     var nativeVis = nativeVisiblePolygon(p);
+    /* Q5：結構化降級非空或 bev.maxCoveredM 未達 6m
+       （欄位存在時）永不綠——原生 clear 與降級清單
+       矛盾的半套快照 fail-closed。舊殼缺欄不擋，
+       其餘前置照舊全驗。 */
+    if (degradedReasonItems(p).length) return false;
+    if (p.bev && "maxCoveredM" in p.bev &&
+        !(isNum(p.bev.maxCoveredM) &&
+          p.bev.maxCoveredM >= DETECT_CAP_M - 0.2 - 1e-9 &&
+          p.bev.maxCoveredM <= DETECT_CAP_M + 1e-9))
+      return false;
     return p.level === "clear" &&
       p.gateReady === true && p.isRunning === true &&
       p.modeLabel === "偵測中" &&
@@ -1211,7 +1855,7 @@
       p.gyroReady === true &&
       isNum(p.fps) && p.fps >= 3 &&
       isNum(p.blindZoneM) && p.blindZoneM > 0 && p.blindZoneM <= 1.2 &&
-      isNum(p.tiltDeg) && p.tiltDeg >= 50 && p.tiltDeg <= 90 && p.tiltValid === true && isNum(p.rollDeg) && Math.abs(p.rollDeg) <= 25 && !!nativeVis && !nativeVis.invalid &&
+      isNum(p.tiltDeg) && p.tiltDeg >= 50 && p.tiltDeg <= 90 && p.tiltValid === true && isNum(p.rollDeg) && Math.abs(p.rollDeg) <= 25 && !!nativeVis && !nativeVis.invalid && nativeVis.coverageOk === true &&
       s.depthOn === true && p.depthReady === true &&
       depthFreshEffective(p) && calibrationOk(p) &&
       s.soundOn === true && p.soundReady === true &&
@@ -1484,7 +2128,40 @@
     }).concat(cappedRows.slice().reverse().map(function (r) {
       return [r.right, r.dist];
     }));
+    /* 覆蓋複驗（Q2 共識第12項，green/藍帶共用）：
+       多邊形到達 6m（容差一列 0.2m）且 3/6m 列覆蓋
+       ±0.3m（列間內插）。與 visibleCoverageOk 同一
+       判定，內聯於此供 greenPrerequisites 直接讀
+       coverageOk，不另呼叫 helper。 */
+    var coverageOk = cappedRows[cappedRows.length - 1].dist >=
+      DETECT_CAP_M - 0.2 - 1e-9;
+    [3, 6].forEach(function (d) {
+      if (!coverageOk) return;
+      var covered = false;
+      for (var ri = 0; ri < cappedRows.length; ri++) {
+        if (Math.abs(cappedRows[ri].dist - d) <= 1e-9) {
+          covered = cappedRows[ri].left <= -0.3 + 1e-9 &&
+            cappedRows[ri].right >= 0.3 - 1e-9;
+          break;
+        }
+        if (ri + 1 < cappedRows.length &&
+            cappedRows[ri].dist < d &&
+            d < cappedRows[ri + 1].dist) {
+          var rt = (d - cappedRows[ri].dist) /
+            (cappedRows[ri + 1].dist - cappedRows[ri].dist);
+          var rLeft = cappedRows[ri].left +
+            (cappedRows[ri + 1].left - cappedRows[ri].left) * rt;
+          var rRight = cappedRows[ri].right +
+            (cappedRows[ri + 1].right - cappedRows[ri].right) * rt;
+          covered = rLeft <= -0.3 + 1e-9 &&
+            rRight >= 0.3 - 1e-9;
+          break;
+        }
+      }
+      if (!covered) coverageOk = false;
+    });
     return { ring: cappedRing, nearD: nearD, rows: cappedRows,
+             coverageOk: coverageOk,
              left: [{ lat: nearLeft, dist: nearD }],
              right: [{ lat: nearRight, dist: nearD }] };
   }
@@ -1623,7 +2300,13 @@
      會溢出盲區假稱可見。列數不一致/列形狀不合回 null，
      呼叫端退 triangulatePolygon（耳切不溢出）或不宣稱
      亮區，絕不 fan。回傳 [[lat,dist]×4, ...]。 */
-  function visibleStripQuads(vis) {
+  /* 可見列 runs（Q2 共識第4項）：列距 gap>0.3m 切
+     runs，逐 run 畫 strip/求藍帶交集，孤立單列不
+     畫、不跨 gap 橋接假可見、不退耳切整環、不整片
+     丟。列形狀不合回 null（呼叫端退耳切或不宣稱）。
+     不動 green 判定（native 列 gap 仍由
+     nativeVisiblePolygon 判 invalid）。 */
+  function visibleRowRuns(vis) {
     if (!vis) return null;
     var rows = vis.rows;
     if (!rows && vis.left && vis.right) {
@@ -1642,14 +2325,54 @@
           (i > 0 && !(r.dist > rows[i - 1].dist)))
         return null;
     }
-    var quads = [];
-    for (var k = 0; k + 1 < rows.length; k++) {
-      quads.push([[rows[k].left, rows[k].dist],
-                  [rows[k].right, rows[k].dist],
-                  [rows[k + 1].right, rows[k + 1].dist],
-                  [rows[k + 1].left, rows[k + 1].dist]]);
+    var runs = [[rows[0]]];
+    for (var k = 1; k < rows.length; k++) {
+      if (rows[k].dist - rows[k - 1].dist > 0.3 + 1e-9)
+        runs.push([]);
+      runs[runs.length - 1].push(rows[k]);
     }
+    return runs.filter(function (run) {
+      return run.length >= 2;
+    });
+  }
+  function visibleStripQuads(vis) {
+    var runs = visibleRowRuns(vis);
+    if (!runs) return null;
+    var quads = [];
+    runs.forEach(function (rows) {
+      for (var k = 0; k + 1 < rows.length; k++) {
+        quads.push([[rows[k].left, rows[k].dist],
+                    [rows[k].right, rows[k].dist],
+                    [rows[k + 1].right, rows[k + 1].dist],
+                    [rows[k + 1].left, rows[k + 1].dist]]);
+      }
+    });
     return quads;
+  }
+  /* 逐 run 環（藍帶/走廊交集、2D 亮區/裁剪共用）：
+     每 run 左近→遠＋右遠→近，gap 處不連。 */
+  function visibleRunRings(vis) {
+    var runs = visibleRowRuns(vis);
+    if (!runs) return null;
+    return runs.map(function (rows) {
+      return rows.map(function (r) {
+        return [r.left, r.dist];
+      }).concat(rows.slice().reverse().map(function (r) {
+        return [r.right, r.dist];
+      }));
+    });
+  }
+  /* 走廊與逐 run 可見區交集（藍帶/降級走廊共用）。 */
+  function corridorPolysOf(vis, corridorHalf, detectM) {
+    var rings = visibleRunRings(vis);
+    if (!rings) return [];
+    return rings.map(function (ring) {
+      return clipPolygonToRect(ring, -corridorHalf,
+        corridorHalf, 0, detectM);
+    }).filter(function (poly) {
+      return poly.length >= 3 &&
+        polygonAreaAbs(poly) > 1e-9;
+    });
   }
   function triangulatePolygon(poly) {
     var pts = [];
@@ -1725,6 +2448,35 @@
      相機在自己後上方俯視前方（FSD 式視角），自己在下方。
      WebGL 不可用時退回 drawBev2D（舊 2D 路徑），不假裝 3D。 */
   var gl3d = null, gl3dFailed = false, glProg = null, glBuf = null;
+  /* WebGL context lost/restored（Q2 共識第7項）：
+     listener 只註冊一次；lost preventDefault（允許
+     restored）、清 gl 資源、當幀退 2D；restored 重
+     init（下幀 drawBev3D 走 initGL3D 重建 program/
+     buffer）；不每幀重試、不永久 latch gl3dFailed。 */
+  var glContextLost = false, glListenersRegistered = false;
+  function handleGLContextLost(e) {
+    if (e && e.preventDefault) e.preventDefault();
+    glContextLost = true;
+    gl3d = null; glProg = null; glBuf = null;
+    gl3dFailed = false;
+  }
+  function handleGLContextRestored() {
+    glContextLost = false;
+    gl3d = null; glProg = null; glBuf = null;
+    gl3dFailed = false;
+    if (last && !staleShown) {
+      try { drawBev(last); } catch (e) {}
+    }
+  }
+  function registerGLContextListeners(cv) {
+    if (glListenersRegistered || !cv ||
+        typeof cv.addEventListener !== "function") return;
+    glListenersRegistered = true;
+    cv.addEventListener("webglcontextlost",
+      handleGLContextLost);
+    cv.addEventListener("webglcontextrestored",
+      handleGLContextRestored);
+  }
   function hexRGB(h) {
     return [parseInt(h.slice(1, 3), 16) / 255,
             parseInt(h.slice(3, 5), 16) / 255,
@@ -1760,12 +2512,19 @@
   }
   function initGL3D() {
     if (gl3d || gl3dFailed) return gl3d;
+    if (glContextLost) return null;
     try {
       var cv = $("bev3d");
       if (!cv) { gl3dFailed = true; return null; }
+      registerGLContextListeners(cv);
       var gl = cv.getContext("webgl", { alpha: false, antialias: true }) ||
                cv.getContext("experimental-webgl");
       if (!gl) { gl3dFailed = true; return null; }
+      if (typeof gl.isContextLost === "function" &&
+          gl.isContextLost()) {
+        glContextLost = true;
+        return null;
+      }
       function sh(type, src) {
         var s = gl.createShader(type);
         gl.shaderSource(s, src); gl.compileShader(s);
@@ -1901,6 +2660,11 @@
   function drawBev3D(p) {
     var gl = initGL3D();
     if (!gl) return false;
+    if (typeof gl.isContextLost === "function" &&
+        gl.isContextLost()) {
+      handleGLContextLost(null);
+      return false;
+    }
     var cv = $("bev3d");
     var s = fitCanvas(cv), w = s.w, h = s.h;
     gl.viewport(0, 0, cv.width, cv.height);
@@ -1969,7 +2733,8 @@
         });
       }
     }
-    var bluePoly = [];
+    var bluePolys = [], corridorDegradedShown = false;
+    var runRings3 = vis ? visibleRunRings(vis) : null;
     /* 半透明地面疊層依堆疊序發射（y 由低到高）：路面 0.018 →
        近盲區 0.02 → 藍帶 0.025 → 不確定帶 0.035（障礙迴圈）。
        渲染時 groundFx 關深度寫入、保留深度測試：疊層彼此
@@ -2032,19 +2797,52 @@
               [vis.left[0].lat,0.02,-vis.left[0].dist],
               [vis.right[0].lat,0.02,-vis.right[0].dist],
               rgba("#E8D9B0", 0.85));
-      /* 通道帶（藍色走廊）：走廊矩形與可見地面環求交後才畫，
-         封頂 detectM；近盲區與左右未覆蓋區不畫藍，不暗示
-         區外有覆蓋（同 2D clip 語意）。交集非凸，耳切三角化。
-         bluePoly 同時供圖例判斷藍帶是否實際存在。 */
-      bluePoly = clipPolygonToRect(ring, -corridorHalf,
-        corridorHalf, 0, detectM);
-      triangulatePolygon(bluePoly).forEach(function (tri) {
-        groundFx.groundTri(
-          [tri[0][0],0.025,-tri[0][1]],
-          [tri[1][0],0.025,-tri[1][1]],
-          [tri[2][0],0.025,-tri[2][1]],
-          rgba("#9CC4E8", 0.55));
-      });
+      /* 通道帶（Q2 共識第12項）：coverageReady 才畫
+         實心藍（DTO 欄或 PiP 鏡像＋多邊形複驗，見
+         coverageReadyOf）；降級時灰色斜紋/虛線走廊
+         ＋圖例「走廊未全覆蓋」，不畫實心藍假稱全
+         覆蓋。走廊逐 run 與可見區求交（第4項），
+         封頂 detectM，近盲區/未覆蓋區不塗。 */
+      bluePolys = corridorPolysOf(vis, corridorHalf,
+                                  detectM);
+      if (coverageReadyOf(p, vis)) {
+        bluePolys.forEach(function (poly) {
+          triangulatePolygon(poly).forEach(function (tri) {
+            groundFx.groundTri(
+              [tri[0][0],0.025,-tri[0][1]],
+              [tri[1][0],0.025,-tri[1][1]],
+              [tri[2][0],0.025,-tri[2][1]],
+              rgba("#9CC4E8", 0.55));
+          });
+        });
+      } else if (p.isRunning && p.gateReady &&
+                 bluePolys.length) {
+        corridorDegradedShown = true;
+        bluePolys.forEach(function (poly) {
+          triangulatePolygon(poly).forEach(function (tri) {
+            groundFx.groundTri(
+              [tri[0][0],0.025,-tri[0][1]],
+              [tri[1][0],0.025,-tri[1][1]],
+              [tri[2][0],0.025,-tri[2][1]],
+              rgba("#8A939E", 0.35));
+          });
+          /* 斜紋：走廊內每 0.6m 一道斜線段，裁在
+             交集多邊形內（兩端 pointInPolygon 才畫）。 */
+          for (var hd = 0.3; hd < detectM; hd += 0.6) {
+            var hx0 = -corridorHalf, hx1 = corridorHalf;
+            if (pointInPolygon(hx0, hd, poly) &&
+                pointInPolygon(hx1, hd + 0.3, poly))
+              lines.groundQuad(
+                [hx0, 0.032, -hd], [hx1, 0.032, -(hd + 0.3)],
+                [hx1, 0.032, -(hd + 0.34)],
+                [hx0, 0.032, -(hd + 0.04)],
+                rgba("#5A646E", 0.8));
+          }
+        });
+        bluePolys = [];
+      } else {
+        bluePolys = [];
+      }
     }
     /* 距離圈 3/6m：3D 地面圓弧線（不超封頂），且逐段裁到
        可見環內（同 2D ctx.clip 語意）：舊法只要 ring 存在
@@ -2058,7 +2856,9 @@
         var rad = a * Math.PI / 180;
         var lat = Math.sin(rad) * d, fwd = Math.cos(rad) * d;
         var pt = [lat, 0.03, -fwd];
-        var inside = pointInPolygon(lat, fwd - 0.01, ring);  // 6m 弧頂在環邊界，內縮 1cm 判
+        var inside = runRings3 ? runRings3.some(function (rr) {
+          return pointInPolygon(lat, fwd - 0.01, rr);
+        }) : pointInPolygon(lat, fwd - 0.01, ring);  // 6m 弧頂在環邊界，內縮 1cm 判；逐 run 不跨 gap
         if (prev && prevIn && inside) lines.quad(
           [prev[0],0.03,prev[2]],[pt[0],0.03,pt[2]],
           [pt[0],0.045,pt[2]],[prev[0],0.045,prev[2]],
@@ -2202,7 +3002,7 @@
       }
     });
     /* 渲染 */
-    var bg = hexRGB("#E9EBEE");
+    var bg = hexRGB("#D9DFE6");
     gl.clearColor(bg[0], bg[1], bg[2], 1);
     gl.enable(gl.DEPTH_TEST);
     gl.enable(gl.BLEND);
@@ -2236,19 +3036,12 @@
     ctx.setTransform(os.dpr, 0, 0, os.dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
     ctx.textBaseline = "middle";
-    /* 角度：雷達圖左上角一個數字 */
-    ctx.font = "700 20px 'PingFang TC',sans-serif";
     ctx.textAlign = "left";
-    ctx.fillStyle = "rgba(255,255,255,.82)";
-    var ang = (p.isRunning && isNum(p.tiltDeg)) ?
-      Math.round(p.tiltDeg) + "°" : "—°";
-    var aw = measureTextWidth(ctx, ang) + 16;
-    ctx.beginPath();
-    if (ctx.roundRect) ctx.roundRect(8, 8, aw, 30, 9);
-    else ctx.rect(8, 8, aw, 30);
-    ctx.fill();
-    ctx.fillStyle = "#22282F";
-    ctx.fillText(ang, 16, 24);
+    /* 傾角只畫 DOM 版（tiltOverlay，Q2 共識第11項）：
+       canvas 不再雙繪角度膠囊；DOM 實測 rect 登記
+       避讓。未偵測 overlay 隱藏、不顯示角度。 */
+    var tiltRect3 = tiltChipRect(w, h);
+    var aw = tiltRect3 ? tiltRect3.w : 0;
     /* 車路膠囊矩形先算（畫在 pill 前一層，見尾段）：上限
        標籤與 pill 位置都避讓它。y=72 在步速膠囊（底約
        68.5）下方；不精確時 rangeM=6 仍顯示降級狀態。 */
@@ -2258,7 +3051,8 @@
     /* 標籤避讓登記（第26項後半）：固定元素先 reserve，
        障礙/側牆標籤再逐一 placeLabelCenter。 */
     var placedLabels = [];
-    reserveLabelRect(placedLabels, 8, 8, aw, 30);
+    if (tiltRect3) reserveLabelRect(placedLabels,
+      tiltRect3.x, tiltRect3.y, tiltRect3.w, tiltRect3.h);
     var chipRect3 = speedChipRect(w, h);
     if (chipRect3) reserveLabelRect(placedLabels,
       chipRect3.x, chipRect3.y, chipRect3.w, chipRect3.h);
@@ -2272,24 +3066,30 @@
       roadLegendRect3.w, roadLegendRect3.h, 9);
     if (p.isRunning) {
       ctx.font = "11px 'PingFang TC',sans-serif";
-      /* 圖例依 bluePoly 實際面積：藍帶消失（交集近零）
-         不再宣稱「藍帶60cm」 */
-      var blueShown = polygonAreaAbs(bluePoly) > 0.05;
-      var legend = ring ?
-        ((vis && vis.ring ? "亮區=可見·暗區=未覆蓋·" :
-          "亮區=可見（保守）·暗區=未覆蓋·") +
-         (blueShown ? "藍帶60cm" : "藍帶不可見")) :
-        "地面可見區未知，不宣稱覆蓋";
-      var lw = Math.min(measureTextWidth(ctx, legend) + 12, w - aw - 24);
-      ctx.fillStyle = "rgba(255,255,255,.78)";
-      ctx.fillRect(w - lw - 6, 8, lw, 20);
-      ctx.fillStyle = "rgba(60,70,80,.95)";
-      ctx.fillText(legend, w - lw, 18.5);
-      reserveLabelRect(placedLabels, w - lw - 6, 8, lw, 20, 9);
+      /* 圖例依藍帶實際面積：藍帶消失不宣稱「藍帶
+         60cm」；降級走廊明示「走廊未全覆蓋」。 */
+      var blueArea3 = bluePolys.reduce(function (sum, poly) {
+        return sum + polygonAreaAbs(poly);
+      }, 0);
+      var blueShown = blueArea3 > 0.05;
+      var legendLines = ring && (!runRings3 || runRings3.length) ?
+        [vis && vis.ring ? "亮區=可見·暗區=未覆蓋" :
+           "亮區=可見（保守）·暗區=未覆蓋",
+         blueShown ? "藍帶60cm" :
+           corridorDegradedShown ? "走廊未全覆蓋" :
+           "藍帶不可見"] :
+        ["地面可見區未知", "不宣稱覆蓋"];
+      var legendRect3 = drawTopLegend(ctx, w, 8, legendLines);
+      if (legendRect3)
+        reserveLabelRect(placedLabels, legendRect3.x,
+          legendRect3.y, legendRect3.w, legendRect3.h, 9);
       if (ring) [3, 6].forEach(function (d) {
         if (d > detectM) return;
         /* 距離標籤同弧線裁剪：標籤點不在可見環內不標 */
-        if (!pointInPolygon(0.15, d - 0.01, ring)) return;
+        if (!(runRings3 ? runRings3.some(function (rr) {
+              return pointInPolygon(0.15, d - 0.01, rr);
+            }) : pointInPolygon(0.15, d - 0.01, ring)))
+          return;
         var pt = project(0.15, 0, -d);
         if (pt) { ctx.font = "12px 'PingFang TC',sans-serif";
           ctx.fillStyle = "rgba(50,62,74,.95)";
@@ -2461,7 +3261,15 @@
     return true;
   }
   function drawBev(p) {
-    try { if (drawBev3D(p)) return; } catch (e) { gl3dFailed = true; }
+    try { if (drawBev3D(p)) return; } catch (e) {
+      /* context lost 造成的例外不永久 latch：清資源
+         等 restored 重 init；其餘例外才標失敗退 2D。 */
+      if (glContextLost ||
+          (gl3d && typeof gl3d.isContextLost === "function" &&
+           gl3d.isContextLost()))
+        handleGLContextLost(null);
+      else gl3dFailed = true;
+    }
     drawBev2D(p);
   }
 
@@ -2488,17 +3296,10 @@
     var nativeVis = nativeVisiblePolygon(p);
     var vis = nativeVis && !nativeVis.invalid ? nativeVis :
       nativeVis ? null : groundVisiblePolygon(p, detectM);
-    var visPoly = null;
-    if (vis && vis.ring) {
-      visPoly = vis.ring.map(function (pt) { return toXY(pt[0], pt[1]); });
-    } else if (vis) {
-      visPoly = vis.left.map(function (pt) { return toXY(pt.lat, pt.dist); })
-        .concat(vis.right.slice().reverse().map(function (pt) {
-          return toXY(pt.lat, pt.dist);
-        }));
-    }
-    /* [lat,dist] 環與藍帶交集：圖例依 bluePoly 實際面積
-       宣稱（同 3D），藍帶消失不寫「藍帶60cm」 */
+    /* 逐 run 可見區（Q2 共識第4項，2D 同步）：gap
+       處不橋接亮區/藍帶/距離圈；run 環形狀不合退
+       整環（耳切語意同 3D strip fallback）。 */
+    var runRings2 = vis ? visibleRunRings(vis) : null;
     var visRing = null;
     if (vis && vis.ring) visRing = vis.ring;
     else if (vis) visRing = vis.left.map(function (pt) {
@@ -2506,30 +3307,61 @@
     }).concat(vis.right.slice().reverse().map(function (pt) {
       return [pt.lat, pt.dist];
     }));
-    var bluePoly2 = visRing ? clipPolygonToRect(visRing,
-      -corridorHalf, corridorHalf, 0, detectM) : [];
+    /* runRings2=[]（全孤立單列）不退整環橋接；
+       null（列形狀不合）才退整環耳切語意。 */
+    var visRunPolys = runRings2 ?
+      (runRings2.length ? runRings2.map(function (ring) {
+        return ring.map(function (pt) {
+          return toXY(pt[0], pt[1]);
+        });
+      }) : null) : visRing ? [visRing.map(function (pt) {
+        return toXY(pt[0], pt[1]);
+      })] : null;
+    var visPoly = visRunPolys ? visRunPolys[0] : null;
+    function inVisRuns(lat, dist) {
+      var rings = runRings2 ? runRings2 :
+        visRing ? [visRing] : [];
+      return rings.some(function (ring) {
+        return pointInPolygon(lat, dist, ring);
+      });
+    }
+    /* 走廊逐 run 交集＋覆蓋閘（同 3D 第12項）：
+       coverageReady 才實心藍，降級灰斜紋走廊。 */
+    var corridorPolys2 = corridorPolysOf(vis, corridorHalf,
+                                         detectM);
+    var blueReady2 = coverageReadyOf(p, vis);
+    var bluePolys2 = blueReady2 ? corridorPolys2 : [];
+    var corridorDegraded2 = !blueReady2 && p.isRunning &&
+      p.gateReady && corridorPolys2.length > 0;
+    var blueArea2 = bluePolys2.reduce(function (sum, poly) {
+      return sum + polygonAreaAbs(poly);
+    }, 0);
     /* 統一堆疊序（同 3D/PiP）：地面底/可見亮區 → 路面 →
        近盲區 → 藍帶 → 距離圈 → 不確定帶/障礙 → 側牆/標籤
        → 車路膠囊 → 目標 pill。舊 2D 路面畫在藍帶之後，
        路面蓋掉藍帶與盲區，與 3D 相反。 */
-    ctx.fillStyle = "#E9EBEE"; ctx.fillRect(0, 0, w, h);
+    ctx.fillStyle = "#D9DFE6"; ctx.fillRect(0, 0, w, h);
     ctx.fillStyle = "rgba(90,100,112,.42)";
     ctx.beginPath(); ctx.rect(0, 0, w, h);
-    if (visPoly) {
-      ctx.moveTo(visPoly[0][0], visPoly[0][1]);
-      visPoly.slice(1).forEach(function (pt) { ctx.lineTo(pt[0], pt[1]); });
+    if (visRunPolys) visRunPolys.forEach(function (poly) {
+      ctx.moveTo(poly[0][0], poly[0][1]);
+      poly.slice(1).forEach(function (pt) {
+        ctx.lineTo(pt[0], pt[1]);
+      });
       ctx.closePath();
-    }
+    });
     ctx.fill("evenodd");
-    if (visPoly) {
+    if (visRunPolys) visRunPolys.forEach(function (poly) {
       ctx.beginPath();
-      ctx.moveTo(visPoly[0][0], visPoly[0][1]);
-      visPoly.slice(1).forEach(function (pt) { ctx.lineTo(pt[0], pt[1]); });
+      ctx.moveTo(poly[0][0], poly[0][1]);
+      poly.slice(1).forEach(function (pt) {
+        ctx.lineTo(pt[0], pt[1]);
+      });
       ctx.closePath();
       ctx.fillStyle = "rgba(255,255,255,.55)"; ctx.fill();
       ctx.strokeStyle = "rgba(90,105,120,.85)"; ctx.lineWidth = 2;
       ctx.stroke();
-    }
+    });
     /* 車行路面（藍帶/盲區之下）：clipRoadPoly 真裁剪 ±3.8，
        fwd=6 切分近深遠淡（同 3D，不沿對角線淡化） */
     var road2 = roadAheadOf(p);
@@ -2589,32 +3421,66 @@
       blindLabelPt = [egoX + 64,
         Math.min(egoY - 16, (nl[1] + nr[1]) / 2 + 12)];
     }
-    /* 通道帶與距離圈只畫在可見區內，不暗示區外有覆蓋 */
-    ctx.save();
-    if (visPoly) {
+    /* 通道帶與距離圈逐 run 裁在可見區內（第4項），
+       不跨 gap、不暗示區外有覆蓋。實心藍只給
+       coverageReady（第12項）；降級灰色斜紋＋虛線
+       邊走廊，圖例「走廊未全覆蓋」。 */
+    (visRunPolys || []).forEach(function (poly) {
+      ctx.save();
       ctx.beginPath();
-      ctx.moveTo(visPoly[0][0], visPoly[0][1]);
-      visPoly.slice(1).forEach(function (pt) { ctx.lineTo(pt[0], pt[1]); });
+      ctx.moveTo(poly[0][0], poly[0][1]);
+      poly.slice(1).forEach(function (pt) {
+        ctx.lineTo(pt[0], pt[1]);
+      });
       ctx.closePath(); ctx.clip();
-    } else {
-      ctx.beginPath(); ctx.rect(0, 0, 0, 0); ctx.clip();
-    }
-    ctx.fillStyle = "rgba(110,170,225,.30)";
-    ctx.fillRect(egoX - corridorHalf * scale, egoY - R,
-      corridorHalf * 2 * scale, R);
-    ctx.strokeStyle = "rgba(70,110,150,.85)"; ctx.lineWidth=1.6; ctx.setLineDash([5, 5]);
-    [-corridorHalf, corridorHalf].forEach(function (lat) {
-      ctx.beginPath(); ctx.moveTo(egoX + lat * scale, egoY);
-      ctx.lineTo(egoX + lat * scale, egoY - R); ctx.stroke();
+      if (blueReady2) {
+        ctx.fillStyle = "rgba(110,170,225,.30)";
+        ctx.fillRect(egoX - corridorHalf * scale, egoY - R,
+          corridorHalf * 2 * scale, R);
+        ctx.strokeStyle = "rgba(70,110,150,.85)";
+      } else if (corridorDegraded2) {
+        ctx.fillStyle = "rgba(138,147,158,.30)";
+        ctx.fillRect(egoX - corridorHalf * scale, egoY - R,
+          corridorHalf * 2 * scale, R);
+        /* 斜紋裁在走廊矩形內 */
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(egoX - corridorHalf * scale, egoY - R,
+          corridorHalf * 2 * scale, R);
+        ctx.clip();
+        ctx.strokeStyle = "rgba(90,100,110,.75)";
+        ctx.lineWidth = 1.2; ctx.setLineDash([]);
+        for (var hy = egoY - R - corridorHalf * scale;
+             hy < egoY; hy += 10) {
+          ctx.beginPath();
+          ctx.moveTo(egoX - corridorHalf * scale, hy);
+          ctx.lineTo(egoX + corridorHalf * scale,
+                     hy + corridorHalf * 2 * scale);
+          ctx.stroke();
+        }
+        ctx.restore();
+        ctx.strokeStyle = "rgba(90,100,110,.9)";
+      }
+      if (blueReady2 || corridorDegraded2) {
+        ctx.lineWidth = 1.6; ctx.setLineDash([5, 5]);
+        [-corridorHalf, corridorHalf].forEach(function (lat) {
+          ctx.beginPath();
+          ctx.moveTo(egoX + lat * scale, egoY);
+          ctx.lineTo(egoX + lat * scale, egoY - R);
+          ctx.stroke();
+        });
+        ctx.setLineDash([]);
+      }
+      [3, 6].forEach(function (d) {
+        if (d > detectM) return;
+        ctx.strokeStyle = "rgba(80,95,110,.70)";
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.arc(egoX, egoY, d * scale, Math.PI, 2 * Math.PI);
+        ctx.stroke();
+      });
+      ctx.restore();
     });
-    ctx.setLineDash([]);
-    [3, 6].forEach(function (d) {
-      if (d > detectM) return;
-      ctx.strokeStyle = "rgba(80,95,110,.70)"; ctx.lineWidth = 1.4;
-      ctx.beginPath(); ctx.arc(egoX, egoY, d * scale, Math.PI, 2 * Math.PI);
-      ctx.stroke();
-    });
-    ctx.restore();
     var blindTw2 = 0;
     if (blindLabelPt && isNum(p.blindZoneM)) {
       ctx.fillStyle = "rgba(124,85,20,.95)";
@@ -2637,45 +3503,27 @@
                    egoX, egoY - 6 * scale - 8);
       ctx.textAlign = "left";
     }
-    var angleRect2 = null;
+    /* 傾角只畫 DOM 版（第11項）：canvas 不雙繪，
+       DOM 實測 rect 登記避讓；未偵測不顯示。 */
+    var angleRect2 = tiltChipRect(w, h);
     if (p.isRunning) {
-      /* 2D 角度膠囊（同 3D 左上）：畫出並 reserve，
-         障礙標籤不畫到其下。 */
-      ctx.font = "700 20px 'PingFang TC',sans-serif";
-      ctx.textAlign = "left"; ctx.textBaseline = "middle";
-      var ang2 = isNum(p.tiltDeg) ?
-        Math.round(p.tiltDeg) + "°" : "—°";
-      var aw2 = measureTextWidth(ctx, ang2) + 16;
-      ctx.fillStyle = "rgba(255,255,255,.82)";
-      ctx.beginPath();
-      if (ctx.roundRect) ctx.roundRect(8, 8, aw2, 30, 9);
-      else ctx.rect(8, 8, aw2, 30);
-      ctx.fill();
-      ctx.fillStyle = "#22282F";
-      ctx.fillText(ang2, 16, 24);
-      angleRect2 = { x: 8, y: 8, w: aw2, h: 30 };
       ctx.fillStyle = "rgba(50,62,74,.95)";
       ctx.font = "12px 'PingFang TC',sans-serif";
       ctx.textAlign = "left"; ctx.textBaseline = "middle";
       if (visRing) [3, 6].forEach(function (d) {
-        /* 距離標籤同弧線裁剪：不在可見環內不標 */
-        if (d <= detectM && pointInPolygon(0.15, d - 0.01, visRing))
+        /* 距離標籤同弧線裁剪：不在可見 run 內不標 */
+        if (d <= detectM && inVisRuns(0.15, d - 0.01))
           ctx.fillText(d + "m", egoX + 6, egoY - d * scale);
       });
-      /* 圖例依 bluePoly2：藍帶消失不宣稱藍帶60cm */
-      ctx.font = "11px 'PingFang TC',sans-serif";
-      ctx.fillStyle = "rgba(255,255,255,.78)";
-      var legend = visPoly ?
-        ((vis && vis.ring ? "亮區=可見·暗區=未覆蓋·" :
-          "亮區=可見（保守）·暗區=未覆蓋·") +
-         (polygonAreaAbs(bluePoly2) > 0.05 ?
-          "藍帶60cm" : "藍帶不可見")) :
-        "地面可見區未知，不宣稱覆蓋";
-      var lw = Math.min(measureTextWidth(ctx, legend) + 12,
-                        w - (angleRect2 ? angleRect2.w : 0) - 24);
-      ctx.fillRect(w - lw - 6, 6, lw, 20);
-      ctx.fillStyle = "rgba(60,70,80,.95)";
-      ctx.fillText(legend, w - lw, 16.5);
+      /* 圖例依藍帶實際面積；降級走廊明示未全覆蓋。
+         兩行右欄同 3D（drawTopLegend 右欄約束）。 */
+      drawTopLegend(ctx, w, 6, visPoly ?
+        [vis && vis.ring ? "亮區=可見·暗區=未覆蓋" :
+           "亮區=可見（保守）·暗區=未覆蓋",
+         blueArea2 > 0.05 ? "藍帶60cm" :
+           corridorDegraded2 ? "走廊未全覆蓋" :
+           "藍帶不可見"] :
+        ["地面可見區未知", "不宣稱覆蓋"]);
     }
     if (!p.isRunning) { ctx.fillStyle="rgba(60,70,80,.95)"; ctx.font="700 13px 'PingFang TC',sans-serif"; ctx.textAlign="center"; ctx.fillText("未偵測 · 前方未知", egoX, 24); ctx.textAlign="left"; }
     /* 三軸薄盒 2D 投影（與 3D 同表 thinBoxDims）：
@@ -2867,7 +3715,10 @@
         /* 目前地面可見區外的標記（深度/coasting 位置）加虛線圈，
            不讓人以為該處正被鏡頭看著；圈半徑封頂 36px，
            界外標記本身已虛線不另畫大圈蓋走廊 */
-        if (!offSide2 && visPoly && !pointInPolygon(x, y, visPoly)) {
+        if (!offSide2 && visRunPolys && !visRunPolys.some(
+              function (poly) {
+                return pointInPolygon(x, y, poly);
+              })) {
           ctx.beginPath(); ctx.arc(x, y, Math.min(36, Math.max(20, thinBoxDims(o).w*scale*0.75)), 0, 2 * Math.PI);
           ctx.strokeStyle = "rgba(90,100,110,.8)"; ctx.lineWidth = 1.4;
           ctx.setLineDash([3, 3]); ctx.stroke(); ctx.setLineDash([]);
@@ -2961,7 +3812,7 @@
                        egoY - 6 * scale - 16, capTw2, 16);
     }
     if (p.isRunning && visRing) [3, 6].forEach(function (d) {
-      if (d <= detectM && pointInPolygon(0.15, d - 0.01, visRing))
+      if (d <= detectM && inVisRuns(0.15, d - 0.01))
         reserveLabelRect(placedLabels2, egoX + 6,
                          egoY - d * scale - 7, 30, 14);
     });
@@ -3015,23 +3866,51 @@
     }
   }
 
-  /* ---------- 巨字自適應縮字（移植 fitNearestText） ---------- */
+  /* ---------- 巨字自適應縮字（移植 fitNearestText） ----------
+     寬度快取（Q1 殘留）：同文案＋同可用寬＋同 dt
+     直接套用上次選定的 fit 級，不重跑逐級 layout
+     量測（10Hz 快照文案常不變、resize 連發亦同）。
+     快取鍵含 clientWidth 與 dtScale：寬或字級變了
+     自動失效重算，不需外部清表。 */
+  var fitNearestCache = Object.create(null);
   function fitNearestText() {
     var pill = $("nearestPill"); if (!pill) return;
+    var dt = dtScale();
     pill.querySelectorAll(".nearest-line1,.nearest-line2").forEach(function (el) {
-      var sizes = el.classList.contains("nearest-line1") ?
+      var isLine1 = el.classList.contains("nearest-line1");
+      var sizes = isLine1 ?
         [34, 32, 30, 28, 26, 24, 22, 20, 19] : [31, 29, 27, 25, 23, 21, 19];
-      var idx = 0;
+      var cacheKey = (isLine1 ? "1|" : "2|") +
+        el.clientWidth + "|" + dt + "|" + el.textContent;
+      var idx = fitNearestCache[cacheKey];
       function apply() {
         sizes.forEach(function (z) { el.classList.remove("fit-" + z); });
         el.classList.add("fit-" + sizes[idx]);
       }
+      if (idx != null && idx < sizes.length) { apply(); return; }
+      idx = 0;
       apply();
       while (idx < sizes.length - 1 &&
              (el.scrollWidth > el.clientWidth + 1 ||
               (el.scrollHeight > el.clientHeight + 2 && el.clientHeight > 0))) {
         idx++; apply();
       }
+      if (Object.keys(fitNearestCache).length >= 128)
+        fitNearestCache = Object.create(null);
+      fitNearestCache[cacheKey] = idx;
+    });
+  }
+  /* 版面變化後 rAF 重算巨字（Q1 殘留）：resize/
+     ResizeObserver（bevWrap/prompt 讓位）/preview
+     開關/dt 變化都會改變 hero 可用寬，舊 fit 級
+     可能溢出或過小。合併到單一 rAF，連發只算一次；
+     快取鍵含寬/dt，重算本身廉價。 */
+  var fitNearestRaf = 0;
+  function scheduleFitNearest() {
+    if (fitNearestRaf) return;
+    fitNearestRaf = requestAnimationFrame(function () {
+      fitNearestRaf = 0;
+      fitNearestText();
     });
   }
 
@@ -3104,7 +3983,35 @@
     if (hintEl && hintEl.textContent !== hintText)
       hintEl.textContent = hintText;
   }
+  /* 設定快照版本感知（廉價子集）：payload 無
+     settings 版本欄，以 seq 為版本——只接受不舊於
+     已套用 seq 的設定快照，舊快照（重送/亂序殘留）
+     不覆寫較新的原生設定顯示。render 管線本身已
+     seq 排序，此為第二道防線（setSheet 以 last
+     重渲染等路徑）。 */
+  var lastSettingsSeq = 0;
+  function settingsFingerprint(settings) {
+    if (!settings || typeof settings !== "object")
+      return "";
+    return [settings.phoneHeightM, settings.longEdgeFovDeg,
+      settings.depthScale, settings.walkSpeed,
+      settings.previewOn, settings.soundOn,
+      settings.vibrationOn, settings.depthOn].join("|");
+  }
+  /* 清除後實際重置值的指紋（與 CLEAR_SETTINGS_HINT
+     同一真相）：1.15s resend 前若快照已是此值 =
+     清除已生效；之後偏離 = 使用者在原生端改了新
+     設定，resend 必須取消不可覆寫。 */
+  var CLEAR_SETTINGS_FINGERPRINT =
+    settingsFingerprint({ phoneHeightM: 1.1,
+      longEdgeFovDeg: 60, depthScale: 1, walkSpeed: 1.4,
+      previewOn: true, soundOn: true, vibrationOn: true,
+      depthOn: true });
   function renderSettings(p) {
+    if (isNum(p.seq)) {
+      if (p.seq < lastSettingsSeq) return;
+      lastSettingsSeq = p.seq;
+    }
     updateDepthScaleControl(p);
     settingEls.forEach(function (row) {
       var el = $(row[0]); if (!el || document.activeElement === el) return;
@@ -3395,8 +4302,37 @@
     send({ type: "toggleMute" });
   });
   var clearRetryTimer = null;
+  /* 快照感知狀態：送出當下 seq＋設定指紋、清除是否
+     已被快照證實生效、期間是否偵測到原生新設定。 */
+  var clearWatch = null;
   function cancelClearRetry() {
     if (clearRetryTimer) { clearTimeout(clearRetryTimer); clearRetryTimer = null; }
+    clearWatch = null;
+  }
+  /* 每幀快照餵給 clearWatch（renderBody 呼叫）：
+     seq 前進的快照設定指紋若變成重置值 = 清除已
+     生效（之後偏離重置值 = 原生新設定，取消
+     resend）；若未生效前指紋就偏離送出當下值且非
+     重置值 = 使用者先在原生端改了設定，同樣取消
+     resend，不可把新設定清掉。payload 無 settings
+     版本欄，此為廉價子集：只涵蓋 Web 設定 8 鍵，
+     原生專屬開關（車路/PiP/自動步速/深度模型）
+     變更偵測不到，resend 仍可能重置之（殘留）。 */
+  function observeClearWatch(p) {
+    if (!clearWatch || !isNum(p.seq) ||
+        p.seq <= clearWatch.seqAtSend) return;
+    var fp = settingsFingerprint(p.settings);
+    if (!fp) return;
+    if (fp === CLEAR_SETTINGS_FINGERPRINT) {
+      clearWatch.applied = true;
+      return;
+    }
+    if (clearWatch.applied ||
+        fp !== clearWatch.fingerprintAtSend) {
+      cancelClearRetry();
+      settingsNotice("偵測到清除後的新設定，已取消清除" +
+        "重送，不覆寫新設定；實際值以原生回送為準。");
+    }
   }
   $("btnClearSettings").addEventListener("click", function () {
     if (last && last.isRunning) {
@@ -3408,16 +4344,31 @@
     pendingSettings = Object.create(null);
     pendingSettingsSince = 0;
     /* 原生 clearSettings 有 1 秒節流且靜默丟棄：1.15 秒後重送
-       一次（冪等；期間使用者改任何設定即取消重送，見
-       queueSetting；開始偵測也不重送）。文案不假裝已成功，
-       實際值以原生回送快照為準。 */
+       一次（冪等；期間使用者改任何 Web 設定即取消重送，
+       見 queueSetting；原生端改設定由 observeClearWatch
+       快照指紋偵測取消；開始偵測也不重送）。文案不假裝
+       已成功，實際值以原生回送快照為準。 */
     settingsNotice("已送出清除設定：" + CLEAR_SETTINGS_HINT +
       "實際值以原生回送為準。");
-    send({ type: "clearSettings" });
     cancelClearRetry();
+    clearWatch = {
+      seqAtSend: lastSeq,
+      fingerprintAtSend: last ?
+        settingsFingerprint(last.settings) : "",
+      applied: false };
+    send({ type: "clearSettings" });
     clearRetryTimer = setTimeout(function () {
       clearRetryTimer = null;
+      var applied = clearWatch && clearWatch.applied;
+      clearWatch = null;
       if (last && last.isRunning) return;
+      if (applied) {
+        /* 快照已證實清除生效：不重送，避免覆寫其後
+           原生新設定（冪等重送的風險大於收益）。 */
+        settingsNotice("清除設定已由原生回送確認：" +
+          CLEAR_SETTINGS_HINT + "實際值以原生回送為準。");
+        return;
+      }
       settingsNotice("清除設定未確認，已重送一次：" +
         CLEAR_SETTINGS_HINT + "實際值以原生回送為準。");
       send({ type: "clearSettings" });
@@ -3475,11 +4426,14 @@
     }
     if (open && last && !staleShown) renderSettings(last);
     applyModalInert();
-    /* aria-modal 須有實際焦點行為：開啟聚焦完成鈕、關閉還焦設定鈕
-       （原生同步關閉也還焦，焦點不可遺失在已隱藏的 sheet 內） */
+    /* aria-modal 須有實際焦點行為（Q1 殘留）：開啟
+       焦點先落停止鈕（緊急停止是 sheet 開啟時第一
+       優先動作，VoiceOver/鍵盤第一站即可停），
+       關閉還焦設定鈕（原生同步關閉也還焦，焦點
+       不可遺失在已隱藏的 sheet 內）。 */
     if (open && !wasOpen) {
-      var closeBtn = $("btnCloseSettings");
-      if (closeBtn) closeBtn.focus();
+      var stopBtn = $("btnSheetStop");
+      if (stopBtn) stopBtn.focus();
     } else if (!open && wasOpen) {
       var settingsBtn = $("btnSettings");
       if (settingsBtn && !$("bootLoader")) settingsBtn.focus();
@@ -3513,6 +4467,42 @@
     setSheet(p.settingsOpen, true);
   }
   $("btnSettings").addEventListener("click", function () { setSheet(true); });
+  /* 原生控制入口（重複入口）：只送 openNativeControl 開
+     原生控制 sheet 疊在 Web 設定上，JS 不持有車路/PiP
+     開關真相、不本地切換；副標由 payload 車路狀態渲染
+     （renderBody 更新 nativeControlSub）。
+     失敗/逾時回饋（Q1 殘留）：send 回 false（handler
+     不存在/throw）當場明示未送達；send 成功只證明交
+     給 WebKit，原生 sheet 開啟無回送欄位可確認，故
+     逾時不假裝失敗——1.2 秒後若 Web sheet 仍開著，
+     以 settingsNotice 提示「若原生面板未開啟代表未
+     送達，請再點一次」（與 hint 同語意），使用者在
+     原生面板操作期間 Web sheet 被原生同步關閉則不
+     提示。連點只留最後一次計時。 */
+  var nativeControlTimer = null;
+  var btnNativeControl = $("btnNativeControl");
+  if (btnNativeControl) btnNativeControl.addEventListener("click",
+    function () {
+      if (nativeControlTimer) {
+        clearTimeout(nativeControlTimer);
+        nativeControlTimer = null;
+      }
+      if (!send({ type: "openNativeControl" })) {
+        settingsNotice("原生控制面板未送達（與原生連線" +
+          "中斷），開關狀態以原生面板為準；請再點一次。");
+        intentNotice("原生控制面板未送達，請再點一次。");
+        return;
+      }
+      settingsNotice("已送出開啟原生控制面板；若面板" +
+        "未開啟，代表訊息未送達，請再點一次。");
+      nativeControlTimer = setTimeout(function () {
+        nativeControlTimer = null;
+        if (!sheetOpen) return;
+        settingsNotice("若原生控制面板仍未開啟，代表" +
+          "訊息未送達，請再點一次；開關狀態以原生" +
+          "面板為準。");
+      }, 1200);
+    });
   $("btnCloseSettings").addEventListener("click", function () { setSheet(false); });
   $("sheetBackdrop").addEventListener("click", function () { setSheet(false); });
   $("btnSheetStop").addEventListener("click", function () {
@@ -3580,12 +4570,15 @@
       return false;
     /* depthBackend（實際後端顯示名）欄位可選，舊殼快照
        缺欄/null 放行（顯示標未回報、不給綠），不可因缺欄
-       整包打回 stale；帶了須是非空字串（未知名稱放行，
-       由 depthBackendKind 降級標未知、不宣稱校準），
-       型別畸形才整包無效。 */
+       整包打回 stale；未知名稱放行（永不白名單後端名，
+       由 depthBackendKind 降級標未知、不宣稱校準）。
+       畸形（非字串/空/>64）正規化為未知後端 sentinel
+       （Q2 共識第8項），不整包 stale 蓋掉警告顯示；
+       sentinel 為合法字串，雙重 validate 冪等。 */
     if ("depthBackend" in p && p.depthBackend != null &&
         !(isStr(p.depthBackend) && p.depthBackend &&
-          p.depthBackend.length <= 64)) return false;
+          p.depthBackend.length <= 64))
+      p.depthBackend = "未知後端（格式異常）";
     /* 步速顯示欄位：舊殼缺欄放行（退回設定步速顯示）；帶了
        須合規，量測值 null=未量測，來源只收已知集合。 */
     if ("walkSpeedMps" in p && !(p.walkSpeedMps == null ||
@@ -3631,6 +4624,9 @@
     if (p.roadAhead && bevRangeV != null &&
         bevRangeV !== p.roadAhead.displayRangeM)
       p.bev.rangeM = p.roadAhead.displayRangeM;
+    /* Q5 結構化降級：sanitize 畸形換 sentinel，不整包
+       打回也不丟棄降級證據（見 sanitizeDegradedReasons）。 */
+    sanitizeDegradedReasons(p);
     if ("warnTargetId" in p && !(p.warnTargetId == null ||
         (isStr(p.warnTargetId) && p.warnTargetId &&
          p.warnTargetId.length <= 128))) return false;
@@ -3664,6 +4660,16 @@
         !isNum(bevP.blindZoneM) ||
         Math.abs(bevP.blindZoneM - p.blindZoneM) > 0.02 ||
         bevP.gateReady !== p.gateReady) return false;
+    /* Q5 bev.maxCoveredM/coverageReady：舊殼缺欄放行
+       （coverageReadyOf/green 複驗把關）；帶了須合規
+       （0–6m 連續覆蓋、布林），畸形整包無效，不讓
+       任意值進覆蓋判定。 */
+    if ("maxCoveredM" in bevP &&
+        !(isNum(bevP.maxCoveredM) &&
+          bevP.maxCoveredM >= 0 &&
+          bevP.maxCoveredM <= DETECT_CAP_M)) return false;
+    if ("coverageReady" in bevP &&
+        !isBool(bevP.coverageReady)) return false;
     /* rangeM × displayRangeM 交叉驗證：道路層存在（已通過
        上方驗證，displayRangeM ∈ {6,10}）時 rangeM 須與之
        嚴格相等；道路層缺欄/null/已降級拿掉時只准 6（舊殼
@@ -3719,8 +4725,14 @@
       if (!isStr(o.id) || !o.id || o.id.length > 128 || seenIds.has(o.id))
         return false;
       seenIds.add(o.id);
+      /* superClass 未知→"unknown"（Q2 共識第9項）：
+         display-only 分級，新殼新類別走 thinBox
+         unknown fallback，不整包 stale；level 維持
+         嚴格（下方）。 */
+      if (["vehicle", "person", "static", "unknown"]
+            .indexOf(o.superClass) < 0)
+        o.superClass = "unknown";
       if (!isStr(o.label) || !o.label || o.label.length > 100 ||
-          ["vehicle", "person", "static", "unknown"].indexOf(o.superClass) < 0 ||
           !isStr(o.distText) || o.distText.length > 100 ||
           !isStr(o.distRangeText) || o.distRangeText.length > 100 ||
           !isStr(o.ttcText) || o.ttcText.length > 100 ||
@@ -3790,6 +4802,7 @@
      live region 並重置 key，同一狀態再出現能再播。 */
   var lastLiveAlertKey = "", lastLiveStatusKey = "";
   var lastLiveRoadKey = "", lastLiveRoadAt = 0;
+  var lastLiveRoadStatus = "";
   var lastLiveAlertAt = 0, lastLiveStatusAt = 0, lastLiveLevel = "";
   var recentLiveKeys = Object.create(null);
   function recentlyAnnounced(key, now) {
@@ -3835,6 +4848,24 @@
     };
   }
   var staleAnnounceGate = createStaleAnnounceGate();
+  /* announce 節流決策（Q2 共識第12/13項）：urgent
+     不繞過全部節流——同內容去重恆擋；首次進入
+     （等級/狀態變化）不被 20 秒去重擋；同等級內容
+     變化至少間隔 1 秒合併重複；非 urgent 維持
+     20 秒去重＋等級變化。now 一律 monotonic
+     （performance.now），不用 wall clock。 */
+  function announceDecision(key, lastKey, recent,
+                            levelChanged, urgent,
+                            now, lastAt) {
+    if (key === lastKey) return false;
+    if (urgent) {
+      if (levelChanged) return true;
+      if (recent) return false;
+      return now - lastAt >= 1000;
+    }
+    return !recent &&
+      (levelChanged || now - lastAt >= 20000);
+  }
   function liveKeyText(t) {
     return String(t || "").replace(/[0-9]+(\.[0-9]+)?/g, "#")
       .replace(/等#項/g, "").replace(/\s+/g, " ");
@@ -3872,6 +4903,7 @@
     if (!label) {
       if (lastLiveRoadKey) {
         lastLiveRoadKey = "";
+        lastLiveRoadStatus = "";
         roadEl.textContent = "";
       }
       return;
@@ -3888,9 +4920,19 @@
     if (key === lastLiveRoadKey) return;
     var urgent = ra.onRoad === true || ra.status === "onRoad" ||
       ra.sideRoad === true || ra.status === "sideRoad";
-    if (!urgent && (recentlyAnnounced("R|" + key, now) ||
-        now - lastLiveRoadAt < 3000)) return;
+    /* urgent 不繞過全部節流（第13項）：首次進入該
+       status 立即播，同 status 重複合併/20 秒去重；
+       非 urgent 另守相鄰 3 秒。 */
+    var statusChanged = ra.status !== lastLiveRoadStatus;
+    if (urgent) {
+      if (!announceDecision(key, lastLiveRoadKey,
+            recentlyAnnounced("R|" + key, now),
+            statusChanged, true, now, lastLiveRoadAt))
+        return;
+    } else if (recentlyAnnounced("R|" + key, now) ||
+        now - lastLiveRoadAt < 3000) return;
     lastLiveRoadKey = key;
+    lastLiveRoadStatus = ra.status;
     lastLiveRoadAt = now;
     markAnnounced("R|" + key, now);
     roadEl.textContent = label +
@@ -3903,38 +4945,56 @@
   function announceLive(p) {
     var alertEl = $("liveAlert"), statusEl = $("liveStatus");
     if (!alertEl || !statusEl) return;
-    var eff = displayState(p).eff;
+    var ds = displayState(p);
+    var eff = ds.eff;
     var assertive = eff === "danger" || eff === "caution" ||
       eff === "notReady" || (p.isRunning && !p.gateReady);
-    var now = Date.now();
-    /* 恢復播報閘門：stale 後首播受最短間隔約束，
-       danger/caution urgent 例外；被擋不落 key，後續
-       幀到期補播。 */
+    /* monotonic 時鐘（第13項）：牆鐘跳變不延長/縮短
+       去重窗。 */
+    var now = monoNow();
+    /* 恢復播報閘門：stale 後首播受最短間隔約束
+       （恢復穩定後播），danger/caution urgent 例外；
+       被擋不落 key，後續幀到期補播。stale epoch 已
+       清 20 秒去重，恢復不被去重擋。 */
     if (!staleAnnounceGate.tryRecovery(
           now, eff === "danger" || eff === "caution"))
       return;
     var levelChanged = eff !== lastLiveLevel;
+    /* VO 與橫幅同源 effectiveBannerText（第12項）；
+       danger/caution 原文保留，附降級與方向阻擋
+       短詞。 */
+    var banner = effectiveBannerText(p, ds);
+    var title = effectiveNearestTitle(p, ds);
     if (assertive) {
       var vibOff = p.nearestSub && p.nearestSub.indexOf("震動不可用") >= 0;
-      var key = eff + "|" + liveKeyText(p.bannerText) + "|" +
-        liveKeyText(p.nearestTitle) + "|" + (vibOff ? "vibOff" : "");
+      var reason = (eff === "danger" || eff === "caution") ?
+        degradedShortReason(p) : null;
+      var blocked = directionBlockedText(p);
+      var key = eff + "|" + liveKeyText(banner) + "|" +
+        liveKeyText(title) + "|" + (vibOff ? "vibOff" : "") +
+        "|" + (reason || "") + "|" + blocked;
       var urgent = eff === "danger" || eff === "caution";
-      /* danger/caution 再入永遠立即播，防抖只壓非急迫 assertive */
-      if (key !== lastLiveAlertKey &&
-          (urgent || (!recentlyAnnounced("A|" + key, now) &&
-            (levelChanged || now - lastLiveAlertAt >= 20000)))) {
+      if (announceDecision(key, lastLiveAlertKey,
+            recentlyAnnounced("A|" + key, now),
+            levelChanged, urgent, now, lastLiveAlertAt)) {
         lastLiveAlertKey = key;
         lastLiveAlertAt = now;
         markAnnounced("A|" + key, now);
-        alertEl.textContent = p.bannerText +
-          (p.nearestTitle && p.bannerText.indexOf(p.nearestTitle) < 0 ?
-            "。" + p.nearestTitle +
+        alertEl.textContent = banner +
+          (title && banner.indexOf(title) < 0 ?
+            "。" + title +
             (p.nearestDistance ? "，" + p.nearestDistance : "") : "") +
+          (blocked && banner.indexOf("不給閃避方向") < 0 ?
+            "。" + blocked : "") +
+          (reason ? "。前方未全覆蓋（" + reason +
+            (degradedReasonItems(p).length > 1 ?
+              " 等" + degradedReasonItems(p).length +
+              "項" : "") + "）" : "") +
           (vibOff ? "。震動不可用，請靠聲音與畫面" : "");
       }
       if (lastLiveStatusKey) { lastLiveStatusKey = ""; statusEl.textContent = ""; }
     } else {
-      var skey = eff + "|" + liveKeyText(p.bannerText);
+      var skey = eff + "|" + liveKeyText(banner);
       if (skey !== lastLiveStatusKey &&
           !recentlyAnnounced("S|" + skey, now) &&
           (levelChanged || eff !== "degraded" ||
@@ -3942,7 +5002,7 @@
         lastLiveStatusKey = skey;
         lastLiveStatusAt = now;
         markAnnounced("S|" + skey, now);
-        statusEl.textContent = p.bannerText;
+        statusEl.textContent = banner;
       }
       if (lastLiveAlertKey) { lastLiveAlertKey = ""; alertEl.textContent = ""; }
     }
@@ -3954,7 +5014,7 @@
   /* stale 是 assertive 警告：狀態中斷本身要播報，不只畫面變灰。 */
   function announceStale(msg) {
     try {
-      var gate = staleAnnounceGate.enterStale(Date.now());
+      var gate = staleAnnounceGate.enterStale(monoNow());
       var alertEl = $("liveAlert");
       if (gate.announce && alertEl) {
         lastLiveAlertKey = "stale";
@@ -3966,12 +5026,13 @@
       /* 清去重一次：恢復後同文案可再播（20 秒去重不擋）。 */
       recentLiveKeys = Object.create(null);
       lastLiveStatusKey = "";
-      lastLiveLevel = "stale"; lastLiveAlertAt = Date.now();
+      lastLiveLevel = "stale"; lastLiveAlertAt = monoNow();
       var statusEl = $("liveStatus");
       if (statusEl) statusEl.textContent = "";
       /* 車路狀態同屬中斷前殘留：清空不冒充即時提示，
          重置 key 使恢復後同狀態能再播。 */
       lastLiveRoadKey = "";
+      lastLiveRoadStatus = "";
       var roadEl = $("liveRoad");
       if (roadEl) roadEl.textContent = "";
       var bevEl = $("bev");
@@ -4026,7 +5087,7 @@
       var s = fitCanvas(bev);
       bctx.setTransform(s.dpr, 0, 0, s.dpr, 0, 0);
       bctx.clearRect(0, 0, s.w, s.h);
-      bctx.fillStyle = "#E9EBEE"; bctx.fillRect(0, 0, s.w, s.h);
+      bctx.fillStyle = "#D9DFE6"; bctx.fillRect(0, 0, s.w, s.h);
       bctx.fillStyle = "rgba(60,70,80,.95)";
       bctx.font = "700 13px 'PingFang TC',sans-serif";
       bctx.textAlign = "center"; bctx.textBaseline = "middle";
@@ -4040,7 +5101,7 @@
       if (!(bev.width > 0) || !(bev.height > 0)) return false;
       bctx.setTransform(1, 0, 0, 1, 0, 0);
       bctx.clearRect(0, 0, bev.width, bev.height);
-      bctx.fillStyle = "#E9EBEE";
+      bctx.fillStyle = "#D9DFE6";
       bctx.fillRect(0, 0, bev.width, bev.height);
       return true;
     } catch (e) { return false; }
@@ -4150,7 +5211,7 @@
          停用，恢復 render 時依新快照重寫）。 */
       var dsState = $("depthScaleState");
       if (dsState) dsState.textContent = "（狀態更新中斷，實際後端未知）";
-      $("angleNum").textContent = "—";
+      $("angleNum").textContent = "—°";
       var st = $("angleState");
       st.textContent = "狀態未知";
       st.className = "angle-state bad";
@@ -4177,19 +5238,32 @@
   }
 
   function renderBody(p) {
+    observeClearWatch(p);
     /* 狀態帶 + 設定開著時的全域橫幅（同源同文案）。
        cache key 含全部顏色輸入（等級/文案/閘門/啟動/障礙最高
        等級/有效等級）：只含 level+text 時 gateReady 翻轉而文案
        不變，綠色會殘留且與巨字卡不一致。 */
     var ds = displayState(p);
-    var bannerKey = [p.level, ds.eff, ds.cls, p.bannerText,
+    /* 橫幅/globalBanner/巨字卡/VO 共用 effective
+       文案（第12項）；bannerKey 納入 effective 文字，
+       降級原因變化即重畫不殘留 ✓。 */
+    var bannerText = effectiveBannerText(p, ds);
+    /* 主畫面短版（等級+動作+降級項數，橫向再縮）；
+       globalBanner（sheet 開時可見）保留全文，
+       VO 同全文——完整理由不因短版遺失。key 含
+       短版與方向，旋轉/降級項數變化即重畫。 */
+    var landscapeNow = window.innerWidth >
+      window.innerHeight;
+    var bannerShort = shortBannerText(p, ds, landscapeNow);
+    var bannerKey = [p.level, ds.eff, ds.cls, bannerText,
+      bannerShort, landscapeNow,
       p.gateReady, p.isRunning, ds.omax, ds.green].join("|");
     if (bannerKey !== lastBannerKey) {
       lastBannerKey = bannerKey;
-      $("banner").textContent = p.bannerText;
+      $("banner").textContent = bannerShort;
       $("banner").className = "banner inert-target show" +
         (ds.cls ? " " + ds.cls : "");
-      $("globalBanner").textContent = p.bannerText;
+      $("globalBanner").textContent = bannerText;
       $("globalBanner").className = "global-banner show" +
         (ds.cls ? " " + ds.cls : "");
     }
@@ -4200,7 +5274,41 @@
     wrapEl.classList.toggle("danger", p.gateReady && ds.eff === "danger");
     wrapEl.classList.toggle("caution", p.gateReady && ds.eff === "caution");
     wrapEl.classList.toggle("paused", p.isRunning && !p.gateReady);
-    $("wrap").classList.toggle("preview-on", !!(p.isRunning && p.settings && p.settings.previewOn));
+    var previewOnNow = !!(p.isRunning && p.settings &&
+      p.settings.previewOn);
+    if ($("wrap").classList.contains("preview-on") !==
+        previewOnNow) {
+      $("wrap").classList.toggle("preview-on", previewOnNow);
+      /* preview 開關改變 hero/banner 讓位寬：巨字
+         rAF 重算（banner 短版下幀 key 含方向重畫）。 */
+      scheduleFitNearest();
+    }
+    /* 原生控制入口副標（Q2 共識第14項）：不持有開關
+       真相。roadAheadEnabled 欄位（Q5 原生補，頂層
+       或 roadAhead DTO 內）有布林值才講開/關；缺欄
+       且 status off/idle/未授權顯示中性文案，不誤報
+       「前方車路關閉」（off 也可能是未偵測/未授權）。
+       status 非 off 本身即已啟用證據，照常顯示狀態。 */
+    var ncSub = $("nativeControlSub");
+    if (ncSub) {
+      var raStatus = p.roadAhead && p.roadAhead.status;
+      var roadEnabled = typeof p.roadAheadEnabled === "boolean" ?
+        p.roadAheadEnabled :
+        (p.roadAhead &&
+         typeof p.roadAhead.roadAheadEnabled === "boolean" ?
+          p.roadAhead.roadAheadEnabled : null);
+      var ncText = roadEnabled === false
+        ? "前方車路關閉 · PiP、自動步速、深度與 AR 在原生面板開關"
+        : raStatus === "onRoad"
+        ? "⚠ 前方車路：在車道 · 點按開原生面板處理"
+        : raStatus && raStatus !== "off"
+        ? "前方車路：" + (p.roadAhead.statusText || raStatus) +
+          " · PiP 等開關在原生面板"
+        : roadEnabled === true
+        ? "前方車路已開啟（未偵測）· PiP、自動步速、深度與 AR 在原生面板開關"
+        : "車路與背景控制 · PiP、自動步速、深度與 AR 在原生面板開關";
+      if (ncSub.textContent !== ncText) ncSub.textContent = ncText;
+    }
     $("idleMsg").classList.toggle("hidden", !!p.isRunning);
 
     /* P1 傾角覆蓋以原生裁決為準，不自行判定：payload 的 tiltValid 是
@@ -4213,6 +5321,9 @@
     var ov = $("tiltOverlay");
     var tiltPaused = p.isRunning && !p.gateReady &&
       (p.modeLabel ? p.modeLabel === "警告暫停" : !p.tiltValid);
+    /* idle 語意（第11項，選定）：未偵測不顯示傾角
+       膠囊（DOM 隱藏、canvas 已刪雙繪，兩路徑一致）；
+       偵測中陀螺儀未就緒顯示 —°。 */
     ov.classList.toggle("show", !!p.isRunning);
     if (p.isRunning) {
       ov.innerHTML = '<span class="tilt-num mono">' +
@@ -4250,11 +5361,15 @@
 
     drawBev(p);
 
-    /* 巨字卡（原生已組好文案，顯示層只排版） */
+    /* 巨字卡（第12項）：degraded 安全標題改「未確認
+       前方淨空」，caution/danger 原文保留、sub 附
+       降級短詞，與橫幅/VO 同源 effective 函式。 */
     var html = '<span class="nearest-arrow" aria-hidden="true">' + esc(p.nearestArrow) + '</span>' +
-      '<span class="nearest-text"><b class="nearest-line1">' + esc(p.nearestTitle) + '</b>' +
+      '<span class="nearest-text"><b class="nearest-line1">' +
+      esc(effectiveNearestTitle(p, ds)) + '</b>' +
       (p.nearestDistance ? '<b class="nearest-line2">' + esc(p.nearestDistance) + '</b>' : '') +
-      '<div class="nearest-sub">' + esc(p.nearestSub) + '</div></span>';
+      '<div class="nearest-sub">' +
+      esc(effectiveNearestSub(p, ds)) + '</div></span>';
     if (html !== lastNearestHtml) {
       lastNearestHtml = html;
       $("nearestPill").innerHTML = html;
@@ -4351,11 +5466,18 @@
         p.geometryCalibrated === false ? "未捲尺校準，距離僅供參考" :
         "校準狀態未回報") +
       " · " + depthCalibText;
+    /* sheet 完整理由（Q1/Q5）：結構化降級全文逐項
+       列在狀態列，主畫面短版只給項數不丟資訊。 */
+    var degradedItems = degradedReasonItems(p);
+    var degradedFullText = degradedItems.length ?
+      " 降級原因（" + degradedItems.length + "項）：" +
+        degradedItems.map(function (it) {
+          return it.text; }).join("；") + "。" : "";
     $("modelStatusText").textContent =
       (p.detectorReady ? "YOLO26n 已載入" :
         "YOLO26n 載入失敗，未就緒（App 內沒有重試按鈕；下載新版模型成功會自動重載，否則重新開啟 App 才會重新載入）") +
       " · " + depthText + " · " + calibText + "。" +
-      IMAGE_PRIVACY_TEXT + "。";
+      IMAGE_PRIVACY_TEXT + "。" + degradedFullText;
     $("dotModel").className = "dot " + (p.detectorReady ? "on" : "err");
     $("modelState").textContent = p.detectorReady ? "已載入" : "未載入";
     $("dotCam").className = "dot " + (p.cameraReady ? "on" : "warn");
@@ -4378,7 +5500,7 @@
        depthFreshEffective(p) ? "資料新鮮" :
        (p.depthFresh === false || isNum(p.depthAgeMs)) ? "未更新" :
        "已載入");
-    $("angleNum").textContent = p.isRunning ? Math.round(p.tiltDeg) + "°" : "—";
+    $("angleNum").textContent = p.isRunning ? Math.round(p.tiltDeg) + "°" : "—°";
     /* P1 角度狀態同樣以原生裁決為準：閘門開（gateReady）就是有效，
        即使瞬時 tiltValid 在遲滯帶內為 false；閘門關則顯示原生
        modeLabel（警告暫停/啟動中/未就緒），不自行用 tiltValid/roll
@@ -4879,9 +6001,68 @@
   window.PedestrianUI = {
     render: render
   };
+  /* bevWrap ResizeObserver 保險：版面變化（提示區讓位/
+     旋轉/字級）不一定觸發 window resize；rAF 節流、
+     尺寸真變才清 cache 重畫（同 resize 路徑判年齡，
+     不閃舊綠）。 */
+  var bevResizeRaf = 0, bevLastW = 0, bevLastH = 0;
+  function onBevResize() {
+    bevResizeRaf = 0;
+    var wrapEl = $("bevWrap");
+    if (!wrapEl) return;
+    var r = wrapEl.getBoundingClientRect();
+    var w = Math.round(r.width), h = Math.round(r.height);
+    if (w === bevLastW && h === bevLastH) return;
+    bevLastW = w; bevLastH = h;
+    clearMeasureCaches();
+    dtScaleCache = null;
+    if (staleShown) { staleBevPainted = false; showStale(); return; }
+    if (!last) return;
+    if (lastStale(monoNow())) { showStale(); return; }
+    try { drawBev(last); } catch (e) { showStale(); }
+  }
+  if (typeof ResizeObserver === "function" && $("bevWrap")) {
+    new ResizeObserver(function () {
+      if (!bevResizeRaf)
+        bevResizeRaf = requestAnimationFrame(onBevResize);
+      /* bev 尺寸變 = 版面讓位（preview/prompt/dt）：
+         巨字可用寬可能已變，rAF 重算 fit。 */
+      scheduleFitNearest();
+    }).observe($("bevWrap"));
+  }
+  /* --actions-h 實測注入（Q1 殘留）：CSS var fallback
+     是 DT 公式推導，實際操作列高（兩行鈕/橫向兩列/
+     字級）以 ResizeObserver 實測 .actions 高寫 inline
+     覆寫，sheet bottom 只讀 var 即自動跟隨，不再靠
+     公式猜。--chrome-h 由原生 pill 列實測注入 inline
+     （CSS fallback 公式），JS 不覆寫它、只消費版面
+     結果（bev RO/resize 已涵蓋其引起的尺寸變化）。
+     實測值與現值差 <0.5px 不重寫，避免 RO 迴圈。 */
+  var actionsMeasuredH = 0;
+  function measureActionsHeight() {
+    var actions = $("btnStart") &&
+      $("btnStart").parentElement;
+    if (!actions) return;
+    var h = actions.getBoundingClientRect().height;
+    if (!(h > 0) || Math.abs(h - actionsMeasuredH) < 0.5)
+      return;
+    actionsMeasuredH = h;
+    document.documentElement.style.setProperty(
+      "--actions-h", h + "px");
+  }
+  if (typeof ResizeObserver === "function" &&
+      $("btnStart") && $("btnStart").parentElement) {
+    new ResizeObserver(function () {
+      measureActionsHeight();
+      scheduleFitNearest();
+    }).observe($("btnStart").parentElement);
+  }
+  measureActionsHeight();
   window.addEventListener("resize", function () {
     clearMeasureCaches();
     dtScaleCache = null;
+    measureActionsHeight();
+    scheduleFitNearest();
     /* stale 中 resize/旋轉：畫布尺寸已變，舊 stale 圖被拉伸/
        裁切且舊寫法直接 return 永不重畫。強制補畫 stale BEV
        （灰圖/最小清除，不閃舊綠），失敗由重試計時器接手。 */

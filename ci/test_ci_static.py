@@ -92,13 +92,22 @@ def build_ipa(path, exec_data=None, exec_mode=0o100755, plist=None,
         prefix + "Pedestrian": (exec_data or macho_arm64(), exec_mode),
         prefix + "Info.plist": (
             plistlib.dumps(plist or good_plist()), 0o100644),
-        prefix + "Assets.car": (b"car" * 100, 0o100644),
-        prefix + "PrivacyInfo.xcprivacy": (b"<plist/>", 0o100644),
-        prefix + "WebUI/index.html": (b"<html/>", 0o100644),
-        prefix + "WebUI/style.css": (b"css", 0o100644),
-        prefix + "WebUI/bridge.js": (b"js", 0o100644),
+        # Assets/Privacy/WebUI 用真檔內容：verify_ipa 廉價
+        # 子集驗 BOMStore magic、PrivacyInfo 與 repo 來源
+        # hash、WebUI 四檔與 repo hash，假內容會被擋。
+        prefix + "Assets.car": (b"BOMStore" + b"\x00" * 300,
+                                0o100644),
+        prefix + "PrivacyInfo.xcprivacy": (
+            (CI_DIR / "PrivacyInfo.xcprivacy").read_bytes(),
+            0o100644),
+        prefix + "WebUI/index.html": (
+            (ROOT / "WebUI/index.html").read_bytes(), 0o100644),
+        prefix + "WebUI/style.css": (
+            (ROOT / "WebUI/style.css").read_bytes(), 0o100644),
+        prefix + "WebUI/bridge.js": (
+            (ROOT / "WebUI/bridge.js").read_bytes(), 0o100644),
         prefix + "WebUI/version.json": (
-            b'{"version": "2026.12.19-1"}', 0o100644),
+            (ROOT / "WebUI/version.json").read_bytes(), 0o100644),
     }
     # 真實 .mlmodelc 佈局：偵測模型 NMS 烘入為 pipeline
     # （model0/model.mil + model0/weights/weight.bin +
@@ -614,7 +623,8 @@ class PipContractTests(unittest.TestCase):
     開 PiP 且裝置支援才以變數賦值啟用多工相機背景續拍，
     UIBackgroundModes 恰 [audio, voip]（非通話宣告 voip
     上架須移除；repo 無 entitlements 時警告自簽 profile
-    須含 multitasking-camera-access，不假綠）。"""
+    是否含 multitasking-camera-access 為 unknown 待簽名
+    確認、缺失只降級 PiP 暫停，不假綠）。"""
 
     PROJECT = (
         "        UIBackgroundModes:\n"
@@ -645,8 +655,9 @@ class PipContractTests(unittest.TestCase):
         self.assertEqual(
             static_checks.pip_default_errors(texts), [])
         # entitlement 缺口：真實 repo 無 .entitlements 時
-        # 必須警告（自簽 profile 須含 multitasking-camera-
-        # access、CI 未驗證），有檔時不得有 error
+        # 必須警告（自簽 profile 是否含 multitasking-
+        # camera-access 為 unknown、缺失只降級 PiP 暫停、
+        # CI 未驗證），有檔時不得有 error
         ent_texts = {
             str(p.relative_to(ROOT)): p.read_text(
                 encoding="utf-8", errors="replace")
@@ -660,6 +671,9 @@ class PipContractTests(unittest.TestCase):
             self.assertTrue(ent_warns)
             self.assertIn(
                 "multitasking-camera-access", ent_warns[0])
+            self.assertIn("unknown", ent_warns[0])
+            self.assertIn("degrades to pause", ent_warns[0])
+            self.assertNotIn("MUST contain", ent_warns[0])
 
     def test_background_mode_drift_fails(self):
         good = ["audio", "voip"]
@@ -862,7 +876,8 @@ class PipContractTests(unittest.TestCase):
         key = static_checks.MULTITASKING_CAMERA_ENTITLEMENT
         self.assertIn("multitasking-camera-access", key)
         # repo 無 entitlements：無 error，但必須警告自簽
-        # profile 須含該 entitlement、CI 未驗證不假綠
+        # profile 是否含該 entitlement 為 unknown 待簽名
+        # 確認、缺失只降級 PiP 暫停、CI 未驗證不假綠
         errs, warns = (
             static_checks.multitasking_entitlement_findings(
                 {}, "settings: {}\n"))
@@ -870,6 +885,10 @@ class PipContractTests(unittest.TestCase):
         self.assertEqual(len(warns), 1)
         self.assertIn(key, warns[0])
         self.assertIn("profile", warns[0])
+        self.assertIn("unknown", warns[0])
+        self.assertIn("canonicalText", warns[0])
+        self.assertIn("degrades to pause", warns[0])
+        self.assertNotIn("MUST contain", warns[0])
         self.assertIn("NOT verified", warns[0])
         # 有 entitlements 且 key=true：乾淨
         good = ("<plist><dict><key>" + key + "</key>"
@@ -2488,10 +2507,18 @@ class DiscoveryGateTests(unittest.TestCase):
     def test_full_manifest_runs_sorted_on_linux(self):
         run, errs = static_checks.discovery_plan(
             list(reversed(static_checks.TEST_MANIFEST)),
-            "Linux", "")
+            "Linux", "",
+            hotupdate_names=list(reversed(
+                static_checks.HOTUPDATE_TEST_MANIFEST)))
         self.assertEqual(errs, [])
         self.assertEqual(
-            run, sorted(static_checks.TEST_MANIFEST))
+            run,
+            [("ci", n) for n in
+             sorted(static_checks.TEST_MANIFEST)]
+            + [("hotupdate", n) for n in sorted(
+                static_checks.HOTUPDATE_TEST_MANIFEST)])
+        self.assertGreaterEqual(
+            len(run), static_checks.MIN_TOTAL_TESTS)
 
     def test_deleted_test_file_fails(self):
         names = [n for n in static_checks.TEST_MANIFEST
@@ -2524,6 +2551,137 @@ class DiscoveryGateTests(unittest.TestCase):
             p.name for p in (ROOT / "ci").glob("test_*.py"))
         self.assertEqual(
             names, sorted(static_checks.TEST_MANIFEST))
+        hot = sorted(p.name for p in
+                     (ROOT / "hotupdate").glob("test_*.py"))
+        self.assertEqual(
+            hot, sorted(static_checks.HOTUPDATE_TEST_MANIFEST))
+
+    def test_hotupdate_deleted_and_unlisted_fail(self):
+        _run, errs = static_checks.discovery_plan(
+            static_checks.TEST_MANIFEST, "Linux", "",
+            hotupdate_names=["test_hotupdate.py"])
+        self.assertTrue(errs)
+        _run, errs = static_checks.discovery_plan(
+            static_checks.TEST_MANIFEST, "Linux", "",
+            hotupdate_names=(
+                static_checks.HOTUPDATE_TEST_MANIFEST
+                + ["test_extra.py"]))
+        self.assertTrue(errs)
+        self.assertGreater(
+            static_checks.DISCOVERY_TIMEOUT_SECONDS, 0)
+
+
+
+class WorkflowAnchorTests(unittest.TestCase):
+    """Q8：numpy/node 錨點順序與繞過形狀 mutation。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.yml = (ROOT / ".github/workflows/ios.yml") \
+            .read_text()
+        cls.req = (ROOT / "ci/requirements-coreml.txt") \
+            .read_text()
+
+    def errors(self, yml):
+        return static_checks.workflow_anchor_errors(
+            yml, self.req)
+
+    def test_real_workflow_anchors_pass(self):
+        self.assertEqual(self.errors(self.yml), [])
+
+    def test_numpy_after_static_fails(self):
+        # 把 numpy 安裝行搬到 static_checks 之後（舊 P0 形狀）
+        line = next(
+            ln for ln in self.yml.splitlines()
+            if "pip install" in ln and "numpy==" in ln)
+        mutated = self.yml.replace(line + "\n", "", 1)
+        mutated = mutated.replace(
+            "          python3 ci/static_checks.py\n",
+            "          python3 ci/static_checks.py\n"
+            + line + "\n", 1)
+        self.assertTrue(self.errors(mutated))
+
+    def test_setup_node_removed_or_floating_fails(self):
+        mutated = self.yml.replace(
+            "actions/setup-node@", "actions/setup-node-x@", 1)
+        self.assertTrue(self.errors(mutated))
+        mutated = self.yml.replace(
+            'node-version: "22.14.0"', 'node-version: "22"', 1)
+        self.assertTrue(self.errors(mutated))
+
+    def test_require_node_indirection_fails(self):
+        for mutated in (
+                self.yml.replace(
+                    'REQUIRE_NODE: "1"',
+                    "REQUIRE_NODE: ${{ vars.REQUIRE_NODE }}", 1),
+                self.yml.replace(
+                    '  REQUIRE_NODE: "1"\n', "", 1)):
+            self.assertTrue(self.errors(mutated))
+
+    def test_numpy_env_indirection_and_or_true_fail(self):
+        for mutated in (
+                self.yml.replace(
+                    '"numpy==2.3.5"', '"numpy==$NUMPY_VERSION"', 1),
+                self.yml.replace(
+                    '"numpy==2.3.5"\n',
+                    '"numpy==2.3.5" || true\n', 1),
+                self.yml.replace(
+                    '"numpy==2.3.5"', '"numpy==1.26.4"', 1)):
+            self.assertTrue(self.errors(mutated))
+
+    def test_heredoc_gate_fails(self):
+        mutated = self.yml.replace(
+            "          python3 ci/static_checks.py\n",
+            "          python3 <<'PY'\n"
+            "          import subprocess\n"
+            "          PY\n"
+            "          python3 ci/static_checks.py\n", 1)
+        self.assertTrue(self.errors(mutated))
+
+
+class VerifyFalseGreenTests(unittest.TestCase):
+    """Q8：verify_models IO 語意 + verify_ipa 廉價子集。"""
+
+    def test_io_errors_fatal_matrix(self):
+        missing = ["coremltools not installed; not verified"]
+        bad = ["Models/X: output shape mismatch"]
+        self.assertFalse(
+            verify_models.io_errors_are_fatal(set(), missing))
+        self.assertTrue(verify_models.io_errors_are_fatal(
+            {"--skip-hash"}, missing))
+        self.assertTrue(
+            verify_models.io_errors_are_fatal(set(), bad))
+        self.assertTrue(verify_models.io_errors_are_fatal(
+            {"--require-io"}, missing))
+        self.assertFalse(
+            verify_models.io_errors_are_fatal(set(), []))
+
+    def test_mlmodelc_extra_file_fails(self):
+        prefix = "Payload/Pedestrian.app/"
+        names = [prefix + "YOLO26n.mlmodelc/model.mil",
+                 prefix + "YOLO26n.mlmodelc/weights/weight.bin",
+                 prefix + "YOLO26n.mlmodelc/evil.sh"]
+        errs = verify_ipa.mlmodelc_extra_errors(names, prefix)
+        self.assertEqual(len(errs), 1)
+        self.assertIn("evil.sh", errs[0])
+        self.assertEqual(verify_ipa.mlmodelc_extra_errors(
+            names[:2], prefix), [])
+
+    def test_dist_minshell_guard(self):
+        bridge = "openNativeControl"
+        self.assertTrue(static_checks.dist_minshell_errors(
+            {"version": "2026.12.21-48",
+             "minShellVersion": "0.1.3"},
+            "2026.12.21-47", "0.1.4", bridge))
+        self.assertEqual(static_checks.dist_minshell_errors(
+            {"version": "2026.12.21-48",
+             "minShellVersion": "0.1.4"},
+            "2026.12.21-47", "0.1.4", bridge), [])
+        # -47 stale（等於標記）不觸發，stale 另報
+        self.assertEqual(static_checks.dist_minshell_errors(
+            {"version": "2026.12.21-47",
+             "minShellVersion": "0.1.3"},
+            "2026.12.21-47", "0.1.4", bridge), [])
 
 
 class WorkflowBypassShapeTests(unittest.TestCase):

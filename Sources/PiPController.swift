@@ -138,6 +138,42 @@ enum PiPRoadLabelKind: Sendable, Equatable {
     case unsafe, degraded, info
 }
 
+/// PiP 能力單一真相（Q7-3）：runtime 讀回決定，
+/// profile entitlement 宣稱 App 內不可讀、明示
+/// unknown，不矛盾宣稱「須含/不需」兩說。文案檔
+/// （project.yml/Info.plist/PedestrianApp/ContentView）
+/// 須統一引用 canonicalText，見回報清單。
+struct PiPCapabilityState: Equatable, Sendable {
+    var pipSupported: Bool
+    var multitaskingSupported: Bool?
+    var multitaskingEnabledReadback: Bool?
+    /// profile 是否含 multitasking-camera-access：
+    /// runtime 無法讀回，恆 unknown 待 Howard 簽名
+    /// profile 確認，不新增 entitlement 檔。
+    var profileEntitlementClaim: String = "unknown"
+    static let canonicalText =
+        "多工相機以 runtime 讀回為準（支援/實際啟用）；"
+        + "簽名 profile 是否含 multitasking-camera-access"
+        + " entitlement App 內無法驗證，待簽名 profile"
+        + " 確認；讀回不支援或未啟用即降級暫停，"
+        + "不宣稱背景必續跑。"
+    /// 平台風險揭露（不改架構）：previewLayer hidden
+    /// ＋雷達圖冒充 video-call 內容，系統/審核可能
+    /// 停止浮窗或判定非通話用途，不保證浮起/續跑。
+    static let platformRiskDisclosureText =
+        "浮窗以視訊通話型 PiP 呈現雷達圖，相機預覽層"
+        + "隱藏不顯示；非通話用途可能被系統停止浮窗"
+        + "或審核拒絕，不保證切背景浮起或背景續跑。"
+    var summaryText: String {
+        "pipSupported=\(pipSupported)"
+            + " multitaskingSupported="
+            + "\(String(describing: multitaskingSupported))"
+            + " multitaskingEnabledReadback="
+            + "\(String(describing: multitaskingEnabledReadback))"
+            + " profileEntitlement=\(profileEntitlementClaim)"
+    }
+}
+
 /// PiP 雷達圖狀態：淺色底 BEV、自己在下方、3D 正方體。
 struct PiPRadarState: Sendable, Equatable {
     /// 車路過期短文案（引擎與 PiP 計時器共用同一句，
@@ -201,6 +237,19 @@ struct PiPRadarState: Sendable, Equatable {
     /// 計時器，車路過期只默默清段像無路）。已過期
     /// 文案/關閉為 nil（無期限不重複結算）。
     var roadExpiresAtUptime: TimeInterval? = nil
+    /// 接收 continuous 錨點（PiP updateRadar 蓋章，
+    /// 引擎可預填）：擷取時刻 updatedAtUptime 不改，
+    /// 年齡取 uptime 與 continuous 較大者，睡眠洗不
+    /// 白舊 clear/舊雷達（檢查員20 P0）。
+    var receivedContinuous: TimeInterval? = nil
+    var receivedUptime: TimeInterval? = nil
+    /// 車路期限 continuous 版（接收時換算）：
+    /// roadExpiresAtUptime 的 paired 期限。
+    var roadExpiresAtContinuous: TimeInterval? = nil
+    /// 車路精確性/距離種類（引擎接線欄位）：integer
+    /// 且 !precise 不得 info 白底（approx/range 呈現）。
+    var roadPrecise: Bool? = nil
+    var roadDistanceKind: String? = nil
 
     /// 是否帶車路內容（文案/期限/路段任一）：
     /// 關閉/精確無路為 false，stale 句不誤亮。
@@ -212,19 +261,70 @@ struct PiPRadarState: Sendable, Equatable {
     /// 運行中＋未 stale＋狀態時刻年齡在
     /// [-0.1, 1.2] 秒（缺章/明顯未來時刻非即時）。
     func isLiveAt(nowUptime: TimeInterval) -> Bool {
+        isLiveAt(nowUptime: nowUptime,
+                 nowContinuous: ContinuousClock.now())
+    }
+    func isLiveAt(nowUptime: TimeInterval,
+                  nowContinuous: TimeInterval) -> Bool {
         guard isRunning, !stale,
               let at = updatedAtUptime else { return false }
-        let age = nowUptime - at
+        var age = nowUptime - at
+        if let received = receivedContinuous,
+           let receivedUptime {
+            // paired：收到時已舊的量＋continuous 經過。
+            age = max(age, max(0, receivedUptime - at)
+                + (nowContinuous - received))
+        }
         return age >= -0.1 && age <= 1.2
+    }
+    /// paired 年齡（controller 傳入接收 uptime 時用）。
+    func ageSeconds(nowUptime: TimeInterval,
+                    nowContinuous: TimeInterval,
+                    receivedUptime: TimeInterval?) -> Double? {
+        guard let at = updatedAtUptime else { return nil }
+        var age = nowUptime - at
+        if let received = receivedContinuous,
+           let receivedUptime {
+            age = max(age, max(0, receivedUptime - at)
+                + (nowContinuous - received))
+        }
+        return age
     }
     /// 車路 stale 謂詞（draw/VO/計時器共用）：
     /// 雷達非即時或車路期限已過一律 stale，舊
     /// onRoad/距離不以新鮮色殘留。
     func roadStaleAt(nowUptime: TimeInterval) -> Bool {
-        if !isLiveAt(nowUptime: nowUptime) { return true }
-        return roadExpiresAtUptime.map {
-            nowUptime > $0
-        } ?? false
+        roadStaleAt(nowUptime: nowUptime,
+                    nowContinuous: ContinuousClock.now())
+    }
+    func roadStaleAt(nowUptime: TimeInterval,
+                     nowContinuous: TimeInterval) -> Bool {
+        if !isLiveAt(nowUptime: nowUptime,
+                     nowContinuous: nowContinuous) {
+            return true
+        }
+        if let expires = roadExpiresAtUptime,
+           nowUptime > expires { return true }
+        if let expiresCont = roadExpiresAtContinuous,
+           nowContinuous > expiresCont { return true }
+        return false
+    }
+    /// info 白底誠實判定：integer 且 !precise（或文案
+    /// 含誤差/可能/僅供參考）降 degraded，不給白底
+    /// 冒充精確單點。
+    var honestRoadLabelKind: PiPRoadLabelKind {
+        guard roadLabelKind == .info else {
+            return roadLabelKind
+        }
+        if roadDistanceKind == "integer",
+           roadPrecise != true { return .degraded }
+        let text = (roadLabel ?? "") + (roadLabelShort ?? "")
+        if text.contains("誤差") || text.contains("可能")
+            || text.contains("僅供參考")
+            || text.contains("?") {
+            return .degraded
+        }
+        return .info
     }
 }
 
@@ -426,15 +526,27 @@ final class PiPController: NSObject {
     /// 即過期自降級。
     private var warningText = "等待偵測"
     private var warningLevel: WarningLevel = .degraded
-    /// 最近一次有效 updateWarning（或 arm 重置）的時刻；
-    /// 過期計時器以此判定。空字串拒絕不刷新此值。
-    private var lastWarningAt: Date?
+    /// 最近一次有效 updateWarning（或 arm 重置）的
+    /// paired anchor（uptime＋continuous）：過期以
+    /// 年齡較大者判定，睡眠/wall 跳動不洗白舊 clear。
+    /// 空字串拒絕不刷新此值。
+    private var lastWarningAnchor: PairedFreshnessAnchor?
+    private func stampWarningAnchor() {
+        let uptime = ProcessInfo.processInfo.systemUptime
+        lastWarningAnchor = PairedFreshnessAnchor(
+            captureUptime: uptime, receivedUptime: uptime,
+            receivedContinuous: ContinuousClock.now())
+    }
+    /// 橫幅年齡（uptime/continuous 取大）；無錨點 inf。
+    var warningAgeS: Double {
+        lastWarningAnchor?.ageSecondsNow() ?? .infinity
+    }
     /// 橫幅已過期自降級（下一次有效 updateWarning 清除）。
     private(set) var warningIsExpired = false
     private var warningExpiryTask: Task<Void, Never>?
     /// 節流狀態：上次實際套用 UI 的時刻/等級，與合併中
     /// 待尾緣套用的最新文案。
-    private var lastAppliedWarningAt = Date.distantPast
+    private var lastAppliedWarningUptime: TimeInterval = -1e9
     private var lastAppliedWarningLevel: WarningLevel = .degraded
     private var pendingWarning: (text: String, level: WarningLevel)?
     private var warningThrottleTask: Task<Void, Never>?
@@ -480,6 +592,156 @@ final class PiPController: NSObject {
     private var lastAnchorReady: Bool?
     private var anchorLossTask: Task<Void, Never>?
 
+    /// anchor 遮擋原因（誠實 log/診斷）：sheet 降 alpha、
+    /// 祖先 hidden、無 window、bounds 空/出窗、本體
+    /// alpha 非 1。ready 判定含遮擋，不假 armed。
+    private(set) var anchorOcclusionReason: String?
+    /// armingPending placeholder watchdog：只在
+    /// pipEnabled && armingPending 未逾時存在，逾時
+    /// 移除（隱藏 anchor）不永久佔位。
+    private var armingPendingSinceContinuous: TimeInterval?
+    private var armingPlaceholderTask: Task<Void, Never>?
+    static let armingPlaceholderTimeoutS: TimeInterval = 10
+    private(set) var armingPlaceholderExpired = false
+
+    override init() {
+        super.init()
+        // 喚醒先失效（Q7-2）：回前景先以 continuous
+        // 年齡結算舊橫幅/雷達，新鮮幀到達才解除，
+        // 不閃現舊綠色。引擎新幀隨後覆寫。
+        let center = NotificationCenter.default
+        for name in [UIApplication
+                .willEnterForegroundNotification,
+                     UIApplication
+                .didBecomeActiveNotification] {
+            center.addObserver(
+                forName: name, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.reevaluateFreshnessOnWake()
+                }
+            }
+        }
+    }
+
+    /// 喚醒結算：橫幅 paired 年齡過期先蓋過期文案；
+    /// 雷達/車路過期先 stale。無 slot 亦更新狀態，
+    /// 下次 arm 不回放舊 clear。
+    func reevaluateFreshnessOnWake() {
+        if isWarningStale(), !warningIsExpired {
+            expireWarning()
+            return
+        }
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let nowContinuous = ContinuousClock.now()
+        if !radarState.isLiveAt(nowUptime: nowUptime,
+                                nowContinuous: nowContinuous),
+           !radarState.stale {
+            expireRadar()
+        } else if radarState.roadStaleAt(
+            nowUptime: nowUptime,
+            nowContinuous: nowContinuous),
+            radarState.hasRoadContent,
+            radarState.roadExpiresAtUptime != nil
+                || radarState.roadExpiresAtContinuous != nil {
+            expireRoad()
+        }
+        scheduleWarningExpiryIfNeeded()
+    }
+
+    /// 能力單一真相（runtime 讀回由引擎/CameraSession
+    /// 傳入；profile 宣稱 unknown）。
+    func capabilityState(
+        multitaskingSupported: Bool?,
+        multitaskingEnabledReadback: Bool?)
+        -> PiPCapabilityState {
+        PiPCapabilityState(
+            pipSupported: AVPictureInPictureController
+                .isPictureInPictureSupported(),
+            multitaskingSupported: multitaskingSupported,
+            multitaskingEnabledReadback:
+                multitaskingEnabledReadback)
+    }
+
+    /// armingPending 登記（引擎/Q1 接線）：pipEnabled
+    /// 且 pending 才保留 placeholder 並起 watchdog；
+    /// 關閉/武裝完成即移除登記。逾時隱藏 anchor、
+    /// 發 possibleChanged(false)，不永久佔 anchor。
+    func setArmingPending(_ pending: Bool,
+                          pipEnabled: Bool) {
+        if pending, pipEnabled {
+            if armingPendingSinceContinuous == nil {
+                armingPendingSinceContinuous =
+                    ContinuousClock.now()
+                armingPlaceholderExpired = false
+                scheduleArmingPlaceholderWatchdog()
+            }
+        } else {
+            armingPendingSinceContinuous = nil
+            armingPlaceholderTask?.cancel()
+            armingPlaceholderTask = nil
+            if !pipEnabled {
+                anchorView.isHidden = true
+                shared.setAnchorVisible(false)
+                lastAnchorReady = false
+            }
+        }
+    }
+
+    private func scheduleArmingPlaceholderWatchdog() {
+        armingPlaceholderTask?.cancel()
+        armingPlaceholderTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(
+                Self.armingPlaceholderTimeoutS * 1e9))
+            guard let self, !Task.isCancelled,
+                  self.armingPendingSinceContinuous != nil,
+                  self.current == nil else { return }
+            self.armingPlaceholderExpired = true
+            self.armingPendingSinceContinuous = nil
+            self.armingPlaceholderTask = nil
+            self.anchorView.isHidden = true
+            self.shared.setAnchorVisible(false)
+            self.lastAnchorReady = false
+            self.anchorOcclusionReason =
+                "armingPlaceholderTimeout"
+            if self.currentGeneration > 0 {
+                self.notify(Event(
+                    generation: self.currentGeneration,
+                    kind: .possibleChanged(false)))
+            }
+        }
+    }
+
+    /// 診斷 log 欄位（Q7-6）：pipPhase/possible/
+    /// anchorReady/遮擋/age uptime+continuous/
+    /// generation/sheet（欄位先備 Q1 傳入）。
+    func diagnosticText(sheetPresented: Bool? = nil,
+                        appState: String? = nil) -> String {
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let nowContinuous = ContinuousClock.now()
+        let radarAge = radarState.ageSeconds(
+            nowUptime: nowUptime,
+            nowContinuous: nowContinuous,
+            receivedUptime: radarState.receivedUptime)
+        return "pip gen=\(currentGeneration)"
+            + " armed=\(isArmed) active=\(isActive)"
+            + " possible=\(isPossible)"
+            + " anchorReady=\(isAnchorReady)"
+            + " occlusion=\(anchorOcclusionReason ?? "-")"
+            + " warningAgeCont="
+            + String(format: "%.2f", warningAgeS)
+            + " radarAgeCont="
+            + (radarAge.map {
+                String(format: "%.2f", $0) } ?? "-")
+            + " radarStale=\(radarState.stale)"
+            + " armingPending="
+            + "\(armingPendingSinceContinuous != nil)"
+            + " sheet="
+            + "\(sheetPresented.map { "\($0)" } ?? "-")"
+            + " appState=\(appState ?? "-")"
+            + " " + AppLifecycleEpoch.shared.diagnosticText
+    }
+
     var isArmed: Bool { current != nil }
     var isActive: Bool { current?.pip.isPictureInPictureActive ?? false }
     /// 系統目前判定能否浮起（未武裝為 false）。僅供查詢，
@@ -522,14 +784,14 @@ final class PiPController: NSObject {
             warningText = Self.expiredWarningText
             warningLevel = .degraded
             warningIsExpired = true
-            lastAppliedWarningAt = Date()
+            lastAppliedWarningUptime = ProcessInfo.processInfo.systemUptime
             lastAppliedWarningLevel = .degraded
             applyWarningToSlots(text: warningText, level: .degraded)
             scheduleWarningExpiryIfNeeded()
             return
         }
 
-        lastWarningAt = Date()
+        stampWarningAnchor()
         warningIsExpired = false
         scheduleWarningExpiryIfNeeded()
 
@@ -542,15 +804,15 @@ final class PiPController: NSObject {
         warningText = text
         warningLevel = level
 
-        let now = Date()
+        let now = ProcessInfo.processInfo.systemUptime
         let levelChanged = level != lastAppliedWarningLevel
-        let elapsed = now.timeIntervalSince(lastAppliedWarningAt)
+        let elapsed = now - lastAppliedWarningUptime
         if levelChanged || elapsed >= Self.warningThrottleInterval {
             pendingWarning = nil
             warningThrottleTask?.cancel()
             warningThrottleTask = nil
             applyWarningToSlots(text: text, level: level)
-            lastAppliedWarningAt = now
+            lastAppliedWarningUptime = now
             lastAppliedWarningLevel = level
         } else {
             // 同等級文案高頻變化：合併，尾緣套用最新值。
@@ -568,7 +830,26 @@ final class PiPController: NSObject {
     /// 幀 draw/VO 一律非即時。之後 1.2 秒無新雷達
     /// 幀，過期計時器自行把雷達打回 stale。
     func updateRadar(_ state: PiPRadarState) {
-        let stamped = state
+        var stamped = state
+        // paired anchor 蓋章：只記接收雙時鐘，不改
+        // 擷取時刻 updatedAtUptime（舊幀收到時已舊的
+        // 量保留在年齡計算）。road 期限換算 continuous。
+        let receivedUptime =
+            ProcessInfo.processInfo.systemUptime
+        let receivedContinuous = ContinuousClock.now()
+        if stamped.receivedContinuous == nil {
+            stamped.receivedContinuous = receivedContinuous
+            stamped.receivedUptime = receivedUptime
+        }
+        if stamped.roadExpiresAtContinuous == nil,
+           let expires = stamped.roadExpiresAtUptime {
+            stamped.roadExpiresAtContinuous =
+                (stamped.receivedContinuous
+                    ?? receivedContinuous)
+                + (expires
+                   - (stamped.receivedUptime
+                      ?? receivedUptime))
+        }
         radarState = stamped
         current?.callVC.applyRadar(stamped)
         retiring?.callVC.applyRadar(stamped)
@@ -631,8 +912,13 @@ final class PiPController: NSObject {
         guard let window = readyAnchorWindow() else {
             shared.setAnchorVisible(false)
             lastAnchorReady = false
+            // placeholder 只在 armingPending 未逾時
+            // 存在：起 watchdog，逾時移除不永久佔位。
+            setArmingPending(true, pipEnabled: true)
             return .anchorNotReady
         }
+        setArmingPending(false, pipEnabled: true)
+        anchorOcclusionReason = nil
         shared.setAnchorVisible(true)
         lastAnchorReady = true
         rebuildAnchorAncestorObservations()
@@ -651,11 +937,11 @@ final class PiPController: NSObject {
         warningText = "等待偵測"
         warningLevel = .degraded
         warningIsExpired = false
-        lastWarningAt = Date()
+        stampWarningAnchor()
         pendingWarning = nil
         warningThrottleTask?.cancel()
         warningThrottleTask = nil
-        lastAppliedWarningAt = Date()
+        lastAppliedWarningUptime = ProcessInfo.processInfo.systemUptime
         lastAppliedWarningLevel = .degraded
 
         previewLayerCreated = true
@@ -767,7 +1053,7 @@ final class PiPController: NSObject {
         } else {
             slot.callVC.applyWarning(text: warningText,
                                      level: warningLevel)
-            lastAppliedWarningAt = Date()
+            lastAppliedWarningUptime = ProcessInfo.processInfo.systemUptime
             lastAppliedWarningLevel = warningLevel
             scheduleWarningExpiryIfNeeded()
         }
@@ -789,13 +1075,30 @@ final class PiPController: NSObject {
     /// 關閉 PiP 功能時呼叫端自行 detachPreviewLayer。
     @discardableResult
     func disarm() -> DisarmResult {
-        // disarm residue：車路欄位立即打 stale 直到
-        // 下一輪首幀，收窗/釋放期間舊距離不殘留。
-        if radarState.hasRoadContent {
-            markRoadStale()
-            current?.callVC.applyRadar(radarState)
-            retiring?.callVC.applyRadar(radarState)
-        }
+        setArmingPending(false, pipEnabled: true)
+        // disarm residue 全清：舊 warning/obstacles 不
+        // 殘留到收窗期間或下一輪；車路打 stale 保留
+        // 語意（不默默消失像無路），其餘清障礙/閘門。
+        let hadRoad = radarState.hasRoadContent
+        radarState.obstacles = []
+        radarState.isRunning = false
+        radarState.stale = true
+        radarState.gateReady = false
+        radarState.coverageReady = false
+        radarState.visiblePolygon = []
+        radarState.leftWallM = nil
+        radarState.rightWallM = nil
+        if hadRoad { markRoadStale() }
+        current?.callVC.applyRadar(radarState)
+        retiring?.callVC.applyRadar(radarState)
+        pendingWarning = nil
+        warningThrottleTask?.cancel()
+        warningThrottleTask = nil
+        warningText = "等待偵測"
+        warningLevel = .degraded
+        warningIsExpired = false
+        applyWarningToSlots(text: warningText,
+                            level: .degraded)
         guard let slot = current else {
             if let retiring {
                 if retiring.retiringTimedOut {
@@ -836,11 +1139,21 @@ final class PiPController: NSObject {
     @discardableResult
     func refreshPausedCard() -> Bool {
         guard current != nil || retiring != nil else { return false }
-        // 雷達同步暫停：只換橫幅會留下即時藍帶/障礙冒充
-        // 保護中（且 updateWarning 刷新橫幅 timestamp，
-        // 過期兜底還被延後）。清障礙/牆/路面、關閘門，
-        // 與橫幅同幀套用到 current/retiring 兩窗。
+        // 雷達同步暫停：清障礙/牆/藍帶、關閘門；車路
+        // 語意與 stale-retain 一致——有車路內容打
+        // stale 保留過期句，不整包清空像無路/關閉。
+        let hadRoad = radarState.hasRoadContent
         radarState = PiPRadarState()
+        if hadRoad {
+            radarState.roadLabel =
+                PiPRadarState.roadStaleLabel
+            radarState.roadLabelShort =
+                "⚠ 車路過期·未提示≠無路"
+            radarState.roadFullText =
+                "前方車路：資料過期，雷達顯示維持 "
+                + "6 公尺，未提示不代表無路口"
+            radarState.roadLabelKind = .degraded
+        }
         current?.callVC.applyRadar(radarState)
         retiring?.callVC.applyRadar(radarState)
         updateWarning(text: "偵測已暫停", level: .degraded)
@@ -856,9 +1169,7 @@ final class PiPController: NSObject {
     }
 
     private func isWarningStale() -> Bool {
-        guard let lastWarningAt else { return true }
-        return Date().timeIntervalSince(lastWarningAt)
-            > Self.warningExpiryInterval
+        warningAgeS > Self.warningExpiryInterval
     }
 
     /// 過期計時器（單一常駐檢查任務）：橫幅與雷達各有
@@ -888,31 +1199,38 @@ final class PiPController: NSObject {
                     self.warningExpiryTask = nil
                     return
                 }
-                let now = Date()
                 let nowUptime =
                     ProcessInfo.processInfo.systemUptime
-                // 橫幅期限：已過期者無期限（不重複結算）。
+                let nowContinuous = ContinuousClock.now()
+                // 橫幅期限（paired 年齡）：已過期者無期限。
                 let warningRemaining: TimeInterval =
                     self.warningIsExpired ? .infinity
-                    : self.lastWarningAt.map {
-                        Self.warningExpiryInterval
-                            - now.timeIntervalSince($0)
-                    } ?? 0
-                // 雷達期限：已 stale/無時刻者無期限。
+                    : Self.warningExpiryInterval
+                        - self.warningAgeS
+                // 雷達期限（paired 年齡取大）：已 stale/
+                // 無時刻者無期限。睡眠後 timer 醒來以
+                // continuous 年齡立即結算，不洗白。
                 let radarRemaining: TimeInterval
                 if !self.radarState.stale,
-                   let radarAt = self.radarState
-                       .updatedAtUptime {
-                    radarRemaining = Self.warningExpiryInterval
-                        - (nowUptime - radarAt)
+                   let age = self.radarState.ageSeconds(
+                    nowUptime: nowUptime,
+                    nowContinuous: nowContinuous,
+                    receivedUptime:
+                        self.radarState.receivedUptime) {
+                    radarRemaining =
+                        Self.warningExpiryInterval - age
                 } else {
                     radarRemaining = .infinity
                 }
-                // 車路期限：已過期文案/關閉（nil）無期限。
-                let roadRemaining: TimeInterval =
+                // 車路期限（uptime/continuous 較早者）。
+                let roadRemaining: TimeInterval = min(
                     self.radarState.roadExpiresAtUptime.map {
                         $0 - nowUptime
-                    } ?? .infinity
+                    } ?? .infinity,
+                    self.radarState
+                        .roadExpiresAtContinuous.map {
+                            $0 - nowContinuous
+                        } ?? .infinity)
                 if warningRemaining <= 0 {
                     self.warningExpiryTask = nil
                     self.expireWarning()
@@ -972,6 +1290,7 @@ final class PiPController: NSObject {
             + "未提示不代表無路口"
         radarState.roadLabelKind = .degraded
         radarState.roadExpiresAtUptime = nil
+        radarState.roadExpiresAtContinuous = nil
         radarState.roadSegments = []
         radarState.roadRangeM = 6
     }
@@ -999,7 +1318,7 @@ final class PiPController: NSObject {
         warningText = Self.expiredWarningText
         warningLevel = .degraded
         warningIsExpired = true
-        lastAppliedWarningAt = Date()
+        lastAppliedWarningUptime = ProcessInfo.processInfo.systemUptime
         lastAppliedWarningLevel = .degraded
         applyWarningToSlots(text: warningText, level: .degraded)
         radarState.stale = true
@@ -1012,10 +1331,17 @@ final class PiPController: NSObject {
 
     private func scheduleWarningThrottleFlush(after delay: TimeInterval) {
         guard warningThrottleTask == nil else { return }
+        let lifecycle = AppLifecycleEpoch.shared.current
         warningThrottleTask = Task { @MainActor [weak self] in
             try? await Task.sleep(
                 nanoseconds: UInt64(max(delay, 0) * 1_000_000_000))
-            guard let self, !Task.isCancelled else { return }
+            guard let self, !Task.isCancelled,
+                  AppLifecycleEpoch.shared
+                    .isCurrent(lifecycle),
+                  !self.isWarningStale() else {
+                self?.warningThrottleTask = nil
+                return
+            }
             self.warningThrottleTask = nil
             guard let pending = self.pendingWarning,
                   !self.warningIsExpired,
@@ -1024,7 +1350,7 @@ final class PiPController: NSObject {
             self.pendingWarning = nil
             self.applyWarningToSlots(text: pending.text,
                                      level: pending.level)
-            self.lastAppliedWarningAt = Date()
+            self.lastAppliedWarningUptime = ProcessInfo.processInfo.systemUptime
             self.lastAppliedWarningLevel = pending.level
         }
     }
@@ -1125,17 +1451,32 @@ final class PiPController: NSObject {
                          kind: .possibleChanged(false)))
         }
         guard let slot = current, !isBusy(slot) else { return }
+        // alpha 遮擋（sheet 降 alpha）只誠實標
+        // possible=false＋log，不拆除已武裝：sheet
+        // 關閉恢復可見即可浮起；hidden/無 window/
+        // bounds 消失才走拆除寬限。
+        if anchorOcclusionReason == "ancestorAlpha"
+            || anchorOcclusionReason == "anchorAlpha" {
+            return
+        }
         let generation = slot.generation
+        let lifecycle = AppLifecycleEpoch.shared.current
         anchorLossTask?.cancel()
         anchorLossTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(
                 Self.anchorLossGraceInterval * 1_000_000_000))
-            guard let self, !Task.isCancelled else { return }
+            guard let self, !Task.isCancelled,
+                  AppLifecycleEpoch.shared
+                    .isCurrent(lifecycle) else { return }
             self.anchorLossTask = nil
             guard let slot = self.current,
                   slot.generation == generation,
                   !self.isBusy(slot),
-                  self.readyAnchorWindow() == nil else { return }
+                  self.readyAnchorWindow() == nil,
+                  self.anchorOcclusionReason
+                    != "ancestorAlpha",
+                  self.anchorOcclusionReason
+                    != "anchorAlpha" else { return }
             self.releaseSlot(slot, notifyDisarmed: true)
             self.shared.setAnchorVisible(false)
             self.lastAnchorReady = false
@@ -1160,16 +1501,38 @@ final class PiPController: NSObject {
     /// 尺寸非零，且 anchor 在 window 座標的矩形與
     /// window bounds 有交集（未被移出畫面）。
     private func readyAnchorWindow() -> UIWindow? {
-        guard let window = anchorView.window,
-              !anchorView.bounds.isEmpty else { return nil }
+        // chip 本體 alpha 須為 1（sheet 降 alpha 由
+        // Q1 在祖先層做）；祖先累乘 <0.5 視為被遮擋
+        // （sheet 壓制 0.18 不得假 ready），誠實 log
+        // 原因。正常 chip 祖先 opacity 0.92 通過。
+        guard let window = anchorView.window else {
+            anchorOcclusionReason = "noWindow"
+            return nil
+        }
+        guard !anchorView.bounds.isEmpty else {
+            anchorOcclusionReason = "emptyBounds"
+            return nil
+        }
+        guard anchorView.alpha >= 0.99 else {
+            anchorOcclusionReason = "anchorAlpha"
+            return nil
+        }
         var effectiveAlpha: CGFloat = 1
         var view: UIView? = anchorView
         while let current = view {
-            if current.isHidden || current.bounds.isEmpty {
+            if current.isHidden {
+                anchorOcclusionReason = "hidden"
+                return nil
+            }
+            if current.bounds.isEmpty {
+                anchorOcclusionReason = "emptyBounds"
                 return nil
             }
             effectiveAlpha *= current.alpha
-            if effectiveAlpha <= 0.01 { return nil }
+            if effectiveAlpha < 0.5 {
+                anchorOcclusionReason = "ancestorAlpha"
+                return nil
+            }
             view = current.superview
         }
         let rectInWindow = anchorView.convert(anchorView.bounds,
@@ -1177,7 +1540,11 @@ final class PiPController: NSObject {
         let visibleRect = rectInWindow.intersection(window.bounds)
         guard !visibleRect.isNull,
               visibleRect.width > 0,
-              visibleRect.height > 0 else { return nil }
+              visibleRect.height > 0 else {
+            anchorOcclusionReason = "outsideWindow"
+            return nil
+        }
+        anchorOcclusionReason = nil
         return window
     }
 
@@ -1520,14 +1887,15 @@ extension PiPController: AVPictureInPictureControllerDelegate {
         }
     }
 
-    // 首編驗證點：completionHandler 的 @Sendable 標註須與
-    // SDK 協定簽名相容（協定未標 @Sendable 時 witness 可能
-    // 被拒）；若首編報錯，移除 @Sendable 即可，邏輯不變
-    // （同步呼叫、不捕捉隔離狀態）。
+    // SDK 協定簽名無 @Sendable（ObjC 匯入）：witness
+    // 須與協定完全一致，標 @Sendable 在 Swift 5 語言
+    // 模式（SWIFT_VERSION 5.0）+ warnings-as-errors
+    // 下可能被拒（檢查員1 P1）。同步呼叫、不捕捉
+    // 隔離狀態，移除標註邏輯不變。
     nonisolated func pictureInPictureController(
         _ controller: AVPictureInPictureController,
         restoreUserInterfaceForPictureInPictureStopWithCompletionHandler
-        completionHandler: @escaping @Sendable (Bool) -> Void) {
+        completionHandler: @escaping (Bool) -> Void) {
         // 使用者點 PiP 窗回 App：anchor 即時在 window 內
         // 且祖先鏈可見才誠實回 true（介面在，偵測狀態由
         // 引擎決定）；anchor 已消失/不可見回 false，不
@@ -1636,7 +2004,7 @@ private final class PiPVideoCallViewController:
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = UIColor(red: 0.914, green: 0.922, blue: 0.933, alpha: 1)
+        view.backgroundColor = UIColor(red: 0.851, green: 0.875, blue: 0.902, alpha: 1) // #D9DFE6 雷達島（與 Web 同階）
         view.isOpaque = true
 
         // 預覽層全屏墊底（frame 在 viewDidLayoutSubviews
@@ -1896,10 +2264,12 @@ struct PiPRadarLayout: Equatable {
     var capsuleRect: CGRect? = nil
     var legendRect: CGRect? = nil
     var capRect: CGRect? = nil
-    /// 全部 reserve 矩形（placedLabels 初始登記）。
+    var blindRect: CGRect? = nil
+    /// 全部 reserve 矩形（placedLabels 初始登記，
+    /// 含 legend/blind 廉價子集）。
     var reserveRects: [CGRect] {
         [tiltRect, corridorRect, capsuleRect,
-         legendRect, capRect].compactMap { $0 }
+         legendRect, capRect, blindRect].compactMap { $0 }
     }
     static func compute(
         width w: CGFloat, height h: CGFloat,
@@ -1908,7 +2278,9 @@ struct PiPRadarLayout: Equatable {
         capsuleTextSize: CGSize?,
         capsulePadX: CGFloat, capsulePadY: CGFloat,
         legendTextSize: CGSize?,
-        capSize: CGSize?, capTopY: CGFloat)
+        capSize: CGSize?, capTopY: CGFloat,
+        blindTextSize: CGSize? = nil,
+        blindOrigin: CGPoint? = nil)
         -> PiPRadarLayout {
         func clampRect(_ x: CGFloat, _ y: CGFloat,
                        _ rw: CGFloat, _ rh: CGFloat)
@@ -1978,13 +2350,31 @@ struct PiPRadarLayout: Equatable {
         if let size = legendTextSize {
             let lw = size.width + 8
             let lh = size.height + 7
-            legend = clampRect(w - 8 - lw, h - 4 - lh,
-                               lw, lh)
+            var rect = clampRect(w - 8 - lw, h - 4 - lh,
+                                 lw, lh)
+            // legend 避 cap/corridor/capsule：相撞上移
+            // 至 blocker 上方（clamp 保不超窗）。
+            for _ in 0..<3 {
+                let blockers = [cap, corridor, capsule]
+                    .compactMap { $0 }
+                    .filter { rect.intersects($0) }
+                guard let highest = blockers
+                    .map({ $0.minY }).min() else { break }
+                rect = clampRect(w - 8 - lw,
+                                 highest - lh - 4, lw, lh)
+            }
+            legend = rect
+        }
+        var blind: CGRect? = nil
+        if let size = blindTextSize,
+           let origin = blindOrigin {
+            blind = clampRect(origin.x, origin.y,
+                              size.width, size.height)
         }
         return PiPRadarLayout(
             tiltRect: tilt, corridorRect: corridor,
             capsuleRect: capsule, legendRect: legend,
-            capRect: cap)
+            capRect: cap, blindRect: blind)
     }
 }
 
@@ -2005,10 +2395,25 @@ private final class PiPRadarView: UIView {
     /// 過期時加。未過期帶 roadFullText 全文（完整
     /// 區間/側邊/降級原因），膠囊短句只是縮寫。
     /// 只在標籤變化時寫，避免每幀重設打斷 VO。
+    private var lastAnnouncedLive: Bool?
     private func refreshAccessibilityLabel() {
         let now = ProcessInfo.processInfo.systemUptime
-        let live = state.isLiveAt(nowUptime: now)
-        let roadStale = state.roadStaleAt(nowUptime: now)
+        let nowContinuous = ContinuousClock.now()
+        let live = state.isLiveAt(
+            nowUptime: now, nowContinuous: nowContinuous)
+        let roadStale = state.roadStaleAt(
+            nowUptime: now, nowContinuous: nowContinuous)
+        // VO freshness 變化主動播報（不只 didSet
+        // label）：live↔stale 轉移且 VO 開啟時公告。
+        if let last = lastAnnouncedLive, last != live,
+           UIAccessibility.isVoiceOverRunning {
+            UIAccessibility.post(
+                notification: .announcement,
+                argument: live
+                    ? "雷達結果恢復即時，仍請自己看路"
+                    : "雷達結果已過期，前方未知，請停下確認")
+        }
+        lastAnnouncedLive = live
         var label: String
         if !live {
             label = "雷達圖：未偵測或結果已過期，前方未知"
@@ -2045,7 +2450,7 @@ private final class PiPRadarView: UIView {
     }
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundColor = UIColor(red: 0.914, green: 0.922, blue: 0.933, alpha: 1)
+        backgroundColor = UIColor(red: 0.851, green: 0.875, blue: 0.902, alpha: 1) // #D9DFE6 雷達島（與 Web 同階）
         isOpaque = true
         contentMode = .redraw
         isAccessibilityElement = true
@@ -2199,11 +2604,27 @@ private final class PiPRadarView: UIView {
         return inside
     }
 
+    /// 短語安全 token 保留判定：全文含 side 方向/
+    /// uncertainty/行動 token 時短語須同含，否則
+    /// 不可換用（截斷 token＝假精確/丟方向）。
+    static func shortPreservesSafetyTokens(
+        full: String, short: String) -> Bool {
+        let tokens = ["左緣", "右緣", "側緣", "誤差",
+                      "可能", "僅供參考", "約", "留意",
+                      "看車", "去設定", "未提示≠無路",
+                      "腳邊"]
+        for token in tokens
+        where full.contains(token) && !short.contains(token) {
+            return false
+        }
+        return true
+    }
+
     override func draw(_ rect: CGRect) {
         guard let ctx = UIGraphicsGetCurrentContext() else { return }
         let w = bounds.width, h = bounds.height
         // 淺色底先畫：任何窗尺寸都不留空白（第 6 項）。
-        ctx.setFillColor(UIColor(red: 0.914, green: 0.922, blue: 0.933, alpha: 1).cgColor)
+        ctx.setFillColor(UIColor(red: 0.851, green: 0.875, blue: 0.902, alpha: 1) // #D9DFE6 雷達島（與 Web 同階）.cgColor)
         ctx.fill(bounds)
         guard w > 40, h > 40 else { return }
         // 新鮮度共用謂詞（draw/VO/計時器同源，單調
@@ -2211,9 +2632,13 @@ private final class PiPRadarView: UIView {
         // 回復首幀，road 過期或雷達非即時即縮回 6m
         // 不畫舊路段、文案改過期句，不靠計時器先跑。
         let nowUptime = ProcessInfo.processInfo.systemUptime
-        let live = state.isLiveAt(nowUptime: nowUptime)
+        let nowContinuous = ContinuousClock.now()
+        let live = state.isLiveAt(
+            nowUptime: nowUptime,
+            nowContinuous: nowContinuous)
         let roadStale = state.roadStaleAt(
-            nowUptime: nowUptime)
+            nowUptime: nowUptime,
+            nowContinuous: nowContinuous)
         let rangeM = !roadStale
             && state.roadRangeM == 10 ? 10.0 : 6.0
         // 視覺偵測上限 6m（P0 假覆蓋）：rangeM=10 只為
@@ -2348,7 +2773,7 @@ private final class PiPRadarView: UIView {
             }
         }
         let legendText: String? = roadDrawn ? {
-            var parts = ["灰=車路"]
+            var parts = ["深灰面=車路"]
             if drawnEdgeGrades.contains(0) {
                 parts.append("深邊=近邊")
             }
@@ -2406,7 +2831,7 @@ private final class PiPRadarView: UIView {
                 ? "⚠ 車路過期·未提示≠無路" : nil)
             : state.roadLabelShort
         let capsuleKind: PiPRoadLabelKind = roadStale
-            ? .degraded : state.roadLabelKind
+            ? .degraded : state.honestRoadLabelKind
         var capsuleText = capsuleFull
         var capsuleFit: (size: CGSize, font: CGFloat)? = nil
         if let full = capsuleFull {
@@ -2414,7 +2839,12 @@ private final class PiPRadarView: UIView {
             var fit = fitted(full, base: 12 * uiScale,
                              bold: true, maxWidth: .infinity)
             if fit.size.width > maxTextW,
-               let short = capsuleShort, short != full {
+               let short = capsuleShort, short != full,
+               Self.shortPreservesSafetyTokens(
+                   full: full, short: short) {
+                // 短語保留 side 方向＋uncertainty token
+                // 才可換用（小窗常態）；丟 token 的短語
+                // 不用，改縮字顯示全文，不截斷語意。
                 capsuleText = short
                 fit = fitted(short, base: 12 * uiScale,
                              bold: true, maxWidth: .infinity)
@@ -2436,6 +2866,17 @@ private final class PiPRadarView: UIView {
             fitted($0, base: 12 * uiScale, bold: true,
                    maxWidth: w - 16)
         }
+        // blind 標籤 reserve（廉價子集）：以盲區前緣
+        // 估計位置登記，障礙標籤避讓不蓋盲區說明。
+        let blindTextEstimate: String? =
+            (live && blindM.isFinite && blindM > 0
+             && blindM < 90)
+            ? String(format: "近盲區約 %.1fm", blindM)
+            : nil
+        let blindFit = blindTextEstimate.map {
+            fitted($0, base: 11 * uiScale, bold: true,
+                   maxWidth: w - 16)
+        }
         let layout = PiPRadarLayout.compute(
             width: w, height: h,
             bannerHeight: bannerHeight, uiScale: uiScale,
@@ -2446,7 +2887,13 @@ private final class PiPRadarView: UIView {
             capsulePadY: capsulePadY,
             legendTextSize: legendFit?.size,
             capSize: capFit?.size,
-            capTopY: egoY - 6 * scale - 28 * uiScale)
+            capTopY: egoY - 6 * scale - 28 * uiScale,
+            blindTextSize: blindFit?.size,
+            blindOrigin: blindFit.map { _ in
+                CGPoint(x: egoX + 10 * uiScale,
+                        y: egoY - blindM * scale
+                            + 6 * uiScale)
+            })
         placedLabels = layout.reserveRects
         // 統一堆疊序（同 bridge.js 2D/3D）：地面底/暗區
         // → 路面（≤6m 深、6–10m 淡）→ 近盲區 → 藍帶 →

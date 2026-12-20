@@ -600,6 +600,11 @@ class ThinBoxDimsTest(unittest.TestCase):
     def test_js_extracted_matches(self):
         node = shutil.which("node")
         if not node:
+            # REQUIRE_NODE=1（CI/discovery）缺 node 是 fail，
+            # 不得 skip 假綠；本地無旗標才 skip。
+            import os
+            if os.environ.get("REQUIRE_NODE") == "1":
+                self.fail("REQUIRE_NODE=1 but node not in PATH")
             self.skipTest("node unavailable")
         js = (ROOT / "WebUI/bridge.js").read_text()
         start = js.index("function thinBoxDims(o) {")
@@ -680,6 +685,161 @@ class SourceContractTest(unittest.TestCase):
         self.assertIn("eye = [0, 10.0, 2.8]", js)
         self.assertIn("speedChip", js)
         self.assertNotIn("g.cube(", js)
+
+
+
+
+class Q5CoverageContractTest(unittest.TestCase):
+    """Q5 警告隔離/綠色/覆蓋鏡像與契約。
+
+    低高度假綠、roll fallback、coverageReady
+    條件、degraded id 去重/排序、side caution
+    附降級、pill ⚠ 原因詞與 incompleteRelevant。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.engine = (ROOT / "Sources/WarningEngine.swift").read_text()
+        cls.geometry = (ROOT / "Sources/Geometry.swift").read_text()
+        cls.bridge = (ROOT / "Sources/WebBridge.swift").read_text()
+        cls.depth = (ROOT / "Sources/DepthEstimator.swift").read_text()
+
+    def test_low_height_no_green_mirror(self):
+        # 俯角守衛導出：d_max = h/tan(8°)，不寫死
+        # 固定高度門檻；0.6/0.8m 皆覆蓋不到 6m。
+        for h, expect_max in ((0.6, 4.27), (0.8, 5.69),
+                              (1.1, 7.83)):
+            d_max = h / math.tan(math.radians(8))
+            self.assertAlmostEqual(d_max, expect_max, places=2)
+        self.assertLess(0.8 / math.tan(math.radians(8)), 6.0)
+        self.assertLess(0.6 / math.tan(math.radians(8)), 6.0)
+        # 覆蓋平面 1.2 起每 0.6 至 6、±0.6m
+        self.assertIn("coveragePlanesM", self.geometry)
+        self.assertIn("1.2, 1.8, 2.4, 3.0, 3.6, 4.2, 4.8, 5.4, 6.0",
+                      self.geometry)
+        self.assertIn("coverageHalfWidthM", self.geometry)
+        # publish 幾何覆蓋不足擋綠文案講最遠可評估+處置
+        for needle in ("最遠可評估距離約", "不給綠燈/實心藍帶",
+                       "請提高手機", "no-green"):
+            self.assertIn(needle, self.engine)
+
+    def test_roll_fallback_blocked_by_depression_guard(self):
+        # visibleLatRangeM 俯角守衛堵 roll 邊界交線
+        self.assertIn("minGroundDepressionDeg", self.geometry)
+        self.assertIn("config.safePhoneHeightM", self.geometry)
+        self.assertIn("tan(Self.minGroundDepressionDeg",
+                      self.geometry)
+        # 不放寬 8°
+        self.assertIn("minGroundDepressionDeg: Double = 8",
+                      self.geometry)
+
+    def test_coverage_ready_conditions(self):
+        # 完整+新鮮+degraded 空；車路不進判定
+        block = self.engine[
+            self.engine.index("var coverageReadyNow"):]
+        block = block[:block.index("}", block.index(
+            "coverageAssessment.coverageReady"))]
+        for needle in ("isRunning", "gateReady",
+                       "stateAgeMs <= 700",
+                       "degradedReasons.isEmpty",
+                       "coverageAssessment.coverageReady"):
+            self.assertIn(needle, block)
+        # publish coverageReady 組裝條件
+        for needle in ("assessment.geometryCovered6m",
+                       "assessment.structuralHoles.isEmpty",
+                       "laneScanUsable", "depthFreshNow",
+                       "degraded.isEmpty"):
+            self.assertIn(needle, self.engine)
+        # DTO 欄位位置：bev.coverageReady/maxCoveredM、
+        # 頂層 roadAheadEnabled/degradedReasons
+        for needle in ("var coverageReady: Bool = false",
+                       "var maxCoveredM: Double = 0",
+                       "var roadAheadEnabled: Bool = false",
+                       "coverageReady: coverageReadyNow",
+                       "roadAheadEnabled: roadAheadEnabled"):
+            self.assertIn(needle, self.bridge)
+
+    def test_degraded_id_dedup_and_sort_mirror(self):
+        # 封閉 id 集合涵蓋任務清單
+        for case in ("muted", "soundOff", "vibrationOff",
+                     "dualChannelOff", "blindZone",
+                     "coverageFar", "depthStale",
+                     "depthScanUnevaluable", "laneCoverage",
+                     "uncalibrated", "relativeDepth",
+                     "frozen", "fpsSlow", "thermal",
+                     "fovUnknown", "yawUnmeasured",
+                     "poseChanged", "quality", "saturated",
+                     "dropOff", "tiltPaused"):
+            self.assertIn("case " + case, self.engine)
+        # 去重合併+severity 排序鏡像
+        self.assertIn("firstIndex(where: { $0.id == id })",
+                      self.engine)
+        severity = {"dualChannelOff": 0, "frozen": 1,
+                    "blindZone": 2, "coverageFar": 3,
+                    "relativeDepth": 28, "uncalibrated": 29}
+        items = [("uncalibrated", "未校準"),
+                 ("coverageFar", "覆蓋不足"),
+                 ("coverageFar", "覆蓋不足2"),
+                 ("dualChannelOff", "雙通道關")]
+        seen = {}
+        for id_, text in items:
+            seen.setdefault(id_, []).append(text)
+        ordered = sorted(seen, key=lambda i: severity[i])
+        self.assertEqual(ordered, ["dualChannelOff",
+                                   "coverageFar",
+                                   "uncalibrated"])
+        self.assertEqual(len(seen["coverageFar"]), 2)
+
+    def test_side_caution_appends_degraded(self):
+        # composeSub 四分支共用，side caution 走它
+        self.assertIn("func composeSub", self.engine)
+        side = self.engine[self.engine.index(
+            "else if let side = sideTarget"):]
+        side = side[:side.index("else if let near")]
+        self.assertIn("composeSub(", side)
+        # degraded 非空不組 clear 肯定文案
+        self.assertIn("前方未全覆蓋", self.engine)
+
+    def test_road_pill_reasons_and_incomplete(self):
+        start = self.engine.index("struct RoadPillDisplay")
+        pill = self.engine[start:self.engine.index(
+            "/// PiP 狀態誠實文案核心", start)]
+        self.assertIn("incompleteRelevant", pill)
+        self.assertNotIn("s.incompleteFar", pill)
+        self.assertIn("badgeText", pill)
+        self.assertIn("reasons", pill)
+        # 不出現「⚠ 已查詢」；已查詢無 ⚠
+        self.assertNotIn("⚠ 車路 開·已查詢", pill)
+        self.assertIn('"車路 開·已查詢 ⚙"', pill)
+        # 在車道+不完整附加不互斥
+        self.assertIn('reasons.append("地圖不完整")', pill)
+
+    def test_depth_band_structural_hole_mirror(self):
+        for needle in ("DepthCoverageBand", "coverageBands",
+                       "maxContinuousUnknownM",
+                       "isStructuralHole"):
+            self.assertIn(needle, self.depth)
+        # 天空值不計覆蓋（比值合理性子集）
+        self.assertIn("ratioOf[idx] <= 1.6", self.depth)
+        # 遠帶足跡太小不可評估、不 0/0 通過
+        self.assertIn("minBandFootprint", self.depth)
+        # 結構性破洞擋綠文案講哪帶哪側
+        self.assertIn("深度分帶覆蓋不足", self.engine)
+        # shadow 記帳 backend×tilt 進 log
+        self.assertIn("depth coverage shadow", self.engine)
+
+    def test_q6_wiring_contracts(self):
+        for needle in ("noteServingComponents",
+                       "noteDetectionRunning",
+                       "configureDeferredRetry",
+                       "TrackAssociationPolicy.associationScore",
+                       "VehicleHysteresisPolicy.immediate",
+                       "DistinctCaptureConfirmation",
+                       "rejectedWideLaneBlock",
+                       "depthSaturatedNear",
+                       "effectiveTriggerFrames",
+                       "ceilingSeconds: 0.45"):
+            self.assertIn(needle, self.engine)
 
 
 if __name__ == "__main__":

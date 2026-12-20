@@ -30,9 +30,9 @@
 
 :root{
   /* ---------- 顏色：Canvas 與表面（淺色，預設） ---------- */
-  --canvas:#F6F6F4;            /* 暖白頁面底色，不是純白、不是冷灰 */
-  --well:#ECECE9;              /* 凹陷填色：分段控制軌道、選取 pill、進度軌 */
-  --hairline:#DCDCD8;          /* 0.5px 列分隔線、1px 圖表基線 */
+  --canvas:#E8E8E6;            /* 全版淺灰底（Howard 定案），與原生 theme 同值 */
+  --well:#D9D9D6;              /* 凹陷填色：分段控制軌道、選取 pill、進度軌 */
+  --hairline:#C2C2BE;          /* 0.5px 列分隔線、1px 圖表基線 */
   --glass-panel:rgba(255,255,255,.72);       /* 毛玻璃面板（配 blur） */
   --glass-clear:rgba(255,255,255,.50);       /* 疊在景色上的清透玻璃 */
   --glass-opaque:rgba(255,255,255,.78);      /* 無 blur 時的替代填色 */
@@ -42,12 +42,12 @@
 
   /* ---------- 顏色：文字 ---------- */
   --ink:#111113;               /* 數字、標題、列標題 */
-  --ink-2:#636368; /* 對比:well 5.05:1/mist 4.68:1,舊 #6E6E73 對 well 僅 4.28 */             /* 單位、副標、尾值、說明 */
+  --ink-2:#4A4A4F; /* 對比灰底 7.18:1 */             /* 單位、副標、尾值、說明 */
   --ink-3:#B4B4B9;             /* chevron、過去列圖示、未來虛線 */
   --ink-on-glow:#111113;       /* glow 填色上的字，兩種外觀都用 ink，不用白 */
 
   /* ---------- 顏色：唯一 tint 與氛圍（只在玻璃後面） ---------- */
-  --amber:#8A5A14; /* 對比:白 5.91:1/canvas 5.46/well 4.99/mist 4.63,舊 #B4791F 對白僅 3.69 */             /* 選取狀態、目前列、圖表已走段、now 點 */
+  --amber:#7C5514; /* caution，對比灰底 5.41:1 */             /* 選取狀態、目前列、圖表已走段、now 點 */
   --glow:#F2C97A;              /* amber 的淺色同胞：光暈、面積填色、主按鈕 */
   --mist:#DCE5EB;              /* 頂部冷色霧面漸層 */
   --haze:#F7EAD7;              /* 暖色氛圍變體（黃昏／慶祝主題） */
@@ -55,28 +55,13 @@
   --scenic-mid:#F3EFE8;        /* scenic 漸層中段 */
 
   /* ---------- 顏色：語意（僅警告／狀態，見檔頭規則 5） ---------- */
-  --danger:#C2452D;
+  --danger:#A83A24; /* 對比灰底 5.19:1 */
   --caution:var(--amber);
-  --ok:#3F7D58;
+  --ok:#2F6245; /* 對比灰底 5.79:1 */
 
-  /* ---------- 氛圍背景（background-image 值，疊在 canvas 上） ----------
-     Quiet：清單／圖表／設定畫面預設。頂部 330px mist 90%→0，
-     右上 92%/85px 一團半徑 250px 的 glow 34%→0。
-     Scenic：主畫面／詳情。頂部 580px mist→scenic-mid→canvas，
-     glow 在 80%/175px、半徑約半個螢幕寬，55%→16%→0。
-     冷霧必須看得見、暖光只是右側一池；整片洗黃就是錯的。 */
-  --atmosphere-quiet:
-    radial-gradient(250px circle at 92% 85px,
-      rgba(242,201,122,.34), rgba(242,201,122,0) 100%),
-    linear-gradient(180deg,
-      rgba(220,229,235,.9), rgba(220,229,235,0) 330px);
-  --atmosphere-scenic:
-    radial-gradient(50vw circle at 80% 175px,
-      rgba(242,201,122,.55), rgba(242,201,122,.16) 33%,
-      rgba(242,201,122,0) 100%),
-    linear-gradient(180deg,
-      var(--mist) 0, var(--scenic-mid) 325px, var(--canvas) 476px,
-      var(--canvas) 580px);
+  /* ---------- 氛圍背景：已移除（全版灰底 #E8E8E6） ---------- */
+  --atmosphere-quiet:none;
+  --atmosphere-scenic:none;
 
   /* ---------- 玻璃材質與陰影（全系統只有一種陰影） ---------- */
   --glass-blur:24px;           /* backdrop-filter: blur(var(--glass-blur)) */

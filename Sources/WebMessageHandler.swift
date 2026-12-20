@@ -36,11 +36,12 @@ enum AckRenderResult: String {
 ///   values: { phoneHeightM: 1.10, soundOn: true }   // 只送有改的欄位
 /// });
 /// window.webkit.messageHandlers.native.postMessage({ type: "clearSettings" });
+/// window.webkit.messageHandlers.native.postMessage({ type: "openNativeControl" });
 /// ```
 ///
 /// 定版單套：handler 名只有 `native`，bridge.js 同步使用此名。
 /// 事件：ready/ack{seq,gen,render}/start/stop/toggleMute/settingsOpen/
-/// settingsClose/settings{values}/clearSettings。舊別名（mute30/
+/// settingsClose/settings{values}/clearSettings/openNativeControl。舊別名（mute30/
 /// preview*/settingsToggle 等）一律不受理，避免雙套協定漂移。
 /// 來源檢查（P0-3）：只收主 frame、且 frame URL 恰為目前載入根目錄
 /// 的 index.html 的訊息；子 frame / 其他 file 路徑 / 遠端頁面全擋。
@@ -68,6 +69,9 @@ enum AckRenderResult: String {
 ///                       不可把聲音與震動同時關掉、靜音中不可關震動、
 ///                       不可 clearSettings）
 /// - clearSettings    -> engine.clearSettings()（偵測中拒絕）
+/// - openNativeControl-> onOpenNativeControl（Web 設定「背景與
+///                       車路（原生控制）」入口；只開原生控制
+///                       sheet，不改任何開關，JS 不持有真相）
 /// 未知 type / 格式錯誤一律忽略，不 crash、不假裝成功。
 /// 前景把關（P0-1）：start/settings/clearSettings 只在
 /// applicationState == .active 受理；背景/inactive 一律拒
@@ -97,6 +101,9 @@ final class WebMessageHandler: NSObject, WKScriptMessageHandler {
     /// 設定頁開/關請求。未設定時 settingsOpen/Close/Toggle 為 no-op
     /// （網頁 sheet 自己開關，不依賴原生）。
     var onSettingsVisibilityChange: (@MainActor (Bool) -> Void)?
+    /// Web 設定入口請求開原生控制 sheet（持有者呈現；
+    /// 前景把關與節流在本檔，開關真相只在原生）。
+    var onOpenNativeControl: (@MainActor () -> Void)?
 
     /// 目前原生認知的設定頁開關狀態（快照 settingsOpen 回送 JS 同步）。
     private(set) var settingsOpen = false
@@ -250,6 +257,13 @@ final class WebMessageHandler: NSObject, WKScriptMessageHandler {
             pendingSettingsSince = nil
             settingsFlushWork?.cancel(); settingsFlushWork = nil
             engine.clearSettings()
+        case "openNativeControl":
+            // 只開原生面板、不改開關；背景/inactive 拒
+            // （不排隊回前景自動彈面板），節流防連發。
+            guard UIApplication.shared.applicationState == .active,
+                  controlAllowed("openNativeControl",
+                                 interval: 0.3) else { return }
+            onOpenNativeControl?()
         default:
             break // 未知事件忽略（熱更新顯示層送新事件時舊殼不 crash）
         }

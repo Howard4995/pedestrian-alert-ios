@@ -195,8 +195,8 @@ Apache-2.0，`ci/convert_da3.py` 自轉 FP16、輸出 `depth_inv`
 [1,504,504] inverse；授權/provenance 見 `THIRD_PARTY_NOTICES.md`
 （YOLO AGPL 自用、DA2 來源/授權未查證為殘留）。DA2/DA3
 bundled-only 理由：模型下載通道契約恰雙模型尚未擴充，IPA 約
-107MB。版號同步：殼 `MARKETING_VERSION 0.1.3`、bundle 標記
-`2026.12.21-42`、目前 dist `2026.12.21-47`。網頁 v24 無此三後端
+107MB。版號同步：殼 `MARKETING_VERSION 0.1.4`、bundle 標記
+`2026.12.21-47`、目前 dist `2026.12.21-48`（minShell 0.1.4，高於標記勝出；model pack minShell 維持 0.1.3）。網頁 v24 無此三後端
 切換，屬平台專屬新增，不進上方 116 列判定/統計；相對後端的
 未知層/融合語意仍受 #14/#26/#61–#68 約束，真機錨定品質待驗證。
 

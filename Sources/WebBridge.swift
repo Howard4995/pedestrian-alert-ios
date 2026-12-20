@@ -87,6 +87,27 @@ struct WebUIPayload: Encodable {
         /// （webPayload）。nil = 算不出/閘門關，輸出明確 null，
         /// JS 退回保守重建或不宣稱覆蓋，不可假造。
         var visiblePolygon: [[Double]]? = nil
+        /// Q5 覆蓋單一真相（CoverageAssessment）：
+        /// coverageReady 只在完整覆蓋（幾何
+        /// 1.2–6m 全平面＋深度分帶無結構性破洞）
+        /// ＋新鮮＋degraded 空時 true；JS 畫實心
+        /// 藍帶以此為準並複驗多邊形，false 畫
+        /// visible-unconfirmed 斜紋。舊殼缺欄 JS
+        /// fail-closed。maxCoveredM = 幾何與中央
+        /// 深度分帶連續覆蓋最遠距離（完整=6）。
+        /// 車路 rangeM=10 永不進此判定。
+        var coverageReady: Bool = false
+        var maxCoveredM: Double = 0
+    }
+    /// 結構化降級項目 DTO（Q5）：id 為封閉集合
+    /// （DegradedReasonID），short 短詞、text 全文、
+    /// blocksDirection 是否擋閃避方向。
+    struct DegradedReasonDTO: Encodable {
+        var id: String
+        var severity: Int
+        var short: String
+        var text: String
+        var blocksDirection: Bool
     }
     /// 左右側牆（深度點雲 RANSAC）：hasWall=false 時
     /// distanceM=null，JS 不畫線；距離為參考值。
@@ -280,6 +301,14 @@ struct WebUIPayload: Encodable {
     var settings: Settings
     var bev: BEV
     var obstacles: [ObstacleDTO]
+    /// Q5：車路開關真值放頂層（JS 頂層/roadAhead
+    /// 內兩處都消費，選頂層；舊殼缺欄 JS 中性
+    /// fail-closed，不以 status 猜開關）。
+    var roadAheadEnabled: Bool = false
+    /// 結構化降級清單（severity 排序、同 id 去重）；
+    /// degradedReasonTexts 為字串欄相容保留。
+    var degradedReasons: [DegradedReasonDTO] = []
+    var degradedReasonTexts: [String] = []
     var roadAhead: RoadAheadDTO = .init(
         status: "off", displayRangeM: 6, nearestRoadM: nil,
         accuracyM: nil, statusText: "", segments: [])
@@ -302,6 +331,8 @@ extension WebUIPayload {
         case walkSpeedMps, walkSpeedSource, effectiveWalkSpeedMps
         case dangerTtcSeconds, cautionTtcSeconds
         case settings, bev, obstacles, sideWalls, roadAhead
+        case roadAheadEnabled, degradedReasons
+        case degradedReasonTexts
     }
     /// Optional 欄位輸出明確 null（合成 Encodable 會省略 key）：
     /// null = 未知/無目標，JS 維持誠實降級顯示（近似挑目標、
@@ -361,13 +392,17 @@ extension WebUIPayload {
         try c.encode(obstacles, forKey: .obstacles)
         try c.encode(sideWalls, forKey: .sideWalls)
         try c.encode(roadAhead, forKey: .roadAhead)
+        try c.encode(roadAheadEnabled, forKey: .roadAheadEnabled)
+        try c.encode(degradedReasons, forKey: .degradedReasons)
+        try c.encode(degradedReasonTexts,
+                     forKey: .degradedReasonTexts)
     }
 }
 
 extension WebUIPayload.BEV {
     private enum CodingKeys: String, CodingKey {
         case rangeM, corridorHalfM, hfovDeg, blindZoneM, gateReady
-        case visiblePolygon
+        case visiblePolygon, coverageReady, maxCoveredM
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -377,6 +412,8 @@ extension WebUIPayload.BEV {
         try c.encode(blindZoneM, forKey: .blindZoneM)
         try c.encode(gateReady, forKey: .gateReady)
         try c.encode(visiblePolygon, forKey: .visiblePolygon)
+        try c.encode(coverageReady, forKey: .coverageReady)
+        try c.encode(maxCoveredM, forKey: .maxCoveredM)
     }
 }
 
@@ -542,6 +579,17 @@ extension WarningEngine {
                            fallback: String) -> String {
             let truncated = trunc(text, maxUTF16)
             return truncated.isEmpty ? fallback : truncated
+        }
+        // Q5：降級/banner/sub 截斷加省略標記，
+        // 不靜默截 500 讓後段降級原因消失無痕。
+        func truncMarked(_ text: String,
+                         _ maxUTF16: Int) -> String {
+            guard text.utf16.count > maxUTF16 else {
+                return text
+            }
+            let marker = "…（截斷）"
+            return trunc(text, maxUTF16 - marker.utf16.count)
+                + marker
         }
         // 障礙上限 64（JS schema）且 id 不可空/重複：超量截斷、
         // 空 id 補序號、重複 id 只留第一筆，避免整包被打回。
@@ -745,7 +793,7 @@ extension WarningEngine {
             level: levelName(state.level),
             levelRaw: state.level.rawValue,
             bannerText: truncNonEmpty(
-                state.bannerText, 500,
+                truncMarked(state.bannerText, 500), 500,
                 fallback: "⚠ 狀態不明，無法確認前方是否安全"),
             gateReady: state.gateReady,
             isRunning: isRunning,
@@ -757,7 +805,7 @@ extension WarningEngine {
             nearestTitle: truncNonEmpty(state.nearestTitle, 200,
                                         fallback: "無法確認前方"),
             nearestDistance: trunc(state.nearestDistance, 100),
-            nearestSub: trunc(state.nearestSub, 500),
+            nearestSub: truncMarked(state.nearestSub, 500),
             tiltDeg: clampFin(tiltDeg, -180, 180, 1),
             rollDeg: clampFin(rollDeg, -180, 180, 1),
             tiltValid: tiltValid,
@@ -812,8 +860,30 @@ extension WarningEngine {
                        hfovDeg: clampFin(hfovDeg, 10, 180, 1),
                        blindZoneM: clampFin(blindZoneM, 0, 99, 2),
                        gateReady: state.gateReady,
-                       visiblePolygon: visiblePolygon),
+                       visiblePolygon: visiblePolygon,
+                       // Q5 單一真相：完整+新鮮+degraded
+                       // 空才 true（coverageReadyNow）；
+                       // maxCoveredM 新鮮閘門內才給值，
+                       // 過期/未運行回 0 不沿用舊覆蓋。
+                       coverageReady: coverageReadyNow,
+                       maxCoveredM: isRunning
+                           && state.gateReady
+                           && stateAgeMs <= 700
+                           ? clampFin(
+                               coverageAssessment.maxCoveredM,
+                               0, 6, 2) : 0),
             obstacles: obstacleDTOs,
+            roadAheadEnabled: roadAheadEnabled,
+            degradedReasons: degradedReasonItems.map {
+                .init(id: $0.id.rawValue,
+                      severity: $0.severity,
+                      short: trunc($0.short, 100),
+                      text: truncMarked($0.text, 500),
+                      blocksDirection: $0.blocksDirection)
+            },
+            degradedReasonTexts: degradedReasons.map {
+                truncMarked($0, 500)
+            },
             roadAhead: .init(
                 status: roadStatus,
                 displayRangeM: roadFresh
@@ -915,6 +985,15 @@ struct WebUIView: UIViewRepresentable {
     /// 新 Coordinator 以此 token 為初始 lastRetryToken，
     /// 不把重建誤判為第二次手動重試（雙重 load/清失效標記）。
     var retryToken: Int = 0
+    /// 原生控制 pill 列實測高（safe area 起算：頂距 8＋
+    /// pill 本體高，ContentView onGeometryChange 量測
+    /// 回報）：Coordinator 以 inline var --chrome-h 注入
+    /// WebUI 頂部預留，DT/旋轉/段數變化跟隨實測，不靠
+    /// CSS fallback 公式猜。nil = 尚未量測（pill 未顯示
+    /// 過），頁面維持 CSS fallback 公式；量測後 pill
+    /// 暫時隱藏（原生 sheet/備援）呼叫端保留最後實測
+    /// 值，不歸零讓版面跳動。
+    var chromeHeight: CGFloat? = nil
     /// JS start 成對閘門（呼叫端 session 提供）：介面版與
     /// 參數版不一致時回 false 擋下 start，不進 split 偵測。
     var startGate: (() -> Bool)? = nil
@@ -930,6 +1009,9 @@ struct WebUIView: UIViewRepresentable {
     /// 由呼叫端忽略。載入中版號見 Coordinator.loadedVersion。
     var onLoadedVersionChange:
         ((String?, WebUILoader.Source?, Int) -> Void)? = nil
+    /// Web 設定「背景與車路（原生控制）」入口請求：
+    /// 呼叫端呈現統一原生控制 sheet（開關只在原生）。
+    var onOpenNativeControl: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(engine: engine, initialRetryToken: retryToken)
@@ -958,7 +1040,18 @@ struct WebUIView: UIViewRepresentable {
         // 不透明全屏備援（原生 banner + 啟動/停止/靜音/重載按鈕）
         // 完整覆蓋 WebView，凍結的綠色 clear 看不到也點不到。
         webView.isOpaque = true
-        webView.backgroundColor = UIColor(red: 0.04, green: 0.055, blue: 0.075, alpha: 1)
+        // 載入期底色（F4）：固定淺灰 #E8E8E6，與 Q1 全版
+        // 灰底/Web --canvas 同值，不用 dynamic color——
+        // 介面強制淺色（UIUserInterfaceStyle=Light +
+        // preferredColorScheme .light），系統深色模式下
+        // 載入期亦不閃黑、墨色字對比維持灰底設計值。
+        // webView/scrollView/underPage 三層同色，任一層
+        // 露出（首幀前、overscroll、頁面底色未定）皆灰。
+        let canvasColor = UIColor(red: 0.910, green: 0.910,
+                                  blue: 0.902, alpha: 1)
+        webView.backgroundColor = canvasColor
+        webView.scrollView.backgroundColor = canvasColor
+        webView.underPageBackgroundColor = canvasColor
         webView.scrollView.isScrollEnabled = false
         webView.scrollView.bounces = false
         // safe area 由 CSS env() 處理（ContentView 全螢幕鋪滿）：
@@ -966,11 +1059,17 @@ struct WebUIView: UIViewRepresentable {
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         let token = retryToken
         context.coordinator.updateStartGate(startGate)
+        context.coordinator.updateOpenNativeControlHandler(
+            onOpenNativeControl)
         context.coordinator.updateLoadedVersionHandler { version, source in
             DispatchQueue.main.async {
                 onLoadedVersionChange?(version, source, token)
             }
         }
+        // attach 載入前先存實測 chrome 高，didCommit 的
+        // ready token 注入即帶 --chrome-h，首幀不先用
+        // fallback 公式排版再跳一次。
+        context.coordinator.updateChromeHeight(chromeHeight)
         context.coordinator.attach(webView: webView) { failed in
             DispatchQueue.main.async {
                 onLoadFailedChange?(failed, token)
@@ -985,6 +1084,8 @@ struct WebUIView: UIViewRepresentable {
         // 可能寫進已失效的位置，備援遮罩永遠不出現/不消失。
         let token = retryToken
         context.coordinator.updateStartGate(startGate)
+        context.coordinator.updateOpenNativeControlHandler(
+            onOpenNativeControl)
         context.coordinator.updateLoadFailedHandler { failed in
             DispatchQueue.main.async {
                 onLoadFailedChange?(failed, token)
@@ -995,6 +1096,12 @@ struct WebUIView: UIViewRepresentable {
                 onLoadedVersionChange?(version, source, token)
             }
         }
+        // pill 實測高變化（DT/旋轉/段數）即時注入
+        // --chrome-h；Coordinator 內變化才注入（<0.5pt
+        // 差忽略），updateUIView 高頻呼叫不洗 eval、
+        // 不與版面互相觸發迴圈。retry 觸發重載前先存
+        // 最新值，新世代 didCommit 注入即用新值。
+        context.coordinator.updateChromeHeight(chromeHeight)
         context.coordinator.retryIfRequested(token: retryToken)
     }
 
@@ -1029,6 +1136,14 @@ struct WebUIView: UIViewRepresentable {
         private var seq = 0
         private var engineCancellable: AnyCancellable?
         private var jsReady = false
+        /// pill 列最新實測高（--chrome-h 注入值，見
+        /// updateChromeHeight）：nil = 尚未量測，頁面用
+        /// CSS fallback 公式。appliedChromeHeight／
+        /// Generation 記已注入值與世代，變化才注入、
+        /// 新世代（重載後 inline var 遺失）必重注入。
+        private var chromeHeight: CGFloat?
+        private var appliedChromeHeight: CGFloat?
+        private var appliedChromeGeneration = -1
         private var onLoadFailed: ((Bool) -> Void)?
         /// 實際載入（或載入中）版號與來源：discard 綁此版號（不以
         /// 當下 active 為準，競態下新裝好包不被誤記失敗），健康確認
@@ -1203,6 +1318,17 @@ struct WebUIView: UIViewRepresentable {
 
         func updateStartGate(_ gate: (() -> Bool)?) {
             messageGate.startGate = gate
+        }
+
+        func updateOpenNativeControlHandler(
+            _ handler: (() -> Void)?) {
+            if let handler {
+                messageHandler.onOpenNativeControl = {
+                    @MainActor in handler()
+                }
+            } else {
+                messageHandler.onOpenNativeControl = nil
+            }
         }
 
         private func nowUptime() -> TimeInterval {
@@ -1510,7 +1636,10 @@ struct WebUIView: UIViewRepresentable {
                     MainActor.assumeIsolated { self?.appDidBecomeActive() }
                 },
                 // Dynamic Type 變更即時同步 WebUI 膠囊字級
-                // (--dt-scale),不需重載頁面。
+                // (--dt-scale),不需重載頁面。--chrome-h
+                // 不在此推公式值:pill 字級跟隨 DT 後實測
+                // 高變化,經 ContentView onGeometryChange
+                // → updateChromeHeight 注入實測值。
                 center.addObserver(
                     forName: UIContentSizeCategory
                         .didChangeNotification,
@@ -1610,6 +1739,9 @@ struct WebUIView: UIViewRepresentable {
             }
             if jsReady {
                 applyDynamicTypeScale()
+                // 背景期間 pill 實測變化/eval 遺失：回前景
+                // 強制重注入 --chrome-h，不等下次高度變化。
+                applyChromeHeight(force: true)
                 pushSnapshot(force: true)   // 回前景立即同步最新狀態
             } else if loadPhase != .idle, loadPhase != .ready {
                 scheduleReadyDeadline(generation: loadGeneration)
@@ -2882,7 +3014,10 @@ struct WebUIView: UIViewRepresentable {
         private static var dynamicTypeScaleJS: String {
             "document.documentElement.style.setProperty("
                 + "'--dt-scale','"
-                + String(format: "%.3f", dynamicTypeScale)
+                + String(format: "%.3f",
+                         locale: Locale(
+                            identifier: "en_US_POSIX"),
+                         dynamicTypeScale)
                 + "');"
         }
 
@@ -2896,14 +3031,97 @@ struct WebUIView: UIViewRepresentable {
             webView.evaluateJavaScript(Self.dynamicTypeScaleJS)
         }
 
+        /// --chrome-h 注入 JS（inline var 覆寫 style.css
+        /// fallback 公式）：未量測（nil）回空字串，頁面
+        /// 維持 fallback，不寫猜測值冒充實測。數值格式
+        /// 固定 POSIX 小數點，地區格式逗號不可進 CSS。
+        private var chromeHeightJS: String {
+            guard let chromeHeight else { return "" }
+            return "document.documentElement.style.setProperty("
+                + "'--chrome-h','"
+                + String(format: "%.2f",
+                         locale: Locale(
+                            identifier: "en_US_POSIX"),
+                         Double(chromeHeight))
+                + "px');"
+        }
+
+        /// ContentView pill 實測高回報入口（make/update
+        /// UIView 呼叫）：只存最新值＋變化才注入——與
+        /// 現值差 <0.5pt 忽略，量測抖動/updateUIView
+        /// 高頻呼叫不洗 eval，注入改 Web 版面也不回頭
+        /// 改變 pill 高（pill 寬由容器/預覽/chip 決定，
+        /// 不讀 --chrome-h），無迴圈。非有限/非正值
+        /// （版面未定量測）丟棄保留舊值；夾 44–160pt
+        /// 防異常量測把頂部預留撐爆/壓扁（正常 52 起、
+        /// 兩行封頂字級約 67）。nil（尚未量測）不清除
+        /// 已有實測值：pill 隱藏期間呼叫端保留舊值，
+        /// 此處再防一層，不讓版面跳回 fallback。
+        func updateChromeHeight(_ height: CGFloat?) {
+            guard let height, height.isFinite, height > 0
+            else { return }
+            let clamped = min(max(height, 44), 160)
+            if let chromeHeight,
+               abs(clamped - chromeHeight) < 0.5 {
+                return
+            }
+            chromeHeight = clamped
+            applyChromeHeight()
+        }
+
+        /// 把實測 --chrome-h 套進已 commit 頁面（比照
+        /// applyDynamicTypeScale 的 phase 把關）：未
+        /// commit 只存值，didCommit/didFinish 的 ready
+        /// token 注入會帶最新值，首幀即實測排版。同
+        /// 世代同值已注入不重送（force 除外，回前景
+        /// 補遺失）；新世代 inline var 已隨舊頁遺失，
+        /// 世代不符必重注入。eval 失敗清已注入標記，
+        /// 下次高度變化/回前景/新世代重試，不假裝已套。
+        private func applyChromeHeight(force: Bool = false) {
+            guard !detached, let webView,
+                  let chromeHeight,
+                  loadPhase == .committed
+                    || loadPhase == .finished
+                    || loadPhase == .ready else { return }
+            if !force,
+               appliedChromeGeneration == loadGeneration,
+               let appliedChromeHeight,
+               abs(appliedChromeHeight - chromeHeight) < 0.5 {
+                return
+            }
+            let sentHeight = chromeHeight
+            let sentGeneration = loadGeneration
+            appliedChromeHeight = sentHeight
+            appliedChromeGeneration = sentGeneration
+            webView.evaluateJavaScript(chromeHeightJS) {
+                [weak self] _, error in
+                guard error != nil else { return }
+                MainActor.assumeIsolated {
+                    guard let self,
+                          self.appliedChromeGeneration
+                            == sentGeneration,
+                          self.appliedChromeHeight
+                            == sentHeight else { return }
+                    self.appliedChromeHeight = nil
+                    self.appliedChromeGeneration = -1
+                }
+            }
+        }
+
         private func deliverReadyGenerationToken(
             to webView: WKWebView, attempt: Int = 0,
             completion: ((Bool) -> Void)? = nil) {
             let generation = loadGeneration
             let phase = loadPhase
+            // --dt-scale 與 --chrome-h 同批注入：首幀即
+            // 實測 chrome 高排版，不先 fallback 再跳。
+            // sentChromeHeight 供成功回呼標記已注入值
+            // （回呼前實測又變時不誤標新值，見下）。
+            let sentChromeHeight = chromeHeight
             webView.evaluateJavaScript(
                 "(function(){window.__pedestrianLoadGeneration = \(generation);"
                 + Self.dynamicTypeScaleJS
+                + chromeHeightJS
                 + "return window.__pedestrianLoadGeneration;})()")
             { [weak self, weak webView] result, error in
                 MainActor.assumeIsolated {
@@ -2913,6 +3131,19 @@ struct WebUIView: UIViewRepresentable {
                     }
                     let readBack = (result as? NSNumber)?.intValue
                     if error == nil, readBack == generation {
+                        // 同批 --chrome-h 已套入該頁：標記
+                        // 已注入（值/世代），同值不重送；
+                        // 注入期間實測又變則補送最新值。
+                        if let sentChromeHeight {
+                            self.appliedChromeHeight =
+                                sentChromeHeight
+                            self.appliedChromeGeneration =
+                                generation
+                            if self.chromeHeight
+                                != sentChromeHeight {
+                                self.applyChromeHeight()
+                            }
+                        }
                         WebDiagnostics.shared.log(
                             "ready token 注入驗證通過 gen=\(generation) attempt=\(attempt)")
                         completion?(true)
@@ -3090,6 +3321,7 @@ private final class WebMessageGate: NSObject, WKScriptMessageHandler {
     private static let knownTypes: Set<String> = [
         "ready", "ack", "start", "stop", "toggleMute",
         "settingsOpen", "settingsClose", "settings", "clearSettings",
+        "openNativeControl",
     ]
 
     init(target: WebMessageHandler) {

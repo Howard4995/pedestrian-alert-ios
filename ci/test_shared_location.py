@@ -221,33 +221,58 @@ class TestSharedLocationWiring(unittest.TestCase):
 
 
 # --- 鏡像 AuthorizationPlan.decide/guidance ---
-def needed_kinds(road, auto, loc_issue, motion):
+def needed_kinds(road, auto, loc_issue, motion,
+                 services=True):
     needed = set()
-    if (road or auto) and loc_issue == "notDetermined":
+    if ((road or auto) and services
+            and loc_issue == "notDetermined"):
         needed.add("location")
     if auto and motion == "notDetermined":
         needed.add("motion")
     return needed
 
 
+def paired_age(capture_uptime, received_uptime,
+               received_cont, now_uptime, now_cont):
+    # 鏡像 PairedFreshnessAnchor.ageSeconds：取大者
+    return max(now_uptime - capture_uptime,
+               max(0, received_uptime - capture_uptime)
+               + (now_cont - received_cont))
+
+
 def plan_guidance(detecting, road, auto, loc_issue, motion,
-                  pending, awaiting, motion_issue=None):
+                  pending, awaiting, motion_issue=None,
+                  services=True, probe_failed=False):
     if not road and not auto:
-        return None, False, False
+        return None, False, False, False
     parts = []
     needs_settings = False
     needs_motion = False
-    if loc_issue in ("denied", "restricted",
-                     "reducedAccuracy"):
+    needs_location = False
+    # 四象限 scope（與實際量測一致）
+    scope = []
+    if road:
+        scope.append("道路層維持 6 公尺")
+    if auto:
+        scope.append("GPS 步速不可用、步態量測仍可用"
+                     if motion == "authorized"
+                     else "步速使用設定值")
+    scope_text = "、".join(scope)
+    if not services:
         needs_settings = True
-        parts.append("定位設定引導")
+        parts.append("系統定位服務已關閉：" + scope_text)
+    elif loc_issue in ("denied", "restricted",
+                       "reducedAccuracy"):
+        needs_settings = True
+        parts.append("定位設定引導：" + scope_text)
     elif loc_issue == "notDetermined":
         if "location" in awaiting:
             parts.append("等待定位授權回應")
         elif "location" in pending or detecting:
             parts.append("定位授權待停止偵測後請求")
         else:
-            parts.append("定位授權尚未決定")
+            needs_location = True
+            parts.append("請按「授權定位」")
     if auto:
         if motion in ("denied", "restricted"):
             needs_settings = True
@@ -257,6 +282,9 @@ def plan_guidance(detecting, road, auto, loc_issue, motion,
         elif motion == "notDetermined":
             if "motion" in awaiting:
                 parts.append("等待步態授權回應")
+            elif probe_failed and not detecting:
+                needs_motion = True
+                parts.append("請按「授權步態」重試")
             elif "motion" in pending or detecting:
                 parts.append("步態授權待停止偵測後請求")
             else:
@@ -266,16 +294,32 @@ def plan_guidance(detecting, road, auto, loc_issue, motion,
                 "denied", "restricted", "unavailable"):
             parts.append(motion_issue)
     if not parts:
-        return None, False, False
-    return "；".join(parts), needs_settings, needs_motion
+        return None, False, False, False
+    return ("；".join(parts), needs_settings,
+            needs_motion, needs_location)
 
 
 def plan_decide(trigger, detecting, active, road, auto,
                 loc_issue, motion, pending=frozenset(),
-                awaiting=frozenset(), motion_issue=None):
-    needed = needed_kinds(road, auto, loc_issue, motion)
+                awaiting=frozenset(), motion_issue=None,
+                services=True, probe_failed=False,
+                awaiting_issued=None, now_cont=0,
+                became_active_cont=None):
+    needed = needed_kinds(road, auto, loc_issue, motion,
+                          services)
     pending_after = set(pending) & needed
     awaiting_after = set(awaiting) & needed
+    expired = set()
+    if active and became_active_cont is not None:
+        issued = awaiting_issued or {}
+        for kind in list(awaiting_after):
+            start = max(issued.get(kind, became_active_cont),
+                        became_active_cont)
+            if now_cont - start > 15:
+                expired.add(kind)
+        awaiting_after -= expired
+        pending_after |= expired
+    single_flight = bool(awaiting_after)
     request = None
 
     def first(kinds):
@@ -285,8 +329,8 @@ def plan_decide(trigger, detecting, active, road, auto,
     if trigger == "coldLaunch":
         pending_after = set()
     elif trigger == "consumerEnabled":
-        if detecting or not active:
-            pending_after |= needed
+        if detecting or not active or single_flight:
+            pending_after |= needed - awaiting_after
         elif needed:
             request = first(needed)
             pending_after |= needed - {request}
@@ -294,21 +338,32 @@ def plan_decide(trigger, detecting, active, road, auto,
     elif trigger == "detectionStarted":
         pending_after |= needed
     elif trigger == "idleRedeem":
-        if not detecting and active and pending_after:
-            request = first(pending_after)
+        redeemable = (pending_after - {"motion"}
+                      if probe_failed else pending_after)
+        if (not detecting and active
+                and not single_flight and redeemable):
+            request = first(redeemable)
             pending_after.discard(request)
     elif trigger == "explicitMotionRequest":
         if "motion" in needed:
-            if detecting or not active:
+            if detecting or not active or single_flight:
                 pending_after.add("motion")
             else:
                 request = "motion"
                 pending_after.discard("motion")
+    elif trigger == "explicitLocationRequest":
+        if "location" in needed:
+            if detecting or not active or single_flight:
+                pending_after.add("location")
+            else:
+                request = "location"
+                pending_after.discard("location")
     if request:
         awaiting_after.add(request)
-    text, settings, motion_req = plan_guidance(
+    text, settings, motion_req, loc_req = plan_guidance(
         detecting, road, auto, loc_issue, motion,
-        pending_after, awaiting_after, motion_issue)
+        pending_after, awaiting_after, motion_issue,
+        services, probe_failed)
     return {
         "pending": pending_after,
         "awaiting": awaiting_after,
@@ -316,6 +371,10 @@ def plan_decide(trigger, detecting, active, road, auto,
         "guidance": text,
         "needsSettings": settings,
         "needsMotionRequest": motion_req,
+        "needsLocationRequest": loc_req,
+        "expiredAwaiting": expired,
+        # start 永不被授權擋（無 awaiting gate）
+        "startBlocked": False,
     }
 
 
@@ -543,6 +602,189 @@ class TestAuthorizationWiring(unittest.TestCase):
             "t - lastStatusPublishUptime < 1.0",
             self.speed)
         self.assertIn("private func fuse(", self.speed)
+
+class TestQ7AuthorizationMatrix(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.shared = read("SharedLocation.swift")
+        cls.speed = read("SpeedFusion.swift")
+        cls.pip = read("PiPController.swift")
+        cls.camera = read("CameraSession.swift")
+
+    def test_single_flight_awaiting(self):
+        # awaiting 非空不重發第二框（任一 trigger）
+        for trigger in ("consumerEnabled", "idleRedeem",
+                        "explicitMotionRequest",
+                        "explicitLocationRequest"):
+            d = plan_decide(
+                trigger, False, True, True, True,
+                "notDetermined", "notDetermined",
+                pending={"motion"},
+                awaiting={"location"})
+            self.assertIsNone(d["request"], trigger)
+            self.assertEqual(d["awaiting"], {"location"})
+        self.assertIn("singleFlightBlocked", self.shared)
+
+    def test_awaiting_timeout_returns_pending(self):
+        # 回 active 超寬限仍 notDetermined 退 pending；
+        # inactive（框開著）不逾時；寬限內不退。
+        d = plan_decide(
+            "stateChanged", False, True, True, False,
+            "notDetermined", "authorized",
+            awaiting={"location"},
+            awaiting_issued={"location": 100},
+            now_cont=200, became_active_cont=150)
+        self.assertEqual(d["expiredAwaiting"], {"location"})
+        self.assertEqual(d["pending"], {"location"})
+        self.assertEqual(d["awaiting"], set())
+        d2 = plan_decide(
+            "stateChanged", False, False, True, False,
+            "notDetermined", "authorized",
+            awaiting={"location"},
+            awaiting_issued={"location": 100},
+            now_cont=10000, became_active_cont=150)
+        self.assertEqual(d2["awaiting"], {"location"})
+        d3 = plan_decide(
+            "stateChanged", False, True, True, False,
+            "notDetermined", "authorized",
+            awaiting={"location"},
+            awaiting_issued={"location": 100},
+            now_cont=160, became_active_cont=150)
+        self.assertEqual(d3["awaiting"], {"location"})
+        self.assertIn("awaitingGraceAfterActiveS",
+                      self.shared)
+        self.assertIn("awaitingIssuedContinuous",
+                      self.shared)
+
+    def test_motion_probe_error_restores_button(self):
+        # probe 失敗：pending 保留、不自動 redeem、
+        # 按鈕恢復；location 仍可 redeem。
+        d = plan_decide(
+            "idleRedeem", False, True, False, True,
+            None, "notDetermined", pending={"motion"},
+            probe_failed=True)
+        self.assertIsNone(d["request"])
+        self.assertTrue(d["needsMotionRequest"])
+        d2 = plan_decide(
+            "idleRedeem", False, True, True, True,
+            "notDetermined", "notDetermined",
+            pending={"location", "motion"},
+            probe_failed=True)
+        self.assertEqual(d2["request"], "location")
+        self.assertIn("noteMotionProbeFinished",
+                      self.shared)
+        self.assertIn("onMotionProbeFinished", self.speed)
+
+    def test_guidance_four_quadrants(self):
+        # road×autoSpeed scope 與實際量測一致
+        cases = {
+            (True, False): "道路層維持 6 公尺",
+            (False, True): "步速使用設定值",
+            (True, True): "道路層維持 6 公尺",
+        }
+        for (road, auto), needle in cases.items():
+            d = plan_decide(
+                "stateChanged", False, True, road, auto,
+                "denied", "notDetermined")
+            self.assertIn(needle, d["guidance"])
+        # auto+步態已授權：不宣稱設定值
+        d = plan_decide(
+            "stateChanged", False, True, False, True,
+            "denied", "authorized")
+        self.assertIn("步態量測仍可用", d["guidance"])
+        self.assertNotIn("步速使用設定值", d["guidance"])
+        # 兩關：無 guidance
+        d = plan_decide(
+            "stateChanged", False, True, False, False,
+            "denied", "denied")
+        self.assertIsNone(d["guidance"])
+        self.assertIn("GPS 步速不可用、步態量測仍可用",
+                      self.shared)
+
+    def test_services_off_and_precise_settings_only(self):
+        d = plan_decide(
+            "consumerEnabled", False, True, True, True,
+            "notDetermined", "authorized", services=False)
+        self.assertIsNone(d["request"])
+        self.assertTrue(d["needsSettings"])
+        self.assertIn("系統定位服務已關閉", d["guidance"])
+        self.assertIn("locationServicesEnabled",
+                      self.shared)
+        self.assertIn("App 內無法開啟", self.shared)
+
+    def test_cold_start_location_button_no_prompt(self):
+        d = plan_decide(
+            "coldLaunch", False, True, True, False,
+            "notDetermined", "authorized")
+        self.assertIsNone(d["request"])
+        self.assertTrue(d["needsLocationRequest"])
+        d2 = plan_decide(
+            "explicitLocationRequest", False, True,
+            True, False, "notDetermined", "authorized")
+        self.assertEqual(d2["request"], "location")
+        # 偵測中按鈕只登記 pending，start 不被擋
+        d3 = plan_decide(
+            "explicitLocationRequest", True, True,
+            True, False, "notDetermined", "authorized")
+        self.assertIsNone(d3["request"])
+        self.assertFalse(d3["startBlocked"])
+
+    def test_paired_continuous_age_takes_max(self):
+        # 睡眠：uptime 停走（年齡 0.5）continuous 走
+        # 3600，年齡取大者不過期洗白。
+        age = paired_age(100, 100.5, 1000, 101, 4600)
+        self.assertGreater(age, 3600)
+        # 正常：兩時鐘一致
+        self.assertAlmostEqual(
+            paired_age(100, 100.5, 1000, 101, 1001), 1.5)
+        # 收到時已舊 5 秒保留
+        self.assertAlmostEqual(
+            paired_age(100, 105, 1000, 105, 1000), 5)
+        for needle in ("mach_continuous_time",
+                       "PairedFreshnessAnchor",
+                       "AppLifecycleEpoch"):
+            self.assertIn(needle, self.shared)
+        # PiP 橫幅不再 wall Date
+        self.assertNotIn("lastWarningAt: Date", self.pip)
+        self.assertIn("reevaluateFreshnessOnWake",
+                      self.pip)
+
+    def test_revocation_clears_queued_and_compass(self):
+        self.assertIn("state.issue == nil", self.speed)
+        self.assertIn("publishEstimate(nil)", self.speed)
+        self.assertIn(
+            "locationManagerShouldDisplayHeadingCalibration",
+            self.speed)
+        self.assertIn(
+            "locationManagerShouldDisplayHeadingCalibration",
+            self.shared)
+        # pedometer revoke/grant 對稱
+        self.assertIn("startPedometerIfAuthorized",
+                      self.speed)
+        self.assertIn("stopPedometer()", self.speed)
+
+    def test_pip_honesty_fields(self):
+        for needle in ("PiPCapabilityState",
+                       "profileEntitlementClaim",
+                       "platformRiskDisclosureText",
+                       "anchorOcclusionReason",
+                       "armingPlaceholderTimeoutS",
+                       "shortPreservesSafetyTokens",
+                       "honestRoadLabelKind",
+                       "isVoiceOverRunning",
+                       "diagnosticText"):
+            self.assertIn(needle, self.pip)
+        # delegate witness 無 @Sendable
+        self.assertNotIn("@escaping @Sendable", self.pip)
+
+    def test_camera_denied_restricted_split(self):
+        self.assertIn("CameraAuthorizationIssue",
+                      self.camera)
+        self.assertIn("家長控制", self.camera)
+        self.assertIn("invalidateStaleFrameOnWake",
+                      self.camera)
+        self.assertIn("receivedContinuous", self.camera)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

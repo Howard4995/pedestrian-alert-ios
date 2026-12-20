@@ -60,7 +60,15 @@ import os
 /// YOLO depth 首次嘗試才記 attempted，成功 confirm、
 /// 失敗/crash 下一程序 quarantine。alreadyCurrent 僅
 /// mask=0。failed 版離線永不選、線上永不重裝，修復
-/// 必須發新版號。
+/// 必須發新版號。殼版號變更視同試用（F1）：已確認
+/// 下載版在新殼首次載入前，本次真正載入元件先由
+/// confirmed 退回 attempted 並落盤（沿用同一 trial
+/// 記錄，不另造 WAL），必跑 smoke；成功 confirm 才
+/// 記錄該元件已在此殼確認，載入中 crash 則下一程序
+/// 由同一試用閘 quarantine 退 previous/bundled，
+/// confirmed 包不在新殼 crash-loop。已在此殼確認的
+/// 元件才可介面驗證免 smoke（見 DownloadedModels
+/// .confirmedMask）；staging/pending 未確認必 smoke。
 ///
 /// Lease（P1）：載入端 shared lease 涵蓋
 /// verifiedInstalledModels→load→confirm/quarantine 並
@@ -163,6 +171,7 @@ enum ModelComponent: String, CaseIterable {
 final class ModelLoadLease {
     private let lock = NSLock()
     private var registeredVersion: String?
+    private var registeredGeneration: Int = 0
     private var released = false
     fileprivate init() {}
     /// 目前登記的版號（verifiedInstalledModels 選中後寫入）。
@@ -170,17 +179,28 @@ final class ModelLoadLease {
         lock.lock(); defer { lock.unlock() }
         return registeredVersion
     }
-    fileprivate func register(version: String) {
+    /// 登記當下的 lease generation：quarantine tombstone
+    /// 會遞增 generation，舊 lease 釋放不得觸發新一代
+    /// 目錄的刪除（見 ModelStore.releaseSharedLease）。
+    var generation: Int {
+        lock.lock(); defer { lock.unlock() }
+        return registeredGeneration
+    }
+    fileprivate func register(version: String, generation: Int) {
         lock.lock()
         let old = registeredVersion
+        let oldGeneration = registeredGeneration
         registeredVersion = version
+        registeredGeneration = generation
         let alreadyReleased = released
         lock.unlock()
         if let old, old != version {
-            ModelStore.releaseSharedLease(version: old)
+            ModelStore.releaseSharedLease(
+                version: old, generation: oldGeneration)
         }
         if alreadyReleased {
-            ModelStore.releaseSharedLease(version: version)
+            ModelStore.releaseSharedLease(
+                version: version, generation: generation)
         }
     }
     func release() {
@@ -188,13 +208,37 @@ final class ModelLoadLease {
         guard !released else { lock.unlock(); return }
         released = true
         let version = registeredVersion
+        let generation = registeredGeneration
         registeredVersion = nil
         lock.unlock()
         if let version {
-            ModelStore.releaseSharedLease(version: version)
+            ModelStore.releaseSharedLease(
+                version: version, generation: generation)
         }
     }
     deinit { release() }
+}
+
+/// 待安裝 staging 的可查狀態（供 UI 揭露；retained
+/// staging 目錄本身是持久待辦，attempts/nextRetry 為
+/// 退避記帳，重啟後由目錄掃描重建 version）。
+struct ModelDeferredInstallStatus: Equatable {
+    var version: String?
+    var attempts: Int = 0
+    var nextRetryAt: Date?
+    var lastReason: String?
+    var retained: Bool = false
+    var detectionRunning: Bool = false
+}
+
+/// confirm 落盤/狀態失敗的可查診斷：失敗不宣稱 healthy，
+/// pending 保留，閒置重試排程狀態在此揭露。
+struct ModelConfirmStatus: Equatable {
+    var version: String?
+    var components: [String] = []
+    var lastFailure: String?
+    var retryAttempts: Int = 0
+    var retryScheduled: Bool = false
 }
 
 struct DownloadedModels {
@@ -208,6 +252,14 @@ struct DownloadedModels {
     /// 選中當下的 pending component mask 快照（0=雙元件
     /// 皆已確認；供呼叫端 log/判讀，不作權威狀態）。
     var pendingMask: Int = 0
+    /// 選中當下已確認且已在此殼成功載入過的元件 mask
+    /// （F1）：只有這些元件可跳過 smoke 只做介面驗證；
+    /// pending/attempted/殼變更未重試元件不在此 mask，
+    /// 必 smoke。預設 0 = 全 smoke（staging 安全預設）。
+    var confirmedMask: Int = 0
+    func isConfirmed(_ component: ModelComponent) -> Bool {
+        confirmedMask & component.bit != 0
+    }
     /// shared lease（見 ModelLoadLease）：呼叫端載入＋
     /// confirm/quarantine 完成後 release；未 release 時
     /// 本 struct 釋放後 lease deinit 兜底。
@@ -272,6 +324,22 @@ final class ModelStore {
     /// 時遷移。空欄位 = 無。上列 active/previous/
     /// pending 五鍵自此只是鏡像。
     static let pointerStateKey = "modelStore.pointerState.v1"
+    /// Smoke WAL：未受信任模型載入前同步落盤
+    /// "version|canonicalHash|component|phase" 集合
+    /// （phase=smokeStarted/smokePassed/smokeFailed）。
+    /// 啟動發現 smokeStarted 未完成（載入中 crash）→
+    /// quarantine 該版同雜湊、刪 staging，永不重試。
+    static let smokeWALKey = "modelStore.smokeWAL.v1"
+    /// 已確認下載版最後成功載入的殼版號＋元件 mask
+    /// （"shell|mask"，F1 殼試用）：殼變更（或記錄
+    /// 缺失/損壞）時 mask 視為 0，本次載入元件先記
+    /// attempted 落盤再載入+smoke，confirm 成功才更新
+    /// 此記錄。bundled 載入不寫此鍵（不替下載版背書）。
+    static let lastConfirmedShellKey =
+        "modelStore.lastConfirmedShell.v1"
+    /// InstallDeferred 退避記帳（retained staging 目錄
+    /// 本身為持久待辦）： "version|attempts|nextEpoch|reason"。
+    static let deferredInstallKey = "modelStore.deferredInstall.v1"
     /// 雙模型約 15MB；慢速網路給 600 秒整體 deadline，
     /// 單一請求 30 秒無資料即逾時（session 設定）。
     static let overallDeadlineSeconds: TimeInterval = 600
@@ -363,21 +431,108 @@ final class ModelStore {
     /// verifiedInstalledModels（loadModels 重試）不重複
     /// 計該元件 attempts；跨程序 attempted 未確認才隔離。
     private static var trialAttemptedThisProcess: Set<String> = []
+    /// 本程序正在 smoke 的 WAL 鍵：啟動復原掃描不得把
+    /// 進行中的 smoke 誤判 crash 殘留而 quarantine。
+    private static var activeSmokeKeys: Set<String> = []
+    /// 呼叫端回報的服役元件（相對深度模式只 [.detector]）：
+    /// 線上試用閘與離線共用 evaluateTrialGate，未服役
+    /// 元件的 attempted 不 quarantine 整版、只保留記錄。
+    private static var servingComponentsStorage:
+        Set<ModelComponent> = [.detector, .depth]
+    /// 偵測進行中旗標（呼叫端回報或 provider）：staging
+    /// smoke/compile/install/reload 等偵測停止，不搶 ANE；
+    /// 下載/hash 可低優先進行。
+    private static var detectionRunningStorage = false
+    private static var detectionRunningProvider: (() -> Bool)?
+    private static var deferredRetryShellVersion: String?
+    private static var deferredRetryHealthCheck:
+        ((DownloadedModels) async -> Bool)?
+    private static var deferredRetryObserverInstalled = false
+    private static var confirmStatusStorage = ModelConfirmStatus()
+    /// 最近一次 smoke 降級揭露（cpuOnly 緊急服役/統計擋
+    /// 切換等），供 UI/log 查，不冒充正常 ANE 確認。
+    private static var lastSmokeDegradationStorage: String?
+    static var lastSmokeDegradation: String? {
+        diagLock.lock(); defer { diagLock.unlock() }
+        return lastSmokeDegradationStorage
+    }
+    static var confirmStatus: ModelConfirmStatus {
+        diagLock.lock(); defer { diagLock.unlock() }
+        return confirmStatusStorage
+    }
+    private static func setConfirmStatus(
+        _ status: ModelConfirmStatus) {
+        diagLock.lock()
+        confirmStatusStorage = status
+        diagLock.unlock()
+    }
+    private static func recordSmokeDegradation(_ text: String?) {
+        diagLock.lock()
+        lastSmokeDegradationStorage = text
+        diagLock.unlock()
+        if let text {
+            log.error("model smoke degradation: \(text, privacy: .public)")
+        }
+    }
+
+    /// 回報目前真正服役/載入的元件（相對深度模式傳
+    /// [.detector]，切回 YOLO depth 傳雙元件）：線上
+    /// checkAndDownload 未明傳 servingComponents 時用此值，
+    /// depth attempted 在相對模式不 quarantine 整版。
+    static func noteServingComponents(
+        _ components: Set<ModelComponent>) {
+        guard !components.isEmpty else { return }
+        storeLock.lock()
+        servingComponentsStorage = components
+        storeLock.unlock()
+    }
+
+    /// 回報偵測進行狀態；停止偵測（false）時觸發
+    /// retained staging 待安裝重試（已 configure 時）。
+    static func noteDetectionRunning(_ running: Bool) {
+        storeLock.lock()
+        let was = detectionRunningStorage
+        detectionRunningStorage = running
+        storeLock.unlock()
+        if was, !running {
+            scheduleDeferredRetry(reason: "detectionStopped")
+        }
+    }
+
+    private static func isDetectionRunning(
+        explicit: Bool? = nil) -> Bool {
+        if let explicit { return explicit }
+        storeLock.lock()
+        let provider = detectionRunningProvider
+        let stored = detectionRunningStorage
+        storeLock.unlock()
+        return provider?() ?? stored
+    }
 
     // MARK: - Lease 登記（shared 載入 / exclusive 安裝）
 
     /// lease 登記鎖（與 storeLock 分開；不巢狀持有：
     /// leaseLock 內不取 storeLock，反之亦然，延後刪除
     /// 的指標核對在釋放 leaseLock 後另取 storeLock）。
-    private static let leaseLock = NSLock()
+    private static let leaseLock = NSCondition()
     /// 版號 → shared lease 計數（載入端持有中）。
     private static var sharedLeaseCounts: [String: Int] = [:]
     /// 安裝端 exclusive lease 是否持有中（dest 替換＋
-    /// pointer 切換＋prune 的短臨界區）。
+    /// pointer 切換＋prune 的短臨界區；全量 hash 在
+    /// exclusive 外完成）。
     private static var exclusiveLeaseHeld = false
-    /// quarantine 已標 failed/改指標、但因 leased 延後
-    /// 實體刪除的版號；lease 計數歸零時執行刪除。
-    private static var deferredDeletionVersions: Set<String> = []
+    /// quarantine tombstone：原子標記後 acquireSharedLease
+    /// 一律拒絕該版，杜絕「檢查 leased→刪除」之間新
+    /// lease 進來在腳下被刪的競態。
+    private static var tombstoneVersions: Set<String> = []
+    /// 版號 → lease generation（quarantine 遞增）。
+    private static var leaseGenerations: [String: Int] = [:]
+    /// quarantine 延後實體刪除：版號 → tombstone
+    /// generation；只在 lease count=0 且 generation
+    /// 相符時由 lease manager 執行刪除。
+    private static var deferredDeletionGenerations: [String: Int] = [:]
+    /// 實體刪除進行中版號（acquire 同樣拒絕）。
+    private static var deletingVersions: Set<String> = []
 
     /// 目前 leased 版號集合（prune keep 用）。
     private static func leasedVersions() -> Set<String> {
@@ -385,58 +540,117 @@ final class ModelStore {
         return Set(sharedLeaseCounts.filter { $0.value > 0 }.keys)
     }
 
-    /// 取得某版號 shared lease 計數。exclusive 持有中
-    /// （安裝短臨界區）短暫等待（上限約 2 秒，載入端在
-    /// 背景執行緒；逾時回 false，呼叫端 fail-closed 退
-    /// bundled，不記模型失敗、不 quarantine）。
+    /// 取得某版號 shared lease，回傳 generation（nil =
+    /// 拒絕）。tombstone/deleting 版一律拒；exclusive
+    /// 持有中以 NSCondition 有界等待（背景上限 0.5 秒，
+    /// 主執行緒不 spin、不等待立即降級 bundled 並揭露
+    /// 診斷），逾時回 nil，呼叫端 fail-closed 退 bundled，
+    /// 不記模型失敗、不 quarantine。
     private static func acquireSharedLease(
-        version: String) -> Bool {
-        let deadline = Date().addingTimeInterval(2)
+        version: String) -> Int? {
+        let deadline = Date().addingTimeInterval(
+            Thread.isMainThread ? 0 : 0.5)
+        leaseLock.lock()
+        defer { leaseLock.unlock() }
         while true {
-            leaseLock.lock()
+            if tombstoneVersions.contains(version)
+                || deletingVersions.contains(version) {
+                recordModelVerifyFailure(
+                    "MM40-leaseTombstone", version: version)
+                return nil
+            }
             if !exclusiveLeaseHeld {
                 sharedLeaseCounts[version, default: 0] += 1
-                leaseLock.unlock()
-                return true
+                return leaseGenerations[version] ?? 0
             }
-            leaseLock.unlock()
-            guard Date() < deadline else { return false }
-            Thread.sleep(forTimeInterval: 0.01)
+            guard Date() < deadline else {
+                recordModelVerifyFailure(
+                    "MM41-leaseBusyDegradedBundled",
+                    version: version)
+                log.error("model lease busy; degrading to bundled for \(version, privacy: .public) mainThread=\(Thread.isMainThread)")
+                return nil
+            }
+            _ = leaseLock.wait(until: deadline)
         }
     }
 
-    fileprivate static func releaseSharedLease(version: String) {
+    /// quarantine 原子標 tombstone 並遞增 generation；
+    /// 回傳 (generation, 是否仍 leased)。標記後新 lease
+    /// 一律拒絕，實體刪除只由 lease manager 在
+    /// count=0 且 generation 相符時執行。
+    private static func markTombstone(
+        version: String) -> (generation: Int, leased: Bool) {
+        leaseLock.lock()
+        tombstoneVersions.insert(version)
+        let generation = (leaseGenerations[version] ?? 0) + 1
+        leaseGenerations[version] = generation
+        let leased = (sharedLeaseCounts[version] ?? 0) > 0
+        if leased {
+            deferredDeletionGenerations[version] = generation
+        }
+        leaseLock.broadcast()
+        leaseLock.unlock()
+        return (generation, leased)
+    }
+
+    fileprivate static func releaseSharedLease(
+        version: String, generation: Int = 0) {
         leaseLock.lock()
         let count = (sharedLeaseCounts[version] ?? 0) - 1
         if count > 0 {
             sharedLeaseCounts[version] = count
             leaseLock.unlock()
+            scheduleDeferredRetry(reason: "leaseRelease")
             return
         }
         sharedLeaseCounts.removeValue(forKey: version)
-        let shouldDelete = deferredDeletionVersions
-            .remove(version) != nil
+        var deleteGeneration: Int?
+        if let deferred = deferredDeletionGenerations[version] {
+            if deferred == (leaseGenerations[version] ?? 0),
+               tombstoneVersions.contains(version),
+               !deletingVersions.contains(version) {
+                // generation 相符才認領刪除；認領後
+                // deleting 擋新 lease，刪除在鎖外執行。
+                deferredDeletionGenerations.removeValue(
+                    forKey: version)
+                deletingVersions.insert(version)
+                deleteGeneration = deferred
+            } else {
+                log.error("deferred deletion generation mismatch for \(version, privacy: .public) leaseGen=\(generation) deferredGen=\(deferred); not deleting")
+            }
+        }
+        leaseLock.broadcast()
         leaseLock.unlock()
-        guard shouldDelete else { return }
-        // 延後刪除執行前核對指標：版號若已被重新指為
-        // active/previous/pending（不應發生，failed 版
-        // 不得復活）寧留目錄也不刪服役版。
+        if deleteGeneration != nil {
+            performDeferredDeletion(version: version)
+        }
+        scheduleDeferredRetry(reason: "leaseRelease")
+    }
+
+    /// lease manager 實體刪除（已認領 deleting）：刪除前
+    /// 核對指標，版號若仍被 active/previous/pending 引用
+    /// （不應發生）寧留目錄；完成後清 deleting 並喚醒。
+    private static func performDeferredDeletion(version: String) {
         storeLock.lock()
         let pointer = pointerState(defaults: .standard)
         storeLock.unlock()
-        if let pointer,
-           pointer.activeVersion == version
-            || pointer.previousVersion == version
-            || pointer.pendingVersion == version {
+        let referenced = pointer.map {
+            $0.activeVersion == version
+                || $0.previousVersion == version
+                || $0.pendingVersion == version
+        } ?? false
+        if referenced {
             log.error("deferred deletion skipped for \(version, privacy: .public): still referenced by pointer")
-            return
-        }
-        if let base = try? modelsBaseDirectory() {
+        } else if let base = try? modelsBaseDirectory() {
             try? FileManager.default.removeItem(
                 at: base.appending(path: version,
                                    directoryHint: .isDirectory))
+            log.info("deferred deletion done for quarantined models \(version, privacy: .public)")
         }
-        log.info("deferred deletion done for quarantined models \(version, privacy: .public)")
+        leaseLock.lock()
+        deletingVersions.remove(version)
+        leaseLock.broadcast()
+        leaseLock.unlock()
     }
 
     /// 安裝端 exclusive try-acquire：任一 shared lease
@@ -454,6 +668,7 @@ final class ModelStore {
     private static func releaseExclusiveLease() {
         leaseLock.lock()
         exclusiveLeaseHeld = false
+        leaseLock.broadcast()
         leaseLock.unlock()
     }
 
@@ -466,74 +681,57 @@ final class ModelStore {
         case confirmed = 2
     }
 
-    /// 指標組（active/previous/pending 一組原子狀態）。
-    /// hash 欄位可為 nil（舊版安裝遺留無雜湊綁定，
-    /// 沿用既有語意：active 無雜湊拒選、previous 無
-    /// 雜湊靠簽章+高水位且不得提升）。pending 以
-    /// component mask 追蹤：pendingMask 位元 = 尚未
-    /// confirmed 的元件（detector=1、depth=2），各元件
-    /// 另有 trial state 與 attempts；mask=0 即雙元件
-    /// 皆 confirmed（寫入時清 pendingVersion）。
-    private struct PointerState: Equatable {
-        var activeVersion: String?
-        var activeHash: String?
-        var previousVersion: String?
-        var previousHash: String?
-        var pendingVersion: String?
-        var pendingMask: Int = 0
-        var detectorTrial: ComponentTrialState = .untested
+    /// 單一版本的逐元件試用記錄（version+component：
+    /// state untested/attempted/confirmed + attempts；
+    /// hash 綁定在 PointerState 的 activeHash/previousHash）。
+    /// active 與 previous 各自保留一份：安裝新版不得
+    /// 覆寫舊 active 的 trial 記錄，previous 提升前先
+    /// 恢復其 mask/attempted 再過試用閘。
+    private struct TrialRecord: Equatable {
+        var mask: Int = 0
+        var detectorState: ComponentTrialState = .untested
         var detectorAttempts: Int = 0
-        var depthTrial: ComponentTrialState = .untested
+        var depthState: ComponentTrialState = .untested
         var depthAttempts: Int = 0
-
-        var isEmpty: Bool {
-            activeVersion == nil && activeHash == nil
-                && previousVersion == nil && previousHash == nil
-                && pendingVersion == nil
+        static var untestedAll: TrialRecord {
+            TrialRecord(mask: 3)
         }
-
-        func trialState(
-            for component: ModelComponent) -> ComponentTrialState {
-            component == .detector ? detectorTrial : depthTrial
+        static var confirmedAll: TrialRecord {
+            TrialRecord(mask: 0, detectorState: .confirmed,
+                        detectorAttempts: 1,
+                        depthState: .confirmed, depthAttempts: 1)
+        }
+        func state(for component: ModelComponent)
+            -> ComponentTrialState {
+            component == .detector ? detectorState : depthState
         }
         func attempts(for component: ModelComponent) -> Int {
             component == .detector
                 ? detectorAttempts : depthAttempts
         }
-        mutating func setTrial(
-            _ state: ComponentTrialState, attempts: Int,
-            for component: ModelComponent) {
+        mutating func set(_ state: ComponentTrialState,
+                          attempts: Int,
+                          for component: ModelComponent) {
             if component == .detector {
-                detectorTrial = state
+                detectorState = state
                 detectorAttempts = attempts
             } else {
-                depthTrial = state
+                depthState = state
                 depthAttempts = attempts
             }
-        }
-        /// 舊殼鏡像 attempts：任一元件 attempted 未確認
-        /// 時寫其 attempts（舊殼下次程序 fail-closed
-        /// quarantine，與新殼語意一致）；僅 untested/
-        /// confirmed 時寫 0（舊殼成對試用把關）。
-        var legacyPendingAttempts: Int {
-            var result = 0
-            for component in ModelComponent.allCases
-            where trialState(for: component) == .attempted {
-                result = max(result, attempts(for: component))
+            mask = ModelComponent.allCases.reduce(0) {
+                $0 | (self.state(for: $1) == .confirmed
+                      ? 0 : $1.bit)
             }
-            return result
         }
-        /// mask/state/attempts 一致性（寫入與解碼共用）：
-        /// confirmed 元件不在 mask、untested/attempted
-        /// 元件在 mask（pending 存在時）；untested 的
-        /// attempts=0、attempted/confirmed 的 attempts≥1；
-        /// 無 pending 時 mask 必須為 0。
-        var pendingConsistent: Bool {
-            guard (0...3).contains(pendingMask) else { return false }
-            if pendingVersion == nil { return pendingMask == 0 }
+        /// mask/state/attempts 一致性：confirmed 不在 mask
+        /// 且 attempts≥1；untested 在 mask 且 attempts=0；
+        /// attempted 在 mask 且 attempts≥1。
+        var isConsistent: Bool {
+            guard (0...3).contains(mask) else { return false }
             for component in ModelComponent.allCases {
-                let inMask = pendingMask & component.bit != 0
-                switch trialState(for: component) {
+                let inMask = mask & component.bit != 0
+                switch state(for: component) {
                 case .confirmed:
                     if inMask || attempts(for: component) < 1 {
                         return false
@@ -550,15 +748,151 @@ final class ModelStore {
             }
             return true
         }
+        var legacyAttempts: Int {
+            ModelComponent.allCases
+                .filter { state(for: $0) == .attempted }
+                .map { attempts(for: $0) }.max() ?? 0
+        }
     }
 
-    /// 複合記錄格式 v2（11 欄）：
-    /// "active|activeHash|previous|previousHash|
-    /// pendingVersion|legacyAttempts|pendingMask|
-    /// detectorState|detectorAttempts|depthState|
-    /// depthAttempts"。第 6 欄保留舊 attempts 語意供
-    /// 降版舊殼讀鏡像時一致（見 legacyPendingAttempts）；
-    /// 舊 6 欄記錄解碼時遷移（見 decodePointerState）。
+    /// 指標組（active/previous/pending 一組原子狀態）。
+    /// 不變式（解碼與所有入口/寫入共用 pendingConsistent）：
+    /// pending 非空必須等於 active（舊格式語意），且
+    /// pendingMask == activeTrial.mask ≠ 0；pending 空
+    /// 必須 activeTrial.mask == 0（或無 active）。不一致
+    /// 視為損壞 fail-closed：拒選下載版、拒 alreadyCurrent、
+    /// 不得自動清 pending 洗白。previousTrial 獨立保留，
+    /// previous 未確認時 pending 仍只綁 active，提升時
+    /// 才把 previousTrial 恢復為 activeTrial+pending。
+    private struct PointerState: Equatable {
+        var activeVersion: String?
+        var activeHash: String?
+        var previousVersion: String?
+        var previousHash: String?
+        var pendingVersion: String?
+        var activeTrial: TrialRecord = .confirmedAll
+        var previousTrial: TrialRecord = .confirmedAll
+
+        var isEmpty: Bool {
+            activeVersion == nil && activeHash == nil
+                && previousVersion == nil && previousHash == nil
+                && pendingVersion == nil
+        }
+        /// 相容舊呼叫點：pending mask 即 active trial mask。
+        var pendingMask: Int {
+            get { activeTrial.mask }
+            set { activeTrial.mask = newValue }
+        }
+        func trialState(
+            for component: ModelComponent) -> ComponentTrialState {
+            activeTrial.state(for: component)
+        }
+        func attempts(for component: ModelComponent) -> Int {
+            activeTrial.attempts(for: component)
+        }
+        mutating func setTrial(
+            _ state: ComponentTrialState, attempts: Int,
+            for component: ModelComponent) {
+            activeTrial.set(state, attempts: attempts,
+                            for: component)
+            syncPending()
+        }
+        /// pending 與 activeTrial 同步：mask≠0 且有 active
+        /// 才 pending=active，mask=0 清 pending。
+        mutating func syncPending() {
+            pendingVersion = activeTrial.mask != 0
+                ? activeVersion : nil
+        }
+        func trialRecord(forVersion version: String)
+            -> TrialRecord? {
+            if version == activeVersion { return activeTrial }
+            if version == previousVersion { return previousTrial }
+            return nil
+        }
+        mutating func setTrialRecord(
+            _ record: TrialRecord, forVersion version: String)
+            -> Bool {
+            if version == activeVersion {
+                activeTrial = record
+                syncPending()
+                return true
+            }
+            if version == previousVersion {
+                previousTrial = record
+                return true
+            }
+            return false
+        }
+        var legacyPendingAttempts: Int {
+            activeTrial.legacyAttempts
+        }
+        var pendingConsistent: Bool {
+            guard activeTrial.isConsistent,
+                  previousTrial.isConsistent else { return false }
+            if activeVersion == nil {
+                // 無 active 不得有 pending；trial 記錄須為
+                // confirmedAll 正規形，不藏未確認試用。
+                guard pendingVersion == nil,
+                      activeTrial == .confirmedAll
+                else { return false }
+            } else if activeTrial.mask == 0 {
+                guard pendingVersion == nil else { return false }
+            } else {
+                guard pendingVersion == activeVersion
+                else { return false }
+            }
+            if previousVersion == nil {
+                guard previousTrial == .confirmedAll
+                else { return false }
+            }
+            if let activeVersion, let previousVersion,
+               activeVersion == previousVersion {
+                return false
+            }
+            return true
+        }
+    }
+
+    /// 試用閘判定（線上/離線共用同一 evaluateTrialGate）：
+    /// serve = 可服役（untested 元件須先記 attempted 落盤）；
+    /// quarantine = 服役元件 attempted 跨程序未確認；
+    /// corrupt = pending!=active 等不變式破壞，fail-closed。
+    /// 未服役元件（相對模式 depth）attempted 不觸發
+    /// quarantine、記錄原樣保留，切回才執行其閘。
+    private enum TrialGateDecision: Equatable {
+        case serve(markAttempted: [ModelComponent])
+        case quarantine
+        case corrupt
+        case notPending
+    }
+
+    private static func evaluateTrialGate(
+        state: PointerState, version: String,
+        components: Set<ModelComponent>,
+        attemptedThisProcess: Set<String>) -> TrialGateDecision {
+        guard state.pendingConsistent else { return .corrupt }
+        guard let record = state.trialRecord(forVersion: version)
+        else { return .corrupt }
+        if record.mask == 0 { return .notPending }
+        let crossProcess = components.contains { component in
+            record.state(for: component) == .attempted
+                && !attemptedThisProcess.contains(
+                    "\(version)|\(component.rawValue)")
+        }
+        if crossProcess { return .quarantine }
+        let mark = components.filter {
+            record.state(for: $0) == .untested
+        }.sorted { $0.rawValue < $1.rawValue }
+        return .serve(markAttempted: mark)
+    }
+
+    /// 複合記錄格式 v3（16 欄）：前 11 欄同 v2
+    /// （active 試用），後 5 欄 previous 試用
+    /// （previousMask|previousDetectorState|
+    /// previousDetectorAttempts|previousDepthState|
+    /// previousDepthAttempts）。舊 6/11 欄解碼遷移：
+    /// previous 試用未知 → untested mask=3（提升時進
+    /// 試用閘，不無閘服役、不直接 quarantine）。
     private static func encodePointerState(
         _ state: PointerState) -> String {
         [state.activeVersion ?? "", state.activeHash ?? "",
@@ -566,49 +900,51 @@ final class ModelStore {
          state.pendingVersion ?? "",
          state.pendingVersion == nil
             ? "" : String(state.legacyPendingAttempts),
-         String(state.pendingMask),
-         String(state.detectorTrial.rawValue),
-         String(state.detectorAttempts),
-         String(state.depthTrial.rawValue),
-         String(state.depthAttempts)]
+         String(state.activeTrial.mask),
+         String(state.activeTrial.detectorState.rawValue),
+         String(state.activeTrial.detectorAttempts),
+         String(state.activeTrial.depthState.rawValue),
+         String(state.activeTrial.depthAttempts),
+         String(state.previousTrial.mask),
+         String(state.previousTrial.detectorState.rawValue),
+         String(state.previousTrial.detectorAttempts),
+         String(state.previousTrial.depthState.rawValue),
+         String(state.previousTrial.depthAttempts)]
             .joined(separator: "|")
     }
 
-    /// 舊 pending（單一 attempts、無元件資訊）遷移：
-    /// attempts=0 → 雙元件 untested、mask=3；attempts≥1
-    /// 無法分辨是哪顆元件被嘗試過，雙元件皆標 attempted
-    /// （attempts 沿用舊值）維持 fail-closed：下次程序
-    /// 選中任一元件即 quarantine，不洗白成未嘗試。
+    /// 舊 pending（單一 attempts）遷移至 activeTrial：
+    /// attempts=0 → untested；≥1 無法分辨元件 → 雙
+    /// attempted fail-closed。pending!=active 由呼叫端
+    /// 先判損壞，不在此洗白。
     private static func migrateLegacyPending(
         _ state: inout PointerState, attempts: Int) {
-        guard state.pendingVersion != nil else { return }
-        state.pendingMask = 3
+        guard state.pendingVersion != nil else {
+            state.activeTrial = .confirmedAll
+            return
+        }
         if attempts == 0 {
-            state.setTrial(.untested, attempts: 0, for: .detector)
-            state.setTrial(.untested, attempts: 0, for: .depth)
+            state.activeTrial = .untestedAll
         } else {
-            state.setTrial(.attempted, attempts: attempts,
-                           for: .detector)
-            state.setTrial(.attempted, attempts: attempts,
-                           for: .depth)
+            var record = TrialRecord(mask: 3)
+            record.set(.attempted, attempts: attempts,
+                       for: .detector)
+            record.set(.attempted, attempts: attempts,
+                       for: .depth)
+            state.activeTrial = record
         }
     }
 
-    /// 複合記錄解析：欄位數/版號/attempts 不合法回
-    /// nil（損壞）。接受 v2 11 欄與舊 6 欄（遷移見
-    /// migrateLegacyPending）。空字串欄位 = 無該指標；
-    /// hash 存在但其 version 不存在視為損壞（半套指標
-    /// 不進權威記錄）。hash 格式本身不在此驗：非法
-    /// 格式 hash（舊鍵遺留/竄改）由候選選取與綁定
-    /// 比對層拒選該版（沿用原語意），不使整組記錄
-    /// 損壞而磚化之後所有指標寫入。
+    /// 複合記錄解析：接受 v3 16 欄、v2 11 欄、舊 6 欄。
+    /// pending 非空且 != active 一律損壞（半套繞試用閘
+    /// 不得自動清 pending 洗白）；mask/state/attempts
+    /// 不一致、legacy attempts 不符亦損壞 fail-closed。
     private static func decodePointerState(
         _ raw: String) -> PointerState? {
         let parts = raw.split(separator: "|",
                               omittingEmptySubsequences: false)
             .map(String.init)
-        guard parts.count == 6 || parts.count == 11
-        else { return nil }
+        guard [6, 11, 16].contains(parts.count) else { return nil }
         func version(_ s: String) -> String?? {
             if s.isEmpty { return .some(nil) }
             return HotUpdater.packVersionKey(s) != nil
@@ -624,7 +960,8 @@ final class ModelStore {
               let previousHash = hash(parts[3]),
               let pending = version(parts[4]),
               activeHash == nil || active != nil,
-              previousHash == nil || previous != nil
+              previousHash == nil || previous != nil,
+              pending == nil || pending == active
         else { return nil }
         var attempts = 0
         if pending != nil {
@@ -638,29 +975,43 @@ final class ModelStore {
             activeVersion: active, activeHash: activeHash,
             previousVersion: previous, previousHash: previousHash,
             pendingVersion: pending)
+        // 舊格式 previous 試用未知：有 previous 時標
+        // untested（提升進閘），無 previous 正規形。
+        state.previousTrial = previous == nil
+            ? .confirmedAll : .untestedAll
         if parts.count == 6 {
-            migrateLegacyPending(&state, attempts: attempts)
+            if active == nil {
+                guard pending == nil else { return nil }
+                state.activeTrial = .confirmedAll
+            } else {
+                migrateLegacyPending(&state, attempts: attempts)
+            }
             return state.pendingConsistent ? state : nil
         }
-        guard let mask = Int(parts[6]),
-              let detectorRaw = Int(parts[7]),
-              let detectorTrial =
-                ComponentTrialState(rawValue: detectorRaw),
-              let detectorAttempts = Int(parts[8]),
-              detectorAttempts >= 0,
-              let depthRaw = Int(parts[9]),
-              let depthTrial =
-                ComponentTrialState(rawValue: depthRaw),
-              let depthAttempts = Int(parts[10]),
-              depthAttempts >= 0
+        func record(maskIndex: Int) -> TrialRecord? {
+            guard let mask = Int(parts[maskIndex]),
+                  let detRaw = Int(parts[maskIndex + 1]),
+                  let det = ComponentTrialState(rawValue: detRaw),
+                  let detAttempts = Int(parts[maskIndex + 2]),
+                  detAttempts >= 0,
+                  let depRaw = Int(parts[maskIndex + 3]),
+                  let dep = ComponentTrialState(rawValue: depRaw),
+                  let depAttempts = Int(parts[maskIndex + 4]),
+                  depAttempts >= 0
+            else { return nil }
+            return TrialRecord(
+                mask: mask, detectorState: det,
+                detectorAttempts: detAttempts, depthState: dep,
+                depthAttempts: depAttempts)
+        }
+        guard let activeRecord = record(maskIndex: 6)
         else { return nil }
-        state.pendingMask = mask
-        state.setTrial(detectorTrial, attempts: detectorAttempts,
-                       for: .detector)
-        state.setTrial(depthTrial, attempts: depthAttempts,
-                       for: .depth)
-        // 第 6 欄須與元件狀態推導的 legacy attempts
-        // 一致，否則記錄被竄改/半套，損壞 fail-closed。
+        state.activeTrial = activeRecord
+        if parts.count == 16 {
+            guard let previousRecord = record(maskIndex: 11)
+            else { return nil }
+            state.previousTrial = previousRecord
+        }
         guard state.pendingConsistent,
               pending == nil
                 || attempts == state.legacyPendingAttempts
@@ -729,10 +1080,18 @@ final class ModelStore {
                     String(parts[0])) != nil,
                   let attempts = Int(parts[1]), attempts >= 0
             else { return nil }
+            // pending!=active 半套：整組損壞 fail-closed，
+            // 不自動清 pending 洗白、不猜 pending 屬誰。
+            guard String(parts[0]) == state.activeVersion
+            else { return nil }
             state.pendingVersion = String(parts[0])
             migrateLegacyPending(&state, attempts: attempts)
+        } else {
+            state.activeTrial = .confirmedAll
         }
-        return state
+        state.previousTrial = state.previousVersion == nil
+            ? .confirmedAll : .untestedAll
+        return state.pendingConsistent ? state : nil
     }
 
     /// 原子提交指標組（呼叫端須持 storeLock）：單鍵
@@ -768,8 +1127,22 @@ final class ModelStore {
         // 且任一寫入路徑發生時必已有其他證據（見各
         // 呼叫端），正規化丟棄不會洗白重播下限。
         var state = state
-        if state.activeVersion == nil { state.activeHash = nil }
-        if state.previousVersion == nil { state.previousHash = nil }
+        // pending!=active 不正規化洗白：直接拒寫損壞狀態。
+        guard state.pendingVersion == nil
+                || state.pendingVersion == state.activeVersion
+        else {
+            recordModelVerifyFailure("MM21-pointerInvalid")
+            return false
+        }
+        if state.activeVersion == nil {
+            state.activeHash = nil
+            state.activeTrial = .confirmedAll
+            state.pendingVersion = nil
+        }
+        if state.previousVersion == nil {
+            state.previousHash = nil
+            state.previousTrial = .confirmedAll
+        }
         guard validVersion(state.activeVersion),
               validVersion(state.previousVersion),
               validVersion(state.pendingVersion),
@@ -842,12 +1215,14 @@ final class ModelStore {
         /// 任一元件 attempted 未確認、且本程序未嘗試過
         /// 該元件（跨程序未確認重現，fail-closed 隔離）。
         /// 呼叫端須持 storeLock 讀 trialAttemptedThisProcess。
-        func hasCrossProcessAttemptLocked() -> Bool {
-            ModelComponent.allCases.contains { component in
-                state.trialState(for: component) == .attempted
-                    && !trialAttemptedThisProcess.contains(
-                        "\(version)|\(component.rawValue)")
-            }
+        func hasCrossProcessAttemptLocked(
+            components: Set<ModelComponent> =
+                [.detector, .depth]) -> Bool {
+            evaluateTrialGate(
+                state: state, version: version,
+                components: components,
+                attemptedThisProcess: trialAttemptedThisProcess)
+                == .quarantine
         }
     }
 
@@ -914,89 +1289,186 @@ final class ModelStore {
         return persisted
     }
 
-    /// 切換後健康確認成功：呼叫端（WarningEngine）真正
-    /// 載入成功哪些元件就 confirm 哪些（相對深度模式
-    /// 只 confirm detector，depth 保持 untested 無限期
-    /// pending；YOLO depth 模式雙元件皆載入才雙 confirm）。
-    /// 只動相符版號 pending 中指定元件的 mask/state；
-    /// mask 清零才清 pendingVersion。已隔離版不得藉
-    /// 確認復活。回傳是否確實提交（無 pending/版號不符/
-    /// 落盤失敗回 false，呼叫端不得據此宣稱已確認）。
+    /// 此殼已確認元件 mask（呼叫端須持 storeLock）：
+    /// 記錄缺失/損壞/殼不符一律 0（fail-closed 重走
+    /// 試用，不猜已確認）。
+    private static func lastConfirmedShellMaskLocked(
+        shell: String, defaults: UserDefaults) -> Int {
+        guard let raw = defaults.string(
+                forKey: lastConfirmedShellKey)
+        else { return 0 }
+        let parts = raw.split(separator: "|",
+                              maxSplits: 1).map(String.init)
+        guard parts.count == 2, parts[0] == shell,
+              HotUpdater.shellVersionParts(parts[0]) != nil,
+              let mask = Int(parts[1]), (0...3).contains(mask)
+        else { return 0 }
+        return mask
+    }
+
+    /// 記錄元件已在此殼成功載入（呼叫端須持
+    /// storeLock；confirm 落盤成功後才呼叫）：同殼
+    /// mask 累加、換殼重置為本次元件。寫入失敗只
+    /// log——下一程序殼試用重跑，安全不洗白。
+    @discardableResult
+    private static func recordLastConfirmedShellLocked(
+        components: Set<ModelComponent>,
+        defaults: UserDefaults) -> Bool {
+        guard let shell = resolvedShellVersion(nil) else {
+            log.error("shell version unreadable; not recording last confirmed shell")
+            return false
+        }
+        let mask = lastConfirmedShellMaskLocked(
+            shell: shell, defaults: defaults)
+            | ModelComponent.mask(of: components)
+        let raw = "\(shell)|\(mask)"
+        defaults.set(raw, forKey: lastConfirmedShellKey)
+        let ok = defaults.synchronize()
+            && defaults.string(forKey: lastConfirmedShellKey)
+                == raw
+        if !ok {
+            recordModelVerifyFailure("MM45-shellRecordPersist")
+            log.error("last confirmed shell persist failed shell=\(shell, privacy: .public) mask=\(mask); shell trial will rerun next launch")
+        }
+        return ok
+    }
+
+    /// 健康確認成功：真正載入成功哪些元件就 confirm
+    /// 哪些（相對模式只 detector，depth 保持原記錄）。
+    /// active/previous 各自記錄：confirm previous 備援
+    /// 服役版只動 previousTrial，不冒充 active pending
+    /// 已清。回傳是否確實提交；失敗（落盤/狀態不符/
+    /// 已隔離）記錄診斷、保留 unconfirmed、安排閒置
+    /// 重試（退避上限 5 次），呼叫端不得宣稱 healthy。
     @discardableResult
     static func confirmVersionHealthy(
         _ version: String,
         components: Set<ModelComponent> = [.detector, .depth],
         defaults: UserDefaults = .standard) -> Bool {
-        guard !components.isEmpty else { return false }
-        storeLock.lock(); defer { storeLock.unlock() }
+        confirmVersionHealthyInternal(
+            version, components: components, defaults: defaults,
+            retryAttempt: 0)
+    }
+
+    private static func confirmVersionHealthyInternal(
+        _ version: String, components: Set<ModelComponent>,
+        defaults: UserDefaults, retryAttempt: Int) -> Bool {
+        func fail(_ reason: String) -> Bool {
+            recordModelVerifyFailure(
+                "MM42-confirmFailed:\(reason)", version: version)
+            let willRetry = retryAttempt < 5
+                && reason == "persist"
+            setConfirmStatus(ModelConfirmStatus(
+                version: version,
+                components: components.map(\.rawValue).sorted(),
+                lastFailure: reason,
+                retryAttempts: retryAttempt,
+                retryScheduled: willRetry))
+            log.error("confirmVersionHealthy failed \(version, privacy: .public) reason=\(reason, privacy: .public) retry=\(willRetry); staying unconfirmed")
+            if willRetry {
+                let delay = min(30.0, pow(2.0, Double(retryAttempt)))
+                DispatchQueue.global(qos: .utility)
+                    .asyncAfter(deadline: .now() + delay) {
+                        // 閒置重試：狀態仍 pending 同版才重試，
+                        // 已 quarantine/切換則不復活確認。
+                        guard pendingHealth(defaults: defaults)?
+                                .version == version
+                                || pointerState(defaults: defaults)?
+                                    .trialRecord(forVersion: version)?
+                                    .mask != 0
+                        else { return }
+                        _ = confirmVersionHealthyInternal(
+                            version, components: components,
+                            defaults: defaults,
+                            retryAttempt: retryAttempt + 1)
+                    }
+            }
+            return false
+        }
+        guard !components.isEmpty else { return fail("empty") }
+        storeLock.lock()
         guard !isFailedVersion(version, defaults: defaults),
               var state = pointerState(defaults: defaults),
-              state.pendingVersion == version
-        else { return false }
+              state.pendingConsistent,
+              var record = state.trialRecord(forVersion: version)
+        else {
+            storeLock.unlock()
+            return fail("stateMismatch")
+        }
+        // 已確認元件重複 confirm（F1 介面驗證免 smoke
+        // 的常態重載）冪等成功：不報 MM42、不重寫指標；
+        // 仍記殼 mask（本次確實在此殼載入成功）。
+        if components.allSatisfy({
+            record.state(for: $0) == .confirmed
+        }) {
+            _ = recordLastConfirmedShellLocked(
+                components: components, defaults: defaults)
+            storeLock.unlock()
+            setConfirmStatus(ModelConfirmStatus(
+                version: version,
+                components: components.map(\.rawValue).sorted(),
+                lastFailure: nil, retryAttempts: retryAttempt,
+                retryScheduled: false))
+            return true
+        }
         for component in components {
-            state.setTrial(
-                .confirmed,
-                attempts: max(1, state.attempts(for: component)),
-                for: component)
-            state.pendingMask &= ~component.bit
+            record.set(.confirmed,
+                       attempts: max(1, record.attempts(
+                           for: component)),
+                       for: component)
         }
-        if state.pendingMask == 0 {
-            state.pendingVersion = nil
+        guard state.setTrialRecord(record, forVersion: version)
+        else {
+            storeLock.unlock()
+            return fail("stateMismatch")
         }
-        // 原子提交且落盤驗證通過才算確認：落盤失敗
-        // 回 false，pending 仍在，下次程序試用閘門
-        // 照常把關，不假裝已確認。
         guard writePointerStateLocked(state, defaults: defaults)
-        else { return false }
+        else {
+            storeLock.unlock()
+            return fail("persist")
+        }
+        // 指標確認落盤後才記殼 mask：兩者之間 crash，
+        // 下一程序殼不符重走試用，不洗白。
+        _ = recordLastConfirmedShellLocked(
+            components: components, defaults: defaults)
         for component in components {
             trialAttemptedThisProcess.remove(
                 "\(version)|\(component.rawValue)")
         }
-        log.info("downloaded models \(version, privacy: .public) confirmed healthy components=\(components.map(\.rawValue).sorted().joined(separator: ","), privacy: .public) pendingMask=\(state.pendingMask)")
+        storeLock.unlock()
+        setConfirmStatus(ModelConfirmStatus(
+            version: version,
+            components: components.map(\.rawValue).sorted(),
+            lastFailure: nil, retryAttempts: retryAttempt,
+            retryScheduled: false))
+        log.info("downloaded models \(version, privacy: .public) confirmed healthy components=\(components.map(\.rawValue).sorted().joined(separator: ","), privacy: .public) mask=\(record.mask)")
         return true
     }
 
-    /// 隔離失敗版（切換前 staging smoke 失敗、切換後
-    /// 載入任一顆失敗、或 attempted 未確認跨程序重現
-    /// 時呼叫）：立即記入 failed 集合、清 pending、改
-    /// 指標；實體目錄刪除在該版仍被 shared lease 持有
-    /// 時延後 lease 釋放（載入端正持 lease 呼叫本函式
-    /// 是正常路徑），未 leased 才立即刪除。
-    /// 若它正是 active，指標退回 previous（previous
-    /// 須未失敗且其 canonical 雜湊合法，否則清 active
-    /// 退 bundled，previous 仍留作離線候選）；若它正是
-    /// previous，清 previous 指標。呼叫端契約
-    /// （WarningEngine 成對退回）：偵測/深度任一顆載入
-    /// downloaded 版失敗即整對不用——先呼叫本函式，
-    /// 再重新 verifiedInstalledModels() 取上一版雙模型
-    /// 成對載入，取不到則兩顆皆退 bundled；不得一顆
-    /// 新版一顆舊版/bundled 混搭服役。
+    /// 隔離失敗版：先原子標 tombstone（新 lease 一律
+    /// 拒），再 failed 集合落盤、指標原子提交；實體
+    /// 刪除只在 lease count=0 且 generation 相符時由
+    /// lease manager 執行（未 leased 立即認領刪除）。
+    /// active 被隔離時 previous 提升前恢復其 trial
+    /// 記錄：previous 若服役元件 attempted 且跨程序
+    /// 未確認，不得無閘服役——連 previous 一併
+    /// quarantine 退 bundled；untested/confirmed 才
+    /// 提升並進試用閘（pending=previous）。previous
+    /// 無合法 hash 不提升（退 bundled，previous 仍留
+    /// 離線候選但其 trial 記錄保留）。
     static func quarantineFailedVersion(
         _ version: String,
         defaults: UserDefaults = .standard) {
         guard HotUpdater.packVersionKey(version) != nil else { return }
+        let tombstone = markTombstone(version: version)
         storeLock.lock()
-        // failed 集合先落盤（單鍵，含讀回驗證；失敗已
-        // 記 MM22 診斷，指標/目錄防線仍續行）。
         recordFailedVersionLocked(version, defaults: defaults)
         for component in ModelComponent.allCases {
             trialAttemptedThisProcess.remove(
                 "\(version)|\(component.rawValue)")
         }
-        // 指標組一次原子提交：清 pending、active 退
-        // previous 或清除、previous 為該版時清除，
-        // 不再分鍵寫出半套指標。複合記錄損壞時
-        // pointerState 回 nil：不覆寫損壞記錄（全域
-        // fail-closed 已拒選一切下載版），只靠 failed
-        // 集合 + 目錄刪除隔離。
+        var alsoQuarantinePrevious: String?
         if var state = pointerState(defaults: defaults) {
-            if state.pendingVersion == version {
-                state.pendingVersion = nil
-                state.pendingMask = 0
-                state.setTrial(.untested, attempts: 0,
-                               for: .detector)
-                state.setTrial(.untested, attempts: 0, for: .depth)
-            }
             if state.activeVersion == version {
                 if let previous = state.previousVersion,
                    HotUpdater.packVersionKey(previous) != nil,
@@ -1004,23 +1476,47 @@ final class ModelStore {
                    !isFailedVersion(previous, defaults: defaults),
                    let previousHash = state.previousHash,
                    HotUpdater.isLowercaseHex64(previousHash) {
-                    state.activeVersion = previous
-                    state.activeHash = previousHash
-                    state.previousVersion = nil
-                    state.previousHash = nil
+                    // 提升前恢復 previous pending mask；
+                    // attempted 跨程序未確認（服役元件）
+                    // 不得無閘服役，quarantine previous。
+                    // 已持 storeLock，直接讀服役元件。
+                    let serving = servingComponentsStorage
+                    let decision = evaluateTrialGate(
+                        state: state, version: previous,
+                        components: serving,
+                        attemptedThisProcess:
+                            trialAttemptedThisProcess)
+                    if decision == .quarantine
+                        || decision == .corrupt {
+                        alsoQuarantinePrevious = previous
+                        state.activeVersion = nil
+                        state.activeHash = nil
+                        state.activeTrial = .confirmedAll
+                        state.pendingVersion = nil
+                        state.previousVersion = nil
+                        state.previousHash = nil
+                        state.previousTrial = .confirmedAll
+                    } else {
+                        state.activeVersion = previous
+                        state.activeHash = previousHash
+                        state.activeTrial = state.previousTrial
+                        state.previousVersion = nil
+                        state.previousHash = nil
+                        state.previousTrial = .confirmedAll
+                        state.syncPending()
+                    }
                 } else {
                     state.activeVersion = nil
                     state.activeHash = nil
+                    state.activeTrial = .confirmedAll
+                    state.pendingVersion = nil
                 }
-            }
-            if state.previousVersion == version {
+            } else if state.previousVersion == version {
                 state.previousVersion = nil
                 state.previousHash = nil
+                state.previousTrial = .confirmedAll
             }
             if !writePointerStateLocked(state, defaults: defaults) {
-                // 指標未提交：failed 集合已先落盤，該版
-                // 離線永不選、線上永不重裝，指標殘留
-                // 不會讓壞包服役；診斷已由 MM20/MM21 記錄。
                 log.error("quarantine pointer commit failed for \(version, privacy: .public); failed-set isolation stands")
             }
         } else {
@@ -1028,27 +1524,289 @@ final class ModelStore {
                 "MM23-quarantinePointerCorrupt", version: version)
         }
         storeLock.unlock()
-        // 實體刪除：failed 集合已先落盤，即使刪除失敗/
-        // 程序被殺，該版離線永不選、線上永不重裝。仍被
-        // shared lease 持有（載入端 load 失敗後持 lease
-        // 呼叫本函式）時只登記延後刪除，lease 釋放時
-        // 執行，不在載入端腳下刪目錄。
-        leaseLock.lock()
-        let leased = (sharedLeaseCounts[version] ?? 0) > 0
-        if leased {
-            deferredDeletionVersions.insert(version)
+        if let alsoQuarantinePrevious {
+            log.error("previous \(alsoQuarantinePrevious, privacy: .public) attempted unconfirmed across processes; quarantining instead of ungated promotion")
+            quarantineFailedVersion(
+                alsoQuarantinePrevious, defaults: defaults)
         }
-        leaseLock.unlock()
-        if leased {
-            log.error("downloaded models \(version, privacy: .public) quarantined as failed; physical deletion deferred until lease release")
+        if tombstone.leased {
+            log.error("downloaded models \(version, privacy: .public) quarantined; deletion deferred until lease release gen=\(tombstone.generation)")
         } else {
-            if let base = try? modelsBaseDirectory() {
-                try? FileManager.default.removeItem(
-                    at: base.appending(path: version,
-                                       directoryHint: .isDirectory))
+            // 未 leased：認領刪除（generation 相符才刪）。
+            leaseLock.lock()
+            let canDelete = (sharedLeaseCounts[version] ?? 0) == 0
+                && (leaseGenerations[version] ?? 0)
+                    == tombstone.generation
+                && !deletingVersions.contains(version)
+            if canDelete { deletingVersions.insert(version) }
+            leaseLock.unlock()
+            if canDelete {
+                performDeferredDeletion(version: version)
             }
             log.error("downloaded models \(version, privacy: .public) quarantined as failed")
         }
+    }
+
+    private static func servingComponents()
+        -> Set<ModelComponent> {
+        storeLock.lock(); defer { storeLock.unlock() }
+        return servingComponentsStorage
+    }
+
+    // MARK: - Smoke WAL
+
+    private static func smokeWALRecords(
+        defaults: UserDefaults) -> Set<String> {
+        Set(defaults.stringArray(forKey: smokeWALKey) ?? [])
+    }
+
+    /// WAL 同步落盤 + 讀回確認：未受信任模型載入前
+    /// 寫 smokeStarted，讀回不符不載入（fail-closed）。
+    @discardableResult
+    private static func writeSmokeWAL(
+        version: String, hash: String,
+        component: ModelComponent, phase: String,
+        defaults: UserDefaults) -> Bool {
+        let prefix = "\(version)|\(hash)|\(component.rawValue)|"
+        let record = prefix + phase
+        storeLock.lock()
+        var records = smokeWALRecords(defaults: defaults)
+        records = records.filter { !$0.hasPrefix(prefix) }
+        records.insert(record)
+        // 上限防無界成長：保留最近 64 筆（字典序截斷
+        // 只影響舊 passed/failed 診斷，failed 版另有
+        // failedVersions 集合把關）。
+        if records.count > 64 {
+            records = Set(records.sorted().suffix(64))
+        }
+        defaults.set(Array(records), forKey: smokeWALKey)
+        let ok = defaults.synchronize()
+            && smokeWALRecords(defaults: defaults).contains(record)
+        if phase == "smokeStarted", ok {
+            activeSmokeKeys.insert(record)
+        } else {
+            activeSmokeKeys.remove(prefix + "smokeStarted")
+        }
+        storeLock.unlock()
+        if !ok {
+            recordModelVerifyFailure(
+                "MM43-smokeWALPersist", version: version)
+        }
+        return ok
+    }
+
+    private static func smokeWALPhase(
+        version: String, hash: String,
+        component: ModelComponent,
+        defaults: UserDefaults) -> String? {
+        let prefix = "\(version)|\(hash)|\(component.rawValue)|"
+        return smokeWALRecords(defaults: defaults)
+            .first { $0.hasPrefix(prefix) }
+            .map { String($0.dropFirst(prefix.count)) }
+    }
+
+    /// 啟動復原：發現未完成 smokeStarted（非本程序
+    /// 進行中）= 載入中 crash，quarantine 該版、刪
+    /// retained staging，永不重試同版同雜湊（failed
+    /// 集合 + smokeFailed WAL 雙把關）。各入口呼叫，
+    /// 進行中 smoke 以 activeSmokeKeys 豁免。
+    static func recoverIncompleteSmokeWAL(
+        defaults: UserDefaults = .standard) {
+        storeLock.lock()
+        let records = smokeWALRecords(defaults: defaults)
+        let active = activeSmokeKeys
+        storeLock.unlock()
+        var incomplete: [(version: String, hash: String,
+                          component: ModelComponent)] = []
+        for record in records where record.hasSuffix("|smokeStarted")
+            && !active.contains(record) {
+            let parts = record.split(separator: "|")
+                .map(String.init)
+            guard parts.count == 4,
+                  HotUpdater.packVersionKey(parts[0]) != nil,
+                  let component = ModelComponent(rawValue: parts[2])
+            else { continue }
+            incomplete.append((parts[0], parts[1], component))
+        }
+        for item in incomplete {
+            log.error("incomplete smoke WAL \(item.version, privacy: .public) \(item.component.rawValue, privacy: .public); quarantining, never retry same version+hash")
+            _ = writeSmokeWAL(
+                version: item.version, hash: item.hash,
+                component: item.component, phase: "smokeFailed",
+                defaults: defaults)
+            if let base = try? modelsBaseDirectory() {
+                try? FileManager.default.removeItem(
+                    at: retainedStagingURL(
+                        base: base, version: item.version))
+            }
+            quarantineFailedVersion(item.version, defaults: defaults)
+        }
+    }
+
+    // MARK: - InstallDeferred 持久待辦
+
+    private static func recordDeferredInstall(
+        version: String, reason: String,
+        defaults: UserDefaults) {
+        storeLock.lock()
+        var attempts = 1
+        if let raw = defaults.string(forKey: deferredInstallKey) {
+            let parts = raw.split(separator: "|").map(String.init)
+            if parts.count >= 2, parts[0] == version,
+               let prior = Int(parts[1]) {
+                attempts = prior + 1
+            }
+        }
+        // 退避上限 300 秒：2,4,8,... 封頂。
+        let backoff = min(300.0, pow(2.0, Double(min(attempts, 9))))
+        let next = Date().addingTimeInterval(backoff)
+        let raw = "\(version)|\(attempts)|"
+            + "\(next.timeIntervalSince1970)|\(reason)"
+        defaults.set(raw, forKey: deferredInstallKey)
+        _ = defaults.synchronize()
+        storeLock.unlock()
+        log.info("model install deferred \(version, privacy: .public) reason=\(reason, privacy: .public) attempts=\(attempts) backoff=\(backoff)s")
+    }
+
+    private static func clearDeferredInstall(
+        version: String, defaults: UserDefaults) {
+        storeLock.lock()
+        if let raw = defaults.string(forKey: deferredInstallKey),
+           raw.split(separator: "|").first.map(String.init)
+               == version {
+            defaults.removeObject(forKey: deferredInstallKey)
+            _ = defaults.synchronize()
+        }
+        storeLock.unlock()
+    }
+
+    /// 待安裝狀態（供 UI 揭露）：掃 retained staging
+    /// 目錄為準（持久待辦），退避記帳為輔。
+    static func deferredInstallStatus(
+        defaults: UserDefaults = .standard)
+        -> ModelDeferredInstallStatus {
+        var status = ModelDeferredInstallStatus()
+        status.detectionRunning = isDetectionRunning()
+        if let base = try? modelsBaseDirectory(),
+           let entries = try? FileManager.default
+               .contentsOfDirectory(atPath: base.path) {
+            let prefix = ".staging-pending-"
+            let retained = entries
+                .filter { $0.hasPrefix(prefix) }
+                .map { String($0.dropFirst(prefix.count)) }
+                .filter { HotUpdater.packVersionKey($0) != nil }
+                .sorted()
+            if let version = retained.last {
+                status.version = version
+                status.retained = true
+            }
+        }
+        if let raw = defaults.string(forKey: deferredInstallKey) {
+            let parts = raw.split(separator: "|").map(String.init)
+            if parts.count >= 4 {
+                if status.version == nil { status.version = parts[0] }
+                status.attempts = Int(parts[1]) ?? 0
+                if let epoch = Double(parts[2]) {
+                    status.nextRetryAt = Date(
+                        timeIntervalSince1970: epoch)
+                }
+                status.lastReason = parts[3]
+            }
+        }
+        return status
+    }
+
+    /// 設定 deferred 重試觸發器：啟動（configure 當下）、
+    /// 停止偵測（noteDetectionRunning false）、lease
+    /// release、回前景（UIApplicationDidBecomeActive）
+    /// 皆掃 retained staging 重試；偵測中/退避未到不搶。
+    static func configureDeferredRetry(
+        shellVersion: String,
+        isDetectionRunning provider: (() -> Bool)? = nil,
+        healthCheck: ((DownloadedModels) async -> Bool)? = nil) {
+        storeLock.lock()
+        deferredRetryShellVersion = shellVersion
+        detectionRunningProvider = provider
+        deferredRetryHealthCheck = healthCheck
+        let installObserver = !deferredRetryObserverInstalled
+        deferredRetryObserverInstalled = true
+        storeLock.unlock()
+        if installObserver {
+            NotificationCenter.default.addObserver(
+                forName: Notification.Name(
+                    "UIApplicationDidBecomeActiveNotification"),
+                object: nil, queue: nil) { _ in
+                scheduleDeferredRetry(reason: "foreground")
+            }
+        }
+        scheduleDeferredRetry(reason: "startup")
+    }
+
+    private static func scheduleDeferredRetry(reason: String) {
+        storeLock.lock()
+        let shell = deferredRetryShellVersion
+        let healthCheck = deferredRetryHealthCheck
+        storeLock.unlock()
+        guard let shell else { return }
+        // F1：retained 目錄掃描亦在 detached 內做，
+        // configure（engine init/主執行緒）不同步碰 FS。
+        Task.detached(priority: .utility) {
+            guard deferredInstallStatus().retained else { return }
+            _ = await retryDeferredInstallIfIdle(
+                shellVersion: shell, healthCheck: healthCheck,
+                trigger: reason)
+        }
+    }
+
+    /// 閒置重試 retained staging：偵測中、退避未到、
+    /// 無 retained 回 nil；其餘走 attemptRetainedStaging
+    /// （重驗+smoke+install，smoke 前再查 isRunning）。
+    @discardableResult
+    static func retryDeferredInstallIfIdle(
+        shellVersion: String,
+        defaults: UserDefaults = .standard,
+        healthCheck: ((DownloadedModels) async -> Bool)? = nil,
+        trigger: String = "manual")
+        async -> ModelDownloadOutcome? {
+        recoverIncompleteSmokeWAL(defaults: defaults)
+        let status = deferredInstallStatus(defaults: defaults)
+        guard status.retained, let version = status.version
+        else { return nil }
+        if isDetectionRunning() {
+            recordDeferredInstall(
+                version: version, reason: "detectionRunning",
+                defaults: defaults)
+            return .installDeferred(version)
+        }
+        if let next = status.nextRetryAt, next > Date(),
+           trigger != "manual" {
+            return .installDeferred(version)
+        }
+        guard HotUpdater.shellVersionParts(shellVersion) != nil
+        else { return nil }
+        stateLock.lock()
+        if inFlight {
+            stateLock.unlock()
+            return .busy
+        }
+        inFlight = true
+        stateLock.unlock()
+        defer {
+            stateLock.lock()
+            inFlight = false
+            stateLock.unlock()
+        }
+        let outcome = await attemptRetainedStaging(
+            shellVersion: shellVersion, defaults: defaults,
+            healthCheck: healthCheck)
+        if let outcome {
+            setOutcome(outcome)
+            if case .installed = outcome {
+                clearDeferredInstall(
+                    version: version, defaults: defaults)
+            }
+        }
+        return outcome
     }
 
     /// 目前殼版號：呼叫端明傳優先，nil 時讀 bundle
@@ -1077,6 +1835,10 @@ final class ModelStore {
     /// 先隔離該版再退上一版/bundled（壞包不 crash-loop）；
     /// 未傳入的元件（相對模式的 depth）保持 untested
     /// 無限期 pending，不 increment、不 quarantine。
+    /// 已確認元件若未在此殼成功載入（殼變更/記錄缺失）
+    /// 同樣先記 attempted 落盤（殼試用，F1），回傳
+    /// confirmedMask 不含該元件、呼叫端必 smoke；
+    /// 已在此殼確認者 confirmedMask 含之、可免 smoke。
     /// 回傳值帶 shared lease 登記選中版號，涵蓋呼叫端
     /// load→confirm/quarantine，呼叫端用完 release。
     /// 每次呼叫全量雜湊約 15MB，只在載入模型時呼叫，
@@ -1086,15 +1848,18 @@ final class ModelStore {
         shellVersion: String? = nil,
         defaults: UserDefaults = .standard,
         bundle: Bundle = .main) -> DownloadedModels? {
+        recoverIncompleteSmokeWAL(defaults: defaults)
+        noteServingComponents(components)
         guard !components.isEmpty,
               HotUpdater.isActivationAllowed,
               let shell = resolvedShellVersion(
                   shellVersion, bundle: bundle),
               let base = try? modelsBaseDirectory() else { return nil }
-        // 隔離未確認試用後重選上一版，最多兩輪
-        // （active 被隔離 → previous；previous 不可能是
-        // pending 版，pending 只綁切換後的 active）。
-        for _ in 0..<2 {
+        // 隔離未確認試用後重選上一版，最多三輪
+        // （active 被隔離 → previous 提升恢復其 trial；
+        // previous attempted 跨程序未確認亦 quarantine
+        // 退 bundled，不無閘服役）。
+        for _ in 0..<3 {
             guard !highestSeenCorrupt(defaults: defaults),
                   !failedRecordCorrupt(defaults: defaults),
                   !pendingHealthCorrupt(defaults: defaults),
@@ -1141,7 +1906,7 @@ final class ModelStore {
                 // /prune 不得在重驗→load 窗口刪換目錄。
                 // exclusive 忙碌逾時回 nil 退 bundled，
                 // 不記模型失敗、不 quarantine。
-                guard acquireSharedLease(
+                guard let leaseGeneration = acquireSharedLease(
                         version: candidate.version)
                 else {
                     log.error("model lease busy (install in progress); refusing downloaded models this round")
@@ -1156,7 +1921,9 @@ final class ModelStore {
                     recordModelVerifyFailure(
                         "MM38-dirMissing",
                         version: candidate.version)
-                    releaseSharedLease(version: candidate.version)
+                    releaseSharedLease(
+                        version: candidate.version,
+                        generation: leaseGeneration)
                     continue
                 }
                 if var models = verifyInstalledDirectory(
@@ -1164,34 +1931,37 @@ final class ModelStore {
                     expectedCanonicalHash: candidate.hash,
                     shellVersion: shell, defaults: defaults) {
                     let lease = ModelLoadLease()
-                    lease.register(version: candidate.version)
+                    lease.register(version: candidate.version,
+                                   generation: leaseGeneration)
                     // register 已登記計數，但 acquire 的計數
                     // 才是本函式取得的那一份：register 不
                     // 增計數（只記版號），釋放時 release 一次
                     // 與 acquire 配對，不重複計數。
                     models.lease = lease
-                    models.pendingMask =
-                        pointer.pendingVersion == candidate.version
-                        ? pointer.pendingMask : 0
+                    models.pendingMask = pointer
+                        .trialRecord(forVersion: candidate.version)?
+                        .mask ?? 0
                     selected = models
                     break
                 }
-                releaseSharedLease(version: candidate.version)
+                releaseSharedLease(
+                    version: candidate.version,
+                    generation: leaseGeneration)
                 log.error("downloaded models \(candidate.version, privacy: .public) failed re-verification; falling back")
             }
             guard var selected else { return nil }
-            // 試用閘門（component mask）：只看本次真正
-            // 載入元件。attempted 元件跨程序未確認重現
-            // → 隔離整版；untested 元件首次嘗試記
-            // attempted 落盤才服役；confirmed 元件與未
-            // 載入元件（相對模式 depth）不消耗 attempt。
-            guard let pending = pendingHealth(defaults: defaults),
-                  pending.version == selected.version,
-                  pending.mask != 0
-            else { return selected }
+            // 試用閘（線上/離線共用 evaluateTrialGate）：
+            // 只看本次真正載入元件；previous 候選同樣過閘
+            // （其 trial 記錄獨立保留）。attempted 跨程序
+            // 未確認 → quarantine 整版後重選；untested
+            // 首次嘗試記 attempted 落盤才服役；未載入元件
+            // （相對模式 depth）attempted/untested 皆保留
+            // 原記錄，不 quarantine、不 increment。
             storeLock.lock()
             guard var state = pointerState(defaults: defaults),
-                  state.pendingVersion == selected.version
+                  state.pendingConsistent,
+                  var record = state.trialRecord(
+                      forVersion: selected.version)
             else {
                 storeLock.unlock()
                 recordModelVerifyFailure(
@@ -1200,49 +1970,73 @@ final class ModelStore {
                 selected.lease?.release()
                 return nil
             }
-            let crossProcessAttempt = components.contains {
-                component in
-                state.trialState(for: component) == .attempted
-                    && !trialAttemptedThisProcess.contains(
-                        "\(selected.version)|\(component.rawValue)")
-            }
-            if crossProcessAttempt {
+            let decision = evaluateTrialGate(
+                state: state, version: selected.version,
+                components: components,
+                attemptedThisProcess: trialAttemptedThisProcess)
+            // 殼試用（F1）：已確認但未在此殼成功載入的
+            // 本次元件，先退回 attempted 落盤才服役並必
+            // smoke；crash 下一程序由上方同一試用閘
+            // quarantine。未載入元件不消耗、不標記。
+            let shellProvenMask = lastConfirmedShellMaskLocked(
+                shell: shell, defaults: defaults)
+            let shellUnproven = components.filter {
+                record.state(for: $0) == .confirmed
+                    && shellProvenMask & $0.bit == 0
+            }.sorted { $0.rawValue < $1.rawValue }
+            let markAttempted: [ModelComponent]
+            switch decision {
+            case .corrupt:
+                storeLock.unlock()
+                recordModelVerifyFailure(
+                    "MM44-trialGateCorrupt",
+                    version: selected.version)
+                selected.lease?.release()
+                return nil
+            case .quarantine:
                 storeLock.unlock()
                 log.error("downloaded models \(selected.version, privacy: .public) component attempted but never confirmed; quarantining")
-                // lease 持有中 quarantine：立即標 failed/
-                // 改指標，實體刪除延後 lease 釋放執行。
                 quarantineFailedVersion(selected.version,
                                         defaults: defaults)
                 selected.lease?.release()
                 continue
+            case .notPending:
+                markAttempted = shellUnproven
+            case .serve(let mark):
+                markAttempted = (mark + shellUnproven)
+                    .sorted { $0.rawValue < $1.rawValue }
             }
-            var newlyAttempted: [ModelComponent] = []
-            for component in components
-            where state.trialState(for: component) == .untested {
-                state.setTrial(.attempted, attempts: 1,
-                               for: component)
-                newlyAttempted.append(component)
-            }
-            if !newlyAttempted.isEmpty {
-                // attempted 原子提交且落盤驗證通過才服役
-                // 試用元件：落盤失敗就服役等於試用閘門不
-                // 存在（crash 後仍 untested 無限試用），
-                // 故失敗回 nil 退 bundled，不隔離（檔案
-                // 本身已重驗通過，屬狀態落盤問題而非模型
-                // 健康問題）。
-                guard writePointerStateLocked(
+            if !markAttempted.isEmpty {
+                for component in markAttempted {
+                    record.set(
+                        .attempted,
+                        attempts: max(
+                            1, record.attempts(for: component)),
+                        for: component)
+                }
+                guard state.setTrialRecord(
+                        record, forVersion: selected.version),
+                      writePointerStateLocked(
                         state, defaults: defaults)
                 else {
                     storeLock.unlock()
                     selected.lease?.release()
                     return nil
                 }
-                for component in newlyAttempted {
+                for component in markAttempted {
                     trialAttemptedThisProcess.insert(
                         "\(selected.version)|\(component.rawValue)")
                 }
-                selected.pendingMask = state.pendingMask
+                if !shellUnproven.isEmpty {
+                    log.info("shell trial: downloaded models \(selected.version, privacy: .public) shell=\(shell, privacy: .public) components=\(shellUnproven.map(\.rawValue).joined(separator: ","), privacy: .public) marked attempted before first load on this shell; smoke required")
+                }
             }
+            selected.pendingMask = record.mask
+            // 標記後仍 confirmed 者才可免 smoke：殼試用/
+            // pending 元件已退 attempted，不在此 mask。
+            selected.confirmedMask = ModelComponent.allCases
+                .filter { record.state(for: $0) == .confirmed }
+                .reduce(0) { $0 | $1.bit }
             storeLock.unlock()
             return selected
         }
@@ -1736,29 +2530,185 @@ final class ModelStore {
         return true
     }
 
-    /// staging 內建強制 smoke：隔離 Detector/
-    /// DepthEstimator 載入 staging 雙模型（各自介面
-    /// 驗證+合成推論 smoke，深度 smoke 只證 liveness
-    /// 見 DepthEstimator），任一失敗回 false。不碰
-    /// 服役中物件；切 active 前必過此關，pending mask
-    /// 保留作服役防線（服役載入仍須 confirm/quarantine）。
+    private enum SmokeOutcome {
+        case passed, failed, deferred
+    }
+
+    /// 是否有可用 incumbent（active/previous 未隔離且
+    /// 目錄存在）或 bundled 雙模型資源：有則 cpuOnly
+    /// smoke 通過不得換掉正常 ANE 舊模型、統計異常可
+    /// 擋下載版切換；皆無才緊急降級並揭露。
+    private static func incumbentOrBundledAvailable(
+        defaults: UserDefaults, bundle: Bundle = .main) -> Bool {
+        if let pointer = pointerState(defaults: defaults),
+           let base = try? modelsBaseDirectory() {
+            for version in [pointer.activeVersion,
+                            pointer.previousVersion]
+                    .compactMap({ $0 })
+            where !isFailedVersion(version, defaults: defaults) {
+                if FileManager.default.fileExists(
+                    atPath: base.appending(path: version).path) {
+                    return true
+                }
+            }
+        }
+        let detectorBundled = bundle.url(
+            forResource: "YOLO26n", withExtension: "mlmodelc") != nil
+            || bundle.url(forResource: "YOLO26n",
+                          withExtension: "mlpackage") != nil
+        let depthBundled = bundle.url(
+            forResource: "YOLO26nDepth",
+            withExtension: "mlmodelc") != nil
+            || bundle.url(forResource: "YOLO26nDepth",
+                          withExtension: "mlpackage") != nil
+        return detectorBundled && depthBundled
+    }
+
+    /// staging 內建強制 smoke（WAL 把關）：每元件載入前
+    /// 同步落盤 smokeStarted 並讀回確認才載入，通過寫
+    /// smokePassed，失敗寫 smokeFailed；crash 殘留
+    /// smokeStarted 由 recoverIncompleteSmokeWAL
+    /// quarantine 永不重試同版同雜湊。detector/depth
+    /// 之間再查 isRunning，偵測啟動即 deferred 保留
+    /// staging、不搶 ANE（已通過元件 WAL 保留）。
+    /// cpuOnly：有 incumbent/bundled 時不允許 fallback
+    /// （cpuOnly 通過不得 confirm healthy 換掉 ANE 舊
+    /// 模型）；無 incumbent 且 bundled 不可用才緊急
+    /// 降級並揭露 lastSmokeDegradation。depth 統計
+    /// 異常（近常數/負值為主/近全零/飽和為主）僅在舊
+    /// 模型可用時擋切換，bundled 唯一模型不自殺；
+    /// 方向/語意不做裝置端閘（離線 golden 把關）。
     private static func stagingSmoke(
-        _ models: DownloadedModels) -> Bool {
+        _ models: DownloadedModels,
+        defaults: UserDefaults) -> SmokeOutcome {
+        recoverIncompleteSmokeWAL(defaults: defaults)
+        for component in ModelComponent.allCases {
+            if smokeWALPhase(
+                version: models.version,
+                hash: models.canonicalHash,
+                component: component,
+                defaults: defaults) == "smokeFailed" {
+                log.error("staging smoke previously failed \(models.version, privacy: .public) \(component.rawValue, privacy: .public); never retry same version+hash")
+                return .failed
+            }
+        }
+        if isDetectionRunning() { return .deferred }
+        let incumbent = incumbentOrBundledAvailable(
+            defaults: defaults)
+        let allowCPU = !incumbent
         let detector = Detector()
         let depth = DepthEstimator()
-        let detectorOK = detector.load(
+        defer {
+            detector.unload()
+            depth.unload()
+        }
+        guard writeSmokeWAL(
+            version: models.version, hash: models.canonicalHash,
+            component: .detector, phase: "smokeStarted",
+            defaults: defaults) else { return .failed }
+        let detectorResult = detector.loadDetailed(
             modelURL: models.detectorURL,
-            version: "staging-\(models.version)")
-        let depthOK = depth.load(
+            version: "staging-\(models.version)",
+            allowCPUOnlyFallback: allowCPU)
+        guard detectorResult.success else {
+            _ = writeSmokeWAL(
+                version: models.version,
+                hash: models.canonicalHash, component: .detector,
+                phase: "smokeFailed", defaults: defaults)
+            log.error("staging detector smoke failed \(models.version, privacy: .public) units=\(detectorResult.computeUnits, privacy: .public) latencyMs=\(detectorResult.smokeLatencyMs)")
+            return .failed
+        }
+        _ = writeSmokeWAL(
+            version: models.version, hash: models.canonicalHash,
+            component: .detector, phase: "smokePassed",
+            defaults: defaults)
+        if detectorResult.cpuOnlyDegraded {
+            recordSmokeDegradation(
+                "detector cpuOnly emergency (no incumbent/bundled) version=\(models.version)")
+        }
+        // detector/depth smoke 之間再查：偵測已啟動就
+        // 保留 staging 待閒置，不搶 ANE 跑 depth smoke。
+        if isDetectionRunning() { return .deferred }
+        guard writeSmokeWAL(
+            version: models.version, hash: models.canonicalHash,
+            component: .depth, phase: "smokeStarted",
+            defaults: defaults) else { return .failed }
+        let depthResult = depth.loadDetailed(
             modelURL: models.depthURL,
             version: "staging-\(models.version)",
-            backend: .yolo26Depth)
-        detector.unload()
-        depth.unload()
-        if !detectorOK || !depthOK {
-            log.error("staging smoke failed for \(models.version, privacy: .public) detector=\(detectorOK) depth=\(depthOK); refusing to switch active")
+            backend: .yolo26Depth,
+            allowCPUOnlyFallback: allowCPU)
+        guard depthResult.success else {
+            _ = writeSmokeWAL(
+                version: models.version,
+                hash: models.canonicalHash, component: .depth,
+                phase: "smokeFailed", defaults: defaults)
+            log.error("staging depth smoke failed \(models.version, privacy: .public) units=\(depthResult.computeUnits, privacy: .public) latencyMs=\(depthResult.smokeLatencyMs)")
+            return .failed
         }
-        return detectorOK && depthOK
+        // 統計異常軟性擋切換（僅舊模型可用時）：近常數/
+        // 負值為主/近全零/飽和為主。liveness 已過，
+        // 此為切換保護非語意證明；無 incumbent 時放行
+        // 並揭露，不讓唯一模型自殺。
+        if let diag = depth.lastSmokeDiagnostics,
+           diag.isAnomalous {
+            if incumbent {
+                _ = writeSmokeWAL(
+                    version: models.version,
+                    hash: models.canonicalHash, component: .depth,
+                    phase: "smokeFailed", defaults: defaults)
+                recordSmokeDegradation(
+                    "depth smoke stats anomalous, switch blocked (incumbent kept) version=\(models.version) \(diag.summary)")
+                return .failed
+            }
+            recordSmokeDegradation(
+                "depth smoke stats anomalous but no incumbent; emergency serve version=\(models.version) \(diag.summary)")
+        }
+        _ = writeSmokeWAL(
+            version: models.version, hash: models.canonicalHash,
+            component: .depth, phase: "smokePassed",
+            defaults: defaults)
+        if depthResult.cpuOnlyDegraded {
+            recordSmokeDegradation(
+                "depth cpuOnly emergency (no incumbent/bundled) version=\(models.version)")
+        }
+        log.info("staging smoke passed \(models.version, privacy: .public) detectorUnits=\(detectorResult.computeUnits, privacy: .public) detectorMs=\(detectorResult.smokeLatencyMs) depthUnits=\(depthResult.computeUnits, privacy: .public) depthMs=\(depthResult.smokeLatencyMs)")
+        return .passed
+    }
+
+    /// 外部 healthCheck 同納 WAL：呼叫前雙元件
+    /// smokeStarted 落盤確認，偵測中 deferred 不呼叫；
+    /// 通過 smokePassed、失敗 smokeFailed。crash 殘留
+    /// 由啟動復原 quarantine。
+    private static func runHealthCheckWAL(
+        _ models: DownloadedModels, defaults: UserDefaults,
+        healthCheck: (DownloadedModels) async -> Bool)
+        async -> SmokeOutcome {
+        recoverIncompleteSmokeWAL(defaults: defaults)
+        if isDetectionRunning() { return .deferred }
+        for component in ModelComponent.allCases {
+            if smokeWALPhase(
+                version: models.version,
+                hash: models.canonicalHash,
+                component: component,
+                defaults: defaults) == "smokeFailed" {
+                return .failed
+            }
+            guard writeSmokeWAL(
+                version: models.version,
+                hash: models.canonicalHash, component: component,
+                phase: "smokeStarted", defaults: defaults)
+            else { return .failed }
+        }
+        let ok = await healthCheck(models)
+        for component in ModelComponent.allCases {
+            _ = writeSmokeWAL(
+                version: models.version,
+                hash: models.canonicalHash, component: component,
+                phase: ok ? "smokePassed" : "smokeFailed",
+                defaults: defaults)
+        }
+        return ok ? .passed : .failed
     }
 
     private static func retainedStagingURL(
@@ -1767,16 +2717,39 @@ final class ModelStore {
                        directoryHint: .isDirectory)
     }
 
-    /// 安裝已下載 staging（同步，呼叫端以 detached task
-    /// 執行不阻塞 MainActor）：重驗（retained 重試時）→
-    /// 內建 smoke → exclusive try-acquire → dest 替換＋
-    /// dest 重驗＋pointer 切換（pending mask=3 雙元件
-    /// untested）＋prune。下載網路/staging/smoke 全在
-    /// exclusive 鎖外；exclusive 忙碌保留 staging 為
-    /// .staging-pending-<version> 回 installDeferred，
-    /// 下次 checkAndDownload 閒置重試重驗、不重下載。
-    /// 本函式接管 staging 目錄所有權（成功/失敗/保留
-    /// 皆處置完畢，呼叫端不得再刪）。
+    /// 保留 staging 為待安裝（deferred 持久待辦）並
+    /// 記退避狀態；回 installDeferred。
+    private static func retainStagingDeferred(
+        staging: URL, base: URL, version: String,
+        reason: String,
+        defaults: UserDefaults) -> ModelDownloadOutcome {
+        let retained = retainedStagingURL(
+            base: base, version: version)
+        if staging.standardizedFileURL
+            != retained.standardizedFileURL {
+            try? FileManager.default.removeItem(at: retained)
+            do {
+                try FileManager.default.moveItem(
+                    at: staging, to: retained)
+            } catch {
+                log.error("retain staging failed for \(version, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                try? FileManager.default.removeItem(at: staging)
+                return .verificationFailed
+            }
+        }
+        recordDeferredInstall(
+            version: version, reason: reason, defaults: defaults)
+        return .installDeferred(version)
+    }
+
+    /// 安裝已下載 staging（detached 執行）：全量重驗
+    /// （staging 與既有 dest 皆在 exclusive 外 hash）→
+    /// smoke（WAL，偵測中 deferred）→ exclusive
+    /// try-acquire（內只 rename+marker 輕驗+pointer+
+    /// prune，不做全量 hash）→ pointer 切換：舊 active
+    /// 降 previous 並保留其 trial 記錄，新版 untested
+    /// pending。安裝失敗不丟棄好 previous（prune 只在
+    /// 成功切換後，keep=active+previous+pending+leased）。
     private static func installStaging(
         staging: URL, base: URL, version: String,
         canonicalHash: String, shellVersion: String,
@@ -1805,47 +2778,43 @@ final class ModelStore {
             try? FileManager.default.removeItem(at: staging)
             return .verificationFailed
         }
-        guard stagingSmoke(stagingModels) else {
+        // 既有 dest 全量重驗在 exclusive 外先做。
+        let dest = base.appending(path: version,
+                                  directoryHint: .isDirectory)
+        let destPreVerified = FileManager.default.fileExists(
+            atPath: dest.path)
+            && verifyInstalledDirectory(
+                dest, version: version,
+                expectedCanonicalHash: canonicalHash,
+                shellVersion: shellVersion,
+                defaults: defaults) != nil
+        switch stagingSmoke(stagingModels, defaults: defaults) {
+        case .failed:
             try? FileManager.default.removeItem(at: staging)
             quarantineFailedVersion(version, defaults: defaults)
             return .healthCheckFailed(version)
+        case .deferred:
+            return retainStagingDeferred(
+                staging: staging, base: base, version: version,
+                reason: "detectionRunning", defaults: defaults)
+        case .passed:
+            break
+        }
+        if isDetectionRunning() {
+            return retainStagingDeferred(
+                staging: staging, base: base, version: version,
+                reason: "detectionRunning", defaults: defaults)
         }
         guard tryAcquireExclusiveLease() else {
-            // 忙碌保留 staging 待安裝：改名為 retained
-            // （同版舊 retained 先刪，內容 canonical 相同
-            // 才會走到此處的同版重試）。
-            let retained = retainedStagingURL(
-                base: base, version: version)
-            if staging.standardizedFileURL
-                != retained.standardizedFileURL {
-                try? FileManager.default.removeItem(at: retained)
-                do {
-                    try FileManager.default.moveItem(
-                        at: staging, to: retained)
-                } catch {
-                    log.error("retain staging failed for \(version, privacy: .public): \(error.localizedDescription, privacy: .public)")
-                    try? FileManager.default.removeItem(at: staging)
-                    return .verificationFailed
-                }
-            }
-            log.info("model install deferred for \(version, privacy: .public): load lease busy, staging retained")
-            return .installDeferred(version)
+            return retainStagingDeferred(
+                staging: staging, base: base, version: version,
+                reason: "leaseBusy", defaults: defaults)
         }
         defer { releaseExclusiveLease() }
-        // 安裝：rename 進版號目錄（同卷原子）。既有同版
-        // 目錄完好則保留它、丟 staging；損壞則先移開，
-        // 新版就位後刪除移開者；staging 就位失敗還原
-        // 移開者，不留 active 指向不存在目錄。
-        let dest = base.appending(path: version,
-                                  directoryHint: .isDirectory)
         var aside: URL?
         do {
             if FileManager.default.fileExists(atPath: dest.path) {
-                if verifyInstalledDirectory(
-                    dest, version: version,
-                    expectedCanonicalHash: canonicalHash,
-                    shellVersion: shellVersion,
-                    defaults: defaults) != nil {
+                if destPreVerified {
                     try? FileManager.default.removeItem(at: staging)
                 } else {
                     let asideURL = base.appending(
@@ -1879,28 +2848,31 @@ final class ModelStore {
         if let aside {
             try? FileManager.default.removeItem(at: aside)
         }
-        // 切換前最後重驗 dest 本身（rename 後的實體
-        // 目錄，非 staging）：失敗即隔離該版、不切換，
-        // active 維持舊版/previous/bundled。
-        guard verifyInstalledDirectory(
-                dest, version: version,
-                expectedCanonicalHash: canonicalHash,
-                shellVersion: shellVersion,
-                defaults: defaults) != nil
+        // exclusive 內只輕驗 marker/manifest 綁定（全量
+        // hash 已在 exclusive 外對 staging/dest 完成，
+        // rename 同卷原子不改內容）。
+        guard let markerData = HotUpdater.readRegularFile(
+                at: dest.appending(path: "complete.json"),
+                cap: 64 * 1024),
+              let marker = parseCompleteMarker(markerData),
+              marker.version == version,
+              let manifestData = HotUpdater.readRegularFile(
+                at: dest.appending(path: "manifest.json"),
+                cap: HotUpdater.maxManifestBytes),
+              HotUpdater.sha256Hex(manifestData)
+                == marker.manifestSha256,
+              let manifest = try? HotUpdater.parseManifest(
+                manifestData),
+              HotUpdater.sha256Hex(
+                HotUpdater.canonicalData(manifest))
+                == canonicalHash
         else {
             quarantineFailedVersion(version, defaults: defaults)
             return .verificationFailed
         }
-        // 指標切換：上一版（未隔離者）保留作備援並綁
-        // 其 canonical 雜湊，其餘舊版修剪。新版進入
-        // pending 試用（mask=3、雙元件 untested），
-        // 呼叫端依真正載入元件 confirm、失敗 quarantine
-        // 成對退回。整組指標單鍵原子提交；提交失敗不
-        // 宣稱 installed——檔案已就位但指標維持舊版，
-        // 下次檢查同版修復路徑會重試切換，不隔離
-        // （模型本身已重驗+smoke 通過）。
         storeLock.lock()
-        guard var state = pointerState(defaults: defaults)
+        guard var state = pointerState(defaults: defaults),
+              state.pendingConsistent
         else {
             storeLock.unlock()
             recordModelVerifyFailure(
@@ -1911,21 +2883,31 @@ final class ModelStore {
            HotUpdater.packVersionKey(current) != nil,
            current != version {
             if !isFailedVersion(current, defaults: defaults) {
+                // 舊 active 降 previous，trial 記錄原樣
+                // 保留（不得覆寫其 pending mask/attempted）。
                 state.previousVersion = current
                 state.previousHash = state.activeHash.flatMap {
                     HotUpdater.isLowercaseHex64($0) ? $0 : nil
                 }
+                state.previousTrial = state.activeTrial
             } else {
                 state.previousVersion = nil
                 state.previousHash = nil
+                state.previousTrial = .confirmedAll
             }
+        } else if state.activeVersion == version {
+            // 同版修復重裝：previous 不動，active trial
+            // 重置 untested 重新試用（內容同 canonical）。
+        }
+        if state.previousVersion == version {
+            state.previousVersion = nil
+            state.previousHash = nil
+            state.previousTrial = .confirmedAll
         }
         state.activeVersion = version
         state.activeHash = canonicalHash
-        state.pendingVersion = version
-        state.pendingMask = 3
-        state.setTrial(.untested, attempts: 0, for: .detector)
-        state.setTrial(.untested, attempts: 0, for: .depth)
+        state.activeTrial = .untestedAll
+        state.syncPending()
         let committed = writePointerStateLocked(
             state, defaults: defaults)
         if committed {
@@ -1940,6 +2922,7 @@ final class ModelStore {
                 "MM29-pointerCommitAtSwitch", version: version)
             return .verificationFailed
         }
+        clearDeferredInstall(version: version, defaults: defaults)
         pruneOldVersions(base: base, defaults: defaults)
         log.info("models \(version, privacy: .public) installed (pending mask=3)")
         return .installed(version)
@@ -2040,11 +3023,22 @@ final class ModelStore {
         guard let stagingModels else {
             return discardAndProceed()
         }
-        if let healthCheck,
-           await healthCheck(stagingModels) == false {
-            try? FileManager.default.removeItem(at: staging)
-            quarantineFailedVersion(version, defaults: defaults)
-            return .healthCheckFailed(version)
+        if let healthCheck {
+            switch await runHealthCheckWAL(
+                stagingModels, defaults: defaults,
+                healthCheck: healthCheck) {
+            case .failed:
+                try? FileManager.default.removeItem(at: staging)
+                quarantineFailedVersion(version, defaults: defaults)
+                return .healthCheckFailed(version)
+            case .deferred:
+                recordDeferredInstall(
+                    version: version, reason: "detectionRunning",
+                    defaults: defaults)
+                return .installDeferred(version)
+            case .passed:
+                break
+            }
         }
         return await Task.detached(priority: .utility) {
             installStaging(
@@ -2077,8 +3071,18 @@ final class ModelStore {
     static func checkAndDownload(
         shellVersion: String,
         defaults: UserDefaults = .standard,
-        healthCheck: ((DownloadedModels) async -> Bool)? = nil)
+        healthCheck: ((DownloadedModels) async -> Bool)? = nil,
+        servingComponents explicitServing:
+            Set<ModelComponent>? = nil,
+        isDetectionRunning explicitRunning: Bool? = nil)
         async -> ModelDownloadOutcome {
+        recoverIncompleteSmokeWAL(defaults: defaults)
+        if let explicitServing, !explicitServing.isEmpty {
+            noteServingComponents(explicitServing)
+        }
+        if let explicitRunning {
+            noteDetectionRunning(explicitRunning)
+        }
         func finish(_ outcome: ModelDownloadOutcome)
             -> ModelDownloadOutcome {
             setOutcome(outcome)
@@ -2216,8 +3220,12 @@ final class ModelStore {
                pending.version == manifest.version,
                activeVersion(defaults: defaults) == manifest.version {
                 storeLock.lock()
+                // 線上/離線共用 evaluateTrialGate：相對
+                // 模式只服役 detector 時 depth attempted
+                // 不 quarantine 整版，記錄保留切回才閘。
                 let crossProcess =
-                    pending.hasCrossProcessAttemptLocked()
+                    pending.hasCrossProcessAttemptLocked(
+                        components: servingComponentsStorage)
                 storeLock.unlock()
                 if crossProcess {
                     quarantineFailedVersion(manifest.version,
@@ -2284,17 +3292,33 @@ final class ModelStore {
                     }
                 }
             }
+            // alreadyCurrent 目錄重驗：持 shared lease、
+            // detached 非 MainActor 同步全量 hash。
+            var alreadyCurrentVerified = false
             if active == manifest.version,
                pointer.activeHash == canonicalHash,
+               pointer.pendingConsistent,
                !pendingHealthCorrupt(defaults: defaults),
                let base = try? modelsBaseDirectory(),
-               verifyInstalledDirectory(
-                   base.appending(path: manifest.version,
-                                  directoryHint: .isDirectory),
-                   version: manifest.version,
-                   expectedCanonicalHash: canonicalHash,
-                   shellVersion: shellVersion,
-                   defaults: defaults) != nil {
+               let leaseGeneration = acquireSharedLease(
+                   version: manifest.version) {
+                let dir = base.appending(
+                    path: manifest.version,
+                    directoryHint: .isDirectory)
+                let version = manifest.version
+                alreadyCurrentVerified = await Task.detached(
+                    priority: .utility) {
+                    verifyInstalledDirectory(
+                        dir, version: version,
+                        expectedCanonicalHash: canonicalHash,
+                        shellVersion: shellVersion,
+                        defaults: defaults) != nil
+                }.value
+                releaseSharedLease(
+                    version: manifest.version,
+                    generation: leaseGeneration)
+            }
+            if alreadyCurrentVerified {
                 // 高水位記錄失敗不得回 alreadyCurrent/
                 // pendingHealthConfirmation 假裝狀態完整：
                 // 中止並以狀態記錄異常回報（MM 診斷已記）。
@@ -2316,6 +3340,16 @@ final class ModelStore {
                     if pending.mask == ModelComponent.depth.bit,
                        pending.state.trialState(for: .depth)
                         == .untested {
+                        return finish(.pendingDepthUntested(
+                            manifest.version))
+                    }
+                    // depth attempted 但目前只服役 detector：
+                    // 不 quarantine、不 alreadyCurrent，保留
+                    // depth attempted，切回 YOLO depth 才閘；
+                    // 以 pendingDepthUntested 揭露未確認 depth
+                    // 且不觸發 detector 反覆 reload。
+                    if pending.mask == ModelComponent.depth.bit,
+                       !servingComponents().contains(.depth) {
                         return finish(.pendingDepthUntested(
                             manifest.version))
                     }
@@ -2424,11 +3458,15 @@ final class ModelStore {
             try Data(markerText.utf8).write(
                 to: staging.appending(path: "complete.json"),
                 options: .atomic)
-            guard let stagingModels = verifyInstalledDirectory(
-                    staging, version: manifest.version,
-                    expectedCanonicalHash: canonicalHash,
-                    shellVersion: shellVersion,
-                    defaults: defaults)
+            let stagingVersion = manifest.version
+            guard let stagingModels = await Task.detached(
+                    priority: .utility) {
+                    verifyInstalledDirectory(
+                        staging, version: stagingVersion,
+                        expectedCanonicalHash: canonicalHash,
+                        shellVersion: shellVersion,
+                        defaults: defaults)
+                }.value
             else {
                 try? FileManager.default.removeItem(at: staging)
                 stagingDir = nil
@@ -2437,13 +3475,28 @@ final class ModelStore {
             // 呼叫端額外 healthCheck（內建 staging smoke
             // 在 installStaging 強制執行，不依賴此參數）：
             // 回 false 即隔離該版、刪 staging、active 不動。
-            if let healthCheck,
-               await healthCheck(stagingModels) == false {
-                try? FileManager.default.removeItem(at: staging)
-                stagingDir = nil
-                quarantineFailedVersion(manifest.version,
-                                        defaults: defaults)
-                return finish(.healthCheckFailed(manifest.version))
+            if let healthCheck {
+                switch await runHealthCheckWAL(
+                    stagingModels, defaults: defaults,
+                    healthCheck: healthCheck) {
+                case .failed:
+                    try? FileManager.default.removeItem(at: staging)
+                    stagingDir = nil
+                    quarantineFailedVersion(manifest.version,
+                                            defaults: defaults)
+                    return finish(.healthCheckFailed(manifest.version))
+                case .deferred:
+                    // 偵測中不跑 healthCheck/smoke：保留
+                    // staging 為持久待辦，閒置重試。
+                    stagingDir = nil
+                    return finish(retainStagingDeferred(
+                        staging: staging, base: base,
+                        version: manifest.version,
+                        reason: "detectionRunning",
+                        defaults: defaults))
+                case .passed:
+                    break
+                }
             }
             if Task.isCancelled { throw HotUpdateError.cancelled }
             // 安裝（內建 smoke + exclusive try-acquire +

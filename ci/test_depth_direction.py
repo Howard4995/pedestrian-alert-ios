@@ -83,12 +83,36 @@ def anchor_fit(samples):
     return a, b
 
 
-def anchored_z(d, fit):
+def anchored_z(d, fit, keep_d_range=None, d_cap=None):
+    """鏡像 Swift 轉換：dCap 與 keep 觀測範圍外 invalid
+    (0)，不 clamp 成 0.1/30 假距離。"""
     a, b = fit
+    if not math.isfinite(d) or d <= 0:
+        return 0.0
+    if d_cap is not None and d > d_cap:
+        return 0.0
     inv = a * d + b
+    if keep_d_range is not None:
+        lo, hi = keep_d_range
+        if d < lo or d > hi:
+            return 0.0
     if not math.isfinite(inv) or inv <= 0.03:
         return 0.0
-    return min(max(1.0 / inv, 0.1), 30.0)
+    z = 1.0 / inv
+    return z if 0.1 <= z <= 30.0 else 0.0
+
+
+def anchor_accounting(eligible, rejected_d, dcap_rejected,
+                      keep):
+    """四數記帳鏡像：shadow 分母=eligible 全體只記錄。"""
+    return {
+        "eligible": eligible,
+        "rejectedD": rejected_d,
+        "dCapRejected": dcap_rejected,
+        "keep": keep,
+        "shadowKeepRatioEligible":
+            keep / eligible if eligible else 0.0,
+    }
 
 
 def ground_samples(d_of_z, count=400):
@@ -179,6 +203,57 @@ class InverseDepthDirectionTests(unittest.TestCase):
                              list(reversed(z_grid[y])))
         # 近物側錨定距離嚴格小於遠景側。
         self.assertLess(z_grid[h // 2][0], z_grid[h // 2][-1])
+        # 哪邊較近斷言（不只左右差）：原圖左近右遠，
+        # 鏡像後右近左遠，以半幅平均距離判定。
+        def half_means(g):
+            left = [v for row in g for v in row[:w // 2] if v > 0]
+            right = [v for row in g for v in row[w // 2:] if v > 0]
+            return sum(left) / len(left), sum(right) / len(right)
+        left_mean, right_mean = half_means(z_grid)
+        self.assertLess(left_mean, right_mean)
+        m_left, m_right = half_means(z_mirrored)
+        self.assertLess(m_right, m_left)
+
+    def test_anchor_accounting_and_extrapolation_invalid(self):
+        acct = anchor_accounting(
+            eligible=1000, rejected_d=100,
+            dcap_rejected=50, keep=600)
+        self.assertEqual(acct["eligible"], 1000)
+        self.assertEqual(acct["rejectedD"], 100)
+        self.assertEqual(acct["dCapRejected"], 50)
+        self.assertEqual(acct["keep"], 600)
+        self.assertAlmostEqual(
+            acct["shadowKeepRatioEligible"], 0.6)
+        fit = anchor_fit(
+            ground_samples(lambda z: 2.5 / z + 0.1))
+        self.assertIsNotNone(fit)
+        # keep d 範圍外（更近的飽和/更遠背景）invalid，
+        # 不 clamp 成 0.1/30；dCap 同時作用全圖轉換。
+        self.assertEqual(
+            anchored_z(100.0, fit, keep_d_range=(0.4, 4.3),
+                       d_cap=5.0), 0.0)
+        self.assertEqual(
+            anchored_z(0.1, fit, keep_d_range=(0.4, 4.3),
+                       d_cap=5.0), 0.0)
+        self.assertGreater(
+            anchored_z(2.0, fit, keep_d_range=(0.4, 4.3),
+                       d_cap=5.0), 0.0)
+
+    def test_swift_anchor_contract(self):
+        src = (CI_DIR.parent / "Sources"
+               / "DepthEstimator.swift").read_text()
+        for token in ("eligible", "rejectedD", "dCapRejected",
+                      "shadowKeepRatioEligible",
+                      "vBandMedianResiduals", "saturatedNear",
+                      "extrapolatedInvalidCount",
+                      "invalidatePad", "erodedValidRect",
+                      "semanticsUnknown", "loadDetailed",
+                      "rejectedWideLaneBlock"):
+            self.assertIn(token, src)
+        # 不 clamp 外推假距離（anchor 轉換段）。
+        seg = src.split("anchorRelativeDepth")[1] \
+            .split("fingerprint")[0]
+        self.assertNotIn("min(max(1 / inv, 0.1), 30)", seg)
 
 
 if __name__ == "__main__":

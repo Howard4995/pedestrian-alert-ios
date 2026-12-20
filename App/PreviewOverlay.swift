@@ -44,10 +44,42 @@ struct PreviewOverlay: View {
     /// nil = 由 `!state.gateReady` 推導（啟動中/警告暫停/未就緒皆算暫停）。
     /// 呼叫端若另有暫停訊號（傾角無效等）可明確傳入覆寫。
     var isPaused: Bool? = nil
+    /// 呼叫端注入的實際尺寸（modifier 依容器量測推導）。
+    var previewSize: CGSize = CGSize(width: 104, height: 139)
     var onClose: () -> Void
 
-    static let width: CGFloat = 104
-    static let height: CGFloat = 139
+    /// 預覽尺寸參數化（UI 改版共識）：寬
+    /// clamp(0.36×(W-24),108,144)、高=寬×4/3 且
+    /// ≤0.26×可用高（封頂時等比縮小保 3:4）；小寬
+    /// W<360 預覽先讓位縮 88×117（讓位者是預覽不是
+    /// 控制 pill，320 寬 pill 不壓預覽、觸控不互偷）；
+    /// Dynamic Type accessibility 大字級退 104×139；
+    /// 橫向 compact 高 ≤110（寬 82.5）。
+    /// Web style.css 以單一 --preview-w 同公式讓位
+    /// （保守不小於本尺寸），兩邊改公式須同步。
+    static func size(containerWidth: CGFloat,
+                     containerHeight: CGFloat,
+                     compact: Bool,
+                     accessibilityText: Bool) -> CGSize {
+        if compact { return CGSize(width: 82.5, height: 110) }
+        if containerWidth > 0, containerWidth < 360 {
+            return CGSize(width: 88, height: 117)
+        }
+        if accessibilityText || containerWidth <= 0 {
+            return CGSize(width: 104, height: 139)
+        }
+        var width = min(max(0.36 * (containerWidth - 24),
+                            108), 144)
+        var height = width * 4 / 3
+        if containerHeight > 0 {
+            let cap = 0.26 * containerHeight
+            if height > cap {
+                height = cap
+                width = height * 3 / 4
+            }
+        }
+        return CGSize(width: width, height: height)
+    }
     private let cornerRadius: CGFloat = 14
     /// 暫停灰藍（對齊 bannerColor.notReady / .bev-wrap.paused）。
     private let pausedColor = Color(red: 0.49, green: 0.58, blue: 0.66)
@@ -125,6 +157,7 @@ struct PreviewOverlay: View {
                 .padding(.vertical, 8)
                 .background(Color.black.opacity(0.72))
                 .clipShape(RoundedRectangle(cornerRadius: 10))
+                .dynamicTypeSize(.xSmall ... .accessibility1)
                 .accessibilityHidden(true)
             } else if detectionStale, attachVerified {
                 // 偵測過期中央覆蓋：預覽即時但結果未更新，
@@ -140,16 +173,23 @@ struct PreviewOverlay: View {
                 .padding(.vertical, 8)
                 .background(Color.black.opacity(0.72))
                 .clipShape(RoundedRectangle(cornerRadius: 10))
+                .dynamicTypeSize(.xSmall ... .accessibility1)
                 .accessibilityHidden(true)   // 已含在預覽 accessibilityLabel
             }
         }
-        .frame(width: Self.width, height: Self.height)
+        .frame(width: previewSize.width,
+               height: previewSize.height)
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
         .overlay(
             RoundedRectangle(cornerRadius: cornerRadius)
                 .strokeBorder(borderColor, lineWidth: borderWidth)
         )
-        .overlay(alignment: .topLeading) { modeChip.padding(6) }
+        // mode chip 移左下：與右上 × 不重疊、觸控不互偷；
+        // 寬封頂預覽寬-16 允許兩行，不截斷「偵測過期」
+        // 等 fail-closed 文案。
+        .overlay(alignment: .bottomLeading) {
+            modeChip.padding(6)
+        }
         .overlay(alignment: .topTrailing) { closeButton }
         .shadow(color: .black.opacity(0.45), radius: 8, x: 0, y: 3)
         .animation(.easeInOut(duration: 0.2), value: borderColor)
@@ -183,13 +223,19 @@ struct PreviewOverlay: View {
                 .frame(width: 7, height: 7)
             Text(displayModeLabel)
                 .font(.caption2.weight(.bold))
+                .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .foregroundStyle(.white)
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
+        .frame(maxWidth: max(52, previewSize.width - 28),
+               alignment: .leading)
         .background(Color.black.opacity(0.62))
-        .clipShape(Capsule())
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        // DT 封頂：chip 不隨 AX 無界長高侵入 hero 文字；
+        // 兩行＋封頂字級仍完整顯示安全詞、不截斷。
+        .dynamicTypeSize(.xSmall ... .accessibility1)
         .accessibilityHidden(true)   // 模式已含在預覽的 accessibilityLabel
     }
 
@@ -416,15 +462,20 @@ struct PreviewCameraView: UIViewRepresentable {
 @MainActor   // isVisible 讀 @MainActor WarningEngine 的 isRunning/previewOn，modifier 須同隔離
 struct PreviewOverlayModifier: ViewModifier {
     @EnvironmentObject private var engine: WarningEngine
-    /// 從 safe area 上緣起算。預設 69 = WebUI banner(≥52)+gap(7)+pip inset(10)，
-    /// 對齊 BEV 右上而非螢幕右上（不蓋狀態帶）。banner 變兩行時
-    /// BEV 會下移、此值不跟隨，精確對齊需 JS 回報 bevWrap rect。
-    var topPadding: CGFloat = 64
-    /// 預設 20 = WebUI body 右 padding(10)+pip inset(10)。
-    var trailingPadding: CGFloat = 20
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    /// 從 safe area 上緣起算：safe+8（與控制 pill 列同列
+    /// 右側，pill 寬度上限避開預覽，見 ContentView）。
+    var topPadding: CGFloat = 8
+    /// safe area 右緣起算 12（Web 讓位公式含此值+間距 8）。
+    var trailingPadding: CGFloat = 12
     /// 宿主有全螢幕覆蓋（網頁設定 sheet / boot loader）時可暫時壓掉，
     /// 否則原生小窗永遠浮在 WKWebView 之上、蓋住 sheet 右上。
     var isSuppressed: Bool = false
+    /// 容器尺寸量測（onGeometryChange，iOS 18）：預覽
+    /// 尺寸依容器寬/可用高推導，不寫死機型；量測前
+    /// .zero 走 104×139 退路，一幀後校正。
+    @State private var containerSize: CGSize = .zero
 
     private var isVisible: Bool {
         engine.isRunning && engine.previewOn && !isSuppressed
@@ -437,18 +488,18 @@ struct PreviewOverlayModifier: ViewModifier {
                     PreviewOverlay(
                         camera: engine.camera,
                         state: engine.state,
-                        // 真幀年齡（串流合格幀）判畫面凍結；
-                        // 偵測結果年齡另標偵測過期，不混用。
                         frameAgeMs: {
                             engine.camera.lastQualifiedFrameAgeMs
                         },
                         detectionAgeMs: { engine.stateAgeMs },
-                        // previewFrozen：相機中斷/錯誤/啟動中時預覽可能
-                        // 凍結在最後一幀，必須遮罩壓暗，不可冒充即時
-                        // 畫面（CameraSession.onPreviewInterrupted →
-                        // WarningEngine.previewFrozen）。
                         isPaused: !engine.state.gateReady || !engine.tiltValid
                             || engine.previewFrozen,
+                        previewSize: PreviewOverlay.size(
+                            containerWidth: containerSize.width,
+                            containerHeight: containerSize.height,
+                            compact: verticalSizeClass == .compact,
+                            accessibilityText:
+                                dynamicTypeSize.isAccessibilitySize),
                         onClose: { engine.previewOn = false }
                     )
                     .padding(.top, topPadding)
@@ -456,16 +507,24 @@ struct PreviewOverlayModifier: ViewModifier {
                     .transition(.opacity)
                 }
             }
+            .onGeometryChange(for: CGSize.self) { proxy in
+                proxy.size
+            } action: { newSize in
+                if newSize != containerSize {
+                    containerSize = newSize
+                }
+            }
             .animation(.easeInOut(duration: 0.2), value: isVisible)
     }
 }
 
 extension View {
-    /// 疊原生預覽小窗（124×165、右上、等級色邊框、mode chip、× 關閉）。
+    /// 疊原生預覽小窗（尺寸參數化見 PreviewOverlay.size、
+    /// 右上 safe+8、等級色邊框、mode chip、× 關閉）。
     /// 需在環境中有 `WarningEngine`（PedestrianApp 已注入）。
     @MainActor   // modifier 本體已標 @MainActor，擴充函式同隔離（不依賴呼叫端推論）
-    func previewOverlay(topPadding: CGFloat = 69,
-                        trailingPadding: CGFloat = 20,
+    func previewOverlay(topPadding: CGFloat = 8,
+                        trailingPadding: CGFloat = 12,
                         isSuppressed: Bool = false) -> some View {
         modifier(PreviewOverlayModifier(topPadding: topPadding,
                                         trailingPadding: trailingPadding,

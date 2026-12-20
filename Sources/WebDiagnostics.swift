@@ -22,6 +22,10 @@ import UIKit
 /// OSLog 只記失敗事件（落盤/清除失敗），不逐行複寫診斷
 /// 行，清除承諾對所有診斷行成立（系統 log 不留副本）。
 /// 無時間戳/時間異常（未來逾 1 小時）的行 fail-closed 直接丟。
+/// 啟動還原硬化：快照檔 512KB 上限（超限刪檔）、解碼後
+/// 先 suffix(maxLines) 再 TTL/過濾、摘要欄位截 640 字，
+/// 異常舊檔（v1.38 map status= 格式含）不拖啟動、不復活
+/// map 行（見 loadSnapshot/isMapMessage）。
 @MainActor
 final class WebDiagnostics: ObservableObject {
     static let shared = WebDiagnostics()
@@ -32,6 +36,30 @@ final class WebDiagnostics: ObservableObject {
     /// 未來時間容忍（秒）：牆鐘小幅校正不誤刪；逾此視為
     /// 時鐘異常/竄改，fail-closed 丟棄，避免 TTL 被無限延長。
     private static let futureToleranceSeconds: TimeInterval = 60 * 60
+    /// 快照檔大小上限（512KB）：正常快照 lines ≤200
+    /// 行×約 666 字＋摘要欄位，約 140KB 內；超限必為
+    /// 舊版失控寫入/損毀/竄改，loadSnapshot 刪檔回
+    /// nil 不整檔讀進記憶體解碼（閃退調查硬化：啟動
+    /// 路徑不可被異常大檔拖死/撐爆）。
+    private static let maxSnapshotBytes = 512 * 1024
+    /// 摘要欄位（lastCause/contentRuleError/document
+    /// URL/ready/ack/hotUpdate）長度上限，與 log 單行
+    /// 上限 640 同值：還原與 setter 一律截斷＋換行壓
+    /// 平，異常快照/呼叫端長字串不撐爆畫面/匯出、
+    /// 不偽造匯出標頭行、落盤不超大小上限。
+    private static let maxSummaryLength = 640
+    /// 還原單行上限：合法行 = 時間戳 26 字＋log 本體
+    /// ≤640，700 不傷合法行；超長行（異常快照）截斷
+    /// 後再進 TTL/過濾/匯出。
+    private static let maxRestoredLineLength = 700
+
+    private static func truncatedSummary(
+        _ text: String) -> String {
+        String(text
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .prefix(maxSummaryLength))
+    }
 
     /// 持久化快照：畫面/匯出可見狀態的 Codable 鏡像。
     /// 去重計數不入快照（重啟分隔行後去重狀態本就重置）。
@@ -74,6 +102,9 @@ final class WebDiagnostics: ObservableObject {
     /// 最近一次 clearAll 失敗訊息（成功/nil）；供 UI 浮現
     /// 清除失敗，不吞錯。範圍僅 App snapshot，不含系統 log。
     @Published private(set) var clearError: String?
+    /// 最近一次快照落盤失敗訊息（成功/nil）：舊 snapshot
+    /// map purge 改寫失敗等落盤問題浮出 UI，不吞錯。
+    @Published private(set) var persistError: String?
     @Published private(set) var lastCause = "（尚無）"
     @Published private(set) var contentRuleError = "（尚無）"
     @Published private(set) var documentURL = "（尚無）"
@@ -98,7 +129,22 @@ final class WebDiagnostics: ObservableObject {
         // 不動，下次重啟再加分隔即可，不遺失任何舊行；但舊版
         // 快照若含 map 行/roadSummary/drop 計數，須同步改寫
         // 清除（map 純記憶體承諾對舊檔亦成立）。
-        guard let snapshot = Self.loadSnapshot() else { return }
+        guard let loaded = Self.loadSnapshot(
+            maxLines: maxLines) else {
+            // 快照檔存在但損壞/版號不符：舊檔可能含 map
+            // 行，必須刪除（舊版 return 留檔，map 純記憶體
+            // 承諾對損壞舊檔不成立）；刪不掉浮出 clearError。
+            if Self.snapshotFileExists(),
+               !Self.deleteSnapshotFile() {
+                clearError = "舊診斷快照損壞且清除失敗，"
+                    + "請於診斷面板再按清除 log"
+            }
+            return
+        }
+        // loadSnapshot 已做大小上限、解碼後 suffix
+        // (maxLines) 與摘要截斷，此處 TTL/過濾只跑
+        // 有界行數（異常舊檔不拖啟動）。
+        let snapshot = loaded.snapshot
         // TTL：整份快照（含摘要欄位）逾期/時間異常即刪檔
         // 不還原；未逾期再逐行 prune 逾期行。
         let now = Date()
@@ -119,7 +165,11 @@ final class WebDiagnostics: ObservableObject {
         hotUpdateState = snapshot.hotUpdateState
         // map 部分不還原：舊版落盤的 map 行/摘要/計數一律
         // 丟棄（重啟即消失），下方同步改寫快照把它們清掉。
-        let legacyMapPurged = snapshot.roadSummary != nil
+        // suffix 截掉的頭部若含 map 行（droppedLegacy-
+        // MapLines）同列：同步 persist 量級毫秒可接受，
+        // 不走 5 秒節流留舊 map 行在檔上等崩潰復活。
+        let legacyMapPurged = loaded.droppedLegacyMapLines
+            || snapshot.roadSummary != nil
             || !(snapshot.mapDropCounts ?? [:]).isEmpty
             || snapshot.lines.contains {
                 Self.isMapLine($0) }
@@ -140,7 +190,12 @@ final class WebDiagnostics: ObservableObject {
         trim()
         exportDirty = true
         if legacyMapPurged {
-            persistNow()
+            // 舊 map purge 改寫失敗浮出 UI 欄位（persistError
+            // 由 persistNow 設定），不假裝已清。
+            if !persistNow() {
+                clearError = "舊診斷快照含車路資料且改寫清除"
+                    + "失敗，請於診斷面板按清除 log"
+            }
         } else {
             schedulePersist()
         }
@@ -188,11 +243,16 @@ final class WebDiagnostics: ObservableObject {
     }
 
     /// 車路 map 診斷行判定（訊息本體，無時間戳）：固定前綴
-    /// map v=（RoadAhead.mapLogLine）/mapDrop /mapDropRecovered 。
+    /// map v=（RoadAhead.mapLogLine）/mapDrop /mapDropRecovered ，
+    /// 及 v1.38 舊格式 map status=（舊版曾落盤此格式，
+    /// 還原過濾/purge 須認得，否則舊檔 map 行被當非
+    /// 位置行還原＋再落盤，純記憶體承諾對舊檔破功；
+    /// 新 log 送此格式同走記憶體流）。
     /// 此類行含狀態/最近邊/精度/朝向，序列可推軌跡，一律
     /// 走記憶體流不落盤。
     private static func isMapMessage(_ message: String) -> Bool {
         message.hasPrefix("map v=")
+            || message.hasPrefix("map status=")
             || message.hasPrefix("mapDrop ")
             || message.hasPrefix("mapDropRecovered ")
     }
@@ -323,6 +383,10 @@ final class WebDiagnostics: ObservableObject {
         exportDirty = true
         lastPruneAt = Date()
         snapshotSavedAt = nil
+        // verifyDiag 四鍵一併清（TTL 外的立即清除路徑）；
+        // OSLog 既有失敗事件無法由 App 刪除，範圍揭露見
+        // HotUpdater.osLogDisclosure / purgeDiagnostics。
+        _ = HotUpdater.clearVerifyDiagnostics()
         let deleted = Self.deleteSnapshotFile()
         if deleted {
             clearError = nil
@@ -334,14 +398,108 @@ final class WebDiagnostics: ObservableObject {
         return deleted
     }
 
-    private static func loadSnapshot() -> Snapshot? {
-        guard let url = snapshotFileURL,
-              let data = try? Data(contentsOf: url),
-              let snapshot = try? JSONDecoder().decode(
+    /// purge 逐 store 結果（單一入口 purgeDiagnostics）：
+    /// 快照檔/記憶體 map/verifyDiag 各自回報，OSLog 明示
+    /// 不可刪範圍，不假裝全清。
+    struct DiagnosticsPurgeReport: Equatable {
+        var snapshotDeleted: Bool
+        var memoryMapCleared: Bool
+        var verifyDiagCleared: Bool
+        var osLogNote: String
+    }
+
+    /// 診斷清除單一入口：clearAll（快照+記憶體+摘要+
+    /// verifyDiag）後逐 store 回報結果供 UI 呈現。
+    @discardableResult
+    func purgeDiagnostics() -> DiagnosticsPurgeReport {
+        let deleted = clearAll()
+        return DiagnosticsPurgeReport(
+            snapshotDeleted: deleted,
+            memoryMapCleared: mapLines.isEmpty,
+            verifyDiagCleared:
+                HotUpdater.verifyDiagnosticSummary
+                    .contains("lastFailure=（尚無）"),
+            osLogNote: HotUpdater.osLogDisclosure)
+    }
+
+    private static func snapshotFileExists() -> Bool {
+        guard let url = snapshotFileURL else { return false }
+        return FileManager.default.fileExists(atPath: url.path)
+    }
+
+    /// loadSnapshot 結果：已硬化快照＋suffix 截掉的
+    /// 頭部是否含 legacy map 行（呼叫端據此同步改寫
+    /// 快照清除舊檔 map 行，不等節流落盤）。
+    private struct LoadedSnapshot {
+        var snapshot: Snapshot
+        var droppedLegacyMapLines: Bool
+    }
+
+    /// 讀還原快照（啟動路徑硬化，順序不可換）：
+    /// 1. 先查檔案大小，超 512KB 上限刪檔回 nil，
+    ///    不整檔讀入/解碼（刪不掉由 init 再刪＋浮出
+    ///    clearError）；讀入後再驗 data 大小防競態。
+    /// 2. 解碼後先 suffix(maxLines) 截尾保留最新行，
+    ///    再交 init 做 TTL/逐行過濾——異常舊檔行數
+    ///    再多，日期解析/過濾只跑有界行數。截掉的
+    ///    頭部只做便宜的 map 前綴檢查（purge 判定）
+    ///    並計入 droppedLines，不靜默丟行。
+    /// 3. 摘要欄位截斷＋換行壓平、單行截 700 字、
+    ///    droppedLines 夾非負有界（竄改值不溢位）。
+    /// 無檔/損毀/版號不符回 nil，init 負責刪損壞檔。
+    private static func loadSnapshot(
+        maxLines: Int) -> LoadedSnapshot? {
+        guard let url = snapshotFileURL else { return nil }
+        let attributes = try? FileManager.default
+            .attributesOfItem(atPath: url.path)
+        guard let fileSize = (attributes?[.size]
+            as? NSNumber)?.intValue else { return nil }
+        guard fileSize <= maxSnapshotBytes else {
+            _ = deleteSnapshotFile()
+            return nil
+        }
+        guard let data = try? Data(contentsOf: url)
+        else { return nil }
+        guard data.count <= maxSnapshotBytes else {
+            _ = deleteSnapshotFile()
+            return nil
+        }
+        guard var snapshot = try? JSONDecoder().decode(
                   Snapshot.self, from: data),
               snapshot.version == 1
         else { return nil }
-        return snapshot
+        var droppedLegacyMapLines = false
+        if snapshot.lines.count > maxLines {
+            let excess = snapshot.lines.count - maxLines
+            droppedLegacyMapLines = snapshot.lines
+                .prefix(excess).contains { isMapLine($0) }
+            snapshot.droppedLines = min(
+                max(0, snapshot.droppedLines), 1_000_000)
+                + excess
+            snapshot.lines = Array(
+                snapshot.lines.suffix(maxLines))
+        } else {
+            snapshot.droppedLines = min(
+                max(0, snapshot.droppedLines), 1_000_000)
+        }
+        snapshot.lines = snapshot.lines.map {
+            String($0.prefix(maxRestoredLineLength))
+        }
+        snapshot.lastCause =
+            truncatedSummary(snapshot.lastCause)
+        snapshot.contentRuleError =
+            truncatedSummary(snapshot.contentRuleError)
+        snapshot.documentURL =
+            truncatedSummary(snapshot.documentURL)
+        snapshot.readyState =
+            truncatedSummary(snapshot.readyState)
+        snapshot.ackState =
+            truncatedSummary(snapshot.ackState)
+        snapshot.hotUpdateState =
+            truncatedSummary(snapshot.hotUpdateState)
+        return LoadedSnapshot(
+            snapshot: snapshot,
+            droppedLegacyMapLines: droppedLegacyMapLines)
     }
 
     /// log 節流寫：5s 內的連續事件合併成一次落盤，
@@ -360,10 +518,14 @@ final class WebDiagnostics: ObservableObject {
 
     /// 同步落盤（取消待寫的節流任務，避免舊排程重複寫）。
     /// 失敗只記 OSLog、不呼叫 log()，防遞迴與啟動期副作用。
-    private func persistNow() {
+    @discardableResult
+    private func persistNow() -> Bool {
         pendingPersistTask?.cancel()
         pendingPersistTask = nil
-        guard let fileURL = Self.snapshotFileURL else { return }
+        guard let fileURL = Self.snapshotFileURL else {
+            persistError = "診斷快照路徑不可用，log 未落盤"
+            return false
+        }
         snapshotSavedAt = Date()
         let snapshot = Snapshot(
             lines: lines,
@@ -402,11 +564,15 @@ final class WebDiagnostics: ObservableObject {
             // 落盤成功即快照只剩清除後內容，先前清除
             // 失敗訊息不再成立。
             clearError = nil
+            persistError = nil
+            return true
         } catch {
             // 下次落盤重建目錄/重設旗標（自癒）。
             snapshotDirectoryPrepared = false
+            persistError = "診斷快照寫入失敗，log 可能未保存"
             logger.error(
                 "診斷快照寫入失敗：\(error.localizedDescription, privacy: .private)")
+            return false
         }
     }
 
@@ -488,38 +654,42 @@ final class WebDiagnostics: ObservableObject {
         }
     }
 
+    // 摘要 setter 一律 truncatedSummary（640＋換行
+    // 壓平，與還原截斷同值）：呼叫端長字串（error
+    // 描述/URL）不撐爆落盤快照大小上限，log 行本就
+    // 同上限截斷，欄位與 log 不再一長一短。
     func setCause(_ cause: String) {
-        lastCause = cause
+        lastCause = Self.truncatedSummary(cause)
         log("DeadBridgeCause=\(cause)")
         // 死因是崩潰/被殺後最要還原的一筆：不等節流，同步落盤。
         persistNow()
     }
 
     func setContentRuleError(_ error: String) {
-        contentRuleError = error
+        contentRuleError = Self.truncatedSummary(error)
         log("contentRuleError=\(error)")
         // 同 setCause：content rule 錯誤同步落盤。
         persistNow()
     }
 
     func setDocumentURL(_ url: String) {
-        documentURL = url
+        documentURL = Self.truncatedSummary(url)
         log("documentURL=\(url)")
     }
 
     func setReady(_ state: String) {
-        readyState = state
+        readyState = Self.truncatedSummary(state)
         log("ready=\(state)")
     }
 
     func setHotUpdate(_ state: String) {
-        hotUpdateState = state
+        hotUpdateState = Self.truncatedSummary(state)
         exportDirty = true
         log("hotUpdate=\(state)")
     }
 
     func setAck(_ state: String) {
-        ackState = state
+        ackState = Self.truncatedSummary(state)
         log("ack=\(state)")
     }
 
@@ -577,35 +747,91 @@ final class WebDiagnostics: ObservableObject {
             }.joined(separator: ", ")
     }
 
-    /// 複製/分享用全文：摘要在前、事件 log 在後。
-    /// 匯出前強制 prune：逾期行不進複製/分享內容，
-    /// 清除結果同步落盤（快取匯出含逾期行亦失效）。
-    func exportText() -> String {
+    /// 匯出選項：預設最小匯出——mapLines（軌跡序列）、
+    /// roadSummary、document URL（含 container UUID 路徑）
+    /// 不預設全給，使用者於預覽確認後才逐項開啟（原生 UI
+    /// 由 Q1 批次接，此處備 API/欄位）。
+    struct ExportOptions: Equatable {
+        var includeMapLines = false
+        var includeRoadSummary = false
+        var includeDocumentURL = false
+        static let minimal = ExportOptions()
+        static let full = ExportOptions(
+            includeMapLines: true, includeRoadSummary: true,
+            includeDocumentURL: true)
+    }
+
+    /// 匯出預覽欄位（確認 UI 用）：每欄是否包含與摘要，
+    /// 不含內容本身，避免預覽即外流。
+    struct ExportPreviewField: Equatable {
+        var name: String
+        var included: Bool
+        var summary: String
+    }
+
+    func exportPreview(
+        options: ExportOptions = .minimal)
+        -> [ExportPreviewField] {
         if pruneExpiredLines(now: Date()) > 0 {
             persistNow()
         }
-        if !exportDirty, let cachedExport { return cachedExport }
-        defer { exportDirty = false }
+        return [
+            ExportPreviewField(
+                name: "診斷 log 行", included: true,
+                summary: "\(lines.count) 行（非車路，7 天內）"),
+            ExportPreviewField(
+                name: "車路 map 行",
+                included: options.includeMapLines,
+                summary: "\(mapLines.count) 行（可推移動軌跡）"),
+            ExportPreviewField(
+                name: "前方車路摘要",
+                included: options.includeRoadSummary,
+                summary: roadSummary == nil ? "尚無" : "有"),
+            ExportPreviewField(
+                name: "document URL",
+                included: options.includeDocumentURL,
+                summary: "含 App container UUID 路徑"),
+            ExportPreviewField(
+                name: "熱更新驗證摘要", included: true,
+                summary: "VM 代碼/次數（無路徑內容）"),
+        ]
+    }
+
+    /// 複製/分享用全文（預設最小匯出）：摘要在前、事件
+    /// log 在後。匯出前強制 prune：逾期行不進複製/分享
+    /// 內容，清除結果同步落盤。map/roadSummary/UUID
+    /// 路徑只在 options 明示開啟時加入。
+    func exportText(
+        options: ExportOptions = .minimal) -> String {
+        if pruneExpiredLines(now: Date()) > 0 {
+            persistNow()
+        }
+        let useCache = options == .minimal
+        if useCache, !exportDirty, let cachedExport {
+            return cachedExport
+        }
+        defer { if useCache { exportDirty = false } }
         var out = """
         行人障礙警告 WebUI 診斷 log
         App: \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?")) iOS: \(UIDevice.current.systemVersion)
         保留期限: 非車路診斷 7 天落盤（逾期自動清除）；車路 map 診斷僅記憶體、不落盤，重啟即消失；皆可於診斷面板立即清除
+        匯出範圍: \(options == .minimal ? "最小（不含車路 map 行/車路摘要/document URL）" : "使用者確認的擴充欄位")
         已淘汰舊行: \(droppedLines + mapDroppedLines)
         DeadBridgeCause: \(lastCause)
         content rule 錯誤: \(contentRuleError)
-        document URL: \(documentURL)
+        document URL: \(options.includeDocumentURL ? documentURL : "（未包含）")
         ready 狀態: \(readyState)
         ack 狀態: \(ackState)
         熱更新: \(hotUpdateState)
-        前方車路摘要: \(roadSummary ?? "（尚無）")
-        map consumer drops: \(mapDropSummary)
+        熱更新驗證: \(HotUpdater.verifyDiagnosticSummary)
+        前方車路摘要: \(options.includeRoadSummary ? (roadSummary ?? "（尚無）") : "（未包含）")
+        map consumer drops: \(options.includeMapLines ? mapDropSummary : "（未包含）")
         ---
         """
-        // 落盤流＋記憶體 map 流依時間戳合併（固定寬度
-        // 時間戳，字典序即時序；同刻維持原相對序）。
-        out += "\n" + (lines + mapLines)
-            .sorted().joined(separator: "\n")
-        cachedExport = out
+        let exportedLines = options.includeMapLines
+            ? (lines + mapLines).sorted() : lines
+        out += "\n" + exportedLines.joined(separator: "\n")
+        if useCache { cachedExport = out }
         return out
     }
 }

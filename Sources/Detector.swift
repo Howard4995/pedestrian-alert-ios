@@ -20,6 +20,21 @@ enum SuperClass: String {
     case unknown
 }
 
+/// 標籤 canonicalization 單一函式：trim
+/// whitespacesAndNewlines + Unicode 正規化（NFC）+
+/// lowercase（en_US_POSIX）。ClassLabels 驗證、聚合
+/// key、superClass、bicycle/person 判定共用；非
+/// canonical 標籤表載入時正規化後驗證一致，執行期
+/// 一律 canonical，不靜默全變 unknown 失明。
+enum LabelCanonicalization {
+    static func canonical(_ label: String) -> String {
+        label.trimmingCharacters(in: .whitespacesAndNewlines)
+            .precomposedStringWithCanonicalMapping
+            .lowercased(with: Locale(identifier: "en_US_POSIX"))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
 struct Detection {
     var superClass: SuperClass
     var fineLabel: String        // debug 用
@@ -46,6 +61,15 @@ struct Detection {
     var clippedRight: Bool = false
     var clippedTop: Bool = false
     var clippedBottom: Bool = false
+    /// 本框證據被飽和裁切/抑制合併：距離/寬度不可當
+    /// 精確值，警告層須降級（貼臉大框、dedup 合併）。
+    var saturated: Bool = false
+    /// 產出此框的模型 generation 與分數路徑（Vision/
+    /// direct）：切換後舊 generation 結果不得進追蹤。
+    var generation: Int = 0
+    var scorePath: String = "unknown"
+    /// 擷取時間（呼叫端傳入；nil = 未提供，不冒充）。
+    var captureT: TimeInterval?
     /// 寬度被畫面左右緣截斷（半寬低估）。
     var widthTruncated: Bool { clippedLeft || clippedRight }
 
@@ -75,7 +99,7 @@ struct Detection {
         personThreshold: Double =
             HotUpdater.defaultParameters.personThreshold
     ) -> Float {
-        if fineLabel.lowercased() == "bicycle" {
+        if Detector.canonicalLabel(fineLabel) == "bicycle" {
             return bicycleEnterThreshold
         }
         return Float(superClass == .vehicle
@@ -110,6 +134,41 @@ struct Detection {
 /// 但框底量化與小物可見性改變，捲尺校準須對 640 重做。
 /// 改 imgsz 須連同 ci/convert_models.py 與 CI 契約一起改。
 final class Detector {
+    static func canonicalLabel(_ label: String) -> String {
+        LabelCanonicalization.canonical(label)
+    }
+    /// load() 詳細結果：每元件 compute units + smoke
+    /// latency + 分數路徑，供 ModelStore 判斷 cpuOnly
+    /// 不得換掉 ANE incumbent。
+    struct LoadResult {
+        var success: Bool
+        var computeUnits: String = "none"
+        var smokeLatencyMs: Double = 0
+        var scorePath: String = "unknown"
+        var cpuOnlyDegraded: Bool = false
+        var failureReason: String?
+        var generation: Int = 0
+    }
+    /// Vision/direct 分數分佈診斷（不猜語意、不改乘法）：
+    /// observation/label/product 分開記錄供真機配對。
+    struct ScoreDiagnostics {
+        var path: String = "unknown"
+        var generation: Int = 0
+        var observationCount: Int = 0
+        var labelCount: Int = 0
+        var observationMin: Double?
+        var observationMax: Double?
+        var observationMean: Double?
+        var labelMin: Double?
+        var labelMax: Double?
+        var labelMean: Double?
+        var productMin: Double?
+        var productMax: Double?
+        var productMean: Double?
+        /// Vision 分數語意未真機配對證實（可能已含
+        /// observation 分數、相乘或平方），僅診斷。
+        var semanticsUnknown: Bool = true
+    }
     private static let log = Logger(subsystem: "pedestrian.native", category: "Detector")
     /// 模型輸入邊長契約（ci/convert_models.py 鎖 detect imgsz 640；
     /// 舊 416 偵測模型 validateInterface 尺寸不符即拒載、保留舊模型）。
@@ -178,6 +237,23 @@ final class Detector {
     /// 目前模型是否退 .cpuOnly 服役（無舊模型 ANE smoke
     /// 失敗時，降級記錄供呈現）。
     private var cpuOnlyDegradedStorage = false
+    private var generationStorage = 0
+    private var scoreDiagnosticsStorage = ScoreDiagnostics()
+    var loadGeneration: Int {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return generationStorage
+    }
+    var lastScoreDiagnostics: ScoreDiagnostics {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return scoreDiagnosticsStorage
+    }
+    /// 已驗證模型服役中才 ready（smoke 通過才換上；
+    /// unload/失敗保留舊模型語意見 load）。
+    var verifiedServingVersion: String? {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return (model != nil || mlModelStorage != nil)
+            ? versionStorage : nil
+    }
     var isCPUOnlyDegraded: Bool {
         stateLock.lock(); defer { stateLock.unlock() }
         return (model != nil || mlModelStorage != nil)
@@ -225,6 +301,9 @@ final class Detector {
         compiledTempStorage = nil
         cpuOnlyDegradedStorage = false
         lastSaturatedStorage = true
+        generationStorage += 1
+        scoreDiagnosticsStorage = ScoreDiagnostics(
+            generation: generationStorage)
         stateLock.unlock()
         Self.removeCompiledTemp(oldTemp)
     }
@@ -250,21 +329,52 @@ final class Detector {
     /// 降級不是修復（第5輪 P1-1 ANE-only 風險）。注意
     /// cpuAndNeuralEngine 對不支援 op 會靜默部分落 CPU，
     /// smoke 通過不證明全程 ANE，幀率仍須真機觀察。
+    /// interfaceOnly（F1）：僅供已在此殼確認的下載版與
+    /// bundled——跳過 smoke 推論只做介面驗證降冷啟動
+    /// 成本；staging/pending/殼試用未確認版呼叫端必傳
+    /// false 跑完整 smoke。載入本身（含 cpuOnly 重試）
+    /// 呼叫端須在背景執行緒，主執行緒不堵。
     @discardableResult
     func load(modelURL: URL, version: String,
-              allowCPUOnlyFallback: Bool = true) -> Bool {
+              allowCPUOnlyFallback: Bool = true,
+              interfaceOnly: Bool = false) -> Bool {
+        loadDetailed(modelURL: modelURL, version: version,
+                     allowCPUOnlyFallback: allowCPUOnlyFallback,
+                     interfaceOnly: interfaceOnly)
+            .success
+    }
+
+    @discardableResult
+    func loadDetailed(modelURL: URL, version: String,
+                      allowCPUOnlyFallback: Bool = true,
+                      interfaceOnly: Bool = false)
+        -> LoadResult {
+        let loadStart = ProcessInfo.processInfo.systemUptime
+        func result(_ success: Bool, units: String = "none",
+                    path: String = "unknown",
+                    cpuOnly: Bool = false,
+                    failure: String? = nil) -> LoadResult {
+            LoadResult(
+                success: success, computeUnits: units,
+                smokeLatencyMs: (ProcessInfo.processInfo
+                    .systemUptime - loadStart) * 1000,
+                scorePath: path, cpuOnlyDegraded: cpuOnly,
+                failureReason: failure,
+                generation: loadGeneration)
+        }
         loadLock.lock()
         defer { loadLock.unlock() }
         guard !version.isEmpty, version != "none" else {
             recordLoadFailure("empty/reserved version")
-            return false
+            return result(false, failure: "empty/reserved version")
         }
         // 副檔名大小寫不敏感（熱更新包可能 .MLPACKAGE）；
         // 未知副檔名直接拒，不猜格式硬載。
         let ext = modelURL.pathExtension.lowercased()
         guard ["mlpackage", "mlmodel", "mlmodelc"].contains(ext) else {
             recordLoadFailure("unsupported extension .\(ext)")
-            return false
+            return result(false,
+                          failure: "unsupported extension .\(ext)")
         }
         var compiledTemp: URL?
         do {
@@ -296,9 +406,12 @@ final class Detector {
                         recordLoadFailure(
                             "interface: \(interfaceReason ?? "invalid")")
                         Self.removeCompiledTemp(compiledTemp)
-                        return false
+                        return result(
+                            false, units: "\(units)",
+                            failure: interfaceReason ?? "interface")
                     }
-                    if let smokeReason = Self.smokeDirect(
+                    if !interfaceOnly,
+                       let smokeReason = Self.smokeDirect(
                         mlModel, pixelFormat: pixelFormat) {
                         recordLoadFailure(
                             "smoke: \(smokeReason) (\(units))")
@@ -307,12 +420,16 @@ final class Detector {
                     // Vision 路徑：可用就用；不可用（mlProgram
                     // NMS 相容性/標籤管線）改直接解碼，不因
                     // Vision 拒載就整顆失明。直接 smoke 已驗
-                    // coordinates/confidence 實際形狀與數值。
+                    // coordinates/confidence 實際形狀與數值；
+                    // interfaceOnly 跳過雙路 smoke（已確認/
+                    // bundled），Vision 模型建立失敗仍退
+                    // 直接解碼，不假裝 Vision 可用。
                     var vnModel: VNCoreMLModel?
                     var useDirect = forceDirect
                     if forceDirect {
                         Self.log.error("detector classLabels absent, metadata names verified; using direct CoreML decode")
-                    } else if let visionReason = Self.smokeVision(
+                    } else if !interfaceOnly,
+                              let visionReason = Self.smokeVision(
                         mlModel, pixelFormat: pixelFormat) {
                         useDirect = true
                         Self.log.error("detector Vision path unavailable (\(visionReason, privacy: .public)); using direct CoreML decode")
@@ -321,6 +438,18 @@ final class Detector {
                         if vnModel == nil { useDirect = true }
                     }
                     stateLock.lock()
+                    let pathChanged = useDirectStorage != useDirect
+                        || versionStorage != version
+                    if pathChanged {
+                        // generation/backend/score-path 切換：
+                        // 清 score history、飽和 latch 回未知，
+                        // 舊 generation 在途結果由 detect 丟棄。
+                        generationStorage += 1
+                        scoreDiagnosticsStorage = ScoreDiagnostics(
+                            path: useDirect ? "direct" : "vision",
+                            generation: generationStorage)
+                        lastSaturatedStorage = true
+                    }
                     let oldTemp = compiledTempStorage
                     model = vnModel
                     mlModelStorage = mlModel
@@ -341,7 +470,10 @@ final class Detector {
                     if units == .cpuOnly {
                         Self.log.error("detector model (\(version, privacy: .public)) running CPU-only (ANE smoke failed, no previous model); expect low fps")
                     }
-                    return true
+                    return result(
+                        true, units: "\(units)",
+                        path: useDirect ? "direct" : "vision",
+                        cpuOnly: units == .cpuOnly)
                 } catch {
                     recordLoadFailure(
                         "load (\(units)): \(error.localizedDescription)")
@@ -349,12 +481,12 @@ final class Detector {
                 }
             }
             Self.removeCompiledTemp(compiledTemp)
-            return false
+            return result(false, failure: lastLoadFailureReason)
         } catch {
             recordLoadFailure(
                 "compile: \(error.localizedDescription)")
             Self.removeCompiledTemp(compiledTemp)
-            return false
+            return result(false, failure: lastLoadFailureReason)
         }
     }
 
@@ -555,13 +687,12 @@ final class Detector {
     private static func classLabelsMatch(
         _ desc: MLModelDescription) -> (Bool, Bool) {
         func matches(_ labels: [String]) -> Bool {
-            labels.count == expectedClassLabels.count
-                && zip(labels, expectedClassLabels)
-                    .allSatisfy { pair in
-                        pair.0.lowercased()
-                            .trimmingCharacters(
-                                in: .whitespaces) == pair.1
-                    }
+            let canonical = labels.map(canonicalLabel)
+            // canonical 後重複標籤 = 欄位語意碰撞，拒載。
+            return labels.count == expectedClassLabels.count
+                && Set(canonical).count == canonical.count
+                && zip(canonical, expectedClassLabels)
+                    .allSatisfy { $0 == $1 }
         }
         if let raw = desc.classLabels, !raw.isEmpty {
             guard let labels = raw as? [String] else {
@@ -763,7 +894,7 @@ final class Detector {
     /// 載入 bundle 保底模型 Models/YOLO26n.mlpackage。
     /// 找不到/載入失敗保留既有模型（若有），不清空。
     @discardableResult
-    func loadBundled() -> Bool {
+    func loadBundled(interfaceOnly: Bool = false) -> Bool {
         // Xcode 會把 .mlpackage 編成 .mlmodelc 放進 bundle，優先找編譯版
         guard let url = Bundle.main.url(forResource: "YOLO26n", withExtension: "mlmodelc")
                 ?? Bundle.main.url(forResource: "YOLO26n", withExtension: "mlpackage")
@@ -771,7 +902,8 @@ final class Detector {
             recordLoadFailure("bundled YOLO26n.mlmodelc not in bundle")
             return false
         }
-        return load(modelURL: url, version: "bundled-yolo26n")
+        return load(modelURL: url, version: "bundled-yolo26n",
+                    interfaceOnly: interfaceOnly)
     }
 
     /// 單幀偵測結果＋飽和旗標（P0 截斷/丟棄不可沉默）：
@@ -785,6 +917,13 @@ final class Detector {
     struct DetectionBatch {
         var detections: [Detection]
         var saturated: Bool
+        var generation: Int = 0
+        var scorePath: String = "unknown"
+        var captureT: TimeInterval?
+        var scoreDiagnostics: ScoreDiagnostics?
+        /// nil batch = 推論失敗/unevaluable；[] = 真無偵測；
+        /// saturated = 清單不完整須降級。三者分明。
+        var evaluable: Bool = true
     }
     private var lastSaturatedStorage = false
     /// 最近一次 detect/detectBatch 的飽和旗標（stateLock
@@ -810,13 +949,14 @@ final class Detector {
     /// 新呼叫端應改用 detectBatch 原子取得旗標。
     func detect(
         pixelBuffer: CVPixelBuffer,
+        captureT: TimeInterval? = nil,
         vehicleThreshold: Double =
             HotUpdater.defaultParameters.vehicleNightThreshold,
         personThreshold: Double =
             HotUpdater.defaultParameters.personThreshold
     ) -> [Detection]? {
         let batch = detectBatch(
-            pixelBuffer: pixelBuffer,
+            pixelBuffer: pixelBuffer, captureT: captureT,
             vehicleThreshold: vehicleThreshold,
             personThreshold: personThreshold)
         stateLock.lock()
@@ -846,6 +986,7 @@ final class Detector {
     /// DetectionBatch.saturated = true 回報，不沉默。
     func detectBatch(
         pixelBuffer: CVPixelBuffer,
+        captureT: TimeInterval? = nil,
         vehicleThreshold: Double =
             HotUpdater.defaultParameters.vehicleNightThreshold,
         personThreshold: Double =
@@ -863,6 +1004,7 @@ final class Detector {
         let mlModel = mlModelStorage
         let useDirect = useDirectStorage
         let pixelFormat = pixelFormatStorage
+        let generationSnapshot = generationStorage
         stateLock.unlock()
         guard model != nil || mlModel != nil else { return nil }
         guard let prepared = letterbox(pixelBuffer,
@@ -876,6 +1018,8 @@ final class Detector {
         struct RawObservation {
             var box: CGRect
             var labels: [(identifier: String, confidence: Float)]
+            var observationConfidence: Float?
+            var rawLabelConfidences: [Float] = []
         }
         let results: [RawObservation]
         if useDirect || model == nil {
@@ -983,12 +1127,52 @@ final class Detector {
                     // 信心，進場門檻才有意義。直接解碼路徑
                     // confidence 欄位本身即絕對值，不乘。
                     labels: obs.labels.map {
-                        (identifier: $0.identifier,
+                        (identifier: Self.canonicalLabel(
+                            $0.identifier),
                          confidence: $0.confidence
                              * obs.confidence)
-                    })
+                    },
+                    observationConfidence: obs.confidence,
+                    rawLabelConfidences: obs.labels.map(
+                        \.confidence))
             }
         }
+        // 分數分佈診斷（不改乘法、不猜語意）：Vision
+        // observation/label/product 分開，direct 只有
+        // label 絕對值。path 切換已在 load 清 history。
+        func stats(_ values: [Double])
+            -> (Double?, Double?, Double?) {
+            guard !values.isEmpty else { return (nil, nil, nil) }
+            return (values.min(), values.max(),
+                    values.reduce(0, +) / Double(values.count))
+        }
+        let obsScores = results.compactMap(
+            \.observationConfidence).map(Double.init)
+        let rawLabelScores = results.flatMap(
+            \.rawLabelConfidences).map(Double.init)
+        let productScores = results.flatMap(\.labels)
+            .map { Double($0.confidence) }
+        let (oMin, oMax, oMean) = stats(obsScores)
+        let (lMin, lMax, lMean) = stats(
+            useDirect || model == nil ? productScores
+                : rawLabelScores)
+        let (pMin, pMax, pMean) = stats(productScores)
+        let scoreDiagnostics = ScoreDiagnostics(
+            path: useDirect || model == nil ? "direct" : "vision",
+            generation: generationSnapshot,
+            observationCount: obsScores.count,
+            labelCount: productScores.count,
+            observationMin: oMin, observationMax: oMax,
+            observationMean: oMean, labelMin: lMin,
+            labelMax: lMax, labelMean: lMean,
+            productMin: pMin, productMax: pMax,
+            productMean: pMean, semanticsUnknown: true)
+        stateLock.lock()
+        if generationStorage == generationSnapshot {
+            scoreDiagnosticsStorage = scoreDiagnostics
+        }
+        stateLock.unlock()
+        Self.log.debug("detector scores path=\(scoreDiagnostics.path, privacy: .public) gen=\(generationSnapshot) obsMean=\(oMean ?? -1) labelMean=\(lMean ?? -1) productMean=\(pMean ?? -1) semanticsUnknown=true")
         let valid = prepared.validRect
         // 丟棄飽和旗標（P0）：低信心（0.15–0.25）/非白名單
         // 壓制/框異常而丟棄「近距」候選時不可沉默，否則
@@ -1020,11 +1204,11 @@ final class Detector {
             for label in obs.labels
             where label.confidence.isFinite
                 && (0...1).contains(label.confidence) {
-                let key = label.identifier.lowercased()
+                let key = Self.canonicalLabel(label.identifier)
                 if let prev = bestByLabel[key], prev.confidence >= label.confidence {
                     continue
                 }
-                bestByLabel[key] = (label.identifier, label.confidence)
+                bestByLabel[key] = (key, label.confidence)
             }
             let whitelist = bestByLabel.values
                 .filter { Self.superClass(of: $0.identifier) != .unknown }
@@ -1090,12 +1274,12 @@ final class Detector {
                     Self.suppressionEvidenceFloor,
                     enterThreshold(label.identifier))
                 || label.confidence >= (top?.confidence ?? 0) - 0.20
-                || (label.identifier.lowercased() == "person"
+                || (Self.canonicalLabel(label.identifier) == "person"
                     && label.confidence >= min(
                         Self.wornPersonFloor,
                         Float(personThreshold))
                     && top.map { wornCarried.contains(
-                        $0.identifier.lowercased()) } == true)
+                        Self.canonicalLabel($0.identifier)) } == true)
             guard accepted else {
                 noteDroppedNear(box: obs.box,
                                 confidence: label.confidence)
@@ -1122,25 +1306,29 @@ final class Detector {
                 y: ((1 - b.maxY) - valid.minY) / valid.height,
                 width: b.width / valid.width,
                 height: b.height / valid.height)
-            guard unclipped.minX >= -0.25, unclipped.minY >= -0.25,
-                  unclipped.maxX <= 1.25, unclipped.maxY <= 1.25,
-                  unclipped.width <= 1.5, unclipped.height <= 1.5
-            else {
-                noteDroppedNear(box: b,
-                                confidence: label.confidence)
-                return nil
-            }
+            // 貼臉大框不整框丟棄：框超出範圍/過大但與
+            // 畫面交集足夠者裁切發 tooClose+clipped+
+            // saturated；交集空/極小才拒（並標 droppedNear
+            // 飽和，不沉默）。非有限/退化已在上方拒。
             let clippedLeft = unclipped.minX <= 0.002
             let clippedRight = unclipped.maxX >= 0.998
             let clippedTop = unclipped.minY <= 0.002
             let clippedBottom = unclipped.maxY >= 0.98
             let bbox = unclipped.intersection(
                 CGRect(x: 0, y: 0, width: 1, height: 1))
-            guard !bbox.isNull, bbox.width > 0, bbox.height > 0 else {
+            guard !bbox.isNull, bbox.width >= 0.01,
+                  bbox.height >= 0.01,
+                  bbox.width * bbox.height >= 0.0004 else {
                 noteDroppedNear(box: b,
                                 confidence: label.confidence)
                 return nil
             }
+            let oversized = unclipped.width > 1.5
+                || unclipped.height > 1.5
+                || unclipped.minX < -0.25
+                || unclipped.minY < -0.25
+                || unclipped.maxX > 1.25
+                || unclipped.maxY > 1.25
             // tooClose 判定（P1-5 低障礙敏感度）：底邊被畫面
             // 下緣裁切（接觸點在畫面外，距離 ≤ 盲區）且框夠大：
             // - 寬或高飽和（≥0.98）——原規則；
@@ -1159,16 +1347,22 @@ final class Detector {
             let bigEnough = bbox.width >= 0.60 || bbox.height >= 0.60
                 || area >= 0.35
                 || (bbox.width >= 0.40 && bbox.height >= 0.25)
-            let tooClose = clippedBottom && bigEnough
-            return Detection(superClass: superClass,
-                             fineLabel: label.identifier,
-                             score: label.confidence,
-                             bbox: bbox,
-                             tooClose: tooClose,
-                             clippedLeft: clippedLeft,
-                             clippedRight: clippedRight,
-                             clippedTop: clippedTop,
-                             clippedBottom: clippedBottom)
+            let tooClose = oversized
+                || (clippedBottom && bigEnough)
+            return Detection(
+                superClass: superClass,
+                fineLabel: Self.canonicalLabel(label.identifier),
+                score: label.confidence,
+                bbox: bbox,
+                tooClose: tooClose,
+                clippedLeft: clippedLeft || oversized,
+                clippedRight: clippedRight || oversized,
+                clippedTop: clippedTop,
+                clippedBottom: clippedBottom || oversized,
+                saturated: oversized,
+                generation: generationSnapshot,
+                scorePath: scoreDiagnostics.path,
+                captureT: captureT)
         }
         // 類別無關 dedup（第5輪 P1-2）：模型烘入 NMS 多為逐
         // 類別，同一物體跨類別重複框（person+bicycle 幾乎同框）
@@ -1202,12 +1396,21 @@ final class Detector {
             let areaRatio = min(areaKept, areaDet) / max(areaKept, areaDet)
             let centerDist = hypot(Double(kept.bbox.midX - det.bbox.midX),
                                    Double(kept.bbox.midY - det.bbox.midY))
-            if sameClass {
+            // 已發出框抑制只同類別近重複；同 superclass
+            // 異 fine label（car/bicycle 共存）與跨類別
+            // 須近乎同框才抑制，不靠 containment 搶證據。
+            let sameFine = Self.canonicalLabel(kept.fineLabel)
+                == Self.canonicalLabel(det.fineLabel)
+            if sameFine {
                 return iou(kept.bbox, det.bbox) > 0.65
                     && areaRatio >= 0.55 && centerDist <= 0.10
             }
-            return iou(kept.bbox, det.bbox) > 0.85
-                && areaRatio >= 0.80 && centerDist <= 0.05
+            if sameClass {
+                return iou(kept.bbox, det.bbox) > 0.85
+                    && areaRatio >= 0.80 && centerDist <= 0.05
+            }
+            return iou(kept.bbox, det.bbox) > 0.90
+                && areaRatio >= 0.85 && centerDist <= 0.03
         }
         let prioritized = raw.sorted { a, b in
             if a.tooClose != b.tooClose { return a.tooClose }
@@ -1225,9 +1428,35 @@ final class Detector {
         // （同一物已在清單內）。上限內非重複者必入 kept，
         // 故只需在觸頂後檢查其餘候選是否非重複。
         var truncated = false
+        func mergeEvidence(into kept: inout Detection,
+                           from det: Detection) {
+            // 抑制時合併 tooClose/近距/裁切證據並標
+            // saturated；身分取高分者，框取底邊較低
+            // （較近）者，不讓被抑制框的近距證據消失。
+            if det.score > kept.score {
+                kept.fineLabel = det.fineLabel
+                kept.superClass = det.superClass
+                kept.score = det.score
+            }
+            if det.bbox.maxY > kept.bbox.maxY {
+                kept.bbox = det.bbox
+            }
+            kept.tooClose = kept.tooClose || det.tooClose
+            kept.clippedLeft = kept.clippedLeft || det.clippedLeft
+            kept.clippedRight = kept.clippedRight
+                || det.clippedRight
+            kept.clippedTop = kept.clippedTop || det.clippedTop
+            kept.clippedBottom = kept.clippedBottom
+                || det.clippedBottom
+            kept.saturated = true
+        }
         for (idx, det) in prioritized.enumerated() {
             if idx < 96 && kept.count < 48 {
-                if !kept.contains(where: { isDuplicate($0, det) }) {
+                if let dupIndex = kept.firstIndex(where: {
+                    isDuplicate($0, det)
+                }) {
+                    mergeEvidence(into: &kept[dupIndex], from: det)
+                } else {
                     kept.append(det)
                 }
             } else if !kept.contains(where: {
@@ -1238,8 +1467,26 @@ final class Detector {
             }
         }
         batchSaturated = truncated || droppedNearCandidate
-        return DetectionBatch(detections: kept,
-                              saturated: batchSaturated)
+            || kept.contains(where: \.saturated)
+        // late result generation 把關：推論中模型/path
+        // 已切換，舊 generation 結果整批丟棄回 nil
+        // （unevaluable），不進追蹤污染新模型狀態。
+        stateLock.lock()
+        let generationCurrent =
+            generationStorage == generationSnapshot
+        stateLock.unlock()
+        guard generationCurrent else {
+            batchSaturated = true
+            Self.log.error("detector late result generation stale; discarding batch")
+            return nil
+        }
+        return DetectionBatch(
+            detections: kept, saturated: batchSaturated,
+            generation: generationSnapshot,
+            scorePath: scoreDiagnostics.path,
+            captureT: captureT,
+            scoreDiagnostics: scoreDiagnostics,
+            evaluable: true)
     }
 
     // MARK: - Letterbox 前處理
@@ -1432,7 +1679,7 @@ final class Detector {
     ///   保留；球騰空時框底偏高、幾何報遠，深度融合與
     ///   接觸折減部分補償，屬已知殘留。
     static func superClass(of fineLabel: String) -> SuperClass {
-        switch fineLabel.lowercased() {
+        switch canonicalLabel(fineLabel) {
         case "car", "motorcycle", "bicycle", "bus", "truck", "train":
             return .vehicle
         case "person":

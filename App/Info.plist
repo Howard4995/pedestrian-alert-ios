@@ -21,15 +21,26 @@
                相機啟用成功時相機與偵測繼續、浮窗顯示警告
                橫幅，資格齊備時鎖屏亦可能續跑；收起浮窗
                即暫停偵測，不支援多工相機/浮起失敗降級
-               暫停、回前景不自動恢復。簽名條件：本專案
-               不附 entitlements 檔，自簽 provisioning
-               profile 須含 multitasking-camera-access
-               entitlement，否則多工相機啟用失敗、降級
-               暫停。不是通話；非通話 App 宣告 voip 上架
+               暫停、回前景不自動恢復。Entitlement 單一
+               真相 PiPCapabilityState.canonicalText：
+               多工相機以 runtime 讀回為準；本專案不附
+               entitlements 檔，簽名 profile 是否含
+               multitasking-camera-access 為 unknown
+               （App 內無法驗證，待 Howard 簽名 profile
+               確認），不宣稱須含或不需；缺失/未啟用只
+               降級 PiP 暫停、不 crash。不是通話；非通話
+               App 宣告 voip 上架
                審核高風險（Guideline 2.5.4），前提是自用
                側載（p12/Ad Hoc/TestFlight 內部）；上架版
                須移除 voip 並停用 PiP 浮窗。背景/鎖屏續跑
                耗電/發熱未真機量測。
+  - UILaunchScreen + UIUserInterfaceStyle=Light：launch
+    不再全黑（F4）。介面為 Q1 全版淺灰底 #E8E8E6 且
+    強制淺色；Light 使空 launch screen 在系統深色模式
+    亦以淺色（白）底呈現，與灰底內容同色系且可區分。
+    精確 #E8E8E6 底色需 asset catalog 色票供
+    UIColorName 引用，現無色票，不假稱精確同色。
+    須與 project.yml info.properties 逐值一致。
 -->
 <plist version="1.0">
 <dict>
@@ -50,5 +61,9 @@
 		<string>audio</string>
 		<string>voip</string>
 	</array>
+	<key>UILaunchScreen</key>
+	<dict/>
+	<key>UIUserInterfaceStyle</key>
+	<string>Light</string>
 </dict>
 </plist>

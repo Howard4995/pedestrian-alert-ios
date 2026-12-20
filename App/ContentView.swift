@@ -61,6 +61,12 @@ import AVFoundation
 @MainActor
 final class HotUpdateSession: ObservableObject {
     @Published private(set) var statusText = "熱更新：尚未檢查"
+    /// HotUpdateOutcome.userMessage 使用者可行動文案
+    /// （Q6/Q8 接線）：incompatibleShell 明說請更新
+    /// App、內建介面繼續可用；控制 sheet 狀態區顯示，
+    /// 不只藏在 statusText 代碼式文案裡。
+    @Published private(set) var outcomeUserMessage =
+        HotUpdateOutcome.notChecked.userMessage
     /// WebView 重建計數（.id）：只在介面版號真的要換、
     /// discard 退內建、或使用者手動重載時遞增；同版重套
     /// 不重建（不洗 Coordinator 恢復計數/JS 狀態）。
@@ -103,6 +109,10 @@ final class HotUpdateSession: ObservableObject {
     private var updater: HotUpdater?
     private var checkTask: Task<Void, Never>?
     private var modelCheckTask: Task<Void, Never>?
+    /// 模型檢查延後排程單飛旗標（F4）：等待介面/模型
+    /// ready 期間重複 checkIfIdle 不疊加第二份排程，
+    /// 避免 staging smoke 與現行模型載入雙份 compile。
+    private var modelCheckScheduled = false
     private var applyTask: Task<Void, Never>?
     private var healthTask: Task<Void, Never>?
     private var retryTask: Task<Void, Never>?
@@ -269,7 +279,7 @@ final class HotUpdateSession: ObservableObject {
             && activePackIsParamOnly(version: version)
     }
 
-    /// 版本身分常駐文案（原生狀態條）：殼版(build)·內建
+    /// 版本身分常駐文案（原生控制 sheet 尾行）：殼版(build)·內建
     /// 標記·介面 loadedVersion/source·參數版·pending，
     /// 未 ready/缺失/損壞一律明示，不以預測冒充實際載入。
     func versionIdentityText(engine: WarningEngine) -> String {
@@ -634,51 +644,97 @@ final class HotUpdateSession: ObservableObject {
             self.handleOutcome(engine: engine,
                                outcome: updater.lastOutcome)
             // 模型通道（下載式）：首次下載存 Application
-            // Support、之後離線用下載版、bundled 備援；
-            // 與 UI 熱更新同一閒置時機觸發，但獨立 task
-            // 不堵熱更新檢查狀態（雙模型約 15MB）。下載
-            // 失敗不影響現行模型；裝好且未偵測才 reload，
-            // 偵測中裝好則下次載入模型時生效。
-            if !ModelStore.isDownloadInFlight {
-                self.modelCheckTask = Task { @MainActor [weak self] in
-                    let modelOutcome = await ModelStore
-                        .checkAndDownload(shellVersion: shellVersion)
-                    guard let self else { return }
-                    switch modelOutcome {
-                    case .installed(let version):
-                        if !engine.isRunning {
-                            engine.reloadModelsFromStoreIfIdle()
-                        }
-                        statusText += "；模型 \(version) 已下載驗證"
-                            + "（下載版優先，內建版備援）"
-                    case .pendingHealthConfirmation(let version):
-                        // 已切換 active 但健康確認未完成：
-                        // 閒置時立即成對 reload，由
-                        // loadModels 成功 confirm／失敗
-                        // quarantine 後成對退回，不可只
-                        // 顯示狀態放著未確認版不管（下次
-                        // 程序會被當未確認試用隔離）。
-                        // 偵測中不換模型，下次閒置檢查
-                        // 再回此 case 觸發。
-                        if !engine.isRunning {
-                            engine.reloadModelsFromStoreIfIdle()
-                            statusText += "；模型 \(version) 待健康"
-                                + "確認，已觸發閒置成對載入確認"
-                        } else {
-                            statusText += "；模型 \(version) 待健康"
-                                + "確認，停止偵測後閒置載入確認"
-                        }
-                    case .replayBlocked(let version,
-                                        let highestSeen):
-                        statusText += "；模型 \(version) 低於本機"
-                            + "曾見最高版 \(highestSeen)，已拒絕降級"
-                    case .badSignature:
-                        statusText += "；模型 manifest 簽章驗證"
-                            + "失敗，已拒絕，維持現行模型"
-                    default:
-                        break
-                    }
+            // Support、之後離線用下載版、bundled 備援。
+            // F4 延後觸發：不在 onAppear/啟動檢查完成當下
+            // 立即 checkAndDownload，改排程等介面 ready
+            // 與模型載入完成後序列化執行（見
+            // scheduleDeferredModelCheck），避免 staging
+            // smoke 與現行模型同時 compile 雙份模型。
+            scheduleDeferredModelCheck(
+                engine: engine, shellVersion: shellVersion)
+        }
+    }
+
+    /// 模型 checkAndDownload 延後＋序列化（F4）：
+    /// 熱更新檢查完成後不立即觸發——先至少延遲 5 秒，
+    /// 再等介面 ready（bridgeReadySource 非 nil，即
+    /// paint-ack 正向證明）且模型載入完成
+    /// （detectorReady 且深度開啟時 depthReady）、
+    /// 前景且未偵測，才呼叫 ModelStore.
+    /// checkAndDownload，使 staging smoke compile 不與
+    /// 啟動/現行模型載入同時進行。等待有界 60 秒：
+    /// 介面死亡或模型載入失敗/卡住時，逾時後只要
+    /// 前景未偵測仍觸發（下載可能是修復路徑，不因
+    /// ready 永不到達而永久不查）；偵測中/背景不觸發，
+    /// 等回前景停止後（逾時已滿則立即）才觸發。
+    /// 單飛：modelCheckScheduled + isDownloadInFlight
+    /// 雙把關，等待期間重複 checkIfIdle 不疊加。
+    /// 結果文案與延後前一致：installed/pending 才
+    /// 閒置 reload，replayBlocked/badSignature 誠實
+    /// 明示拒絕，其餘維持現行模型不假稱更新。
+    private func scheduleDeferredModelCheck(
+        engine: WarningEngine, shellVersion: String) {
+        guard !modelCheckScheduled,
+              !ModelStore.isDownloadInFlight else { return }
+        modelCheckScheduled = true
+        modelCheckTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { modelCheckScheduled = false }
+            try? await Task.sleep(for: .seconds(5))
+            var waitedSeconds = 0
+            while !Task.isCancelled {
+                let interfaceReady = bridgeReadySource != nil
+                let modelsReady = engine.detectorReady
+                    && (!engine.depthOn || engine.depthReady)
+                if isForeground, !engine.isRunning,
+                   interfaceReady, modelsReady {
+                    break
                 }
+                if waitedSeconds >= 60, isForeground,
+                   !engine.isRunning {
+                    break   // 有界等待逾時，見上方註解
+                }
+                try? await Task.sleep(for: .seconds(1))
+                waitedSeconds += 1
+            }
+            guard !Task.isCancelled, isForeground,
+                  !engine.isRunning,
+                  !ModelStore.isDownloadInFlight else { return }
+            let modelOutcome = await ModelStore
+                .checkAndDownload(shellVersion: shellVersion)
+            switch modelOutcome {
+            case .installed(let version):
+                if !engine.isRunning {
+                    engine.reloadModelsFromStoreIfIdle()
+                }
+                statusText += "；模型 \(version) 已下載驗證"
+                    + "（下載版優先，內建版備援）"
+            case .pendingHealthConfirmation(let version):
+                // 已切換 active 但健康確認未完成：
+                // 閒置時立即成對 reload，由
+                // loadModels 成功 confirm／失敗
+                // quarantine 後成對退回，不可只
+                // 顯示狀態放著未確認版不管（下次
+                // 程序會被當未確認試用隔離）。
+                // 偵測中不換模型，下次閒置檢查
+                // 再回此 case 觸發。
+                if !engine.isRunning {
+                    engine.reloadModelsFromStoreIfIdle()
+                    statusText += "；模型 \(version) 待健康"
+                        + "確認，已觸發閒置成對載入確認"
+                } else {
+                    statusText += "；模型 \(version) 待健康"
+                        + "確認，停止偵測後閒置載入確認"
+                }
+            case .replayBlocked(let version,
+                                let highestSeen):
+                statusText += "；模型 \(version) 低於本機"
+                    + "曾見最高版 \(highestSeen)，已拒絕降級"
+            case .badSignature:
+                statusText += "；模型 manifest 簽章驗證"
+                    + "失敗，已拒絕，維持現行模型"
+            default:
+                break
             }
         }
     }
@@ -706,6 +762,7 @@ final class HotUpdateSession: ObservableObject {
 
     private func handleOutcome(engine: WarningEngine,
                                outcome: HotUpdateOutcome) {
+        outcomeUserMessage = outcome.userMessage
         let state = HotUpdater.readState()
         // vm 碼只附在 slotInvalid 且版號與作用槽相符時；
         // 其他 outcome 附舊 vm 碼會把失敗原因誤植到本次結果。
@@ -786,7 +843,8 @@ final class HotUpdateSession: ObservableObject {
             scheduleFailureRetry(engine: engine)
         case .incompatibleShell(let required, let shell):
             statusText = "熱更新不相容：需殼版 \(required)，"
-                + "目前 \(shell)，\(maintain)"
+                + "目前 \(shell)，\(maintain)。"
+                + outcome.userMessage
         case .failedVersion(let version):
             // 失敗版號同時進歷史下限，同版重發（含同版
             // 重簽不同內容）不會套用，修復須更高版號。
@@ -2197,52 +2255,38 @@ final class HotUpdateSession: ObservableObject {
 }
 
 
-// MARK: - Native 視覺主題（DESIGN.md / WebUI/tokens.css 同步值）
+// MARK: - Native 視覺主題（全版淺灰底，與 WebUI style.css 同值）
 
-/// 原生備援/遮罩/狀態條的唯一色票：暖白 canvas、冷 mist +
-/// 一團 amber glow 的氛圍底、毛玻璃面板、單一 amber tint。
-/// 警告語意色（danger/caution/ok）只用於警告狀態，不作裝飾。
-/// 備援與遮罩的氛圍底為不透明（canvas 打底），玻璃面板只
-/// 疊在氛圍底上，凍結 WebUI 的殘留綠色永遠透不出來；
-/// 疊在 WebUI 上的狀態條/pill 用近不透明玻璃，同理不透色。
+/// 原生備援/遮罩/控制 pill 的唯一色票：全版淺灰
+/// #E8E8E6（Howard 定案，與 Web --canvas 同值，
+/// 氛圍漸層已移除）；語意字色在灰底對比皆 ≥4.5:1
+/// （danger #A83A24 5.19、caution/amber #7C5514
+/// 5.41、次字 #4A4A4F 7.18）。警告語意色只用於
+/// 警告狀態，不作裝飾。備援/遮罩底為不透明灰，
+/// 凍結 WebUI 的殘留綠色永遠透不出來；疊在 WebUI
+/// 上的 pill 用近不透明填色，同理不透色。
 private enum PedNativeTheme {
-    static let canvas = Color(red: 0.965, green: 0.965, blue: 0.957) // #F6F6F4
-    static let well = Color(red: 0.925, green: 0.925, blue: 0.914) // #ECECE9
-    static let hairline = Color(red: 0.863, green: 0.863, blue: 0.847) // #DCDCD8
+    static let canvas = Color(red: 0.910, green: 0.910, blue: 0.902) // #E8E8E6
+    static let well = Color(red: 0.851, green: 0.851, blue: 0.839) // #D9D9D6
+    static let hairline = Color(red: 0.761, green: 0.761, blue: 0.745) // #C2C2BE
     static let ink = Color(red: 0.067, green: 0.067, blue: 0.075) // #111113
-    static let ink2 = Color(red: 0.388, green: 0.388, blue: 0.408) // #636368 對比 well 5.05:1/mist 4.68(舊 #6E6E73 對 well 4.28)
-    static let amber = Color(red: 0.541, green: 0.353, blue: 0.078) // #8A5A14 對比 白 5.91:1/canvas 5.46/well 4.99(舊 #B4791F 對白 3.69)
-    static let glow = Color(red: 0.949, green: 0.788, blue: 0.478) // #F2C97A
-    static let mist = Color(red: 0.863, green: 0.898, blue: 0.922) // #DCE5EB
-    static let danger = Color(red: 0.761, green: 0.271, blue: 0.176) // #C2452D
-    static let ok = Color(red: 0.247, green: 0.490, blue: 0.345) // #3F7D58
-    /// 疊在 WebUI 上的近不透明玻璃（不透出下層警告色假裝狀態）。
-    static let glassOverWeb = Color.white.opacity(0.92)
-    /// 疊在氛圍底上的毛玻璃（配 .ultraThinMaterial 模糊）。
+    static let ink2 = Color(red: 0.290, green: 0.290, blue: 0.310) // #4A4A4F 對比灰底 7.18:1
+    static let amber = Color(red: 0.486, green: 0.333, blue: 0.078) // #7C5514 對比灰底 5.41:1
+    static let glow = Color(red: 0.949, green: 0.788, blue: 0.478) // #F2C97A 主按鈕填色（ink 字）
+    static let danger = Color(red: 0.659, green: 0.227, blue: 0.141) // #A83A24 對比灰底 5.19:1
+    static let ok = Color(red: 0.184, green: 0.384, blue: 0.271) // #2F6245 對比灰底 5.79:1
+    /// 疊在 WebUI 上的近不透明填色（不透出下層警告色假裝狀態）。
+    static let glassOverWeb = Color.white.opacity(0.94)
+    /// 疊在灰底上的面板填色。
     static let glassPanel = Color.white.opacity(0.72)
 }
 
-/// 不透明氛圍底：暖白 canvas + 頂部冷 mist 漸層 + 右上
-/// 一團 amber glow（quiet 版，tokens.css --atmosphere-quiet）。
+/// 全版淺灰底（不透明、無漸層）：備援/遮罩/主畫面
+/// 共用，凍結 WebUI 一點都透不出來。
 private struct PedNativeAtmosphere: View {
     var body: some View {
-        ZStack {
-            PedNativeTheme.canvas
-            LinearGradient(
-                stops: [
-                    .init(color: PedNativeTheme.mist.opacity(0.9),
-                          location: 0),
-                    .init(color: PedNativeTheme.mist.opacity(0),
-                          location: 0.42),
-                ],
-                startPoint: .top, endPoint: .bottom)
-            RadialGradient(
-                colors: [PedNativeTheme.glow.opacity(0.34),
-                         PedNativeTheme.glow.opacity(0)],
-                center: UnitPoint(x: 0.92, y: 0.10),
-                startRadius: 0, endRadius: 250)
-        }
-        .ignoresSafeArea()
+        PedNativeTheme.canvas
+            .ignoresSafeArea()
     }
 }
 
@@ -2322,6 +2366,7 @@ struct ContentView: View {
     @EnvironmentObject var hot: HotUpdateSession
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var webUILoadFailed = false
     /// WebUI 橋接診斷 log（備援畫面顯示/複製/分享）。
     @ObservedObject private var webDiag = WebDiagnostics.shared
@@ -2341,7 +2386,7 @@ struct ContentView: View {
     /// （偵測結果年齡，非預覽幀年齡）超過門檻即 true。
     /// 停擺時沒有任何
     /// @Published 變化觸發重繪，必須靠 staleWatchdog 計時器
-    /// 主動翻此旗標，狀態條/橫幅色才會降級，不殘留綠色無限。
+    /// 主動翻此旗標，控制 pill/橫幅色才會降級，不殘留綠色無限。
     @State private var stateStale = false
     /// 遮罩下按啟動的時刻（systemUptime）：遮罩只能在啟動後
     /// 首個新鮮幀確認後撤除，啟動前殘留的 clear 狀態（年齡
@@ -2357,21 +2402,36 @@ struct ContentView: View {
     @State private var lastFallbackRunTapAt: Date = .distantPast
     @State private var lastFallbackRetryTapAt: Date = .distantPast
     @State private var lastFallbackMuteTapAt: Date = .distantPast
-    /// 原生 sheet 單一真相（語意批）：pip（偵測中左上
-    /// pill 面板，WebUI 設定 sheet 無 PiP 開關）/ road
-    /// （偵測中右上預覽下方 pill 面板，單獨開/關車路
-    /// 不必先停止偵測，第23項）/ diag（未偵測狀態條
-    /// 診斷 log，介面正常時亦可開）。三者互斥、開啟
-    /// 取代不可疊加：單一 enum + 單一 .sheet(item:)，
-    /// 消除多個 .sheet(isPresented:) 同時 true 時系統
-    /// 靜默吞棄後者、狀態與畫面不一致。Web 設定 sheet
-    /// （engine.webSettingsOpen）不在此 enum 內，UI
-    /// 階段再處理；緊急停止 pill 仍只看 webSettingsOpen。
+    /// 原生 sheet 單一真相（UI 改版共識）：只有統一
+    /// 控制 sheet（control，含降級全清單/車路/PiP/
+    /// 自動步速/深度/AR/診斷/版本，診斷併入不另開；
+    /// 舊 diag 死碼已移除，診斷入口在控制 sheet 內
+    /// 「診斷 log」摺疊區）。單一 enum + 單一
+    /// .sheet(item:)，消除多個 sheet 同時 true 時
+    /// 系統靜默吞棄後者。Web 設定 sheet
+    /// （engine.webSettingsOpen）不在此 enum 內，
+    /// 其「背景與車路（原生控制）」入口經
+    /// openNativeControl 開本 sheet 疊在其上。
     private enum ActiveSheet: Identifiable {
-        case pip, road, diag
+        case control
         var id: Self { self }
     }
     @State private var activeSheet: ActiveSheet?
+    /// sheet 條件保留（Q7 共識）：切出前景被迫關
+    /// sheet 時只記意圖（哪個 sheet 開著），回前景
+    /// 不自動重開；pill VO 提示曾關閉，使用者手動
+    /// 重開即清。
+    @State private var sheetIntentBeforeInterrupt: String?
+    /// ModelStore 待安裝/確認/smoke 狀態行（控制
+    /// sheet 開啟與偵測狀態變化時刷新，不每幀掃目錄）。
+    @State private var modelStatusLines: [String] = []
+    /// 診斷匯出選項（預設最小）與預覽確認、清除
+    /// 逐 store 結果（Q8 接線）。
+    @State private var diagExportOptions =
+        WebDiagnostics.ExportOptions.minimal
+    @State private var diagExportPreviewConfirmed = false
+    @State private var diagPurgeReportText: String?
+    @State private var showDiagPurgeConfirm = false
     /// 回前景宣讀用：記住最近非 idle phase（active/failed/
     /// dismissed），PedestrianApp 可能先於本檔收窗把 phase
     /// 洗回 idle，宣讀仍能講浮窗結果。
@@ -2394,16 +2454,40 @@ struct ContentView: View {
     /// chip 尺寸跟隨動態字體（上限見 pipAnchorChip，窄寬
     /// 不與右上預覽重疊）。
     @ScaledMetric(relativeTo: .caption) private var pipChipHeight: CGFloat = 44
-    @ScaledMetric(relativeTo: .caption) private var pipChipWidth: CGFloat = 150
+    @ScaledMetric(relativeTo: .caption) private var pipChipWidth: CGFloat = 96
+    /// pill 字級跟隨 DT 但封頂 19.5（1.5 倍）：列高
+    /// 由 lineLimit 2＋封頂決定，AX 不侵入 hero
+    /// 文字本體。Web --chrome-h 以 pill 實測高注入
+    /// （見 controlPill onGeometryChange），CSS
+    /// fallback 公式只供量測前/舊殼。
+    @ScaledMetric(relativeTo: .footnote) private var pillFontSize: CGFloat = 13
+    /// pill 列實測高（safe 起算：頂距 8＋pill 本體
+    /// 高），傳 WebUIView 注入 --chrome-h。nil =
+    /// 尚未量測（pill 未顯示過），Web 用 fallback
+    /// 公式；pill 隱藏（原生 sheet/備援/遮罩）保留
+    /// 最後實測值不歸零，版面不跳回 fallback。
+    @State private var measuredChromeHeight: CGFloat?
+    /// chip 尺寸封頂（ScaledMetric 上限）：寬 ≤88、
+    /// 高 ≤56，AX 時不侵入 hero、不擠 pill 至重疊。
+    private var pipChipFrameWidth: CGFloat {
+        min(pipChipWidth, 88)
+    }
+    private var pipChipFrameHeight: CGFloat {
+        min(pipChipHeight, 56)
+    }
     /// 熱更新狀態全在 HotUpdateSession（PedestrianApp 持有），
     /// 本檔不另存 @State 副本，避免雙份/重建遺失。
     var body: some View {
         ZStack {
-            // WebView 透明，底色在此（Native 暖白氛圍底，
-            // 與 WebUI --canvas 同色系，載入不閃色）
+            // 全版淺灰底 #E8E8E6（與 WebUI --canvas
+            // 同值，載入不閃色、無氛圍漸層）
             PedNativeAtmosphere()
             WebUIView(engine: engine,
                       retryToken: hot.reloadToken,
+                      // pill 列實測高注入 --chrome-h（DT/
+                      // 旋轉/段數變化經 onGeometryChange
+                      // 更新此值，Coordinator 變化才注入）。
+                      chromeHeight: measuredChromeHeight,
                       // JS start 與原生啟動共用成對閘門：
                       // 介面/參數不一致時擋下不進偵測。
                       startGate: {
@@ -2426,6 +2510,20 @@ struct ContentView: View {
                                   engine: engine, version: version,
                                   source: source, token: token)
                           }
+                      },
+                      // Web 設定「背景與車路（原生控制）」
+                      // 入口：開統一原生控制 sheet（開關
+                      // 本體只在原生，JS 不持有真相）。
+                      // 遮罩/備援期間不開（那些畫面已有
+                      // 開關列，JS 亦不可信）。
+                      onOpenNativeControl: {
+                          MainActor.assumeIsolated {
+                              guard !sceneCoverVisible,
+                                    !webUILoadFailed
+                              else { return }
+                              sheetIntentBeforeInterrupt = nil
+                              activeSheet = .control
+                          }
                       })
                 // reloadToken 變化即重建 WebView（session 只在
                 // 介面版號真的要換/discard/手動重載時遞增，
@@ -2433,10 +2531,11 @@ struct ContentView: View {
                 // 舊 coordinator）。
                 .id(hot.reloadToken)
                 // 頂部 safe area 由 WebUI CSS env(safe-area-inset-top)
-                // 處理（viewport-fit=cover）；底部只尊重 safe area
-                // 與下方狀態條 safeAreaInset：狀態條入流佔位、不再
-                // 疊在 WebView 上，BEV 近區/ego 永遠不被它蓋住
-                // （顯示時 BEV 依條高縮小，canvas 比例自行適應）。
+                // 處理（viewport-fit=cover），CSS 頂部預留 =
+                // --chrome-h（pill 列實測高原生注入，量測
+                // 前 fallback 約 52）；底部降級框已移除、
+                // 不再 safeAreaInset 佔位，BEV 吃滿剩餘高、
+                // 近區/ego 不被原生條蓋住。
                 .ignoresSafeArea(.container, edges: .top)
                 // 備援/遮罩蓋住時，VoiceOver 不可再讀到下層可能過期
                 // 的網頁狀態（視覺遮住但輔助科技仍宣讀綠色同樣是假安全）。
@@ -2451,11 +2550,8 @@ struct ContentView: View {
             if sceneCoverVisible {
                 sceneCover
             }
-            if showPiPRunningPill {
-                pipRunningPill
-            }
-            if showRoadRunningPill {
-                roadRunningPill
+            if showControlPill {
+                controlPill
             }
             // PiP anchor chip 保留在階層最上層：武裝/浮起中
             // source view 不可被移除（系統以此判定可浮起與
@@ -2474,25 +2570,18 @@ struct ContentView: View {
         // 註：previewOverlay 擴充函式與 modifier 本體在
         // PreviewOverlay.swift 皆已標 @MainActor（第5輪整合B），
         // 隔離不依賴呼叫端推論。
-        // 狀態條入流佔位（見 WebView 底部 safe area 註解）：
-        // 顯示時整體版面下緣上移條高，BEV 縮小但近區/ego
-        // 不被遮；隱藏時不佔位，BEV 用滿收回的底部空間。
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if showNativeStatusStrip {
-                nativeStatusStrip
-            }
-        }
-        .previewOverlay(topPadding: verticalSizeClass == .compact
-                            ? 12 : 64,
+        // 預覽右上 safe+8、尺寸參數化（PreviewOverlay.
+        // size）；提示區高度由 Web CSS 容納預覽，雷達
+        // 在其下不被預覽遮標籤。
+        .previewOverlay(topPadding: 8,
                         isSuppressed: webUILoadFailed
                         || engine.webSettingsOpen
+                        || activeSheet != nil
                         || sceneCoverVisible
                         || scenePhase != .active)
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
-            case .pip: pipControlSheet
-            case .road: roadControlSheet
-            case .diag: diagControlSheet
+            case .control: controlSheet
             }
         }
         .preferredColorScheme(.light)
@@ -2580,7 +2669,7 @@ struct ContentView: View {
             // 背景中不宣讀。
             guard scenePhase == .active else { return }
             announce(enabled
-                ? "開啟後（偵測運行中開啟時多工相機延至下次啟動偵測前啟用、本輪切背景暫停）切背景會嘗試浮起視訊預覽窗，不保證浮起；浮起且多工相機啟用成功時相機與偵測繼續、浮窗顯示警告橫幅，聲震依通道開關、靜音與可用性。收起浮窗即暫停偵測；裝置不支援多工相機或多工相機啟用失敗時降級暫停。iOS 18 以上 voip 路徑不需 restricted entitlement（multitasking-camera-access），不要把該 entitlement 塞入自簽 profile。多工相機啟用成功時鎖屏也可能繼續相機與偵測。切背景前請先關閉設定或 PiP 面板，面板開啟時浮窗可能無法浮起。開關會保存，下次開啟 App 仍保持開啟。背景續跑靠 voip 背景模式保活，長時間可能增加耗電與發熱，尚未真機量測"
+                ? "開啟後（偵測運行中開啟時多工相機延至下次啟動偵測前啟用、本輪切背景暫停）切背景會嘗試浮起視訊預覽窗，不保證浮起；浮起且多工相機啟用成功時相機與偵測繼續、浮窗顯示警告橫幅，聲震依通道開關、靜音與可用性。收起浮窗即暫停偵測；裝置不支援多工相機或多工相機啟用失敗時降級暫停。\(PiPCapabilityState.canonicalText)缺失只降級 PiP 暫停、不 crash。多工相機啟用成功時鎖屏也可能繼續相機與偵測。切背景前請先關閉設定或 PiP 面板，面板開啟時浮窗可能無法浮起。開關會保存，下次開啟 App 仍保持開啟。背景續跑靠 voip 背景模式保活，長時間可能增加耗電與發熱，尚未真機量測"
                 : wasActive
                 ? "已關閉並保存，浮窗收起中；之後切到背景或鎖屏時偵測暫停且無浮窗"
                 : "已關閉並保存，浮窗未浮起、已解除武裝；之後切到背景或鎖屏時偵測暫停且無浮窗")
@@ -2662,7 +2751,7 @@ struct ContentView: View {
     /// 前景偵測過期 watchdog：每 250ms 查 stateAgeMs
     /// （偵測結果年齡，單調時鐘錨定幀擷取時刻）。偵測中
     /// 年齡 >1.2 秒即判定偵測過期（非畫面凍結，預覽真幀
-    /// 年齡由 PreviewOverlay 另判），翻 stateStale 重繪——原生狀態條
+    /// 年齡由 PreviewOverlay 另判），翻 stateStale 重繪——控制 pill
     /// 強制顯示降級理由、備援/遮罩橫幅不給綠；恢復 publish
     /// 後年齡回落即自動解除。只在旗標翻轉時寫 @State，
     /// 不因計時器本身頻繁重繪 WebView。
@@ -2686,16 +2775,54 @@ struct ContentView: View {
     /// background 都先蓋遮罩再交 engine.suspendFor* 判定——
     /// PiP 開啟且裝置支援多工相機時背景相機/偵測續跑、浮窗
     /// 顯示視訊預覽與警告橫幅；多工相機啟用成功時鎖屏亦
-    /// 可能續跑（相機/偵測/浮窗繼續，耗電較高）。iOS 18
-    /// 以上 voip 路徑不需 restricted entitlement
-    /// （multitasking-camera-access），勿塞入自簽 profile。
+    /// 可能續跑（相機/偵測/浮窗繼續，耗電較高）。
+    /// Entitlement 單一真相 PiPCapabilityState.
+    /// canonicalText：runtime 讀回為準，profile 是否含
+    /// multitasking-camera-access 為 unknown 待簽名
+    /// profile 確認，不宣稱須含或不需；缺失只降級 PiP
+    /// 暫停、不 crash。
     /// PiP 關閉/不支援多工相機/浮窗收起
     /// 或浮起失敗即降級暫停（判定在 WarningEngine 內，
     /// 本檔不重複實作）。遮罩順序不可反：先停後蓋的空窗會
     /// 露出殘留綠色；暫停訊號由 engine 在 stop 前發出（逐
     /// 通道送達、未送達 latch 重試同在引擎內）。回前景收起
     /// PiP 浮窗；背景已暫停者不自動恢復，須手動重新啟動。
+    /// sheet 條件保留（Q7 共識）：偵測中＋PiP 啟用/
+    /// 武裝時 .inactive 立即關原生 sheet＋Web 設定
+    /// sheet（PiP 浮起優先，面板開啟浮窗可能無法
+    /// 浮起）；未偵測＋授權等待保留 sheet（授權對話
+    /// 框本身造成 inactive，關掉會遺失引導位置）；
+    /// 進 background 一律關。只記 sheet 意圖、回前景
+    /// 不自動重開（pill VO 提示，使用者手動重開）。
+    private func closeSheetsForInterrupt() {
+        if activeSheet != nil || engine.webSettingsOpen {
+            sheetIntentBeforeInterrupt =
+                activeSheet != nil ? "原生控制面板" : "設定頁"
+        }
+        activeSheet = nil
+        if engine.webSettingsOpen {
+            // 原生真相先關，快照同步 JS 收 sheet；
+            // JS 凍結期間亦不殘留 true 壓預覽。
+            engine.webSettingsOpen = false
+        }
+    }
+
     private func handleScenePhase(_ phase: ScenePhase) {
+        switch phase {
+        case .background:
+            closeSheetsForInterrupt()
+        case .inactive:
+            if engine.isRunning,
+               engine.pipEnabled || engine.pipArmedOrActive {
+                closeSheetsForInterrupt()
+            }
+            // 未偵測＋授權等待（authorizationGuidanceText
+            // 存在）與其他短暫 inactive 保留 sheet。
+        case .active:
+            break
+        @unknown default:
+            closeSheetsForInterrupt()
+        }
         switch phase {
         case .inactive:
             // 寬限期：截圖系統畫面/短暫中斷不立即蓋遮罩、
@@ -2882,6 +3009,43 @@ struct ContentView: View {
     /// 暴露的完整 degradedReasons 陣列（單一真相）；下方即時
     /// 推導補設定/靜音變更當下、下一幀 publish 前的空窗，合併
     /// 去重後回傳，任一來源有理由都不顯示過期綠。
+    /// 降級理由顯示去重＋嚴重度排序（Q5 結構化 id
+    /// 尚未備，字串正規化去重）：正規化＝去頭尾空白、
+    /// 連續空白合一、去尾端句號；同義重複只留一條，
+    /// 計數＝唯一項數（pill/sheet/VO 同數）。排序依
+    /// 嚴重度（雙通道關/凍結最前、校準類最後），
+    /// 同級保原序（stable）。ForEach 以 enumerated
+    /// offset 為 identity，不因重複字串碰撞。
+    private static func degradedSeverityRank(
+        _ reason: String) -> Int {
+        let rules: [(Int, [String])] = [
+            (0, ["聲音與震動皆已關閉"]),
+            (1, ["凍結", "狀態凍結"]),
+            (2, ["過期", "未更新", "尚未驗證", "未驗證"]),
+            (3, ["未授權", "授權"]),
+            (4, ["傾角不在", "警告暫停"]),
+            (5, ["尚未就緒", "未就緒", "尚未載入",
+                 "串流尚未", "無新資料"]),
+            (6, ["盲區"]),
+            (7, ["靜音中"]),
+            (8, ["警告聲音已關閉", "警告聲音不可用"]),
+            (9, ["震動已關閉", "震動不可用"]),
+            (10, ["深度輔助已關閉", "未知障礙層停用"]),
+            (11, ["過熱"]),
+            (12, ["辨識速度過慢"]),
+            (13, ["相對深度"]),
+            (14, ["未捲尺校準", "未校準", "僅供參考"]),
+            (15, ["尚未開始"]),
+        ]
+        for (rank, needles) in rules
+        where needles.contains(where: {
+            reason.contains($0)
+        }) {
+            return rank
+        }
+        return 12
+    }
+
     private var degradedReasons: [String] {
         // 盲區理由只在偵測中成立：停機後引擎殘留的盲區降級
         // （角度太直/左右視野不足等）不得繼續顯示，否則未
@@ -2889,9 +3053,24 @@ struct ContentView: View {
         let engineReasons = engine.isRunning
             ? engine.degradedReasons
             : engine.degradedReasons.filter { !$0.contains("盲區") }
-        return engineReasons + instantDegradedReasons.filter {
-            !engineReasons.contains($0)
+        var seen = Set<String>()
+        var unique: [String] = []
+        for reason in engineReasons + instantDegradedReasons {
+            let normalized = reason
+                .split(whereSeparator: { $0.isWhitespace })
+                .joined(separator: " ")
+                .trimmingCharacters(
+                    in: CharacterSet(charactersIn: "。；; "))
+            guard !normalized.isEmpty,
+                  seen.insert(normalized).inserted
+            else { continue }
+            unique.append(reason)
         }
+        return unique.enumerated().sorted { a, b in
+            let ra = Self.degradedSeverityRank(a.element)
+            let rb = Self.degradedSeverityRank(b.element)
+            return ra != rb ? ra < rb : a.offset < b.offset
+        }.map(\.element)
     }
 
     private var instantDegradedReasons: [String] {
@@ -3053,180 +3232,41 @@ struct ContentView: View {
     /// 認不出的障礙永遠明示，不因狀態綠色就消失。
     private let capabilityLimitText =
         "樓梯、坑洞、三角錐、玻璃門認不出；柱子靠深度補，細桿遠距可能漏"
-
-    /// 原生狀態條顯示條件：未開始（啟動誠實）必顯示；偵測中只在
-    /// banner 會截斷（理由 >3）、雙通道關閉、或狀態仍是 clear
-    /// 但已有降級理由（過期綠）時顯示完整理由，不常駐遮 BEV。
-    /// sheet 開啟時一般不顯示（不蓋 sheet 內容/停止鈕），唯雙
-    /// 通道關閉是關鍵降級、必須即時明示，例外顯示。
-    private var showNativeStatusStrip: Bool {
-        guard !webUILoadFailed, !sceneCoverVisible,
-              scenePhase == .active else { return false }
-        if engine.webSettingsOpen {
-            // 雙通道關閉、PiP 武裝失敗與狀態凍結皆關鍵降級，
-            // sheet 開啟時亦即時明示（不靜默、不假稱已開啟）。
-            return engine.isRunning
-                && (dualChannelOff || stateStale
-                    || (engine.pipEnabled
-                        && engine.pipPhase == .failed))
-        }
-        if !engine.isRunning { return true }
-        // 狀態凍結（watchdog 判定）狀態條強制顯示降級，
-        // 不讓殘留綠色畫面無限冒充保護中。
-        if stateStale { return true }
-        // 武裝失敗偵測中不可靜默：狀態條明示未能浮起。
-        if engine.pipEnabled, engine.pipPhase == .failed {
-            return true
-        }
-        return dualChannelOff
-            || degradedReasons.count > 3
-            || (engine.state.level == .clear && !degradedReasons.isEmpty)
-            || (!engine.state.gateReady && engine.state.level == .clear)
-    }
-
-    private var nativeStatusText: String {
-        if !engine.isRunning {
-            return "⚠ 尚未開始偵測，不會保護你。\(modelText)。\(cameraAuthText)。\(hot.statusText)。\(capabilityLimitText)。"
-        }
-        let stale = engine.state.level == .clear
-            ? "目前畫面狀態可能過期，不可視為安全。" : ""
-        return "⚠ 降級：\(degradedReasons.joined(separator: "；"))。\(stale)仍請自己看路。"
-    }
-
-    /// 入流佔位在控制列下方（body 的 safeAreaInset）：不再
-    /// 疊在 WebView 上，BEV 近區/ego 與停止鈕都不被蓋；
-    /// 顯示時 BEV 依條高縮小，故條高封頂 + 可捲動，界定
-    /// BEV 最多縮多少（小高度裝置尤其）。文字不截斷：
-    /// 捲動可讀全文，偵測中 VO label 亦為完整文案。
-    /// global banner 在頂部、原生條在底部，互不重疊。
+    /// 長揭露摺疊（統一控制 sheet 用）：fold 時長文案
+    /// 收進 DisclosureGroup，Toggle 的 accessibilityHint
+    /// 仍保留後果全文（VO 不需展開即聽得到）；備援/遮罩
+    /// 明細 fold=false 全文直呈（JS 死時不藏資訊）。
     @ViewBuilder
-    private var nativeStatusStrip: some View {
-        // 未偵測時狀態條含 PiP 開關列（可操作、VoiceOver 可達）；
-        // 偵測中 PiP 切換走左上 pill 面板（正常畫面可達）。
-        // 兩者皆封頂捲動：compact（橫向）高度更緊、上限更低。
-        if engine.isRunning {
-            nativeStatusStripLayout {
-                ScrollView {
-                    nativeStatusStripCard
-                }
-                .frame(maxHeight: verticalSizeClass == .compact
-                       ? 80 : 128)
-                .scrollBounceBehavior(.basedOnSize)
-            }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(runningStripAccessibilityLabel)
-            .accessibilityAddTraits(.updatesFrequently)
-        } else {
-            nativeStatusStripLayout {
-                ScrollView {
-                    nativeStatusStripCard
-                }
-                .frame(maxHeight: verticalSizeClass == .compact
-                       ? 104 : 160)
-                .scrollBounceBehavior(.basedOnSize)
-            }
-            .accessibilityElement(children: .contain)
-        }
-    }
-
-    private func nativeStatusStripLayout<Content: View>(
+    private func longDisclosure<Content: View>(
+        fold: Bool,
         @ViewBuilder content: () -> Content) -> some View {
-        content()
-            .frame(maxWidth: .infinity)
-            .padding(.horizontal, 16)
-            .padding(.top, 8)
-            .padding(.bottom, 8)
-    }
-
-    /// 偵測中狀態條 VO：降級文案 + PiP 失敗結果（單一真相
-    /// pipStatusText，不另造矛盾文案）。
-    private var runningStripAccessibilityLabel: String {
-        var label = nativeStatusText
-        if engine.pipEnabled, engine.pipPhase == .failed {
-            label += "。" + engine.pipStatusText
-        }
-        label += "。" + roadAheadStatusText
-        // 版本身分常駐：VO label 亦含，不只視覺文字。
-        label += "。" + hot.versionIdentityText(engine: engine)
-        return label
-    }
-
-    private var nativeStatusStripCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if !engine.isRunning {
-                // Idle 首屏先見車路開關（語意批）：road/
-                // PiP/自動步速 section 排在長
-                // nativeStatusText 之前，不調 160pt 封頂、
-                // 不刪隱私揭露（揭露緊跟各開關列內）。
-                // 偵測中維持降級清單在前（安全文案優先），
-                // 車路/PiP 切換走 pill 面板。
-                nativeToggleSection
-                Divider()
-                    .background(PedNativeTheme.hairline)
-            }
-            Text(nativeStatusText)
+        if fold {
+            DisclosureGroup("詳細說明") { content() }
                 .font(.footnote.weight(.semibold))
-                .foregroundStyle(PedNativeTheme.ink)
-                .multilineTextAlignment(.leading)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            if engine.isRunning, engine.pipEnabled,
-               engine.pipPhase == .failed {
-                // 武裝失敗偵測中可見提示（pill 亦標未能浮起，
-                // 點 pill 可關閉或重試切換）。
-                Text(engine.pipStatusText)
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(PedNativeTheme.danger)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            // 版本身分常駐顯示（殼版(build)·內建標記·介面
-            // loadedVersion/source·參數版·pending），偵測中
-            // 與未偵測皆顯示，不藏進診斷 sheet 才看得到。
-            Text(hot.versionIdentityText(engine: engine))
-                .font(.caption.weight(.semibold))
                 .foregroundStyle(PedNativeTheme.ink2)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .textSelection(.enabled)
-            if !engine.isRunning {
-                Divider()
-                    .background(PedNativeTheme.hairline)
-                Button {
-                    activeSheet = .diag
-                } label: {
-                    Text("診斷 log")
-                        .font(.callout.weight(.semibold))
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                }
-                .foregroundStyle(PedNativeTheme.ink)
-                .pedNativeCapsule(fill: PedNativeTheme.well)
-                .accessibilityHint("開啟診斷 log，可複製或分享回報；車路診斷僅記憶體不落盤，其他診斷本機保留 7 天並可於面板內清除")
-                depthBackendRow
-                arWallToggleRow
-            }
+                .frame(minHeight: 44)
+        } else {
+            content()
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 14)
-        .pedNativeGlass(radius: 24, overWeb: true)
     }
+
 
     /// road/PiP/自動步速可重用 section（語意批抽取，
     /// 新版設定頁直接嵌入）：三列開關/狀態/揭露/VO
     /// hint 皆在各 row 內不遺失，授權引導緊跟車路列、
     /// 清除設定說明在尾。三列的 engine 綁定為單一真相，
     /// section 本身不存狀態副本。
-    private var nativeToggleSection: some View {
+    private func nativeToggleSection(foldDisclosure: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            roadAheadToggleRow
+            roadAheadToggleRow(foldDisclosure: foldDisclosure)
             authorizationGuidanceView
             Divider()
                 .background(PedNativeTheme.hairline)
-            pipToggleRow
+            pipToggleRow(foldDisclosure: foldDisclosure)
             Divider()
                 .background(PedNativeTheme.hairline)
-            autoSpeedToggleRow
-            Text("清除已存設定（於設定頁操作）會一併關閉自動步速、前方車路、PiP 與 AR 牆並重置其他設定；清除設定不會清除診斷 log，診斷 log 請於診斷面板以「清除 log」清除（車路診斷僅記憶體不落盤，其他診斷本機保留 7 天）。")
+            autoSpeedToggleRow(foldDisclosure: foldDisclosure)
+            Text("清除已存設定（於設定頁操作、需展開確認）實際重置值：預覽小窗開、警告聲音開、震動開、深度輔助開、深度模型 YOLO26n-depth；PiP 浮窗關、AR 牆面關、自動步速關、前方車路關；手持高度 1.10 公尺、長邊視野角 60°、步速 1.4 公尺/秒、深度尺度 1.00 倍、傾角偏差 0，並撤銷幾何與深度校準。清除設定不會清除診斷 log，診斷 log 請於診斷面板以「清除 log」清除（車路診斷僅記憶體不落盤，其他診斷本機保留 7 天）。")
                 .font(.footnote)
                 .foregroundStyle(PedNativeTheme.ink2)
                 .fixedSize(horizontal: false, vertical: true)
@@ -3237,7 +3277,9 @@ struct ContentView: View {
 
     /// 授權引導（語意批，引擎推導單一真相）：
     /// authorizationGuidanceText 存在才顯示引導文 +
-    /// 依旗標的系統設定/授權步態按鈕；消失條件只跟
+    /// 依旗標的系統設定/授權定位/授權步態按鈕
+    /// （冷啟動 persisted-on 未決定者按鈕脫困，
+    /// 不自動跳框）；消失條件只跟
     /// 推導，不跟車路開關或停止偵測（停偵測後引導不
     /// 消失、冷啟動未授權不假稱將量測）。idle 由
     /// nativeToggleSection 呈現，偵測中由車路 sheet
@@ -3266,6 +3308,23 @@ struct ContentView: View {
                     .pedNativeCapsule(fill: PedNativeTheme.well)
                     .accessibilityHint(
                         "開啟本 App 的系統設定頁，調整授權後返回")
+                }
+                if engine.authorizationNeedsLocationRequest {
+                    Button {
+                        engine
+                            .requestLocationAuthorizationFromUser()
+                    } label: {
+                        Text("授權定位")
+                            .font(.callout.weight(.semibold))
+                            .frame(maxWidth: .infinity,
+                                   minHeight: 50)
+                    }
+                    .foregroundStyle(PedNativeTheme.ink)
+                    .pedNativeCapsule(fill: PedNativeTheme.well)
+                    .accessibilityHint(
+                        "請求定位授權，供已開啟的前方車路"
+                        + "或自動步速使用；授權前輔助功能"
+                        + "降級、核心偵測照常")
                 }
                 if engine.authorizationNeedsMotionRequest {
                     Button {
@@ -3296,21 +3355,24 @@ struct ContentView: View {
                 set: { engine.setPiPEnabled($0) })
     }
 
-    /// PiP 開關列：未偵測狀態條、偵測中 pill 面板、備援/
+    /// PiP 開關列：統一控制 sheet、備援/
     /// 遮罩明細共用同一綁定（engine 單一真相，預設關）。
     /// 文案誠實：開啟後切背景嘗試浮起視訊預覽窗（不保證）、
     /// 浮起且多工相機啟用成功時相機與偵測繼續、警告橫幅
     /// 顯示於浮窗，聲震依通道開關/靜音/可用性；收起浮窗
     /// 即暫停偵測；不支援多工相機或啟用失敗時降級暫停
-    /// （iOS 18 以上 voip 路徑不需 restricted entitlement
-    /// multitasking-camera-access，本專案不附 entitlements
-    /// 檔、勿把該 entitlement 塞入自簽 profile）；開關
+    /// （entitlement 單一真相 PiPCapabilityState.
+    /// canonicalText：runtime 讀回為準，profile 是否含
+    /// multitasking-camera-access 為 unknown 待簽名
+    /// profile 確認、不宣稱須含或不需，本專案不附
+    /// entitlements 檔，缺失只降級 PiP 暫停、不
+    /// crash）；開關
     /// 持久化保存、鎖屏可能續跑、sheet 開啟切背景先關
     /// 面板、audio/voip
     /// 背景模式用途、耗電/發熱與 voip 自用側載審核風險
     /// 一併揭露。字體跟隨動態字體，
     /// Toggle 觸控目標 >=44pt。
-    private var pipToggleRow: some View {
+    private func pipToggleRow(foldDisclosure: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Toggle(isOn: pipEnabledBinding) {
                 Text("PiP 視訊預覽浮窗（背景偵測）")
@@ -3321,7 +3383,7 @@ struct ContentView: View {
             .frame(minHeight: 44)
             .accessibilityHint(engine.pipEnabled
                 ? "關閉後解除武裝並收起浮窗（收起完成前 anchor 暫留畫面）；背景或鎖屏續跑中關閉即暫停偵測，之後切背景或鎖屏偵測暫停且無浮窗。關閉狀態會保存"
-                : "開啟後（偵測運行中開啟時多工相機延至下次啟動偵測前啟用、本輪切背景暫停）切背景會嘗試浮起視訊預覽窗，不保證浮起；浮起且多工相機啟用成功時相機與偵測繼續、浮窗顯示警告橫幅，聲震依通道開關、靜音與可用性。收起浮窗即暫停偵測；裝置不支援多工相機或多工相機啟用失敗時降級暫停。iOS 18 以上 voip 路徑不需 restricted entitlement（multitasking-camera-access），不要把該 entitlement 塞入自簽 profile。多工相機啟用成功時鎖屏也可能繼續相機與偵測。切背景前先關閉設定或 PiP 面板。開關會保存，下次開啟 App 仍保持開啟。背景續跑靠 voip 背景模式保活，警告音靠 audio 背景模式，長時間可能增加耗電與發熱，未真機量測")
+                : "開啟後（偵測運行中開啟時多工相機延至下次啟動偵測前啟用、本輪切背景暫停）切背景會嘗試浮起視訊預覽窗，不保證浮起；浮起且多工相機啟用成功時相機與偵測繼續、浮窗顯示警告橫幅，聲震依通道開關、靜音與可用性。收起浮窗即暫停偵測；裝置不支援多工相機或多工相機啟用失敗時降級暫停。\(PiPCapabilityState.canonicalText)缺失只降級 PiP 暫停、不 crash。多工相機啟用成功時鎖屏也可能繼續相機與偵測。切背景前先關閉設定或 PiP 面板。開關會保存，下次開啟 App 仍保持開啟。背景續跑靠 voip 背景模式保活，警告音靠 audio 背景模式，長時間可能增加耗電與發熱，未真機量測")
             // 狀態文案單一真相 = engine.pipStatusText，
             // UI 不另造（phase 變化即時反映，failed 明示
             // 未能浮起、armed 只稱嘗試浮起）。
@@ -3332,21 +3394,16 @@ struct ContentView: View {
                     ? PedNativeTheme.danger
                     : PedNativeTheme.amber)
                 .fixedSize(horizontal: false, vertical: true)
-            Text("開啟後：偵測中切到背景，PiP 嘗試浮起視訊預覽窗（不保證浮起）；浮起且多工相機啟用成功時相機與偵測才繼續在背景運行，浮窗內顯示相機預覽與警告橫幅，警告聲震依聲音/震動開關、靜音與通道可用性（關閉或不可用的通道不會有警告）。多工相機啟用成功時鎖屏也可能繼續相機、偵測與浮窗（耗電較高）；不需要時請停止偵測或關閉本開關。收起浮窗（滑掉/關閉）即暫停偵測、不再保護你；裝置不支援多工相機、浮窗未能浮起或被系統收起時，降級暫停偵測並誠實提示，回 App 須手動重新啟動鏡頭。Entitlement 條件：iOS 18 以上本 App 的 voip 路徑不需 restricted entitlement（multitasking-camera-access），本專案不附 entitlements 檔，也不要把該 entitlement 塞入自簽 provisioning profile；裝置不支援多工相機或多工相機啟用失敗時，切背景或鎖屏降級暫停（浮窗至多顯示暫停卡片）。切背景或鎖屏前請先關閉設定 sheet 與本 PiP 面板：面板開啟時浮窗可能無法浮起，偵測可能降級暫停且無浮窗提示。持久化：本開關會保存（首次預設關），下次開啟 App 仍保持你上次的開/關，開啟狀態下啟動偵測即嘗試武裝。偵測運行中切換不即時切換多工相機旗標（避免串流凍結）：開啟延至下次啟動偵測前啟用、本輪切背景暫停；關閉立即解除武裝收窗、旗標延至停止後停用（收起完成前 anchor 暫留畫面；背景或鎖屏續跑中關閉即暫停偵測）。背景模式用途：audio 供背景/浮窗期間警告音與暫停提示音播放（非錄音、非音樂播放，即使 PiP 關閉仍宣告）；voip 供浮窗與背景續跑保活（非通話）。耗電揭露：背景相機+推論續跑靠 voip 背景模式保活，長時間浮窗明顯增加耗電/發熱，尚未真機量測；不需要時請關閉。審核風險：非通話 App 宣告 voip 上架審核高風險（Guideline 2.5.4），本功能前提是自用側載，上架版須移除 voip 並停用浮窗。")
+            longDisclosure(fold: foldDisclosure) {
+            Text("開啟後：偵測中切到背景，PiP 嘗試浮起視訊預覽窗（不保證浮起）；浮起且多工相機啟用成功時相機與偵測才繼續在背景運行，浮窗內顯示相機預覽與警告橫幅，警告聲震依聲音/震動開關、靜音與通道可用性（關閉或不可用的通道不會有警告）。多工相機啟用成功時鎖屏也可能繼續相機、偵測與浮窗（耗電較高）；不需要時請停止偵測或關閉本開關。收起浮窗（滑掉/關閉）即暫停偵測、不再保護你；裝置不支援多工相機、浮窗未能浮起或被系統收起時，降級暫停偵測並誠實提示，回 App 須手動重新啟動鏡頭。Entitlement 條件：\(PiPCapabilityState.canonicalText)本專案不附 entitlements 檔，缺失只降級 PiP 暫停、不 crash；裝置不支援多工相機或多工相機啟用失敗時，切背景或鎖屏降級暫停（浮窗至多顯示暫停卡片）。切背景或鎖屏前請先關閉設定 sheet 與本 PiP 面板：面板開啟時浮窗可能無法浮起，偵測可能降級暫停且無浮窗提示。持久化：本開關會保存（首次預設關），下次開啟 App 仍保持你上次的開/關，開啟狀態下啟動偵測即嘗試武裝。偵測運行中切換不即時切換多工相機旗標（避免串流凍結）：開啟延至下次啟動偵測前啟用、本輪切背景暫停；關閉立即解除武裝收窗、旗標延至停止後停用（收起完成前 anchor 暫留畫面；背景或鎖屏續跑中關閉即暫停偵測）。背景模式用途：audio 供背景/浮窗期間警告音與暫停提示音播放（非錄音、非音樂播放，即使 PiP 關閉仍宣告）；voip 供浮窗與背景續跑保活（非通話）。耗電揭露：背景相機+推論續跑靠 voip 背景模式保活，長時間浮窗明顯增加耗電/發熱，尚未真機量測；不需要時請關閉。審核風險：非通話 App 宣告 voip 上架審核高風險（Guideline 2.5.4），本功能前提是自用側載，上架版須移除 voip 並停用浮窗。")
                 .font(.footnote)
                 .foregroundStyle(PedNativeTheme.ink2)
                 .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    /// 偵測中正常畫面的 PiP 入口 pill：WebUI 設定 sheet 無
-    /// 此開關，故原生 pill 常駐左上（chip 下方，無 chip 時
-    /// 佔 chip 位），不遮底部停止鈕、不攔 BEV 中央關鍵區、
-    /// 不與右上預覽重疊（寬上限 150，窄寬 320 亦容得下
-    /// 150+預覽124+邊距）。半透明小 pill 仍遮左上小塊
-    /// BEV 遠區，取捨換偵測中可達性；sheet/遮罩/備援開啟
-    /// 時隱藏（那些畫面已有開關列或緊急停止優先）。
     /// ARKit 牆面實驗模式開關（原生層，預設關）：開啟後
     /// 下次啟動偵測改 ARSession 持有鏡頭，YOLO/深度/PiP
     /// 暫停；<1.5m 警告。未找到平面不代表無牆。
@@ -3357,7 +3414,7 @@ struct ContentView: View {
     /// 後生效（停止時重載）。Picker 選的是所選後端，
     /// 實際後端另行明示，兩者不同時不冒充已生效。
     /// 清除已存設定會把所選重置為 YOLO26n-depth。
-    private var depthBackendRow: some View {
+    private func depthBackendRow(foldDisclosure: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("深度模型")
                 .font(.headline)
@@ -3380,10 +3437,12 @@ struct ContentView: View {
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(PedNativeTheme.amber)
                 .fixedSize(horizontal: false, vertical: true)
+            longDisclosure(fold: foldDisclosure) {
             Text(depthBackendDescription)
                 .font(.footnote)
                 .foregroundStyle(PedNativeTheme.ink2)
                 .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -3403,7 +3462,7 @@ struct ContentView: View {
         }
     }
 
-    private var arWallToggleRow: some View {
+    private func arWallToggleRow(foldDisclosure: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Toggle(isOn: Binding(get: { engine.arWallEnabled },
                                  set: { engine.arWallEnabled = $0 })) {
@@ -3416,12 +3475,14 @@ struct ContentView: View {
             .accessibilityHint(engine.arWallEnabled
                 ? "關閉後下次啟動偵測恢復 YOLO 與深度偵測"
                 : "開啟後下次啟動偵測改由 ARKit 接管鏡頭偵測牆面，YOLO、深度與 PiP 同時暫停")
+            longDisclosure(fold: foldDisclosure) {
             Text(engine.arWallEnabled
                  ? "下次啟動偵測生效：ARKit 接管鏡頭偵測前方牆面，<1.5 公尺警告；YOLO/深度/PiP 同時暫停。素面白牆/玻璃可能找不到平面，未找到不代表無牆。本開關預設關、狀態會保存，下次開啟 App 仍保持開啟；清除已存設定會重置為關。"
                  : "關閉：維持 YOLO+深度偵測，不偵測牆面。本開關狀態會保存（首次預設關）；清除已存設定會重置為關。")
                 .font(.footnote)
                 .foregroundStyle(PedNativeTheme.ink2)
                 .fixedSize(horizontal: false, vertical: true)
+            }
             Text(engine.arWallStatusText)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(PedNativeTheme.amber)
@@ -3464,7 +3525,7 @@ struct ContentView: View {
         return engine.speedStatusText
     }
 
-    private var autoSpeedToggleRow: some View {
+    private func autoSpeedToggleRow(foldDisclosure: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Toggle(isOn: Binding(get: { engine.autoSpeedEnabled },
                                  set: { engine.autoSpeedEnabled = $0 })) {
@@ -3475,10 +3536,12 @@ struct ContentView: View {
             .tint(PedNativeTheme.amber)
             .frame(minHeight: 44)
             .accessibilityHint(autoSpeedDescription)
+            longDisclosure(fold: foldDisclosure) {
             Text(autoSpeedDescription)
                 .font(.footnote)
                 .foregroundStyle(PedNativeTheme.ink2)
                 .fixedSize(horizontal: false, vertical: true)
+            }
             Text(autoSpeedStatusText)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(PedNativeTheme.amber)
@@ -3487,7 +3550,7 @@ struct ContentView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    /// 前方車路狀態文案（單一推導，開關列/pill/狀態條
+    /// 前方車路狀態文案（單一推導，開關列/pill/sheet
     /// VO 共用）：由開關 + 是否偵測中 + service 狀態推導，
     /// 不直接顯示 roadAheadState.statusText——service 只在
     /// 偵測中運行，idle/停止後其 status 恆為 off，舊法
@@ -3543,7 +3606,7 @@ struct ContentView: View {
     /// 不需停止偵測；idle 開啟只保存+請求授權，開始偵測
     /// 才查詢。狀態文案緊跟開關（roadAheadStatusText），
     /// 隱私揭露在其後，不把狀態埋到長文案下方。
-    private var roadAheadToggleRow: some View {
+    private func roadAheadToggleRow(foldDisclosure: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Toggle(isOn: Binding(get: { engine.roadAheadEnabled },
                                  set: { engine.roadAheadEnabled = $0 })) {
@@ -3559,23 +3622,16 @@ struct ContentView: View {
                 .foregroundStyle(PedNativeTheme.amber)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityAddTraits(.updatesFrequently)
+            longDisclosure(fold: foldDisclosure) {
             Text(engine.roadAheadEnabled
                  ? "偵測期間線上查詢周圍 \(Int(engine.hotParameters.roadQueryRadiusM.rounded())) 公尺機車可走的車行道路（高速公路、機車禁行路段與行人專用道不顯示），正前方有車路時雷達顯示範圍擴大到 10 公尺，僅多畫地圖車路淡化層，障礙偵測上限仍為 6 公尺，6–10 公尺未偵測、留空不代表安全；沒有車路顯示維持 6 公尺。偵測期間會反覆查詢（移動時約每 9–15 公尺或數秒至十餘秒一次，靜止較少）：查詢座標四捨五入到小數 5 位（約 1.1 公尺），移動中可能沿行進方向前移最多 10 公尺，送至 Overpass 伺服器（主站 overpass-api.de 或備援站 overpass.kumi.systems，資料來自 OpenStreetMap），不附帳號或裝置 ID、不送也不保存 cookie。伺服器會看到你的 IP 位址與 User-Agent（PedestrianAlert/〈App 版號〉 (personal)，只含 App 名稱與版號），並可能依其政策記錄查詢座標與時間；多次查詢的記錄可拼出約略移動軌跡，App 無法控制該記錄。座標與地圖快取僅保留於記憶體，App 不在本機儲存座標歷史，關閉本開關或停止偵測即停止查詢並清除座標與快取；車路診斷僅保留於記憶體、不落盤，其他診斷 log 本機保留 7 天，可於診斷面板清除。本開關預設關、狀態會保存，下次開啟 App 仍保持，啟動偵測即依開關定位並查詢，不會每次再問；清除已存設定會重置為關。未提示不代表無路口。© OpenStreetMap contributors"
                  : "目前關閉：不查詢地圖、不送座標，雷達顯示維持 6 公尺，障礙偵測上限 6 公尺。未偵測時開啟會請求定位授權；偵測中開啟不會跳授權框打斷偵測，待停止偵測後才請求，在此之前道路層維持 6 公尺。授權後查詢周圍 \(Int(engine.hotParameters.roadQueryRadiusM.rounded())) 公尺機車可走的車行道路（高速公路、機車禁行路段與行人專用道不顯示）。偵測期間會反覆查詢（移動時約每 9–15 公尺或數秒至十餘秒一次，靜止較少）：查詢座標四捨五入到小數 5 位（約 1.1 公尺），移動中可能沿行進方向前移最多 10 公尺，送至 Overpass 伺服器（主站 overpass-api.de 或備援站 overpass.kumi.systems，資料來自 OpenStreetMap），不附帳號或裝置 ID、不送也不保存 cookie。伺服器會看到你的 IP 位址與 User-Agent（PedestrianAlert/〈App 版號〉 (personal)，只含 App 名稱與版號），並可能依其政策記錄查詢座標與時間；多次查詢的記錄可拼出約略移動軌跡，App 無法控制該記錄。座標與地圖快取僅保留於記憶體，App 不在本機儲存座標歷史，關閉本開關或停止偵測即停止查詢並清除座標與快取；車路診斷僅保留於記憶體、不落盤，其他診斷 log 本機保留 7 天，可於診斷面板清除。本開關預設關、狀態會保存，下次開啟 App 仍保持，啟動偵測即依開關定位並查詢，不會每次再問；清除已存設定會重置為關。")
                 .font(.footnote)
                 .foregroundStyle(PedNativeTheme.ink2)
                 .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    /// 偵測中前方車路入口 pill 顯示條件（同 PiP pill：
-    /// 前景偵測中、正常畫面；sheet/遮罩/備援開啟時隱藏，
-    /// 那些畫面已有開關列或緊急停止優先）。
-    private var showRoadRunningPill: Bool {
-        engine.isRunning && scenePhase == .active
-            && !webUILoadFailed && !sceneCoverVisible
-            && !engine.webSettingsOpen && activeSheet == nil
     }
 
     /// 車路短徽章（語意批）：由結構化欄位推導，不解析
@@ -3654,83 +3710,400 @@ struct ContentView: View {
             nowUptime: ProcessInfo.processInfo.systemUptime)
     }
 
-    /// 偵測中車路 pill：右上預覽小窗正下方同欄（預覽
-    /// topPadding compact 12/一般 64、高 139、trailing
-    /// 20、寬 104，見 PreviewOverlay），不與左上 PiP
-    /// pill/chip、WebUI 左上角度/步速/車路膠囊或底部
-    /// 停止鈕重疊；代價是遮右側一小塊 BEV 遠區，換
-    /// 偵測中可單獨關車路（隱私）不必停偵測。pill 顯示
-    /// 結構化降級徽章（roadAheadBadge），不只開/關；
-    /// 容許兩行以上換行不截斷（幾何位置不動，寫死
-    /// 預覽高併 UI 階段），VO label 維持完整
-    /// roadAheadStatusText。
-    private var roadRunningPill: some View {
-        VStack {
-            HStack {
-                Spacer()
-                Button {
-                    activeSheet = .road
-                } label: {
-                    Text("車路 \(roadAheadPillBadge.text) ⚙")
-                        .font(.footnote.weight(.semibold))
-                        .fixedSize(horizontal: false, vertical: true)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 10)
-                        .frame(minWidth: 44, minHeight: 44)
-                        .frame(maxWidth: PreviewOverlay.width)
-                }
-                .foregroundStyle(roadAheadPillBadge.isDegraded
-                    ? PedNativeTheme.danger
-                    : PedNativeTheme.ink)
-                .pedNativeCapsule(fill: PedNativeTheme.glassOverWeb)
-                .accessibilityLabel(
-                    "前方車路設定，\(roadAheadStatusText)")
-                .accessibilityHint(engine.roadAheadEnabled
-                    ? "開啟前方車路面板，可關閉查詢；關閉立即停止查詢並清除快取，障礙偵測繼續、不需停止偵測"
-                    : "開啟前方車路面板，可開啟查詢；偵測中可單獨開關、不需停止偵測，障礙偵測上限仍為 6 公尺")
-            }
-            Spacer()
-        }
-        .padding(.trailing, 20)
-        .padding(.top, (verticalSizeClass == .compact
-                        ? CGFloat(12) : 64)
-                 + PreviewOverlay.height + 8)
+    // MARK: - 合併控制 pill（UI 改版共識）
+
+    /// 常駐控制 pill 顯示條件：idle＋偵測中皆顯示
+    /// （PiP 開關進設定主畫面不放、主畫面入口在此），
+    /// 備援/遮罩不顯示（那些畫面已有開關列）；Web
+    /// 設定開啟時不隱藏，與 sheetStopPill 組隊疊在
+    /// Web sheet 上——JS 凍結時關車路/PiP 各 2 tap
+    /// （pill → 原生控制 sheet 開關），不需停偵測。
+    /// 原生控制 sheet 開啟時隱藏（模態已在上）。
+    private var showControlPill: Bool {
+        scenePhase == .active && !webUILoadFailed
+            && !sceneCoverVisible && activeSheet == nil
     }
 
-    /// 偵測中前方車路面板（原生 sheet，VO 模態由系統
-    /// 處理）：開關列（狀態+隱私揭露）+ 緊急停止 + 完成。
-    /// 面板開啟期間 BEV 被遮，明示先停下；切換即時生效、
-    /// 偵測續跑，停止永遠可達。
-    private var roadControlSheet: some View {
+    /// 降級關鍵項短詞（pill 段用，依嚴重度排序）：
+    /// 雙通道關/凍結/過期/未授權等關鍵項不可被
+    /// 「降級N項」吞掉——pill 顯示計數＋關鍵短詞，
+    /// sheet 全清單、VO 全文同源（degradedReasons
+    /// 去重清單，pill/sheet 同數）。
+    private var degradedKeyShorts: [String] {
+        let rules: [(String, [String])] = [
+            ("雙通道關", ["聲音與震動皆已關閉"]),
+            ("凍結", ["凍結"]),
+            ("過期", ["過期", "未更新"]),
+            ("未授權", ["未授權"]),
+            ("傾角暫停", ["傾角不在"]),
+            ("未就緒", ["尚未就緒", "未就緒", "尚未驗證",
+                        "未驗證", "尚未載入"]),
+            ("盲區", ["盲區"]),
+            ("靜音中", ["靜音中"]),
+            ("聲音關", ["警告聲音已關閉", "警告聲音不可用"]),
+            ("震動關", ["震動已關閉", "震動不可用"]),
+            ("深度關閉", ["深度輔助已關閉"]),
+            ("過熱降速", ["過熱"]),
+            ("辨識過慢", ["辨識速度過慢"]),
+            ("相對深度", ["相對深度"]),
+            ("未校準", ["未捲尺校準", "未校準"]),
+            ("尚未開始", ["尚未開始偵測"]),
+        ]
+        return rules.compactMap { short, needles in
+            degradedReasons.contains { reason in
+                needles.contains { reason.contains($0) }
+            } ? short : nil
+        }
+    }
+
+    /// pill 段組裝（優先序：onRoad > 降級（雙通道
+    /// 關/凍結在短詞首位）> 車路降級 > idle 持久
+    /// 開關 > PiP；寬度不足先丟低價值段——PiP 段
+    /// 先丟、idle 開關次之，不縮安全文字、不截斷
+    /// 安全文案尾端）。消費引擎單一真相：
+    /// roadPillText/pipDisplayState＋roadAheadBadge
+    /// 細粒度短詞，不自算 pipPillText。
+    private struct PillParts {
+        var onRoad = false
+        var degradedFull: String?
+        var degradedMid: String?
+        var road: String?
+        var idleSwitches: [String] = []
+        var pip: String?
+        var hasAbnormal: Bool {
+            onRoad || degradedFull != nil
+                || road != nil || pip != nil
+        }
+        var fullSegments: [String] {
+            var out: [String] = []
+            if onRoad { out.append("⚠ 車路在車道") }
+            if let degradedFull { out.append(degradedFull) }
+            if let road { out.append(road) }
+            out += idleSwitches
+            if let pip { out.append(pip) }
+            return out
+        }
+    }
+
+    private var pillParts: PillParts {
+        var parts = PillParts()
+        let road = engine.roadPillText
+        parts.onRoad = engine.roadAheadEnabled
+            && engine.isRunning && road.level == .unsafe
+        if !degradedReasons.isEmpty {
+            let shorts = degradedKeyShorts
+            var full = "⚠ 降級\(degradedReasons.count)項"
+            if !shorts.isEmpty {
+                // 全文級顯示至多 6 個嚴重度短詞（不只
+                // prefix(4)），其餘以「等N」計數揭露，
+                // 全文在 sheet/VO 同源。
+                full += "·" + shorts.prefix(6)
+                    .joined(separator: "·")
+                if shorts.count > 6 {
+                    full += "等\(shorts.count - 6)"
+                }
+            }
+            parts.degradedFull = full
+            parts.degradedMid =
+                "⚠ 降級\(degradedReasons.count)項"
+                + (shorts.first.map { "·\($0)" } ?? "")
+        }
+        // 車路段本地守衛（Q5 單一推導未含 incomplete
+        // 時）：badge 降級或 incompleteRelevant/
+        // cacheIncomplete/degradedWayOnly 任一成立即
+        // 露段；有 ⚠ 必有原因詞，永不出現
+        // 「⚠ 已查詢/查詢中」。
+        let badge = roadAheadPillBadge
+        let roadState = engine.roadAheadState
+        let incomplete = roadState.incompleteRelevant
+            || roadState.cacheIncomplete
+            || roadState.queryPhase == "degradedWayOnly"
+        if !parts.onRoad, engine.roadAheadEnabled,
+           engine.isRunning
+               || roadState.authorizationIssue != nil,
+           road.level == .degraded || badge.isDegraded
+               || incomplete {
+            var short = badge.text
+                .replacingOccurrences(of: "開·", with: "")
+                .replacingOccurrences(of: "⚠", with: "")
+            if incomplete
+                || ["已查詢", "查詢中", ""].contains(short) {
+                short = "資料不完整"
+            }
+            parts.road = "⚠ 車路\(short)"
+        }
+        // idle 持久開關主畫面可見狀態：已開者露段
+        // （資訊段不帶 ⚠，不冒充異常、也不給綠）。
+        if !engine.isRunning {
+            if engine.roadAheadEnabled, parts.road == nil {
+                parts.idleSwitches.append("車路開")
+            }
+            if engine.pipEnabled,
+               engine.pipPhase != .failed {
+                parts.idleSwitches.append("PiP開")
+            }
+            if engine.autoSpeedEnabled {
+                parts.idleSwitches.append("自動步速開")
+            }
+            if engine.arWallEnabled {
+                parts.idleSwitches.append("AR牆面開")
+            }
+        }
+        let pip = engine.pipDisplayState
+        let pipAbnormal = pip.kind == .degraded
+            || pip.kind == .unsafe
+        let pipRelevant = engine.isRunning
+            || engine.pipPhase == .failed
+            || engine.pipPhase == .dismissed
+            || engine.pipPhase == .active
+        // PiP 段與 anchor chip 不同時消失：chip 被
+        // sheet/遮罩壓制（pipChipSuppressed）時段
+        // 必須露，關 PiP 恆在 2 tap 內（pill→sheet
+        // 開關）；chip 可見時不重複，唯 failed 永遠
+        // 露段（主畫面可見）。
+        if pipAbnormal, pipRelevant,
+           !showPiPAnchor || pipChipSuppressed
+               || engine.pipPhase == .failed {
+            parts.pip = "⚠ " + pip.pillText
+        }
+        return parts
+    }
+
+    /// pill 嚴重度：onRoad/雙通道關/凍結/PiP 浮窗中
+    /// 已暫停 = 紅；任一異常段 = 琥珀；只有 idle
+    /// 開關資訊段或無段 = 正常。顏色取最嚴重＋⚠
+    /// 原因詞，不只靠顏色。
+    private var controlPillSeverity: Int {
+        if dualChannelOff || stateStale
+            || engine.roadPillText.level == .unsafe
+            || engine.pipDisplayState.kind == .unsafe {
+            return 2
+        }
+        return pillParts.hasAbnormal ? 1 : 0
+    }
+
+    /// pill 文案依可用寬分級（avail = 按鈕可用寬，
+    /// 已扣 chip/預覽讓位）：≥220 全文、150–220
+    /// 計數＋第一關鍵詞（丟 PiP/idle 段）、<150
+    /// 緊湊「⚠N項›/⚠車路›」。段含「控制」入口
+    /// 語意；VO 全文真相不隨分級縮減，段數變化不
+    /// 移除按鈕本體、焦點不丟失。
+    private func controlPillText(avail: CGFloat) -> String {
+        let parts = pillParts
+        if avail >= 220 {
+            let segments = parts.fullSegments
+            return segments.isEmpty
+                ? "⚙ 控制"
+                : segments.joined(separator: " ")
+                    + " ⚙控制"
+        }
+        if avail >= 150 {
+            var segments: [String] = []
+            if parts.onRoad {
+                segments.append("⚠ 車路在車道")
+            }
+            if let degradedMid = parts.degradedMid {
+                segments.append(degradedMid)
+            }
+            if let road = parts.road {
+                segments.append(road)
+            }
+            if segments.isEmpty {
+                segments = Array(parts.idleSwitches.prefix(2))
+                if segments.isEmpty, let pip = parts.pip {
+                    segments = [pip]
+                }
+            }
+            return segments.isEmpty
+                ? "⚙ 控制"
+                : segments.joined(separator: " ")
+                    + " ⚙控制"
+        }
+        if parts.onRoad { return "⚠車路›" }
+        if parts.degradedFull != nil {
+            return "⚠\(degradedReasons.count)項›"
+        }
+        if parts.road != nil { return "⚠車路›" }
+        if parts.pip != nil { return "⚠PiP›" }
+        return "⚙控制›"
+    }
+
+    /// VO 全真相：降級全部原因＋roadPillText.fullText
+    /// ＋pipStatusText＋idle 持久開關＋sheet 意圖
+    /// （與 sheet 同源同數，不隨視覺分級縮減）。
+    private var controlPillAccessibilityLabel: String {
+        let degraded = degradedReasons.isEmpty
+            ? "目前無降級原因（不代表前方安全）"
+            : "降級原因全部 \(degradedReasons.count) 項："
+                + degradedReasons.joined(separator: "；")
+        var label = "原生控制。\(degraded)。"
+            + engine.roadPillText.fullText + "。"
+            + engine.pipStatusText
+        if !engine.isRunning {
+            label += "。持久開關：前方車路"
+                + (engine.roadAheadEnabled ? "開" : "關")
+                + "、PiP"
+                + (engine.pipEnabled ? "開" : "關")
+                + "、自動步速"
+                + (engine.autoSpeedEnabled ? "開" : "關")
+                + "、AR 牆面"
+                + (engine.arWallEnabled ? "開" : "關")
+        }
+        if let intent = sheetIntentBeforeInterrupt {
+            label += "。先前\(intent)因切出前景已關閉，"
+                + "未自動重開，點按可重新開啟"
+        }
+        return label
+    }
+
+    /// 控制 pill 本體：頂部 pill 列（safe+8，列高
+    /// 由字級封頂＋lineLimit 2 決定，實測高經
+    /// onGeometryChange 回報注入 Web --chrome-h，
+    /// 不靠 fallback 公式猜）；左避 anchor chip、右避
+    /// 擴張預覽，maxWidth=max(52, avail) 無 96
+    /// 地板——320 寬不壓預覽、chip+preview+pill
+    /// 不重疊、觸控不互偷（chip 不攔觸控、預覽
+    /// × 在預覽區內）。
+    private var controlPill: some View {
+        GeometryReader { geo in
+            let chipW = showPiPAnchor
+                ? pipChipFrameWidth + 18 : 0
+            let previewVisible = engine.isRunning
+                && engine.previewOn
+                && !engine.webSettingsOpen
+                && activeSheet == nil
+            let previewW = previewVisible
+                ? PreviewOverlay.size(
+                    containerWidth: geo.size.width,
+                    containerHeight: geo.size.height,
+                    compact: verticalSizeClass == .compact,
+                    accessibilityText:
+                        dynamicTypeSize.isAccessibilitySize
+                  ).width + 20
+                : 0
+            let avail = geo.size.width - 24
+                - chipW - previewW
+            VStack {
+                HStack {
+                    Button {
+                        sheetIntentBeforeInterrupt = nil
+                        activeSheet = .control
+                    } label: {
+                        Text(controlPillText(avail: avail))
+                            .font(.system(
+                                size: min(pillFontSize, 19.5),
+                                weight: .semibold))
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false,
+                                       vertical: true)
+                            .multilineTextAlignment(.leading)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .frame(maxWidth: max(52, avail),
+                                   alignment: .leading)
+                    }
+                    .foregroundStyle(controlPillSeverity == 2
+                        ? PedNativeTheme.danger
+                        : controlPillSeverity == 1
+                        ? PedNativeTheme.amber
+                        : PedNativeTheme.ink)
+                    .pedNativeCapsule(fill:
+                        controlPillSeverity == 2
+                        ? PedNativeTheme.danger.opacity(0.16)
+                        : controlPillSeverity == 1
+                        ? PedNativeTheme.glow.opacity(0.45)
+                        : PedNativeTheme.glassOverWeb)
+                    .accessibilityLabel(
+                        controlPillAccessibilityLabel)
+                    .accessibilityHint(
+                        "開啟原生控制面板，可關閉前方車路或 PiP，不需停止偵測；面板開啟期間畫面被遮，請先停下")
+                    .accessibilitySortPriority(9)
+                    // pill 本體實測高回報：chrome 列高 =
+                    // 頂距 8＋本體高（Web body 頂部預留
+                    // safe＋--chrome-h，與此列 safe+8
+                    // 對齊）。DT 字級/旋轉換行/段數增減
+                    // 改變本體高即觸發；差 <0.5pt 不寫
+                    // state，注入改 Web 版面不回頭改變
+                    // pill 高，無迴圈。pill 隱藏時本
+                    // modifier 隨之移除、state 保留最後
+                    // 實測值（見 measuredChromeHeight）。
+                    .onGeometryChange(for: CGFloat.self) { proxy in
+                        proxy.size.height
+                    } action: { pillHeight in
+                        guard pillHeight.isFinite,
+                              pillHeight > 0 else { return }
+                        let chromeHeight = pillHeight + 8
+                        if let measuredChromeHeight,
+                           abs(chromeHeight
+                               - measuredChromeHeight) < 0.5 {
+                            return
+                        }
+                        measuredChromeHeight = chromeHeight
+                    }
+                    Spacer()
+                }
+                Spacer()
+            }
+            .padding(.leading, 12 + chipW)
+            .padding(.top, 8)
+        }
+    }
+
+    // MARK: - 統一原生控制 sheet
+
+    /// 統一控制 sheet 順序（共識）：警語一句 → 降級
+    /// 摘要全原因逐條（無降級明示、不寫安全）→ 車路
+    /// 開關+狀態+授權引導 → PiP 開關+phase → 自動
+    /// 步速 → 深度後端 → AR 牆 → 長揭露摺疊（各列
+    /// DisclosureGroup，hint 保留後果全文）→ 診斷/
+    /// 版本常駐一行 → 緊急停止 safeAreaInset 釘底
+    /// 不捲動（偵測中）。底部降級框獨有資訊（降級
+    /// 全清單、model/cameraAuth/capability/version、
+    /// idle 開關列、診斷、深度、AR）全在此不遺失。
+    /// 開關本體只在原生 sheet/原生列，不進 Web。
+    private var controlSheet: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    Text("此面板開啟期間畫面被遮，請先停下再操作；警告聲震依聲音/震動開關、靜音與通道可用性。切換前方車路即時生效、不需停止偵測：關閉立即停止查詢並清除快取，障礙偵測繼續。")
+                    Text("此面板開啟期間畫面被遮，請先停下再操作；警告聲震依聲音/震動開關、靜音與通道可用性。切到背景或鎖屏前請先關閉此面板：面板開啟時 PiP 浮窗可能無法浮起，偵測可能降級暫停且無浮窗提示。切換前方車路/PiP 即時生效、不需停止偵測。")
                         .font(.footnote)
                         .foregroundStyle(PedNativeTheme.ink2)
-                        .fixedSize(horizontal: false, vertical: true)
-                    roadAheadToggleRow
-                    authorizationGuidanceView
-                    if engine.isRunning {
-                        Button {
-                            lastFallbackRunTapAt = Date()
-                            engine.stop()
-                            activeSheet = nil
-                        } label: {
-                            Text("■ 緊急停止")
-                                .font(.headline)
-                                .frame(maxWidth: .infinity,
-                                       minHeight: 50)
-                        }
-                        .foregroundStyle(.white)
-                        .pedNativeCapsule(fill: PedNativeTheme.danger)
-                        .accessibilityLabel("緊急停止偵測")
+                        .fixedSize(horizontal: false,
+                                   vertical: true)
+                    degradedSummarySection
+                    Divider()
+                        .background(PedNativeTheme.hairline)
+                    nativeToggleSection(foldDisclosure: true)
+                    Divider()
+                        .background(PedNativeTheme.hairline)
+                    depthBackendRow(foldDisclosure: true)
+                    Divider()
+                        .background(PedNativeTheme.hairline)
+                    arWallToggleRow(foldDisclosure: true)
+                    Divider()
+                        .background(PedNativeTheme.hairline)
+                    statusInfoSection
+                    modelStatusSection
+                    DisclosureGroup("診斷 log") {
+                        webDiagnosticsPanel
                     }
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(PedNativeTheme.ink2)
+                    .frame(minHeight: 44)
+                    Text(hot.versionIdentityText(engine: engine))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(PedNativeTheme.ink2)
+                        .fixedSize(horizontal: false,
+                                   vertical: true)
+                        .frame(maxWidth: .infinity,
+                               alignment: .leading)
+                        .textSelection(.enabled)
                 }
                 .padding(20)
             }
             .background { PedNativeAtmosphere() }
-            .navigationTitle("前方車路（地圖）")
+            .navigationTitle("原生控制")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -3738,125 +4111,192 @@ struct ContentView: View {
                         .frame(minWidth: 44, minHeight: 44)
                 }
             }
-        }
-        .presentationDetents([.medium, .large])
-        .preferredColorScheme(.light)
-        .tint(PedNativeTheme.amber)
-    }
-
-    private var showPiPRunningPill: Bool {
-        engine.isRunning && scenePhase == .active
-            && !webUILoadFailed && !sceneCoverVisible
-            && !engine.webSettingsOpen && activeSheet == nil
-    }
-
-    /// pill 短文案依 phase（failed 不假稱已開啟；armed
-    /// 前景當下並未在浮起，只稱已武裝未浮起，不稱嘗試
-    /// 浮起誤導為正在浮/切背景必浮；idle 明示重試中，
-    /// 見 pipAnchorChip 的定期補武裝）。
-    private var pipPillText: String {
-        guard engine.pipEnabled else { return "PiP 關" }
-        if engine.pipMultitaskingDeferredForNextStart {
-            return "PiP 下次啟動生效"
-        }
-        switch engine.pipPhase {
-        case .idle: return "PiP 未武裝·重試中"
-        case .armed:
-            if engine.pipPossible == false { return "PiP 可能不浮起" }
-            if pipMultitaskingUnsupported { return "PiP 切背景將暫停" }
-            if engine.pipMultitaskingCameraSupported == nil {
-                return "PiP 多工相機確認中"
-            }
-            return "PiP 已武裝未浮起"
-        case .active: return "PiP 顯示中"
-        case .failed: return "PiP 未能浮起"
-        case .dismissed: return "PiP 已收起"
-        }
-    }
-
-    private var pipRunningPill: some View {
-        VStack {
-            HStack {
-                Button {
-                    activeSheet = .pip
-                } label: {
-                    Text(showPiPAnchor ? "PiP ⚙" : pipPillText)
-                        .font(.footnote.weight(.semibold))
-                        .fixedSize(horizontal: false, vertical: true)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 10)
-                        .frame(minWidth: 44, minHeight: 44)
-                        .frame(maxWidth: showPiPAnchor ? 64 : 150)
-                }
-                .foregroundStyle(engine.pipEnabled
-                    && engine.pipPhase == .failed
-                    ? PedNativeTheme.danger
-                    : PedNativeTheme.ink)
-                .pedNativeCapsule(fill: PedNativeTheme.glassOverWeb)
-                .accessibilityLabel(
-                    "PiP 視訊預覽設定，\(engine.pipStatusText)")
-                .accessibilityHint(engine.pipEnabled
-                    ? "開啟 PiP 面板，可關閉浮窗；關閉解除武裝並收窗，背景或鎖屏續跑中關閉即暫停偵測。切背景前請先關閉面板，面板開啟時浮窗可能無法浮起"
-                    : "開啟 PiP 面板，可開啟浮窗；偵測運行中開啟延至下次啟動偵測前啟用多工相機、本輪切背景暫停。切背景前請先關閉面板，面板開啟時浮窗可能無法浮起")
-                Spacer()
-            }
-            Spacer()
-        }
-        // chip 與 pill 同列不上下疊：chip 在時 pill 排其右，
-        // 單列高度，WebUI 頂部預留此列不重疊 banner。
-        .padding(.leading, showPiPAnchor
-                 ? 10 + min(pipChipWidth, 120) + 8 : 10)
-        // compact（橫向小高度）chip 列上移，WebUI 頂部預留
-        // 同步縮小（style.css landscape），BEV 不被頂部吃掉。
-        .padding(.top, 12)
-    }
-
-    /// 偵測中 PiP 面板（原生 sheet，VO 模態由系統處理，
-    /// chip 已 VO 隱藏不洩漏）：開關列 + 緊急停止 + 關閉。
-    /// 面板開啟期間 BEV 被遮，明示先停下；面板不改變聲震
-    /// 設定（仍依通道開關/靜音/可用性，偵測續跑），停止
-    /// 永遠可達。切背景/鎖屏前警告先關面板：面板開啟時
-    /// 浮窗可能無法浮起、偵測可能降級暫停且無浮窗提示。
-    private var pipControlSheet: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    Text("此面板開啟期間畫面被遮，請先停下再操作；警告聲震依聲音/震動開關、靜音與通道可用性。切到背景或鎖屏前請先關閉此面板：面板開啟時浮窗可能無法浮起，偵測可能降級暫停且無浮窗提示。")
-                        .font(.footnote)
-                        .foregroundStyle(PedNativeTheme.ink2)
-                        .fixedSize(horizontal: false, vertical: true)
-                    pipToggleRow
-                    if engine.isRunning {
-                        Button {
-                            lastFallbackRunTapAt = Date()
-                            engine.stop()
-                            activeSheet = nil
-                        } label: {
-                            Text("■ 緊急停止")
-                                .font(.headline)
-                                .frame(maxWidth: .infinity,
-                                       minHeight: 50)
-                        }
-                        .foregroundStyle(.white)
-                        .pedNativeCapsule(fill: PedNativeTheme.danger)
-                        .accessibilityLabel("緊急停止偵測")
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if engine.isRunning {
+                    Button {
+                        lastFallbackRunTapAt = Date()
+                        engine.stop()
+                        activeSheet = nil
+                    } label: {
+                        Text("■ 緊急停止")
+                            .font(.headline)
+                            .frame(maxWidth: .infinity,
+                                   minHeight: 54)
                     }
-                }
-                .padding(20)
-            }
-            .background { PedNativeAtmosphere() }
-            .navigationTitle("PiP 視訊預覽")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { activeSheet = nil }
-                        .frame(minWidth: 44, minHeight: 44)
+                    .foregroundStyle(.white)
+                    .pedNativeCapsule(
+                        fill: PedNativeTheme.danger)
+                    .accessibilityLabel("緊急停止偵測")
+                    .accessibilitySortPriority(10)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 8)
+                    .padding(.bottom, 8)
+                    .background(PedNativeTheme.canvas)
                 }
             }
         }
         .presentationDetents([.medium, .large])
         .preferredColorScheme(.light)
         .tint(PedNativeTheme.amber)
+        .onAppear { refreshModelStatusLines() }
+        .onChange(of: engine.isRunning) { _, _ in
+            refreshModelStatusLines()
+        }
+    }
+
+    /// ModelStore 狀態接線（Q6）：deferredInstallStatus
+    /// 待安裝、confirmStatus 確認失敗、lastSmoke-
+    /// Degradation（cpuOnly 等）誠實揭露，不冒充
+    /// 正常 ANE 確認。開啟 sheet 與偵測狀態變化時
+    /// 刷新（deferredInstallStatus 掃目錄，不每幀跑）。
+    private func refreshModelStatusLines() {
+        var lines: [String] = []
+        let deferred = ModelStore.deferredInstallStatus()
+        if deferred.retained || deferred.version != nil {
+            var line = "模型 \(deferred.version ?? "新版")"
+                + " 待安裝"
+            if deferred.detectionRunning {
+                line += "（偵測中不搶運算，停止偵測後重試）"
+            } else if let next = deferred.nextRetryAt,
+                      next > Date() {
+                line += "（退避等待中，稍後自動重試）"
+            } else {
+                line += "（閒置時自動重試安裝）"
+            }
+            if deferred.attempts > 0 {
+                line += "；已嘗試 \(deferred.attempts) 次"
+            }
+            if let reason = deferred.lastReason {
+                line += "；原因 \(reason)"
+            }
+            line += "。待安裝期間維持現行模型。"
+            lines.append(line)
+        }
+        let confirm = ModelStore.confirmStatus
+        if let failure = confirm.lastFailure {
+            var line = "模型健康確認失敗"
+            if let version = confirm.version {
+                line += "（\(version)）"
+            }
+            line += "：\(failure)。"
+                + "未確認版不宣稱健康，pending 保留"
+            if confirm.retryScheduled {
+                line += "，閒置重試已排程"
+                    + "（已嘗試 \(confirm.retryAttempts) 次）"
+            }
+            line += "。"
+            lines.append(line)
+        }
+        if let smoke = ModelStore.lastSmokeDegradation {
+            lines.append("模型 smoke 降級：\(smoke)。"
+                + "此為降級服役（如 cpuOnly），"
+                + "不代表已通過正常 ANE 確認。")
+        }
+        if lines.isEmpty {
+            lines.append("模型安裝：無待安裝、"
+                + "無確認失敗、無 smoke 降級紀錄。")
+        }
+        modelStatusLines = lines
+    }
+
+    private var modelStatusSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("模型下載與安裝狀態")
+                .font(.headline)
+                .foregroundStyle(PedNativeTheme.ink)
+            ForEach(Array(modelStatusLines.enumerated()),
+                    id: \.offset) { _, line in
+                Text(line)
+                    .font(.subheadline)
+                    .foregroundStyle(PedNativeTheme.ink2)
+                    .fixedSize(horizontal: false,
+                               vertical: true)
+                    .frame(maxWidth: .infinity,
+                           alignment: .leading)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// 降級摘要全原因逐條（與 pill 同源 degradedReasons
+    /// 合併清單、同數）：關鍵項不被計數吞掉；無降級
+    /// 明示且不寫安全；未偵測明示不會保護你。
+    private var degradedSummarySection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !engine.isRunning {
+                Text("⚠ 尚未開始偵測，不會保護你。")
+                    .font(.headline)
+                    .foregroundStyle(PedNativeTheme.danger)
+                    .fixedSize(horizontal: false,
+                               vertical: true)
+            }
+            if degradedReasons.isEmpty {
+                Text("目前無降級原因；這不代表前方安全，仍請自己看路。")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(PedNativeTheme.amber)
+                    .fixedSize(horizontal: false,
+                               vertical: true)
+            } else {
+                Text("降級原因（全部 \(degradedReasons.count) 項）：")
+                    .font(.headline)
+                    .foregroundStyle(PedNativeTheme.ink)
+                ForEach(Array(degradedReasons.enumerated()),
+                        id: \.offset) { _, reason in
+                    Text("• \(reason)")
+                        .font(.subheadline)
+                        .foregroundStyle(PedNativeTheme.ink)
+                        .fixedSize(horizontal: false,
+                                   vertical: true)
+                        .frame(maxWidth: .infinity,
+                               alignment: .leading)
+                }
+                if engine.isRunning,
+                   engine.state.level == .clear {
+                    Text("目前畫面狀態可能過期，不可視為安全。")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(PedNativeTheme.danger)
+                        .fixedSize(horizontal: false,
+                                   vertical: true)
+                }
+                Text("仍請自己看路。")
+                    .font(.subheadline)
+                    .foregroundStyle(PedNativeTheme.ink2)
+            }
+            if engine.isRunning, engine.pipEnabled,
+               engine.pipPhase == .failed {
+                Text(engine.pipStatusText)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(PedNativeTheme.danger)
+                    .fixedSize(horizontal: false,
+                               vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// 原底部框獨有資訊：模型/相機權限/授權健康/
+    /// 能力上限/熱更新狀態（版本身分另常駐
+    /// sheet 尾行）。授權健康一行消費引擎發布的
+    /// authorizationHealth（idle/冷啟動亦可見，
+    /// 不只偵測中 guidance）。
+    private var statusInfoSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(modelText)
+            Text(cameraAuthText)
+            if let healthText =
+                engine.authorizationHealthText {
+                Text(healthText)
+            }
+            Text(capabilityLimitText)
+            Text(hot.statusText)
+            // HotUpdateOutcome.userMessage：請更新 App/
+            // 內建介面可用等可行動文案常駐顯示。
+            Text(hot.outcomeUserMessage)
+        }
+        .font(.subheadline)
+        .foregroundStyle(PedNativeTheme.ink2)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     /// 多工相機不支援/啟用失敗（引擎公開狀態；啟用中
@@ -3890,7 +4330,7 @@ struct ContentView: View {
     /// anchor 本體使 chip 消失）。
     private var pipChipSuppressed: Bool {
         engine.webSettingsOpen || sceneCoverVisible
-            || webUILoadFailed || activeSheet == .pip
+            || webUILoadFailed || activeSheet != nil
     }
 
     /// chip 短文案依 phase + 多工支援/確認中/不浮起分流
@@ -3977,12 +4417,12 @@ struct ContentView: View {
                             && !engine.pipEnabled
                         ? "PiP 浮窗收起中，解除武裝完成後移除；之後切背景或鎖屏偵測暫停且無浮窗"
                         : engine.pipStatusText)
-                    // 寬上限 160 收斂左上遮擋：窄寬 320 下
-                    // 10+160+預覽124+20=314 不重疊；高跟隨
-                    // 動態字體。壓制時整體降 alpha（見
+                    // 寬/高封頂（88/56）收斂左上遮擋，
+                    // 控制 pill 讓位此寬；AX 不侵入 hero。
+                    // 壓制時整體降 alpha（見
                     // pipChipSuppressed），保留階層供武裝。
-                    .frame(width: min(pipChipWidth, 120),
-                           height: pipChipHeight)
+                    .frame(width: pipChipFrameWidth,
+                           height: pipChipFrameHeight)
                     .onAppear {
                         // 擷取真 anchor 本體供關開關後保留期
                         // 使用（關閉後 engine 回 placeholder）；
@@ -3998,10 +4438,9 @@ struct ContentView: View {
             Spacer()
         }
         .padding(.leading, 10)
-        // 與預覽小窗同高（safe area 起算 69；compact 橫向
-        // 小高度改 12 與 WebUI 頂部預留同步），左上不蓋右上
-        // 預覽、不蓋底部停止鈕。
-        .padding(.top, 12)
+        // 與控制 pill/預覽同列（safe+8），左上最小
+        // 指示不蓋右上預覽、不蓋底部停止鈕。
+        .padding(.top, 8)
         .opacity(pipChipSuppressed ? 0.18 : 0.92)
         .allowsHitTesting(false)
         .accessibilityHidden(pipChipSuppressed)
@@ -4047,6 +4486,24 @@ struct ContentView: View {
             && scenePhase == .active
     }
 
+    /// 操作列高同源推導（與 Web --actions-h fallback
+    /// 同公式：DT 倍率 body/17 封頂 1.5、直向容器
+    /// 66 起、橫向兩列 116 起）：sheetStopPill 位置
+    /// 引用此值 clamp 44–180，橫向不壓 actions。
+    /// Web 實測值（ResizeObserver 注入 --actions-h）
+    /// 若與公式不同，兩邊差距只影響 sheet 底距，
+    /// 緊急停止永遠在操作列上方。
+    private var actionsHeightEstimate: CGFloat {
+        let body = UIFontMetrics(forTextStyle: .body)
+            .scaledFont(for: .systemFont(ofSize: 17))
+            .pointSize
+        let dtActions = min(max(body / 17, 0.82), 1.5)
+        if verticalSizeClass == .compact {
+            return 116 + (dtActions - 1) * 48
+        }
+        return 66 + (dtActions - 1) * 36
+    }
+
     private var sheetStopPill: some View {
         VStack {
             Spacer()
@@ -4066,10 +4523,13 @@ struct ContentView: View {
                 .pedNativeCapsule(fill: PedNativeTheme.danger)
                 .accessibilityLabel("緊急停止偵測")
                 .accessibilityHint("偵測進行中；設定開啟中也可立即停止偵測")
+                .accessibilitySortPriority(10)
                 Spacer()
             }
             .padding(.leading, 12)
-            .padding(.bottom, 132)
+            .padding(.bottom,
+                     min(max(actionsHeightEstimate + 16,
+                             44), 180))
         }
     }
 
@@ -4084,7 +4544,8 @@ struct ContentView: View {
                 Text("降級理由（全部）：")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(PedNativeTheme.ink)
-                ForEach(degradedReasons, id: \.self) { reason in
+                ForEach(Array(degradedReasons.enumerated()),
+                        id: \.offset) { _, reason in
                     Text("• \(reason)")
                         .font(.subheadline)
                         .fixedSize(horizontal: false, vertical: true)
@@ -4098,11 +4559,11 @@ struct ContentView: View {
             // 解除武裝收窗（背景/鎖屏續跑中關閉即暫停）。
             // 車路開關排 PiP 長文案之前（第23項）：備援/
             // 遮罩下亦可先單獨關車路，不埋捲動區底部。
-            roadAheadToggleRow
+            roadAheadToggleRow()
             authorizationGuidanceView
-            pipToggleRow
-            arWallToggleRow
-            autoSpeedToggleRow
+            pipToggleRow()
+            arWallToggleRow()
+            autoSpeedToggleRow()
             Divider()
                 .background(PedNativeTheme.hairline)
             Text(modelText)
@@ -4218,7 +4679,7 @@ struct ContentView: View {
     /// 啟動/顯示介面永遠可見可按。
     private var sceneCover: some View {
         ZStack {
-            // 不透明氛圍底：凍結 WebUI 一點都透不出來
+            // 不透明淺灰底：凍結 WebUI 一點都透不出來
             PedNativeAtmosphere()
             VStack(spacing: 0) {
               ScrollView {
@@ -4261,14 +4722,14 @@ struct ContentView: View {
                 }
                 .foregroundStyle(PedNativeTheme.ink)
                 .padding(.horizontal, 20)
-                .padding(.top, showPiPAnchor ? 12 + pipChipHeight + 16 : 24) // 預留 chip 列不重疊
+                .padding(.top, showPiPAnchor ? 8 + pipChipFrameHeight + 16 : 24) // 預留 chip 列不重疊
               }
               VStack(spacing: 12) {
                     channelReopenButtons
                     runStopButton
                     Button {
                         // 未偵測時明確選擇看介面才解除（橫幅誠實
-                        // 顯示尚未開始、原生狀態條常駐）；偵測中
+                        // 顯示尚未開始、控制 pill 常駐）；偵測中
                         // 只有首個新鮮幀已確認才可解除，未確認前
                         // 按鈕停用，不露出切出前殘留的綠色畫面。
                         coverAwaitingFreshSinceUptime = nil
@@ -4314,7 +4775,7 @@ struct ContentView: View {
     /// 重新載入介面都在原生完成。恢復成功（ready）後自動消失。
     private var fallback: some View {
         ZStack {
-            // 不透明氛圍底：凍結 WebUI 一點都透不出來
+            // 不透明淺灰底：凍結 WebUI 一點都透不出來
             PedNativeAtmosphere()
             VStack(spacing: 0) {
               ScrollView {
@@ -4392,7 +4853,7 @@ struct ContentView: View {
                 }
                 .foregroundStyle(PedNativeTheme.ink)
                 .padding(.horizontal, 20)
-                .padding(.top, showPiPAnchor ? 12 + pipChipHeight + 16 : 24) // 預留 chip 列不重疊
+                .padding(.top, showPiPAnchor ? 8 + pipChipFrameHeight + 16 : 24) // 預留 chip 列不重疊
               }
               /* 操作按鈕固定在捲動區外：橫幅/巨字再長、小螢幕/橫向時
                  停止與重新載入永遠可見可按，不必先捲動找按鈕。 */
@@ -4453,33 +4914,6 @@ struct ContentView: View {
         .accessibilityElement(children: .contain)
     }
 
-    /// 未偵測診斷 log sheet（既有面板原樣呈現：版號身分
-    /// + 死因/ready/ack/log/複製/分享/清除）；只在未偵測
-    /// 時由狀態條開啟，不會蓋住偵測中停止鈕。
-    private var diagControlSheet: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                Text(hot.versionIdentityText(engine: engine))
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(PedNativeTheme.ink)
-                    .fixedSize(horizontal: false, vertical: true)
-                webDiagnosticsPanel
-                Button {
-                    activeSheet = nil
-                } label: {
-                    Text("完成")
-                        .font(.headline)
-                        .frame(maxWidth: .infinity, minHeight: 50)
-                }
-                .foregroundStyle(PedNativeTheme.ink)
-                .pedNativeCapsule(fill: PedNativeTheme.well)
-            }
-            .padding(20)
-        }
-        .background(PedNativeTheme.canvas)
-        .presentationDetents([.medium, .large])
-    }
-
     /// 診斷 log 面板：死因/content rule 錯誤/document URL/
     /// ready/ack 狀態 + 最近 log 行，附複製/分享按鈕回報定位。
     private var webDiagnosticsPanel: some View {
@@ -4498,9 +4932,61 @@ struct ContentView: View {
                 Text(line)
                     .font(.caption.monospaced())
             }
+            // 匯出先預覽確認（Q8）：預設最小匯出，
+            // 車路 map 行/摘要/document URL 逐項開啟，
+            // 改選項即取消先前預覽確認，複製/分享
+            // 預覽前停用。
+            Text("匯出範圍（預設最小）")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(PedNativeTheme.ink)
+            Toggle(isOn: Binding(
+                get: { diagExportOptions.includeMapLines },
+                set: { diagExportOptions.includeMapLines = $0
+                    diagExportPreviewConfirmed = false })) {
+                Text("含車路 map 行（可推移動軌跡）")
+            }
+            .frame(minHeight: 44)
+            Toggle(isOn: Binding(
+                get: { diagExportOptions.includeRoadSummary },
+                set: { diagExportOptions.includeRoadSummary = $0
+                    diagExportPreviewConfirmed = false })) {
+                Text("含前方車路摘要")
+            }
+            .frame(minHeight: 44)
+            Toggle(isOn: Binding(
+                get: { diagExportOptions.includeDocumentURL },
+                set: { diagExportOptions.includeDocumentURL = $0
+                    diagExportPreviewConfirmed = false })) {
+                Text("含 document URL（App container 路徑）")
+            }
+            .frame(minHeight: 44)
+            Button {
+                diagExportPreviewConfirmed = true
+            } label: {
+                Text(diagExportPreviewConfirmed
+                     ? "已預覽匯出範圍" : "預覽匯出範圍")
+                    .font(.headline)
+                    .frame(maxWidth: .infinity, minHeight: 50)
+            }
+            .foregroundStyle(PedNativeTheme.ink)
+            .pedNativeCapsule(fill: PedNativeTheme.well)
+            .accessibilityHint(
+                "顯示將匯出的欄位與摘要，確認後才可複製或分享")
+            if diagExportPreviewConfirmed {
+                ForEach(Array(webDiag.exportPreview(
+                    options: diagExportOptions).enumerated()),
+                        id: \.offset) { _, field in
+                    Text("\(field.included ? "✓ 包含" : "✕ 不含")"
+                        + " \(field.name)：\(field.summary)")
+                        .fixedSize(horizontal: false,
+                                   vertical: true)
+                }
+            } else {
+                Text("複製/分享前請先預覽匯出範圍。")
+            }
             HStack(spacing: 12) {
                 Button {
-                    UIPasteboard.general.setItems([["public.utf8-plain-text": webDiag.exportText()]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(3600)])
+                    UIPasteboard.general.setItems([["public.utf8-plain-text": webDiag.exportText(options: diagExportOptions)]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(3600)])
                     logCopied = true
                 } label: {
                     Text(logCopied ? "已複製 log" : "複製 log")
@@ -4509,27 +4995,30 @@ struct ContentView: View {
                 }
                 .foregroundStyle(PedNativeTheme.ink)
                 .pedNativeCapsule(fill: PedNativeTheme.glassOverWeb)
-                ShareLink(item: webDiag.exportText()) {
+                .disabled(!diagExportPreviewConfirmed)
+                .opacity(diagExportPreviewConfirmed ? 1 : 0.45)
+                ShareLink(item: webDiag.exportText(
+                    options: diagExportOptions)) {
                     // 偵測中分享 sheet 會蓋停止鈕：停用並明示先停止
-
                     Text("分享 log")
                         .font(.headline)
                         .frame(maxWidth: .infinity, minHeight: 50)
                 }
                 .foregroundStyle(PedNativeTheme.ink)
                 .pedNativeCapsule(fill: PedNativeTheme.glassOverWeb)
-                .disabled(engine.isRunning)
+                .disabled(engine.isRunning
+                          || !diagExportPreviewConfirmed)
+                .opacity(engine.isRunning
+                         || !diagExportPreviewConfirmed
+                         ? 0.45 : 1)
                 .accessibilityHint(engine.isRunning
-                    ? "偵測中請先停止再分享 log" : "分享完整診斷 log")
+                    ? "偵測中請先停止再分享 log"
+                    : diagExportPreviewConfirmed
+                    ? "分享已預覽範圍的診斷 log"
+                    : "請先預覽匯出範圍")
             }
             Button {
-                // clearAll 回傳快照檔是否確認刪除，失敗
-                // 同步寫入 webDiag.clearError 供下方浮現：
-                // 不可假裝已清，舊 log 可能於重新啟動後
-                // 還原，須明示並可重試。
-                if webDiag.clearAll() {
-                    logCopied = false
-                }
+                showDiagPurgeConfirm = true
             } label: {
                 Text("清除 log")
                     .font(.headline)
@@ -4538,6 +5027,40 @@ struct ContentView: View {
             .foregroundStyle(PedNativeTheme.ink)
             .pedNativeCapsule(fill: PedNativeTheme.glassOverWeb)
             .accessibilityHint("立即清除全部診斷 log 與保存的快照，無法復原；清除已存設定不會清除診斷 log")
+            .confirmationDialog(
+                "清除全部診斷 log？",
+                isPresented: $showDiagPurgeConfirm,
+                titleVisibility: .visible) {
+                Button("清除 log", role: .destructive) {
+                    // purgeDiagnostics 逐 store 回報：
+                    // 快照/記憶體 map/verifyDiag 各自
+                    // 結果＋OSLog 不可刪揭露，不假裝全清。
+                    let report = webDiag.purgeDiagnostics()
+                    diagPurgeReportText =
+                        "清除結果：快照檔"
+                        + (report.snapshotDeleted
+                           ? "已刪除" : "刪除失敗")
+                        + "；記憶體車路診斷"
+                        + (report.memoryMapCleared
+                           ? "已清除" : "未完全清除")
+                        + "；熱更新驗證診斷"
+                        + (report.verifyDiagCleared
+                           ? "已清除" : "未完全清除")
+                        + "。\(report.osLogNote)"
+                    if report.snapshotDeleted {
+                        logCopied = false
+                    }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("清除快照檔、記憶體車路診斷與熱更新驗證診斷，無法復原。系統 OSLog 既有事件無法由 App 刪除。")
+            }
+            if let diagPurgeReportText {
+                Text(diagPurgeReportText)
+                    .font(.footnote.weight(.semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.updatesFrequently)
+            }
             if let clearError = webDiag.clearError {
                 Text("清除 log 失敗：\(clearError)")
                     .font(.footnote.weight(.semibold))

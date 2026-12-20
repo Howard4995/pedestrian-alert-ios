@@ -38,7 +38,7 @@
 - .app 頂層 allowlist：未列名檔案/目錄（嵌入 framework、plug-in、
   熱更新殘留）一律拒，不靠黑名單猜
 """
-import json, plistlib, re, stat, struct, sys, zipfile
+import hashlib, json, plistlib, re, stat, struct, sys, zipfile
 from pathlib import Path
 
 MIN_IPA_BYTES = 5_000_000
@@ -183,6 +183,113 @@ def mlmodelc_errors(infos: dict, base: str, weight_min: int) -> list:
     return [f"missing model definition in {base} "
             "(neither model.mil, pipeline model0/model.mil, "
             "nor model.espresso.net)"]
+
+
+
+# .mlmodelc 內允許的相對路徑形狀（廉價子集）：定義/權重/
+# coremldata 以外多餘檔案（植入腳本/第二份權重）一律拒。
+MLMODELC_ALLOWED_PATTERNS = [
+    re.compile(r"^coremldata\.bin$"),
+    re.compile(r"^model\.mil$"),
+    re.compile(r"^weights/[^/]+\.bin$"),
+    re.compile(r"^model0/model\.mil$"),
+    re.compile(r"^model0/weights/[^/]+\.bin$"),
+    re.compile(r"^model0/coremldata\.bin$"),
+    re.compile(r"^model1/coremldata\.bin$"),
+    re.compile(r"^model1/model\.mil$"),
+    re.compile(r"^model1/weights/[^/]+\.bin$"),
+    re.compile(r"^model\.espresso\.(net|shape|weights)$"),
+    re.compile(r"^analytics/coremldata\.bin$"),
+    re.compile(r"^model[01]/analytics/coremldata\.bin$"),
+]
+
+
+def mlmodelc_extra_errors(names, prefix: str) -> list:
+    """每個 .mlmodelc 內多餘檔案檢查（allowlist 形狀）。"""
+    errs = []
+    for mlmodelc in MLMODELC_WEIGHT_MIN:
+        base = prefix + mlmodelc + "/"
+        for n in names:
+            if not n.startswith(base) or n == base:
+                continue
+            rel = n[len(base):]
+            if rel.endswith("/"):
+                continue
+            if not any(pat.match(rel)
+                       for pat in MLMODELC_ALLOWED_PATTERNS):
+                errs.append(
+                    f"unexpected file inside {mlmodelc}: {rel} "
+                    "(mlmodelc allowlist; extra payload must "
+                    "not ride inside a compiled model)")
+    return errs
+
+
+def webui_hash_errors(zf, infos, prefix: str,
+                      webui_dir=None) -> list:
+    """IPA 內 WebUI 三檔 + version.json 須與 repo WebUI
+    逐位元組相同（hash 比對）：打包時 WebUI 被換舊/混版
+    在此紅。repo WebUI 不在旁（獨立驗 IPA）時回一筆
+    unverified 錯誤而非假綠——呼叫端在 repo 內跑必有。"""
+    if webui_dir is None:
+        webui_dir = Path(__file__).resolve().parent.parent / "WebUI"
+    errs = []
+    for name in sorted(WEBUI_ALLOWED):
+        repo_file = webui_dir / name
+        info = infos.get(prefix + "WebUI/" + name)
+        if info is None:
+            continue  # 缺檔已由 required 檢查報錯
+        if not repo_file.is_file():
+            errs.append(
+                f"WebUI/{name} hash unverified: repo copy "
+                f"missing at {repo_file}")
+            continue
+        ipa_hash = hashlib.sha256(
+            zf.read(info.filename)).hexdigest()
+        repo_hash = hashlib.sha256(
+            repo_file.read_bytes()).hexdigest()
+        if ipa_hash != repo_hash:
+            errs.append(
+                f"IPA WebUI/{name} sha256 != repo WebUI/{name} "
+                "(bundled UI drifted from source at pack time)")
+    return errs
+
+
+def privacy_info_errors(zf, infos, prefix: str,
+                        source=None) -> list:
+    """PrivacyInfo.xcprivacy 須可解析且與 repo ci/ 來源
+    逐位元組相同；Assets.car 須非空且具 BOMStore magic
+    （廉價子集，擋空檔/文字冒充 icon 資產）。"""
+    errs = []
+    info = infos.get(prefix + "PrivacyInfo.xcprivacy")
+    if info is not None and info.file_size:
+        data = zf.read(info.filename)
+        try:
+            plistlib.loads(data)
+        except Exception as exc:
+            errs.append(
+                f"PrivacyInfo.xcprivacy unparseable: {exc}")
+        if source is None:
+            source = (Path(__file__).resolve().parent
+                      / "PrivacyInfo.xcprivacy")
+        if not source.is_file():
+            errs.append(
+                "PrivacyInfo.xcprivacy unverified: repo source "
+                f"missing at {source}")
+        elif hashlib.sha256(data).hexdigest() != \
+                hashlib.sha256(source.read_bytes()).hexdigest():
+            errs.append(
+                "IPA PrivacyInfo.xcprivacy != ci/PrivacyInfo"
+                ".xcprivacy (privacy declaration drifted)")
+    assets = infos.get(prefix + "Assets.car")
+    if assets is not None and assets.file_size:
+        with zf.open(assets.filename) as fh:
+            head = fh.read(8)
+        # Assets.car 為 BOMStore，magic "BOMStore"。
+        if head != b"BOMStore":
+            errs.append(
+                "Assets.car missing BOMStore magic "
+                f"(head={head!r}); not a compiled asset catalog")
+    return errs
 
 
 def main() -> int:
@@ -385,6 +492,9 @@ def main() -> int:
     for mlmodelc, weight_min in MLMODELC_WEIGHT_MIN.items():
         errors += mlmodelc_errors(
             infos, prefix + mlmodelc + "/", weight_min)
+    errors += mlmodelc_extra_errors(names, prefix)
+    errors += webui_hash_errors(zf, infos, prefix)
+    errors += privacy_info_errors(zf, infos, prefix)
     if errors:
         for err in errors:
             print(f"::error::IPA structure: {err}")

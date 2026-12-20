@@ -143,6 +143,8 @@ struct WarningHysteresis {
     private(set) var consecutiveSeen: Int = 0
     private(set) var missedFrames: Int = 0
     private(set) var active: Bool = false
+    private var lastSeenCaptureT: TimeInterval?
+    private var generation: Int = 0
 
     /// 本幀有偵測到。回傳警告是否啟動。
     @discardableResult
@@ -154,6 +156,33 @@ struct WarningHysteresis {
             active = true
         }
         return active
+    }
+
+    /// distinct captureT 版：同圖重送不增連續計數；
+    /// generation 切換（模型/backend/path）重置狀態，
+    /// 舊確認不沿用到新模型。
+    @discardableResult
+    mutating func observeSeen(triggerFrames: Int,
+                              immediate: Bool,
+                              captureT: TimeInterval,
+                              generation: Int) -> Bool {
+        if generation != self.generation {
+            reset(generation: generation)
+        }
+        guard captureT.isFinite,
+              lastSeenCaptureT.map({ captureT > $0 }) ?? true
+        else { return active }
+        lastSeenCaptureT = captureT
+        return observeSeen(triggerFrames: triggerFrames,
+                           immediate: immediate)
+    }
+
+    mutating func reset(generation: Int) {
+        self.generation = generation
+        consecutiveSeen = 0
+        missedFrames = 0
+        active = false
+        lastSeenCaptureT = nil
     }
 
     /// 本幀未偵測到（evaluable 幀才呼叫；不可評估幀不增不減）。
@@ -197,4 +226,125 @@ struct DistanceMovingAverage {
     }
 
     mutating func reset() { window.removeAll() }
+}
+
+/// IoS/IoU 關聯政策（provisional 與 track 共用判定）：
+/// IoS（交集/較小框）只准同 fine label + 面積比合理 +
+/// 中心接近；同 superclass 異 fine label 只看 IoU；
+/// 跨類別不靠 containment 搶 track（person 嵌 bicycle
+/// 框、孩童嵌成人框皆保留各自 track）。
+enum TrackAssociationPolicy {
+    static func iou(_ a: CGRect, _ b: CGRect) -> Double {
+        let inter = a.intersection(b)
+        guard !inter.isNull, inter.width > 0,
+              inter.height > 0 else { return 0 }
+        let ia = Double(inter.width * inter.height)
+        let union = Double(a.width * a.height
+                           + b.width * b.height) - ia
+        return union > 0 ? ia / union : 0
+    }
+    static func ios(_ a: CGRect, _ b: CGRect) -> Double {
+        let inter = a.intersection(b)
+        guard !inter.isNull, inter.width > 0,
+              inter.height > 0 else { return 0 }
+        let smaller = min(Double(a.width * a.height),
+                          Double(b.width * b.height))
+        return smaller > 0
+            ? Double(inter.width * inter.height) / smaller : 0
+    }
+    /// 關聯分數（nil = 不可關聯）：IoU 為主；IoS 折減
+    /// 只在同 fine label、面積比 ≥0.35、中心距 ≤0.12。
+    static func associationScore(
+        trackBox: CGRect, trackFineLabel: String,
+        trackSuperClass: SuperClass,
+        detection: Detection) -> Double? {
+        let areaTrack = Double(trackBox.width * trackBox.height)
+        let areaDet = Double(detection.bbox.width
+                             * detection.bbox.height)
+        guard areaTrack > 0, areaDet > 0 else { return nil }
+        let areaRatio = min(areaTrack, areaDet)
+            / max(areaTrack, areaDet)
+        let centerDist = hypot(
+            Double(trackBox.midX - detection.bbox.midX),
+            Double(trackBox.midY - detection.bbox.midY))
+        let iouValue = iou(trackBox, detection.bbox)
+        let sameFine = Detector.canonicalLabel(trackFineLabel)
+            == Detector.canonicalLabel(detection.fineLabel)
+        if sameFine {
+            if iouValue > 0 { return iouValue }
+            let iosValue = ios(trackBox, detection.bbox)
+            if iosValue >= 0.5, areaRatio >= 0.35,
+               centerDist <= 0.12 {
+                return iosValue * 0.8
+            }
+            return nil
+        }
+        if trackSuperClass == detection.superClass {
+            return iouValue >= 0.5 ? iouValue : nil
+        }
+        // 跨類別：近乎同框才可關聯（同物跨標籤），
+        // containment 本身不算。
+        return iouValue >= 0.85 && areaRatio >= 0.8
+            && centerDist <= 0.05 ? iouValue : nil
+    }
+}
+
+/// 車輛遲滯豁免政策（provisional/track 共用）：走廊內
+/// + 距離/TTC 門檻 + closing/growing 證據 + 信心足夠
+/// 才 immediate；停放 bicycle/car（無 closing/growing
+/// 且非 tooClose）不豁免，走正常連續幀觸發。
+enum VehicleHysteresisPolicy {
+    static func immediate(
+        fineLabel: String, superClass: SuperClass,
+        inCorridor: Bool, distanceM: Double?,
+        ttcSeconds: Double?, closing: Bool, growing: Bool,
+        confidence: Float, enterThreshold: Float,
+        tooClose: Bool, dangerDistanceM: Double = 1.2,
+        dangerTTCSeconds: Double = 1.5) -> Bool {
+        guard inCorridor, confidence >= enterThreshold
+        else { return false }
+        if tooClose { return true }
+        guard superClass == .vehicle else {
+            return (distanceM.map { $0 <= dangerDistanceM }
+                    ?? false)
+                || (ttcSeconds.map { $0 <= dangerTTCSeconds }
+                    ?? false)
+        }
+        let near = (distanceM.map { $0 <= dangerDistanceM }
+                    ?? false)
+            || (ttcSeconds.map { $0 <= dangerTTCSeconds }
+                ?? false)
+        return near && (closing || growing)
+    }
+}
+
+/// 確認只認 distinct captureT：同圖重掃/重送不灌確認
+/// 計數；generation 切換重置（模型/backend/path 變更
+/// 後舊確認不沿用）。
+struct DistinctCaptureConfirmation {
+    private(set) var count: Int = 0
+    private(set) var lastCaptureT: TimeInterval?
+    private(set) var generation: Int = 0
+    /// 登記一張圖；回傳是否為新的 distinct captureT
+    /// （同/舊時間戳回 false 不計數）。
+    @discardableResult
+    mutating func register(captureT: TimeInterval,
+                           generation: Int) -> Bool {
+        if generation != self.generation {
+            self.generation = generation
+            count = 0
+            lastCaptureT = nil
+        }
+        guard captureT.isFinite,
+              lastCaptureT.map({ captureT > $0 }) ?? true
+        else { return false }
+        lastCaptureT = captureT
+        count += 1
+        return true
+    }
+    mutating func reset(generation: Int) {
+        self.generation = generation
+        count = 0
+        lastCaptureT = nil
+    }
 }

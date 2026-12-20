@@ -7,11 +7,12 @@
 <!-- 顯示層 only：無網路、無模型、無警告邏輯。
      狀態由原生 bridge 推送（PedestrianUI.render），按鈕事件回傳原生。
      CSP 鎖死遠端載入；熱更新包只能換 index.html/style.css/bridge.js 三檔。
-     版面結構（DESIGN.md Native）：scenic 氛圍底（style.css 以
-     tokens.css --atmosphere-scenic 畫在 body/.wrap）→ hero 區塊
-     （toolbar context pill＋eyebrow＋最近障礙物大字，坐在氛圍上、
-     不包面板）→ banner 警告句 → 鳥瞰圖 clear-glass 面板 →
-     浮動膠囊操作列；設定為玻璃 sheet，內含玻璃清單面板。
+     版面結構（UI 改版共識）：全版淺灰底 #E8E8E6（無氛圍
+     漸層）→ 原生控制 pill 列預留（--chrome-h 實測）→ 提示區
+     prompt-zone（hero 最近障礙物大字＋banner 警告句，
+     無框直接寫灰底，高度容納擴張預覽）→ 大雷達 bevWrap
+     全寬吃剩餘高 → 底部操作列入流貼底；設定為 sheet，
+     內含「背景與車路（原生控制）」入口（開關只在原生）。
      ⚠ bridge 契約：bridge.js 會整串覆寫 #banner/#globalBanner/
      #bevWrap/#nearestCard/#btnStart/#btnMute 的 className，
      這幾個元素不要加裝飾 class（會被洗掉），樣式請用 ID 或
@@ -31,7 +32,13 @@
     <p>正在準備介面，請稍候</p>
   </div>
 
-  <div class="global-banner" id="globalBanner" aria-hidden="true"></div>
+  <!-- intent/global 入流堆疊 .top-stack：global 上、
+       intent 下，不 absolute 同區互蓋；整疊在原生
+       pill 列之下，sheet 開時 pill 不被 global 蓋。 -->
+  <div class="top-stack">
+    <div class="global-banner" id="globalBanner" aria-hidden="true"></div>
+    <div class="intent-notice" id="intentNotice" role="status" aria-live="polite"></div>
+  </div>
   <div class="sr-only" id="liveAlert" aria-live="assertive" aria-atomic="true"></div>
   <div class="sr-only" id="liveStatus" aria-live="polite" aria-atomic="true"></div>
   <!-- 前方車路專用 polite live region：車路膠囊只畫在 canvas，
@@ -39,7 +46,10 @@
        （bridge.js announceRoad，display-only 不升級 assertive） -->
   <div class="sr-only" id="liveRoad" aria-live="polite" aria-atomic="true"></div>
 
-  <!-- Hero：大字坐在氛圍上（不包玻璃面板）；eyebrow 與
+  <!-- 提示區：hero＋banner 無框直接寫灰底；預覽開啟時
+       高度容納擴張預覽、右側讓位，雷達在其下。 -->
+  <div class="prompt-zone">
+  <!-- Hero：大字直接寫灰底（不包面板）；eyebrow 與
        nearestCard 的 aria-label 重複，故對輔助科技隱藏。 -->
   <header class="hero inert-target">
     <div class="toolbar">
@@ -51,8 +61,10 @@
     </section>
   </header>
 
-  <!-- 警告句（hero 的 statement）：bridge 覆寫 className，勿加 class -->
+  <!-- 警告句：無框、danger/caution 左色條＋⚠＋字重；
+       bridge 覆寫 className，勿加 class -->
   <div class="banner inert-target" id="banner" aria-hidden="true"></div>
+  </div>
 
   <!-- 鳥瞰圖面板：hero 下第一塊面板，用 clear glass（--glass-clear）；
        bridge 會覆寫 className，樣式用 #bevWrap/.bev-wrap -->
@@ -66,10 +78,12 @@
       <p id="idleTiltText">按下方「啟動鏡頭」，把手機舉到平常滑手機的姿勢，後鏡頭朝向斜前方路面。</p>
       <p class="limits">原型限制：部分障礙物仍可能認不出，細桿在遠處可能漏檢。距離未校準前僅供參考。輔助警告，不能取代自己看路。</p>
       <p id="idlePermText">影像不上傳；若前方車路開啟，偵測中查詢座標會送至 Overpass（見設定說明）。載入失敗會誠實顯示未就緒。</p>
+      <p>已開啟的持久開關（前方車路、PiP、自動步速、AR 牆面）狀態顯示在上方「控制」pill，點按可開原生控制面板調整。</p>
       <p class="ver" id="idleVer">介面 · 熱更新已部署（簽章驗證後套用）</p>
     </div>
     <div class="tilt-overlay" id="tiltOverlay" aria-hidden="true"></div>
     <div class="speed-chip" id="speedChip" role="img" aria-label="走路速度">步速 —</div>
+    <div class="bev-low-note" aria-hidden="true">雷達高度不足：遠區標籤已隱藏，只看近區；6–10m 未偵測，不代表安全</div>
   </section>
 
   <div class="actions floating-actions inert-target" role="group" aria-label="主要操作">
@@ -82,8 +96,6 @@
     <span class="sr-only" id="settingsHint">開啟設定</span>
   </div>
 
-  <div class="intent-notice" id="intentNotice" role="status" aria-live="polite"></div>
-
   <button type="button" class="backdrop" id="sheetBackdrop" tabindex="-1" aria-hidden="true" aria-label="關閉設定"></button>
   <div class="sheet glass-sheet" id="settingsSheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
     <div class="sheet-grabber" aria-hidden="true"></div>
@@ -91,6 +103,11 @@
       <span><button type="button" class="sheet-stop" id="btnSheetStop" aria-describedby="sheetStopHint">停止</button>
       <span class="sr-only" id="sheetStopHint">立即停止偵測並關閉設定</span>
       <button type="button" class="close" id="btnCloseSettings">完成</button></span></h2>
+    <button type="button" class="native-control-entry" id="btnNativeControl" aria-haspopup="dialog" aria-describedby="nativeControlHint">
+      <span class="native-control-main">背景與車路（原生控制）<span class="native-control-sub" id="nativeControlSub">前方車路、PiP、自動步速、深度與 AR 在原生面板開關</span></span>
+      <span class="native-control-chevron" aria-hidden="true">›</span>
+    </button>
+    <span class="sr-only" id="nativeControlHint">開啟原生控制面板，可關閉前方車路或 PiP，不需停止偵測；開關狀態以原生面板為準。點按後若原生面板未開啟，代表訊息未送達，請再點一次</span>
     <div class="sheet-group glass-panel">
       <h3 class="panel-label">權限與模型</h3>
     <div class="model-box list-rows" id="permBox" aria-label="權限狀態">
@@ -150,7 +167,7 @@
     </div>
     </div>
     <div class="sheet-group glass-panel">
-      <h3 class="panel-label">狀態與除錯</h3>
+      <h3 class="panel-label">狀態與診斷</h3>
       <div class="statusbar stamps">
         <span class="pill"><span class="dot" id="dotModel"></span>模型 <b id="modelState">未載入</b></span>
         <span class="pill"><span class="dot" id="dotCam"></span>鏡頭 <b id="camState">未開啟</b></span>
@@ -206,10 +223,13 @@
       </details>
     </div>
     <div class="settings-notice" id="settingsNotice" role="status" aria-live="polite"></div>
-    <div class="model-actions">
-        <button id="btnClearSettings" type="button" aria-describedby="clearSettingsHint">清除已存設定</button>
+    <details class="clear-settings-confirm">
+      <summary>清除已存設定（需確認）</summary>
+      <div class="hint hint-block-sm" id="clearSettingsHint">清除後實際重置值：預覽小窗開、警告聲音開、震動開、深度輔助開、深度模型 YOLO26n-depth；PiP 浮窗關、AR 牆面關、自動步速關、前方車路關；手持高度 1.10 公尺、長邊視野角 60°、步速 1.4 公尺/秒、深度尺度 1.00 倍、傾角偏差 0，並撤銷幾何與深度校準。清除設定不會清除診斷 log，診斷 log 請於原生控制面板以「清除 log」清除。偵測中不可清除；展開本區後再點下方按鈕才會送出清除。</div>
+      <div class="model-actions">
+        <button id="btnClearSettings" type="button" aria-describedby="clearSettingsHint">確認清除已存設定</button>
       </div>
-      <div class="hint hint-block-sm" id="clearSettingsHint">清除已存設定會把深度模型重置為 YOLO26n-depth（預設），關閉自動步速與前方車路（保存的開關狀態一併重置為關），關閉預覽小窗（PiP）與 AR 牆面顯示，並撤銷幾何與深度校準、還原其他設定。</div>
+    </details>
       <div class="ver-box ver-box-spaced" id="verBox">介面：WebUI 三檔 · 熱更新已部署 · 警告決策在原生，介面只顯示</div>
     </div>
   </div>
