@@ -86,6 +86,7 @@ targets:
       - sdk: Combine.framework         # WarningEngine 狀態發布
       - sdk: CoreGraphics.framework
       - sdk: CoreHaptics.framework     # 方向性震動
+      - sdk: CoreLocation.framework    # GPS 步速（自動步速開關，預設關）
       - sdk: CoreML.framework          # YOLO26n / depth 模型
       - sdk: CoreMedia.framework       # CMSampleBuffer 時間戳
       - sdk: CoreMotion.framework      # 陀螺儀傾角/側傾
@@ -120,6 +121,8 @@ targets:
         # 開啟時背景/鎖屏浮窗預覽續跑；須與 App/Info.plist
         # 片段逐值一致（CI 斷言）。
         NSCameraUsageDescription: 行走時用後鏡頭偵測前方障礙物並警告；開啟 PiP 浮窗時，切到背景或鎖屏後仍可能用後鏡頭在浮窗顯示預覽並繼續偵測。影像只在本機處理，不上傳。
+        NSLocationWhenInUseUsageDescription: 偵測期間估計你的步行速度以調整警告時機；只使用速度數值在本機計算，不儲存或上傳位置與軌跡。
+        NSMotionUsageDescription: 偵測期間用步態感測估計步行速度以調整警告時機；只在本機計算，不儲存或上傳。
         # audio 供背景/浮窗期間警告音與暫停提示音播放（非
         # 錄音/音樂，PiP 關閉仍宣告，聲震依通道開關/靜音/
         # 可用性）；voip 供 PiP 視訊預覽浮窗（運行時開關、

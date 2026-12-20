@@ -563,6 +563,40 @@ final class WarningEngine: ObservableObject {
     @Published var arWallEnabled: Bool = false {
         didSet { UserDefaults.standard.set(arWallEnabled, forKey: "arWallEnabled") }
     }
+    /// 自動步速（GPS Doppler＋步態融合，預設關、持久化）：
+    /// 開啟當下才請求定位授權；偵測期間量測步速，警告用
+    /// effWalk=max(設定步速, 融合警告速度) 只提前不延後，
+    /// 失效回設定步速。只取速度在本機算，不存座標/軌跡。
+    @Published var autoSpeedEnabled: Bool = false {
+        didSet {
+            UserDefaults.standard.set(autoSpeedEnabled,
+                                      forKey: "autoSpeedEnabled")
+            guard autoSpeedEnabled != oldValue else { return }
+            if autoSpeedEnabled {
+                speedFusion.requestAuthorizationIfNeeded()
+                if isRunning { speedFusion.start() }
+            } else {
+                speedFusion.stop()
+                measuredSpeedMps = nil
+                speedWarningMps = nil
+                speedStatusText = "自動步速：關閉（使用設定步速）"
+                refreshSettingsSnapshot()
+            }
+        }
+    }
+    @Published private(set) var speedStatusText =
+        "自動步速：關閉（使用設定步速）"
+    @Published private(set) var measuredSpeedMps: Double?
+    private var speedWarningMps: Double?
+    private var speedEstimateUptime: TimeInterval = -1e9
+    private let speedFusion = SpeedFusionProvider()
+    /// 警告用有效步速：融合只能抬升、不能壓低（fail-safe）。
+    var effectiveWalkSpeed: Double {
+        guard autoSpeedEnabled, let w = speedWarningMps,
+              ProcessInfo.processInfo.systemUptime
+                - speedEstimateUptime <= 4.0 else { return walkSpeed }
+        return min(max(walkSpeed, w), 2.6)
+    }
     /// 深度模型選擇（並存切換、持久化）：預設 YOLO26n-depth
     /// （metric、含下載版）；DepthAnythingV2 為相對深度經
     /// 地面錨定、永遠降級。偵測中切換下次啟動生效，閒置
@@ -1540,7 +1574,7 @@ final class WarningEngine: ObservableObject {
             scaleCalibrated: depthScaleCalibrated,
             scaleCalibratedModelVersion: depthScaleCalibratedModelVersion,
             geometryCalibrated: effectiveGeometryCalibrated,
-            tiltBias: tiltBiasDeg, walk: walkSpeed,
+            tiltBias: tiltBiasDeg, walk: effectiveWalkSpeed,
             depthOn: depthOn, hot: hotParameters,
             fovKnowledge: currentFovKnowledge,
             calibration: geometryCalibrationRecord,
@@ -1716,6 +1750,25 @@ final class WarningEngine: ObservableObject {
         depthBackend = DepthEstimator.Backend(
             rawValue: d.object(forKey: "depthBackend") as? String ?? "")
             ?? .yolo26Depth
+        autoSpeedEnabled = d.object(forKey: "autoSpeedEnabled")
+            as? Bool ?? false
+        speedFusion.onEstimate = { [weak self] estimate in
+            guard let self else { return }
+            self.measuredSpeedMps = estimate?.speedMps
+            self.speedWarningMps = estimate?.warningSpeedMps
+            self.speedEstimateUptime =
+                estimate?.updatedUptime ?? -1e9
+            // 輕量刷新快照 walk，不走 saveSettings
+            // （不可 bump generation/清 tracking）。
+            self.refreshSettingsSnapshot()
+        }
+        speedFusion.onStatus = { [weak self] text in
+            guard let self, self.autoSpeedEnabled else { return }
+            self.speedStatusText = text
+        }
+        if autoSpeedEnabled {
+            speedStatusText = "自動步速：偵測啟動後量測（GPS＋步態）"
+        }
         refreshSettingsSnapshot()
         // 生命週期 fail-closed 觀察者在 init 就裝（不依賴
         // ContentView 掛載/scenePhase）：inactive 暫停、
@@ -1866,6 +1919,7 @@ final class WarningEngine: ObservableObject {
         // 關）didSet 不觸發，殘留 phase 在此強制清理。
         pipEnabled = false
         arWallEnabled = false
+        autoSpeedEnabled = false
         depthBackend = .yolo26Depth
         forceClearPiPState()
         // 清設定含撤銷校準宣稱：depthScale 本來就是 1.0 時
@@ -2389,6 +2443,7 @@ final class WarningEngine: ObservableObject {
                              nearestDistance: "", nearestSub: "等待偵測結果",
                              gateReady: false, modeLabel: "啟動中")
         startMotion()
+        if autoSpeedEnabled { speedFusion.start() }
         // PiP 開啟時在 camera.start() 前先送多工相機啟用
         // （camera queue 串行，旗標在 startRunning 前套用，
         // 無運行中切換的串流重啟空窗）；completion 回報
@@ -2693,6 +2748,7 @@ final class WarningEngine: ObservableObject {
         // 清 armed 洩漏、背景保留路徑 refresh 暫停卡片），
         // failed/dismissed 文案保留。
         guard isRunning else {
+            speedFusion.stop()
             // 未在跑重複 stop 亦清姿態：殘留樣本/tilt 不可
             // 在下次快速 start 冒充新姿態（start 另再清一次）。
             pipBackgroundContinuationActive = false
@@ -2711,6 +2767,7 @@ final class WarningEngine: ObservableObject {
         bumpGeneration()   // P0 #7：在途舊幀不可在 stop/restart 後發布
         abandonInferenceForSessionChange()   // 在途推論放棄換新 queue
         pipBackgroundContinuationActive = false
+        speedFusion.stop()
         arWall.stop()
         arWallDistanceM = nil
         arWallDangerActive = false
@@ -7347,7 +7404,7 @@ final class WarningEngine: ObservableObject {
         // 不憑單幀/單圖給閃避方向，但不可沉默。
         // sorted closure 內的 nested func 不繼承 MainActor 隔離，
         // 步速先在隔離內快照，排序全程用同一值（語意不變）。
-        let currentWalkSpeed = walkSpeed
+        let currentWalkSpeed = effectiveWalkSpeed
         let warnTarget = newObstacles
             .filter { $0.level >= .caution && $0.inCorridor }
             .sorted {
@@ -7638,7 +7695,7 @@ final class WarningEngine: ObservableObject {
             // 近距（≤1.8+步速）維持原方向流程，遠距不憑
             // 單幀/單圖承諾閃避側，確認後再給方向。
             if target.provisional, !target.tooClose,
-               (target.dist ?? 99) > 1.8 + walkSpeed {
+               (target.dist ?? 99) > 1.8 + effectiveWalkSpeed {
                 directionBlocked.append(
                     "新障礙確認中，保守停下")
             }

@@ -704,8 +704,8 @@ class PipContractTests(unittest.TestCase):
             static_checks.critical_framework_errors(yml), [])
         # AVKit 移出 critical 清單（allowlist 還在）必須紅
         mutated = yml.replace(
-            "for fw in AVFoundation AVKit CoreML",
-            "for fw in AVFoundation CoreML", 1)
+            "for fw in AVFoundation AVKit ARKit CoreLocation CoreML",
+            "for fw in AVFoundation ARKit CoreLocation CoreML", 1)
         self.assertNotEqual(mutated, yml)
         self.assertTrue(
             static_checks.critical_framework_errors(mutated))

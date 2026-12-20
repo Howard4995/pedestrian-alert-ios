@@ -3149,6 +3149,7 @@ struct ContentView: View {
                 pipToggleRow
                 depthBackendRow
                 arWallToggleRow
+                autoSpeedToggleRow
             }
         }
         .padding(.horizontal, 18)
@@ -3266,6 +3267,32 @@ struct ContentView: View {
                 .foregroundStyle(PedNativeTheme.ink2)
                 .fixedSize(horizontal: false, vertical: true)
             Text(engine.arWallStatusText)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(PedNativeTheme.amber)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// 自動步速開關（原生層，預設關）：GPS＋步態融合量測
+    /// 步速，警告只提前不延後；只取速度在本機算，不存軌跡。
+    private var autoSpeedToggleRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle(isOn: Binding(get: { engine.autoSpeedEnabled },
+                                 set: { engine.autoSpeedEnabled = $0 })) {
+                Text("自動步速（GPS＋步態）")
+                    .font(.headline)
+                    .foregroundStyle(PedNativeTheme.ink)
+            }
+            .tint(PedNativeTheme.amber)
+            .frame(minHeight: 44)
+            Text(engine.autoSpeedEnabled
+                 ? "偵測期間用定位速度（GPS）與步態感測估計步速調整警告時機，訊號不足退回設定步速；只取速度數值在本機計算，不儲存、不上傳位置或軌跡，停止偵測即停止定位。"
+                 : "關閉：使用設定步行速度，不請求定位權限。")
+                .font(.footnote)
+                .foregroundStyle(PedNativeTheme.ink2)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(engine.speedStatusText)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(PedNativeTheme.amber)
                 .fixedSize(horizontal: false, vertical: true)
@@ -3626,6 +3653,7 @@ struct ContentView: View {
             // 解除武裝收窗（背景/鎖屏續跑中關閉即暫停）。
             pipToggleRow
             arWallToggleRow
+            autoSpeedToggleRow
             Divider()
                 .background(PedNativeTheme.hairline)
             Text(modelText)

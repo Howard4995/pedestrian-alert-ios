@@ -41,6 +41,10 @@
 	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>行走時用後鏡頭偵測前方障礙物並警告；開啟 PiP 浮窗時，切到背景或鎖屏後仍可能用後鏡頭在浮窗顯示預覽並繼續偵測。影像只在本機處理，不上傳。</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>偵測期間估計你的步行速度以調整警告時機；只使用速度數值在本機計算，不儲存或上傳位置與軌跡。</string>
+	<key>NSMotionUsageDescription</key>
+	<string>偵測期間用步態感測估計步行速度以調整警告時機；只在本機計算，不儲存或上傳。</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>

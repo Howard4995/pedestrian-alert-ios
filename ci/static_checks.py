@@ -779,7 +779,8 @@ def workflow_required_errors(yml: str) -> list:
 # 產物斷言必連結 framework（PiP 靠 AVKit：只在連結 allowlist
 # 允許、卻沒列入 critical 清單時，AVKit 沒連結上 CI 照樣綠，
 # PiP 會在真機才爆——故 critical 與 allowlist 兩處都要有）。
-CRITICAL_FRAMEWORKS = ["AVFoundation", "AVKit", "CoreML",
+CRITICAL_FRAMEWORKS = ["AVFoundation", "AVKit", "ARKit",
+                       "CoreLocation", "CoreML",
                        "Vision", "CoreMotion", "CoreHaptics",
                        "WebKit"]
 
