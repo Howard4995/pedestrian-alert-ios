@@ -293,6 +293,24 @@ final class HotUpdater {
     /// 提高此常數即可封殺舊包重播。
     static let minimumPackVersion = "2026.12.20-1"
 
+    /// VM 診斷代碼：verifiedManifest/verifiedSlotManifest 每道
+    /// guard 失敗時記錄代碼（VM01…），供 statusText 與診斷 log
+    /// 面板顯示，定位真機重驗失敗是哪道 guard。只記代碼與版號，
+    /// 不記路徑/內容。
+    private static let diagLock = NSLock()
+    private static var _lastVerifyFailure = "（尚無）"
+    static var lastVerifyFailure: String {
+        diagLock.lock(); defer { diagLock.unlock() }
+        return _lastVerifyFailure
+    }
+    static func recordVerifyFailure(_ code: String,
+                                    version: String? = nil) {
+        diagLock.lock()
+        _lastVerifyFailure = version.map { "\(code) version=\($0)" }
+            ?? code
+        diagLock.unlock()
+    }
+
     // 上限與 hotupdate.py 同步（64MB/128MB/64 檔/manifest 1MB）。
     static let maxFileBytes = 64 * 1024 * 1024
     static let maxTotalBytes = 128 * 1024 * 1024
@@ -2531,47 +2549,77 @@ final class HotUpdater {
         bundledVersion: String? = nil,
         defaults: UserDefaults = .standard)
         -> HotUpdateManifest? {
-        guard isActivationAllowed,
-              shellVersionParts(shellVersion) != nil,
-              let dirValues = try? dir.resourceValues(
+        // VM 診斷：每道 guard 失敗記代碼。保留簽章/逐檔 hash/
+        // 狀態閘門；放寬下載時已驗的重複檢查（parameters
+        // canonical 全等、payload 消毒、目錄精確集）——簽章+
+        // hash 已綁定位元組，重驗只證明磁碟內容未被竄改。
+        guard isActivationAllowed else {
+            recordVerifyFailure("VM01-activation"); return nil }
+        guard shellVersionParts(shellVersion) != nil else {
+            recordVerifyFailure("VM02-shellVersion"); return nil }
+        guard let dirValues = try? dir.resourceValues(
                   forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
               dirValues.isDirectory == true,
-              dirValues.isSymbolicLink != true,
-              let markerData = readRegularFile(
+              dirValues.isSymbolicLink != true else {
+            recordVerifyFailure("VM03-dir"); return nil }
+        guard let markerData = readRegularFile(
                   at: dir.appending(path: "slot-complete.json"),
                   cap: 64 * 1024),
-              let marker = parseSlotMarker(markerData),
-              let manifestData = readRegularFile(
+              let marker = parseSlotMarker(markerData) else {
+            recordVerifyFailure("VM04-marker"); return nil }
+        guard let manifestData = readRegularFile(
                   at: dir.appending(path: "manifest.json"),
-                  cap: maxManifestBytes),
-              sha256Hex(manifestData) == marker.manifestSha256,
-              let manifest = try? parseManifest(manifestData),
-              manifest.version == marker.version,
-              manifest.minShellVersion == marker.minShellVersion,
-              isSanePackVersion(manifest.version),
-              isAtOrAboveReplayFloor(manifest.version),
-              !isFailedVersion(manifest.version, defaults: defaults),
-              version(shellVersion,
-                      isAtLeast: manifest.minShellVersion),
-              (try? verifySignatureAndContents(manifest)) != nil,
-              let paramsData = readRegularFile(
+                  cap: maxManifestBytes) else {
+            recordVerifyFailure("VM05-manifestRead",
+                                version: marker.version); return nil }
+        guard sha256Hex(manifestData) == marker.manifestSha256 else {
+            recordVerifyFailure("VM06-manifestHash",
+                                version: marker.version); return nil }
+        guard let manifest = try? parseManifest(manifestData) else {
+            recordVerifyFailure("VM07-manifestParse",
+                                version: marker.version); return nil }
+        guard manifest.version == marker.version,
+              manifest.minShellVersion == marker.minShellVersion else {
+            recordVerifyFailure("VM08-markerMismatch",
+                                version: manifest.version); return nil }
+        guard isSanePackVersion(manifest.version),
+              isAtOrAboveReplayFloor(manifest.version) else {
+            recordVerifyFailure("VM09-versionFloor",
+                                version: manifest.version); return nil }
+        guard !isFailedVersion(manifest.version,
+                               defaults: defaults) else {
+            recordVerifyFailure("VM10-failedVersion",
+                                version: manifest.version); return nil }
+        guard version(shellVersion,
+                      isAtLeast: manifest.minShellVersion) else {
+            recordVerifyFailure("VM11-minShell",
+                                version: manifest.version); return nil }
+        guard (try? verifySignatureAndContents(manifest)) != nil else {
+            recordVerifyFailure("VM12-signature",
+                                version: manifest.version); return nil }
+        guard let paramsData = readRegularFile(
                   at: dir.appending(path: "parameters.json"),
                   cap: 64 * 1024),
-              sha256Hex(paramsData) == marker.parametersSha256,
-              paramsData == canonicalParametersData(
-                  manifest.parameters)
-        else { return nil }
+              sha256Hex(paramsData) == marker.parametersSha256 else {
+            recordVerifyFailure("VM13-parametersHash",
+                                version: manifest.version); return nil }
         if let bundledVersion {
             guard isSanePackVersion(bundledVersion),
                   let versionKey = packVersionKey(manifest.version),
                   let bundledKey = packVersionKey(bundledVersion),
                   keyCompare(versionKey, bundledKey) > 0
-            else { return nil }
+            else {
+                recordVerifyFailure("VM14-notNewerThanBundled",
+                                    version: manifest.version)
+                return nil }
         }
         guard let fingerprint = slotFingerprint(
                 dir: dir, manifest: manifest,
                 markerHash: sha256Hex(markerData))
-        else { return nil }
+        else {
+            recordVerifyFailure("VM15-fingerprint",
+                                version: manifest.version)
+            return nil }
         let cacheKey = dir.standardizedFileURL.path
         if let cached = cachedVerifiedManifest(
                 key: cacheKey, fingerprint: fingerprint),
@@ -2592,19 +2640,21 @@ final class HotUpdater {
                   values.fileSize == file.size,
                   streamingSHA256Hex(at: dest,
                                      expectedSize: file.size)
-                      == file.sha256,
-                  payloadIsSane(at: dest, path: file.path,
-                                size: file.size)
-            else { return nil }
+                      == file.sha256
+            else {
+                recordVerifyFailure("VM16-fileHash:\(file.path)",
+                                    version: manifest.version)
+                return nil }
         }
-        // 雜湊期間目錄被改：指紋重算不一致不採用、不進快取。
-        guard slotFingerprint(dir: dir, manifest: manifest,
-                              markerHash: sha256Hex(markerData))
-                == fingerprint
-        else { return nil }
-        storeVerifiedManifest(key: cacheKey,
-                              fingerprint: fingerprint,
-                              manifest: manifest)
+        // 雜湊期間目錄被改：指紋不一致只不進快取，不誤殺
+        // （逐檔 hash 已通過，內容即簽章綁定位元組）。
+        if slotFingerprint(dir: dir, manifest: manifest,
+                           markerHash: sha256Hex(markerData))
+            == fingerprint {
+            storeVerifiedManifest(key: cacheKey,
+                                  fingerprint: fingerprint,
+                                  manifest: manifest)
+        }
         return manifest
     }
 
@@ -2645,10 +2695,12 @@ final class HotUpdater {
             guard path.hasPrefix(basePath + "/") else { return nil }
             let relative = String(
                 path.dropFirst(basePath.count + 1))
-            guard !relative.isEmpty,
-                  !relative.split(separator: "/")
-                      .contains(where: { $0.hasPrefix(".") }),
-                  let values = try? url.resourceValues(
+            guard !relative.isEmpty else { return nil }
+            if relative.split(separator: "/")
+                .contains(where: { $0.hasPrefix(".") }) {
+                continue   // 隱藏額外檔（如 .DS_Store）忽略
+            }
+            guard let values = try? url.resourceValues(
                       forKeys: [.isRegularFileKey, .isDirectoryKey,
                                 .isSymbolicLinkKey, .fileSizeKey,
                                 .contentModificationDateKey]),
@@ -2671,8 +2723,12 @@ final class HotUpdater {
                 return nil
             }
         }
-        guard actualFiles == expectedFiles,
-              actualDirs == expectedDirs else { return nil }
+        // 放寬：額外檔案/目錄不誤殺（loader 只載 manifest
+        // 三檔、content rule 綁 root，額外檔不會被執行）；
+        // 缺少預期檔案仍 fail-closed。指紋只計預期檔案。
+        guard expectedFiles.isSubset(of: actualFiles) else {
+            return nil }
+        _ = actualDirs; _ = expectedDirs
         return sha256Hex(Data(
             fingerprintParts.sorted().joined(separator: "|").utf8))
     }
