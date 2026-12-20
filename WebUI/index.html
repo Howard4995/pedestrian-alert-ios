@@ -52,9 +52,10 @@
 
   <!-- 鳥瞰圖面板：hero 下第一塊面板，用 clear glass（--glass-clear）；
        bridge 會覆寫 className，樣式用 #bevWrap/.bev-wrap -->
-  <section class="bev-wrap inert-target" id="bevWrap" aria-label="鳥瞰圖">
+  <section class="bev-wrap inert-target" id="bevWrap" aria-label="3D 雷達圖">
     <div class="panel-head" aria-hidden="true"><span class="panel-title">鳥瞰圖</span><span class="panel-note">障礙物相對你的位置</span></div>
-    <canvas class="bev" id="bev" role="img" aria-label="鳥瞰圖：障礙物相對你的位置與距離"></canvas>
+    <canvas class="bev bev3d" id="bev3d" aria-hidden="true"></canvas>
+    <canvas class="bev" id="bev" role="img" aria-label="3D 雷達圖：障礙物相對你的位置與距離"></canvas>
     <!-- 預覽小窗只有原生 PreviewOverlay 一套；網頁層不放 pip，避免雙預覽 -->
     <div class="idle-msg" id="idleMsg">
       <div class="big statement">走路時多一層提醒</div>

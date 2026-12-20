@@ -466,7 +466,360 @@
     return inside;
   }
 
+  /* ---------- 真 3D 空間雷達（WebGL 透視投影） ----------
+     不是 2D 等角假象：障礙物正方體建在 3D 座標
+     (x=左右 lat, y=高度, z=-前方距離)，經透視投影矩陣 +
+     lookAt 視圖矩陣 + 深度緩衝渲染，面法線進 shader 做光照。
+     相機在自己後上方俯視前方（FSD 式視角），自己在下方。
+     WebGL 不可用時退回 drawBev2D（舊 2D 路徑），不假裝 3D。 */
+  var gl3d = null, gl3dFailed = false, glProg = null, glBuf = null;
+  function hexRGB(h) {
+    return [parseInt(h.slice(1, 3), 16) / 255,
+            parseInt(h.slice(3, 5), 16) / 255,
+            parseInt(h.slice(5, 7), 16) / 255];
+  }
+  function matMul(a, b) {
+    var o = new Array(16);
+    for (var c = 0; c < 4; c++) for (var r = 0; r < 4; r++) {
+      var s = 0;
+      for (var k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k];
+      o[c * 4 + r] = s;
+    }
+    return o;
+  }
+  function matPerspective(fovY, aspect, near, far) {
+    var f = 1 / Math.tan(fovY / 2), nf = 1 / (near - far);
+    return [f / aspect, 0, 0, 0, 0, f, 0, 0,
+            0, 0, (far + near) * nf, -1, 0, 0, 2 * far * near * nf, 0];
+  }
+  function matLookAt(eye, center, up) {
+    function sub(a, b) { return [a[0]-b[0], a[1]-b[1], a[2]-b[2]]; }
+    function cross(a, b) { return [a[1]*b[2]-a[2]*b[1],
+      a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]]; }
+    function norm(a) { var l = Math.hypot(a[0], a[1], a[2]) || 1;
+      return [a[0]/l, a[1]/l, a[2]/l]; }
+    var z = norm(sub(eye, center)), x = norm(cross(up, z)),
+        y = cross(z, x);
+    return [x[0], y[0], z[0], 0, x[1], y[1], z[1], 0,
+            x[2], y[2], z[2], 0,
+            -(x[0]*eye[0]+x[1]*eye[1]+x[2]*eye[2]),
+            -(y[0]*eye[0]+y[1]*eye[1]+y[2]*eye[2]),
+            -(z[0]*eye[0]+z[1]*eye[1]+z[2]*eye[2]), 1];
+  }
+  function initGL3D() {
+    if (gl3d || gl3dFailed) return gl3d;
+    try {
+      var cv = $("bev3d");
+      if (!cv) { gl3dFailed = true; return null; }
+      var gl = cv.getContext("webgl", { alpha: false, antialias: true }) ||
+               cv.getContext("experimental-webgl");
+      if (!gl) { gl3dFailed = true; return null; }
+      function sh(type, src) {
+        var s = gl.createShader(type);
+        gl.shaderSource(s, src); gl.compileShader(s);
+        if (!gl.getShaderParameter(s, gl.COMPILE_STATUS))
+          throw new Error(gl.getShaderInfoLog(s));
+        return s;
+      }
+      var vs = sh(gl.VERTEX_SHADER,
+        "attribute vec3 aPos; attribute vec3 aNorm; attribute vec4 aCol;" +
+        "uniform mat4 uMVP; varying vec4 vCol; varying vec3 vNorm;" +
+        "void main(){ vCol=aCol; vNorm=aNorm;" +
+        " gl_Position=uMVP*vec4(aPos,1.0); }");
+      var fs = sh(gl.FRAGMENT_SHADER,
+        "precision mediump float; varying vec4 vCol; varying vec3 vNorm;" +
+        "void main(){ vec3 n=normalize(vNorm);" +
+        " float d=max(dot(n,normalize(vec3(-0.45,0.85,0.35))),0.0);" +
+        " float lit=0.62+0.38*d;" +
+        " gl_FragColor=vec4(vCol.rgb*lit,vCol.a); }");
+      var prog = gl.createProgram();
+      gl.attachShader(prog, vs); gl.attachShader(prog, fs);
+      gl.linkProgram(prog);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS))
+        throw new Error(gl.getProgramInfoLog(prog));
+      glProg = { prog: prog,
+        aPos: gl.getAttribLocation(prog, "aPos"),
+        aNorm: gl.getAttribLocation(prog, "aNorm"),
+        aCol: gl.getAttribLocation(prog, "aCol"),
+        uMVP: gl.getUniformLocation(prog, "uMVP") };
+      glBuf = gl.createBuffer();
+      gl3d = gl;
+    } catch (e) { gl3dFailed = true; gl3d = null; }
+    return gl3d;
+  }
+  /* 幾何收集器：verts = [x,y,z, nx,ny,nz, r,g,b,a] * n */
+  function Geo() { this.v = []; }
+  Geo.prototype.tri = function (a, b, c, col) {
+    var ux = b[0]-a[0], uy = b[1]-a[1], uz = b[2]-a[2];
+    var vx = c[0]-a[0], vy = c[1]-a[1], vz = c[2]-a[2];
+    var nx = uy*vz-uz*vy, ny = uz*vx-ux*vz, nz = ux*vy-uy*vx;
+    var l = Math.hypot(nx, ny, nz) || 1;
+    nx/=l; ny/=l; nz/=l;
+    var self = this;
+    [a, b, c].forEach(function (p) {
+      self.v.push(p[0], p[1], p[2], nx, ny, nz,
+                  col[0], col[1], col[2], col[3]);
+    });
+  };
+  Geo.prototype.quad = function (a, b, c, d, col) {
+    this.tri(a, b, c, col); this.tri(a, c, d, col);
+  };
+  /* 真 3D 正方體：中心 (cx, size/2, cz)，邊長 size（公尺） */
+  Geo.prototype.cube = function (cx, cz, size, col) {
+    var s = size / 2, y0 = 0, y1 = size;
+    var x0 = cx - s, x1 = cx + s, z0 = cz - s, z1 = cz + s;
+    this.quad([x0,y1,z1],[x1,y1,z1],[x1,y1,z0],[x0,y1,z0], col); // top
+    this.quad([x0,y0,z1],[x1,y0,z1],[x1,y1,z1],[x0,y1,z1], col); // back(+z, 朝自己)
+    this.quad([x1,y0,z0],[x0,y0,z0],[x0,y1,z0],[x1,y1,z0], col); // front
+    this.quad([x0,y0,z0],[x0,y0,z1],[x0,y1,z1],[x0,y1,z0], col); // left
+    this.quad([x1,y0,z1],[x1,y0,z0],[x1,y1,z0],[x1,y1,z1], col); // right
+  };
+  Geo.prototype.box = function (cx, y0, cz, w, h, d, col) {
+    var x0=cx-w/2, x1=cx+w/2, z0=cz-d/2, z1=cz+d/2, y1=y0+h;
+    this.quad([x0,y1,z1],[x1,y1,z1],[x1,y1,z0],[x0,y1,z0], col);
+    this.quad([x0,y0,z1],[x1,y0,z1],[x1,y1,z1],[x0,y1,z1], col);
+    this.quad([x1,y0,z0],[x0,y0,z0],[x0,y1,z0],[x1,y1,z0], col);
+    this.quad([x0,y0,z0],[x0,y0,z1],[x0,y1,z1],[x0,y1,z0], col);
+    this.quad([x1,y0,z1],[x1,y0,z0],[x1,y1,z0],[x1,y1,z1], col);
+  };
+  function cubeSizeM3(o) {
+    return (typeof o.widthM === "number" && isFinite(o.widthM))
+      ? clamp(o.widthM, 0.15, 4.0) : 0.3;
+  }
+  function drawBev3D(p) {
+    var gl = initGL3D();
+    if (!gl) return false;
+    var cv = $("bev3d");
+    var s = fitCanvas(cv), w = s.w, h = s.h;
+    gl.viewport(0, 0, cv.width, cv.height);
+    var rangeM = (p.bev && isNum(p.bev.rangeM)) ? p.bev.rangeM : BEV_RANGE;
+    var corridorHalf = (p.bev && isNum(p.bev.corridorHalfM)) ?
+      p.bev.corridorHalfM : CORRIDOR_HALF;
+    var ds = displayState(p);
+    /* 相機：自己後上方，俯視前方 3D 空間 */
+    var eye = [0, 3.0, 2.8], center = [0, 0.2, -2.0];
+    var mvp = matMul(
+      matPerspective(55 * Math.PI / 180, w / Math.max(1, h), 0.1, 60),
+      matLookAt(eye, center, [0, 1, 0]));
+    function project(x, y, z) {
+      var cx = mvp[0]*x + mvp[4]*y + mvp[8]*z + mvp[12];
+      var cy = mvp[1]*x + mvp[5]*y + mvp[9]*z + mvp[13];
+      var cw = mvp[3]*x + mvp[7]*y + mvp[11]*z + mvp[15];
+      if (!(cw > 0)) return null;
+      return [(cx / cw * 0.5 + 0.5) * w, (0.5 - cy / cw * 0.5) * h];
+    }
+    var g = new Geo(), lines = new Geo();
+    function rgba(hex, a) { var c = hexRGB(hex); return [c[0], c[1], c[2], a]; }
+    /* 地面：淺色底大平面（未覆蓋區） */
+    g.quad([-14,0,3],[14,0,3],[14,0,-rangeM-14],[-14,0,-rangeM-14],
+           rgba("#D6DADE", 1));
+    /* 可見地面多邊形（原生幾何）亮區 */
+    var nativeVis = nativeVisiblePolygon(p, rangeM);
+    var vis = nativeVis && !nativeVis.invalid ? nativeVis :
+      nativeVis ? null : groundVisiblePolygon(p, rangeM);
+    var ring = null;
+    if (vis && vis.ring) ring = vis.ring;
+    else if (vis) ring = vis.left.map(function (pt) { return [pt.lat, pt.dist]; })
+      .concat(vis.right.slice().reverse().map(function (pt) {
+        return [pt.lat, pt.dist]; }));
+    if (ring && ring.length >= 3) {
+      var c0 = [ring[0][0], 0.012, -ring[0][1]];
+      for (var i = 1; i + 1 < ring.length; i++)
+        g.tri(c0, [ring[i][0],0.012,-ring[i][1]],
+              [ring[i+1][0],0.012,-ring[i+1][1]], rgba("#F4F6F8", 1));
+      /* 近盲區 */
+      if (vis.nearD > 0.3 && vis.left && vis.right)
+        g.tri([0,0.02,0], [vis.left[0].lat,0.02,-vis.left[0].dist],
+              [vis.right[0].lat,0.02,-vis.right[0].dist],
+              rgba("#E8D9B0", 0.85));
+    }
+    /* 通道帶 */
+    if (ring) g.quad([-corridorHalf,0.025,0],[corridorHalf,0.025,0],
+      [corridorHalf,0.025,-rangeM],[-corridorHalf,0.025,-rangeM],
+      rgba("#9CC4E8", 0.55));
+    /* 距離圈 3/6m：3D 地面圓弧線 */
+    [3, 6].forEach(function (d) {
+      if (d > rangeM || !ring) return;
+      var prev = null;
+      for (var a = -70; a <= 70; a += 5) {
+        var rad = a * Math.PI / 180;
+        var pt = [Math.sin(rad) * d, 0.03, -Math.cos(rad) * d];
+        if (prev) lines.quad(
+          [prev[0],0.03,prev[2]],[pt[0],0.03,pt[2]],
+          [pt[0],0.045,pt[2]],[prev[0],0.045,prev[2]],
+          rgba("#5A6B7A", 0.9));
+        prev = pt;
+      }
+    });
+    /* 障礙物：真 3D 正方體，邊長 = bbox 反推實測寬度 widthM */
+    var obstacles = p.isRunning ? (p.obstacles || []) : [];
+    var target = pickDisplayTarget(p);
+    var labelPts = [];
+    obstacles.forEach(function (o) {
+      var size = cubeSizeM3(o), lat, dist;
+      if (o.tooClose) {
+        var br = clamp(o.bearing || 0, -60, 60) * Math.PI / 180;
+        lat = Math.sin(br) * 0.9; dist = Math.cos(br) * 0.9;
+      } else if (o.dist == null) {
+        var a2 = clamp((o.bearing || 0) * Math.PI / 180, -1.05, 1.05);
+        lat = Math.sin(a2) * rangeM; dist = Math.cos(a2) * rangeM;
+      } else {
+        dist = Math.min(o.dist, rangeM);
+        lat = o.lat == null ?
+          Math.sin(clamp(o.bearing||0,-60,60)*Math.PI/180) * o.dist : o.lat;
+        lat = clamp(lat, -3.4, 3.4);
+      }
+      var hex = !p.gateReady ? "#BFC6CD" :
+        o.level === "danger" ? "#C2452D" :
+        o.level === "caution" ? "#D99A2B" :
+        ds.green ? "#2E9E57" : "#8A939E";
+      /* 影子 */
+      g.quad([lat-size*0.62,0.035,-dist+size*0.62],
+             [lat+size*0.62,0.035,-dist+size*0.62],
+             [lat+size*0.62,0.035,-dist-size*0.62],
+             [lat-size*0.62,0.035,-dist-size*0.62],
+             rgba("#3A4652", 0.28));
+      g.cube(lat, -dist, size, rgba(hex, 1));
+      if (o === target && p.gateReady) {
+        var e = size / 2 + 0.03;
+        [[-e,-e],[e,-e],[e,e],[-e,e]].forEach(function (c, idx, arr) {
+          var n = arr[(idx + 1) % 4];
+          lines.quad([lat+c[0],size+0.02,-dist+c[1]],
+                     [lat+n[0],size+0.02,-dist+n[1]],
+                     [lat+n[0],size+0.07,-dist+n[1]],
+                     [lat+c[0],size+0.07,-dist+c[1]], rgba("#111113", 1));
+        });
+      }
+      var top = project(lat, size, -dist);
+      o._bevX = top ? top[0] : w / 2;
+      o._bevY = top ? top[1] : h / 2;
+      labelPts.push({ o: o, lat: lat, dist: dist, size: size });
+    });
+    /* 自己：下方 3D 行人（身體+頭）朝前 */
+    g.box(0, 0, 0, 0.38, 0.95, 0.24, rgba("#2B2F36", 1));
+    g.box(0, 1.0, 0, 0.26, 0.3, 0.26, rgba("#2B2F36", 1));
+    /* 渲染 */
+    var bg = hexRGB("#E9EBEE");
+    gl.clearColor(bg[0], bg[1], bg[2], 1);
+    gl.enable(gl.DEPTH_TEST);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.useProgram(glProg.prog);
+    gl.uniformMatrix4fv(glProg.uMVP, false, mvp);
+    function drawGeo(geo) {
+      if (!geo.v.length) return;
+      gl.bindBuffer(gl.ARRAY_BUFFER, glBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(geo.v),
+                    gl.DYNAMIC_DRAW);
+      var stride = 10 * 4;
+      gl.enableVertexAttribArray(glProg.aPos);
+      gl.vertexAttribPointer(glProg.aPos, 3, gl.FLOAT, false, stride, 0);
+      gl.enableVertexAttribArray(glProg.aNorm);
+      gl.vertexAttribPointer(glProg.aNorm, 3, gl.FLOAT, false, stride, 12);
+      gl.enableVertexAttribArray(glProg.aCol);
+      gl.vertexAttribPointer(glProg.aCol, 4, gl.FLOAT, false, stride, 24);
+      gl.drawArrays(gl.TRIANGLES, 0, geo.v.length / 10);
+    }
+    drawGeo(g); drawGeo(lines);
+    /* 2D overlay：只放文字標籤（角度/距離/圖例），幾何全在 WebGL */
+    var ctx = bctx;
+    var os = fitCanvas(bev);
+    ctx.setTransform(os.dpr, 0, 0, os.dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    ctx.textBaseline = "middle";
+    /* 角度：雷達圖左上角一個數字 */
+    ctx.font = "700 20px 'PingFang TC',sans-serif";
+    ctx.textAlign = "left";
+    ctx.fillStyle = "rgba(255,255,255,.82)";
+    var ang = (p.isRunning && isNum(p.tiltDeg)) ?
+      Math.round(p.tiltDeg) + "°" : "—°";
+    var aw = ctx.measureText(ang).width + 16;
+    ctx.beginPath();
+    if (ctx.roundRect) ctx.roundRect(8, 8, aw, 30, 9);
+    else ctx.rect(8, 8, aw, 30);
+    ctx.fill();
+    ctx.fillStyle = "#22282F";
+    ctx.fillText(ang, 16, 24);
+    if (p.isRunning) {
+      ctx.font = "11px 'PingFang TC',sans-serif";
+      var legend = ring ?
+        (vis && vis.ring ? "亮區=地面可見（原生幾何）·暗區=未覆蓋" :
+         "亮區=地面可見（保守）·暗區=未覆蓋") :
+        "地面可見區未知，不宣稱覆蓋";
+      var lw = Math.min(ctx.measureText(legend).width + 12, w - aw - 24);
+      ctx.fillStyle = "rgba(255,255,255,.78)";
+      ctx.fillRect(w - lw - 6, 8, lw, 20);
+      ctx.fillStyle = "rgba(60,70,80,.95)";
+      ctx.fillText(legend, w - lw, 18.5);
+      if (ring) [3, 6].forEach(function (d) {
+        if (d > rangeM) return;
+        var pt = project(0.15, 0, -d);
+        if (pt) { ctx.font = "12px 'PingFang TC',sans-serif";
+          ctx.fillStyle = "rgba(50,62,74,.95)";
+          ctx.fillText(d + "m", pt[0], pt[1]); }
+      });
+      if (ring && vis.nearD > 0.3 && isNum(p.blindZoneM)) {
+        var bp = project(0.55, 0, -Math.max(0.4, vis.nearD));
+        if (bp) { ctx.font = "700 11.5px 'PingFang TC',sans-serif";
+          ctx.fillStyle = "rgba(124,85,20,.95)"; ctx.textAlign = "center";
+          ctx.fillText("近盲區約 " + p.blindZoneM.toFixed(1) + "m",
+                       bp[0], bp[1]); ctx.textAlign = "left"; }
+      }
+    } else {
+      ctx.fillStyle = "rgba(60,70,80,.95)";
+      ctx.font = "700 13px 'PingFang TC',sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText("未偵測 · 前方未知", w / 2, 24);
+      ctx.textAlign = "left";
+    }
+    labelPts.forEach(function (lp) {
+      var o = lp.o, pt = project(lp.lat, lp.size, -lp.dist);
+      if (!pt) return;
+      ctx.textAlign = "center";
+      if (o.dist == null) {
+        ctx.fillStyle = "#333"; ctx.font = "700 13px sans-serif";
+        ctx.fillText("距離未知", pt[0], pt[1] - 14);
+      } else if (o.dist > rangeM) {
+        ctx.fillStyle = "#333"; ctx.font = "700 11px sans-serif";
+        ctx.fillText(">" + rangeM + "m ↑", pt[0], pt[1] - 14);
+      }
+      if (o.lat == null && o.dist != null) {
+        ctx.fillStyle = "#333"; ctx.font = "700 11px sans-serif";
+        ctx.fillText("左右未知", pt[0], pt[1] + 16);
+      }
+      if (o.depthUnknown) {
+        ctx.fillStyle = "#111113"; ctx.font = "700 13px sans-serif";
+        ctx.fillText("?", pt[0], pt[1] + 16);
+      }
+      ctx.textAlign = "left";
+    });
+    if (target && p.gateReady && p.isRunning) {
+      var text = verifiedDistText(target);
+      ctx.font = "700 14px 'PingFang TC','Microsoft JhengHei',sans-serif";
+      while (ctx.measureText(text).width > w - 24 && text.length > 4)
+        text = text.slice(0, -2) + "…";
+      var pw = Math.min(ctx.measureText(text).width + 16, w - 8), ph = 24;
+      var px = clamp((target._bevX || w/2) - pw / 2, 4, Math.max(4, w - pw - 4));
+      var py = clamp((target._bevY || h/2) - ph - 12, 44,
+        Math.max(44, h - ph - 4));
+      ctx.fillStyle = obstacleDisplayColor(target, ds.green);
+      ctx.beginPath();
+      if (ctx.roundRect) ctx.roundRect(px, py, pw, ph, 9);
+      else ctx.rect(px, py, pw, ph);
+      ctx.fill();
+      ctx.fillStyle = "#0a0e13"; ctx.textAlign = "center";
+      ctx.fillText(text, px + pw / 2, py + ph / 2 + 0.5);
+      ctx.textAlign = "left";
+    }
+    return true;
+  }
   function drawBev(p) {
+    try { if (drawBev3D(p)) return; } catch (e) { gl3dFailed = true; }
+    drawBev2D(p);
+  }
+
+  function drawBev2D(p) {
     var s = fitCanvas(bev), ctx = bctx, w = s.w, h = s.h;
     ctx.setTransform(s.dpr, 0, 0, s.dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
