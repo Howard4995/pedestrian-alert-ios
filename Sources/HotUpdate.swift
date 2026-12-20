@@ -2188,6 +2188,8 @@ final class HotUpdater {
             // 暫存期間 pending 已被 confirmHealthy 成 LKG
             // （或目標槽即 LKG）：不得覆寫唯一 rollback，
             // 丟棄暫存、重新檢查會選正確目標槽。
+            Self.recordVerifyFailure("VM17-lkgTarget",
+                                     version: version)
             lastOutcome = .slotInvalid
             throw HotUpdateError.slotInvalid
         }
@@ -2624,6 +2626,7 @@ final class HotUpdater {
         if let cached = cachedVerifiedManifest(
                 key: cacheKey, fingerprint: fingerprint),
            cached.version == manifest.version {
+            recordVerifyFailure("VM00-ok", version: manifest.version)
             return manifest
         }
         let resolvedDir = dir.resolvingSymlinksInPath()
@@ -2655,6 +2658,7 @@ final class HotUpdater {
                                   fingerprint: fingerprint,
                                   manifest: manifest)
         }
+        recordVerifyFailure("VM00-ok", version: manifest.version)
         return manifest
     }
 
