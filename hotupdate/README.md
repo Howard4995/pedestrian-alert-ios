@@ -3,8 +3,8 @@
 狀態：**已部署至公開 dist repo**（2026-12-20 查證：本機、公開
 `Howard4995/pedestrian-alert-dist` 與主 repo
 `pedestrian-alert-ios` 三邊皆目前 dist `2026.12.21-48`；
-bundle 標記 `WebUI/version.json` 為 `2026.12.21-47`，dist -48
-（minShell 0.1.4）高於標記勝出）。客戶端（`../Sources/HotUpdate.swift`、
+bundle 標記 `WebUI/version.json` 為 `2026.12.21-48`，dist -48
+（minShell 0.1.4）與標記同步相等，bundled 三檔即 dist 三檔，新殼不被同內容包接管）。客戶端（`../Sources/HotUpdate.swift`、
 `../Sources/WebUILoader.swift`）已實作啟動檢查、Ed25519 驗簽、逐檔雜湊、
 A/B 槽切換、試啟動確認、discard 分級與 rollback 只認 lastKnownGood
 （§5.9）；打包工具 `hotupdate.py` 有 `keygen` / `pack` / `verify` /
@@ -48,7 +48,7 @@ bundle 標記以 `WebUI/version.json` 為準（工具每次讀取該檔，
 **不硬編碼** bundled 版號，讀不到/解析失敗直接失敗，見 §3）；
 殼內重播下限
 `minimumPackVersion = "2026.12.20-1"`（低於此版的已簽包一律拒絕）；
-首包 `2026.12.20-1`（歷史）；目前 dist `2026.12.21-48`；新 WebUI 依賴殼 0.1.4 才有的 `openNativeControl` 橋接，故 UI dist 的 minShell 必須隨殼升 0.1.4；bundle 標記已升至 `2026.12.21-47`，現有 dist -48（minShell 0.1.4）高於 bundle 標記 -47 勝出，三檔與現行 WebUI 一致。舊殼 0.1.3 收到 -48 會以 minShell 不相容拒絕並繼續使用內建 UI，文案提示更新 App；降版/重裝舊殼路徑未驗。model pack 的 IO 契約未變，minShell 獨立維持 0.1.3，不隨 UI 升版。manifest URL（寫死在殼內）=
+首包 `2026.12.20-1`（歷史）；目前 dist `2026.12.21-48`；新 WebUI 依賴殼 0.1.4 才有的 `openNativeControl` 橋接，故 UI dist 的 minShell 必須隨殼升 0.1.4；bundle 標記已同步升至 `2026.12.21-48` 與 dist 相等（v1.42），三檔與現行 WebUI 一致；未來發新包須同批升標記，新包版號 > 標記才勝出舊殼。舊殼 0.1.3 收到 -48 會以 minShell 不相容拒絕並繼續使用內建 UI，文案提示更新 App；降版/重裝舊殼路徑未驗。model pack 的 IO 契約未變，minShell 獨立維持 0.1.3，不隨 UI 升版。manifest URL（寫死在殼內）=
 `https://raw.githubusercontent.com/Howard4995/pedestrian-alert-dist/main/hotupdate-dist/manifest.json`；
 公鑰已寫入殼；seed 在 repo 外
 `~/workspace/pedestrian-hotupdate-keys/seed.b64`（權限 0600、**無離線
@@ -636,7 +636,7 @@ Swift canonical 向量；bundle/IPA 斷言 WebUI 恰四檔（含
 - **三邊 dist 版號**：本機目前 dist `2026.12.21-48`、公開
   `Howard4995/pedestrian-alert-dist` 與主 repo
   `pedestrian-alert-ios` 遠端隨 v1.41 建置推送同為 -48；bundle
-  標記為 `2026.12.21-47`。公開 dist 的 packs/ 恰留 -48
+  標記為 `2026.12.21-48`（與 dist 同步相等）。公開 dist 的 packs/ 恰留 -48
   一版（歷史版已移出 dist 至本機存檔區）。
   `ci/verify_dist_repo.py` 明示公開 vs 本機版號漂移；
   `ci/static_checks.py` 另驗本文件「目前 dist」標記與

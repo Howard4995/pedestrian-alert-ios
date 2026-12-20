@@ -3,7 +3,7 @@
 > 狀態（2026-12-20）：**已有 CI unsigned IPA 經 Howard 自簽安裝真機的紀錄，
 > PiP 基本浮起經 Howard 真機回報正常**（見下）；但其後模型介面驗證
 > （`Int.min` 哨兵）、Native 介面改版與模型下載等變更**尚未經新版 IPA
-> 真機確認**，熱更新已部署至公開 dist repo（目前 dist `2026.12.21-48`、bundle 標記 `2026.12.21-47`、殼 0.1.4），真機套用仍待裝置回報，不可宣稱整體已完成或可上架。
+> 真機確認**，熱更新已部署至公開 dist repo（目前 dist `2026.12.21-48`、bundle 標記 `2026.12.21-48`（與 dist 同步相等）、殼 0.1.4），真機套用仍待裝置回報，不可宣稱整體已完成或可上架。
 > 定位：自用優先。**實際分發路徑只有一條：CI 產 unsigned IPA，Howard 下載後
 > 用自己的 p12/profile 自簽安裝**（CI 不持有任何簽名 secret；沒有 signed /
 > Ad Hoc / TestFlight job，那些只是 `CI.md` 裡未實作的未來設計）。殼每次更新
@@ -72,7 +72,7 @@ pedestrian-native/
 │   ├── index.html             狀態帶 / BEV / 巨字 / 三按鈕 / 設定 sheet（CSP 鎖遠端）
 │   ├── style.css              原型 CSS 原樣
 │   ├── bridge.js              只顯示 WarningState 快照、回傳按鈕/設定事件，無警告邏輯
-│   └── version.json           bundle 版號標記 2026.12.21-47（dash 格式、seq≥1；首包 2026.12.20-1 為歷史、dist -48（minShell 0.1.4）高於標記勝出）
+│   └── version.json           bundle 版號標記 2026.12.21-48（dash 格式、seq≥1；首包 2026.12.20-1 為歷史、dist -48（minShell 0.1.4）與標記同步相等，bundled 三檔即 dist 三檔，新殼直接用 bundled 不被同內容包接管）
 └── Sources/
     ├── CameraSession.swift    AVCaptureSession（1280×720）+ 影格輸出；PiP 開啟且支援多工相機時背景續跑，否則切背景停相機降級暫停
     ├── PiPController.swift    PiP 視訊預覽浮窗+警告橫幅（編入正式 build，運行時開關預設關；收起即暫停偵測）
@@ -116,10 +116,10 @@ pedestrian-native/
   退 bundled。App 呼叫端已接線（啟動試啟動檢查、偵測閘門、
   停止後切槽、UI ready 後健康確認與專屬文案，見
   `hotupdate/README.md` §5.9），但試啟動接線未真機驗證。
-  內建版標記 `WebUI/version.json` = `2026.12.21-47`
+  內建版標記 `WebUI/version.json` = `2026.12.21-48`
   （dash 格式、seq≥1），首包 `2026.12.20-1` 為歷史，目前 dist
-  `2026.12.21-48`（`parameters {}`、minShell 0.1.4）高於
-  bundle 標記勝出、三檔與現行 WebUI 一致。新 WebUI 依賴殼 0.1.4 才有的 `openNativeControl` 橋接，故 UI dist 的 minShell 必須隨殼升 0.1.4；bundle 標記已升至 `2026.12.21-47`，現有 dist -48（minShell 0.1.4）高於 bundle 標記 -47 勝出，三檔與現行 WebUI 一致。舊殼 0.1.3 收到 -48 會以 minShell 不相容拒絕並繼續使用內建 UI，文案提示更新 App；降版/重裝舊殼路徑未驗。model pack 的 IO 契約未變，minShell 獨立維持 0.1.3，不隨 UI 升版。殼內重播下限
+  `2026.12.21-48`（`parameters {}`、minShell 0.1.4）與
+  bundle 標記同步相等、三檔與現行 WebUI 一致（v1.42：標記落後 dist 會讓新殼被同內容包接管試啟動，static 把關相等；未來新包須 > 標記才勝出舊殼，發包同批升標記）。新 WebUI 依賴殼 0.1.4 才有的 `openNativeControl` 橋接，故 UI dist 的 minShell 必須隨殼升 0.1.4。舊殼 0.1.3 收到 -48 會以 minShell 不相容拒絕並繼續使用內建 UI，文案提示更新 App；降版/重裝舊殼路徑未驗。model pack 的 IO 契約未變，minShell 獨立維持 0.1.3，不隨 UI 升版。殼內重播下限
   `minimumPackVersion = "2026.12.20-1"`。包內容恰 WebUI 三檔
   （不齊 pack/verify 硬擋）+ 白名單參數（整組取代；包絡
   vehicle 0.45–0.70 / person 0.35–0.60 / dangerTtc 1.5–2.2 /
@@ -219,7 +219,7 @@ pedestrian-native/
    PiP 開啟時切背景浮起視訊預覽窗續跑（不支援多工相機降級暫停）。
 6. **熱更新（已部署公開 dist repo）**：完整發版流程 = 本機
    `hotupdate.py pack`（seed 在 repo 外 0600/目錄 0700，工具硬擋
-   三檔不齊、版號 <2026.12.20-1 或 ≤bundle 標記 2026.12.21-47、改名 seed 簽入、
+   三檔不齊、版號 <2026.12.20-1 或 <bundle 標記 2026.12.21-48（標記與 dist 同步相等）、改名 seed 簽入、
    pubkey 不符殼內錨；env seed 預設拒）→ `verify` packs 存檔
    （無 `--files-root` 須明加 `--signature-only`，發版不可用）→
    複製三檔 + manifest 到 `hotupdate-dist/` 根（三檔先、manifest

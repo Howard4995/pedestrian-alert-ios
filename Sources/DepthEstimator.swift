@@ -1028,7 +1028,8 @@ final class DepthEstimator {
 
     @discardableResult
     func loadBundled(backend: Backend = .yolo26Depth,
-                     interfaceOnly: Bool = false) -> Bool {
+                     interfaceOnly: Bool = false,
+                     allowCPUOnlyFallback: Bool = true) -> Bool {
         // resource/version 三路成對 switch：新增後端漏加
         // 分支會編譯失敗，不可落入 else 冒充 YOLO 載入。
         let resource: String
@@ -1053,6 +1054,7 @@ final class DepthEstimator {
         }
         return load(modelURL: url, version: version,
                     backend: backend,
+                    allowCPUOnlyFallback: allowCPUOnlyFallback,
                     interfaceOnly: interfaceOnly)
     }
 

@@ -7095,8 +7095,22 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         }
         recompute(force: true)
     }
+    /// 延後啟用旗標（v1.42）：init 不載 rate-limit、
+    /// 不註冊共用廣播，首幀後 activateIfNeeded 或
+    /// 首次 start/guidance 使用才做，冷啟動首幀前
+    /// 主執行緒零重活。查詢路徑（start）必先啟用，
+    /// Retry-After 承諾不因延後被繞過。
+    private var activated = false
+
     override init() {
         super.init()
+    }
+
+    /// 首幀後/首次使用啟用（冪等）：載入持久化
+    /// rate-limit 並註冊共用授權/降載廣播。
+    func activateIfNeeded() {
+        guard !activated else { return }
+        activated = true
         // 429/全域 backoff 持久化載入：重啟不繞過
         // Retry-After 承諾（見 loadPersistedRateLimit）。
         loadPersistedRateLimit()
@@ -7478,6 +7492,7 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
     /// 自行 request；正式請求發出後協調者經
     /// noteAuthorizationRequestIssued 清 deferred。
     func deferAuthorizationRequest() {
+        activateIfNeeded()
         wantsAuthorizationGuidance = true
         let wasDeferred = authorizationRequestDeferred
         authorizationRequestDeferred = true
@@ -7497,6 +7512,7 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
     /// Engine 純推導，不保留舊 error snapshot；
     /// 偵測中才重發授權文案更新 deferred 變體。
     func noteAuthorizationRequestIssued() {
+        activateIfNeeded()
         wantsAuthorizationGuidance = true
         let wasDeferred = authorizationRequestDeferred
         authorizationRequestDeferred = false
@@ -7514,6 +7530,7 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
     /// 由 Engine 推導，idle 狀態維持 off，不發
     /// error snapshot 冒充即時狀態。
     func refreshAuthorizationGuidance() {
+        activateIfNeeded()
         wantsAuthorizationGuidance = true
         authorizationIssue = currentAuthorizationIssue()
         if !running, state.status != "off" {
@@ -7900,6 +7917,7 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         }
     }
     func start() {
+        activateIfNeeded()
         guard !running else { return }
         running = true; generation += 1
         failureAt = nil; pendingState = nil
@@ -7994,6 +8012,17 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
     /// 關開關（clearAuthorizationGuidance）才撤
     /// 引導意圖與 deferred，不殘留設定按鈕。
     func stop(clearAuthorizationGuidance: Bool = false) {
+        // 未啟用（首幀前 suspend/stop）：不讀授權現值
+        // （會建立 CLLocationManager），只定版 off。
+        guard activated else {
+            if clearAuthorizationGuidance {
+                wantsAuthorizationGuidance = false
+                authorizationIssue = nil
+                authorizationRequestDeferred = false
+                lastAuthorizationState = nil
+            }
+            state = offState(); onState?(state); return
+        }
         if clearAuthorizationGuidance {
             wantsAuthorizationGuidance = false
             authorizationIssue = nil

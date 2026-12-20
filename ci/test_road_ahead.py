@@ -10708,23 +10708,29 @@ console.log(JSON.stringify(out));
             start.index(".detectionStarted"),
             start.index("roadAheadService.start()"))
         self.assertNotIn("requestAuthorization", start)
-        # 冷啟動接線：probe/onChange 注入先行，road
-        # 只 refresh guidance、coordinator 收
-        # coldLaunch（不登記 pending 不跳框）。
+        # 冷啟動接線：probe/onChange 注入在 init 先行；
+        # road refresh guidance 與 coordinator
+        # coldLaunch 延後到首幀後 activateAfterFirstFrame
+        # （v1.42 首幀前不建 CLLocationManager；不登記
+        # pending 不跳框語意不變）。
         wiring = engine.split(
             "authorizationCoordinator.motionProbe", 1)[1] \
             .split("speedFusion.onEstimate", 1)[0]
         self.assertIn(
             "self?.speedFusion.probeMotionAuthorization()",
             wiring)
-        self.assertLess(
-            wiring.index(
-                "authorizationCoordinator.onChange"),
-            wiring.index(".coldLaunch"))
+        self.assertIn(
+            "authorizationCoordinator.onChange", wiring)
+        self.assertNotIn(".coldLaunch", wiring)
+        self.assertNotIn("requestAuthorization()", wiring)
+        activate = engine.split(
+            "func activateAfterFirstFrame() {", 1)[1].split(
+                "func noteInterfaceReadyForModelWork(", 1)[0]
+        self.assertIn(".coldLaunch", activate)
         self.assertIn(
             "roadAheadService"
-            ".refreshAuthorizationGuidance()", wiring)
-        self.assertNotIn("requestAuthorization()", wiring)
+            ".refreshAuthorizationGuidance()", activate)
+        self.assertNotIn("requestAuthorization()", activate)
         # redeem helper 只送 idleRedeem；兌現條件在
         # decide（未偵測＋前景），helper 本身不跳框。
         helper = engine.split(

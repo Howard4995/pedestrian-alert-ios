@@ -894,7 +894,8 @@ final class Detector {
     /// 載入 bundle 保底模型 Models/YOLO26n.mlpackage。
     /// 找不到/載入失敗保留既有模型（若有），不清空。
     @discardableResult
-    func loadBundled(interfaceOnly: Bool = false) -> Bool {
+    func loadBundled(interfaceOnly: Bool = false,
+                     allowCPUOnlyFallback: Bool = true) -> Bool {
         // Xcode 會把 .mlpackage 編成 .mlmodelc 放進 bundle，優先找編譯版
         guard let url = Bundle.main.url(forResource: "YOLO26n", withExtension: "mlmodelc")
                 ?? Bundle.main.url(forResource: "YOLO26n", withExtension: "mlpackage")
@@ -903,6 +904,7 @@ final class Detector {
             return false
         }
         return load(modelURL: url, version: "bundled-yolo26n",
+                    allowCPUOnlyFallback: allowCPUOnlyFallback,
                     interfaceOnly: interfaceOnly)
     }
 

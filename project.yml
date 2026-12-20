@@ -50,8 +50,9 @@ targets:
       - path: WebUI                    # 顯示層（index.html/style.css/bridge.js）
         type: folder                   # folder reference 保留 WebUI/ 結構進 bundle，
                                        # 含 version.json bundle 版號標記（現行
-                                       # 2026.12.21-47，與包版號同格式 seq>=1；
-                                       # 熱更新包版號嚴格大於標記才勝出，
+                                       # 2026.12.21-48，與包版號同格式 seq>=1；
+                                       # 標記與 dist 同步相等，未來新包版號
+                                       # 嚴格大於標記才勝出舊殼，
                                        # CI allowlist 恰四檔斷言）
         buildPhase: resources          # WebUILoader 以 subdirectory: "WebUI" 找 index.html
       # .mlpackage 是目錄 bundle：逐檔明列 type: file + sources，

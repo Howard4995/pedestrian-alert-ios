@@ -122,7 +122,65 @@ final class WebDiagnostics: ObservableObject {
         return f
     }()
 
-    private init() {
+    /// 快照還原延後旗標（v1.42）：init 不碰檔案 IO，
+    /// 首幀後 activateIfNeeded 才還原；啟用前 log/
+    /// setter 只緩衝記憶體、不落盤（不覆寫未還原的
+    /// 舊快照），還原時緩衝行接在還原行之後、緩衝
+    /// 摘要覆蓋還原摘要。clearAll/export/prune 等
+    /// 使用者路徑先啟用再執行，不復活已清快照。
+    private var activated = false
+
+    private init() {}
+
+    /// 首幀後啟用（冪等）：還原上次快照並合併啟用
+    /// 前緩衝的 log/摘要。
+    func activateIfNeeded() {
+        guard !activated else { return }
+        activated = true
+        restoreSnapshot()
+    }
+
+    private func restoreSnapshot() {
+        // 緩衝（啟用前本次事件）先擷取：還原完成後
+        // 接回，不遺失首幀前死因/ready 事件。
+        let bufferedLines = lines
+        let bufferedDropped = droppedLines
+        let bufferedCause = lastCause
+        let bufferedRuleError = contentRuleError
+        let bufferedDocumentURL = documentURL
+        let bufferedReady = readyState
+        let bufferedAck = ackState
+        let bufferedHotUpdate = hotUpdateState
+        let bufferedLastMessage = lastMessage
+        let bufferedRepeatCount = repeatCount
+        func reapplyBuffered() {
+            if bufferedCause != "（尚無）" {
+                lastCause = bufferedCause
+            }
+            if bufferedRuleError != "（尚無）" {
+                contentRuleError = bufferedRuleError
+            }
+            if bufferedDocumentURL != "（尚無）" {
+                documentURL = bufferedDocumentURL
+            }
+            if bufferedReady != "未 ready" {
+                readyState = bufferedReady
+            }
+            if bufferedAck != "未 ack" {
+                ackState = bufferedAck
+            }
+            if bufferedHotUpdate != "（尚無）" {
+                hotUpdateState = bufferedHotUpdate
+            }
+            if !bufferedLines.isEmpty {
+                lines.append(contentsOf: bufferedLines)
+                droppedLines += bufferedDropped
+                lastMessage = bufferedLastMessage
+                repeatCount = bufferedRepeatCount
+                trim()
+            }
+            exportDirty = true
+        }
         // 載入還原上次快照（無檔/損毀/版號不符一律當首次啟動，
         // 不擋啟動）；還原後加一行重啟分隔，舊 log 與本次事件
         // 一眼可分。分隔行走節流寫：5s 內又崩潰時舊快照原封
@@ -139,6 +197,10 @@ final class WebDiagnostics: ObservableObject {
                 clearError = "舊診斷快照損壞且清除失敗，"
                     + "請於診斷面板再按清除 log"
             }
+            lines = []
+            droppedLines = 0
+            reapplyBuffered()
+            if !bufferedLines.isEmpty { schedulePersist() }
             return
         }
         // loadSnapshot 已做大小上限、解碼後 suffix
@@ -155,6 +217,10 @@ final class WebDiagnostics: ObservableObject {
         guard let savedAt, !Self.isExpired(savedAt, now: now)
         else {
             _ = Self.deleteSnapshotFile()
+            lines = []
+            droppedLines = 0
+            reapplyBuffered()
+            if !bufferedLines.isEmpty { schedulePersist() }
             return
         }
         lastCause = snapshot.lastCause
@@ -189,6 +255,7 @@ final class WebDiagnostics: ObservableObject {
             "[\(formatter.string(from: Date()))] --- App 重啟，還原上次診斷 log（\(restoredCount) 行）---")
         trim()
         exportDirty = true
+        reapplyBuffered()
         if legacyMapPurged {
             // 舊 map purge 改寫失敗浮出 UI 欄位（persistError
             // 由 persistNow 設定），不假裝已清。
@@ -337,6 +404,7 @@ final class WebDiagnostics: ObservableObject {
     /// 面板開啟時呼叫：逾期行立即清並同步落盤，
     /// 不等下一行 log 才清（App 長時間開著也生效）。
     func pruneExpired() {
+        activateIfNeeded()
         if pruneExpiredLines(now: Date()) > 0 {
             persistNow()
         }
@@ -366,6 +434,9 @@ final class WebDiagnostics: ObservableObject {
     /// 範圍僅 App snapshot；OSLog 無逐行副本（見檔頭）。
     @discardableResult
     func clearAll() -> Bool {
+        // 先啟用還原再清：未啟用直接清會讓之後的
+        // restore 把已清快照復活。
+        activateIfNeeded()
         pendingPersistTask?.cancel()
         pendingPersistTask = nil
         lines = []
@@ -507,7 +578,10 @@ final class WebDiagnostics: ObservableObject {
     /// 維持同步寫（不改非同步：clearAll/prune 與在途寫
     /// 競態會復活已清 log，隱私回歸更嚴重）。
     private func schedulePersist() {
-        guard pendingPersistTask == nil else { return }
+        // 啟用前不落盤：舊快照尚未還原，寫入會覆寫
+        // 上次死因；緩衝行還原合併後由 restore 排寫。
+        guard activated, pendingPersistTask == nil
+        else { return }
         pendingPersistTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 5_000_000_000)
             guard !Task.isCancelled, let self else { return }
@@ -522,6 +596,9 @@ final class WebDiagnostics: ObservableObject {
     private func persistNow() -> Bool {
         pendingPersistTask?.cancel()
         pendingPersistTask = nil
+        // 啟用前同步落盤同樣擋下（setCause 死因緩衝
+        // 在記憶體，還原合併後落盤，不覆寫舊快照）。
+        guard activated else { return true }
         guard let fileURL = Self.snapshotFileURL else {
             persistError = "診斷快照路徑不可用，log 未落盤"
             return false
@@ -772,6 +849,7 @@ final class WebDiagnostics: ObservableObject {
     func exportPreview(
         options: ExportOptions = .minimal)
         -> [ExportPreviewField] {
+        activateIfNeeded()
         if pruneExpiredLines(now: Date()) > 0 {
             persistNow()
         }
@@ -803,6 +881,7 @@ final class WebDiagnostics: ObservableObject {
     /// 路徑只在 options 明示開啟時加入。
     func exportText(
         options: ExportOptions = .minimal) -> String {
+        activateIfNeeded()
         if pruneExpiredLines(now: Date()) > 0 {
             persistNow()
         }

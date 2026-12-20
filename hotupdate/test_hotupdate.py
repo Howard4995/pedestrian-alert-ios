@@ -932,7 +932,8 @@ _hot_at = _content.index("hot.onAppear(", _onappear)
 # Either order is safe if prepare() stays non-blocking; the
 # dangerous combination is prepare-first + synchronous model
 # load. Pin that combination out, not the exact order.
-assert 'dispatchModelLoad(origin: "prepare")' in _engine
+assert 'dispatchModelLoad(origin: "prepare",' in _engine
+assert "startupSafe: true" in _engine
 assert "DispatchQueue.global(qos: .utility).async" in _engine
 _prepare_body = _engine[_engine.index("func prepare() {"):]
 _prepare_body = _prepare_body[:_prepare_body.index(

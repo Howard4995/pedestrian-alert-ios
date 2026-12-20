@@ -56,11 +56,11 @@ push main / 手動觸發（PR 只檢查、不 upload artifact）
 - CI **不持有任何簽名 secret**（含熱更新 seed，seed 只在 repo 外本機
   保管、CI 不發熱更新包），沒有 signed / Ad Hoc / TestFlight job，
   也沒有自動發布或「點更新」；殼每次更新都要 Howard 重新自簽。
-  介面/參數熱更新**已部署至公開 dist repo**（目前 dist `2026.12.21-48`、bundle 標記 `2026.12.21-47`、殼 0.1.4；真機套用待裝置回報）：App 啟動檢查
+  介面/參數熱更新**已部署至公開 dist repo**（目前 dist `2026.12.21-48`、bundle 標記 `2026.12.21-48`（與 dist 同步相等）、殼 0.1.4；真機套用待裝置回報）：App 啟動檢查
   `https://raw.githubusercontent.com/Howard4995/pedestrian-alert-dist/main/hotupdate-dist/manifest.json`
   （Ed25519 驗簽、A/B 槽、失敗退回內建版；內建標記
-  `WebUI/version.json` = `2026.12.21-47`、首包 `2026.12.20-1` 為歷史、
-  dist -47 等於標記不勝出、待 -48），
+  `WebUI/version.json` = `2026.12.21-48`、首包 `2026.12.20-1` 為歷史、
+  dist -48 與標記同步相等，bundled 三檔即 dist 三檔），
   但 `hotupdate-dist/` 尚未推送且 raw 未登入存取要求 repo 公開
   （目前 private）——託管三選項待 Howard 拍板：(a) 公開整個 repo
   （整個 git 歷史含已刪檔案公開、fork/clone 後轉 private 收不回、
@@ -418,7 +418,7 @@ CI 對熱更新只做把關（見現況段）。完整流程、金鑰保管與�
   可用性監控。未完成前不可宣稱已部署。
 - **發版流程**（完整版見 `hotupdate/README.md` §5）：本機
   `hotupdate.py pack`（seed 在 repo 外 0600/目錄 0700；工具硬擋
-  三檔不齊、版號 <2026.12.20-1 或 ≤bundle 標記 2026.12.21-47、改名 seed
+  三檔不齊、版號 <2026.12.20-1 或 <bundle 標記 2026.12.21-48（標記與 dist 同步相等）、改名 seed
   簽入、pubkey 不符殼內錨；env seed 預設拒 `--allow-env-seed`
   才放行；`keygen --force` 須加 `--i-understand-rotation`；危險
   旗標雙旗標：`--allow-model`+`--i-understand-model-not-enabled`、
@@ -445,7 +445,7 @@ CI 對熱更新只做把關（見現況段）。完整流程、金鑰保管與�
   `hotupdate/README.md` §5.5；刪 manifest/轉 private 不會讓已套壞包
   裝置退回）。
 - **版號**：格式統一 `YYYY.MM.DD-<seq>`、dash 分隔、seq ≥ 1（無
-  seq 0）；內建標記 `WebUI/version.json` = `2026.12.21-47`，首包
+  seq 0）；內建標記 `WebUI/version.json` = `2026.12.21-48`（與 dist 同步相等），首包
   `2026.12.20-1` 為歷史，目前 dist `2026.12.21-48`（
   三檔與現行 WebUI 一致、minShell 0.1.4、`parameters {}`），殼內重播下限
   `minimumPackVersion = "2026.12.20-1"`，數值比較、防降版與重播

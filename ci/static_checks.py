@@ -64,7 +64,8 @@
   再加一層便宜的靜態檢查，錯誤訊息直接指出檔案）
 - 熱更新接通契約：WebUI/version.json bundle 標記存在且格式
   正確（恰 {"version": "YYYY.MM.DD-<seq>"}，與包版號同格式、
-  seq >= 1，標記日期不得超未來、須嚴格小於 dist 版號）、
+  seq >= 1，標記日期不得超未來、須與 dist 版號同步相等
+  （bundled 三檔 == dist 三檔，標記落後 dist 即紅，v1.42））、
   workflow static gate 實際 run 行含 hotupdate 測試、bridge
   契約測試（ci/test_bridge_contract.py）與 canonical
   向量驗證（python 自檢 + Swift harness；註解裡的字串不算數）、
@@ -77,7 +78,7 @@
   warning）且根佈局完整驗證（packs/ 恰一版 = 根版號，與
   hotupdate.py verify-dist 同規則；根 manifest 與 packs/<版號>/
   位元組相同、根三檔 hash 相符、簽章以殼內公鑰驗證、版號
-  > bundle 標記且
+  == bundle 標記（同步，dist 不落後標記）且
   >= minimumPackVersion、minShell <= 現行殼、參數白名單/範圍/
   有效值 gap+ratio 跨參數規則）、dist↔WebUI 同步（根與
   packs/<根版號>/ 三檔逐檔 sha256 等於現行 WebUI 三檔，
@@ -2181,8 +2182,11 @@ def bundled_marker_errors(raw: bytes, today=None) -> list:
     """WebUI/version.json bundle 標記契約（WebUILoader 寬容解析
     只讀 version，但 CI 收緊為恰一欄位，防標記漂移）：
     {"version": "YYYY.MM.DD-<seq>"}，真實日期、seq >= 1（與
-    HotUpdate.packVersionKey 同格式；內建標記須嚴格小於 dist
-    版號，數值比較熱更新包才勝出——關係檢查在 check_hotupdate）。
+    HotUpdate.packVersionKey 同格式；內建標記須與 dist 版號
+    同步相等——bundled 三檔本就等於 dist 三檔，標記落後
+    dist 會讓新殼無謂被同內容熱更新包接管試啟動，v1.42
+    起 marker_dist_sync_errors 把關相等，未來新包版號
+    須 > 標記才勝出舊殼）。
     P1-7：標記日期不得超未來（容許時區 1 天：以 UTC 今日 +1 為
     上限；2099.01.01-1 之類打錯年份在此紅，不等裝置端拒包），
     也不得早於 2020（client isSanePackVersion 下限）。"""
@@ -3192,11 +3196,14 @@ def _manifest_content_errors(manifest, label, consts,
     else:
         if bundled_version:
             bkey = pack_version_key(bundled_version)
-            if bkey and key <= bkey:
+            if bkey and key < bkey:
                 errs.append(
-                    f"{label} version {version} must be > bundled "
-                    f"marker {bundled_version} (otherwise the "
-                    "pack never wins over the bundled UI)")
+                    f"{label} version {version} must be >= bundled "
+                    f"marker {bundled_version} (dist behind the "
+                    "bundled marker is stale; equal means the "
+                    "bundled trio is that pack and the new shell "
+                    "uses it directly without a hot-update "
+                    "takeover, v1.42)")
         minimum = consts.get("minimum_pack")
         mkey = pack_version_key(minimum) if minimum else None
         if mkey and key < mkey:
@@ -3631,12 +3638,42 @@ def dist_webui_sync_errors(dist: Path, webui: Path) -> list:
 
 
 
+def marker_dist_sync_errors(bundled_version, dist_version):
+    """bundle 標記與 dist 版號同步（v1.42 防落後）：
+    bundled WebUI 三檔與 dist 三檔逐檔相等
+    （dist_webui_sync_errors 把關），標記就必須等於
+    dist 版號——標記落後（-47 vs dist -48）會讓新殼
+    被同內容熱更新包接管走試啟動/健康確認，徒增
+    冷啟動工作；標記超前 dist 則 dist 已陳舊。發新
+    包時同批升標記到新版號，舊殼以 > 舊標記勝出，
+    新殼直接用 bundled 同版內容。任一版號缺失/格式
+    壞回錯（fail-closed，不假綠）。"""
+    bkey = pack_version_key(bundled_version) \
+        if isinstance(bundled_version, str) else None
+    dkey = pack_version_key(dist_version) \
+        if isinstance(dist_version, str) else None
+    if bkey is None or dkey is None:
+        return [f"bundled marker {bundled_version!r} / dist "
+                f"version {dist_version!r} missing or "
+                "malformed; marker-dist sync unverifiable "
+                "(fail-closed)"]
+    if bkey != dkey:
+        return [f"bundled marker {bundled_version} != dist "
+                f"version {dist_version} (marker must stay "
+                "in sync with dist: bundled trio equals dist "
+                "trio, a lagging marker makes the new shell "
+                "take a same-content hot-update trial at "
+                "cold start; bump WebUI/version.json in the "
+                "same batch as the pack)"]
+    return []
+
+
 def dist_minshell_errors(manifest, bundled_version,
                          shell_version, bridge_text: str) -> list:
     """新 UI 依賴 openNativeControl（殼 0.1.4 才有）：dist
     版號 > bundle 標記（會勝出）時 minShell 必須 >= 現行殼，
     否則舊殼 0.1.3 會套上缺橋接的 UI。dist 等於標記
-    （-47 stale 待 -48）不觸發——stale 錯誤另報。model
+    （v1.42 同步常態，新殼用 bundled 同版）不觸發。model
     pack 不走此檢查（IO 契約未變，minShell 維持 0.1.3）。"""
     if not isinstance(manifest, dict):
         return []
@@ -3753,6 +3790,9 @@ def check_hotupdate():
             dist_version = None
         for e in dist_readme_version_errors(
                 read("hotupdate/README.md"), dist_version):
+            err(e)
+        for e in marker_dist_sync_errors(
+                bundled_version, dist_version):
             err(e)
         try:
             dist_manifest = json.loads(
@@ -4896,16 +4936,27 @@ def _swift_func_body(text: str, signature: str) -> str:
 
 
 def check_launch_model_load_contract() -> None:
-    """F1 啟動全黑閃退契約：prepare/start 主執行緒
-    不同步 loadModels（hash/compile/smoke/cpuOnly
-    全背景 dispatchModelLoad），已確認/bundled 才
-    interfaceOnly 免 smoke、pending/殼試用必 smoke，
+    """F1+v1.42 啟動全黑閃退契約：prepare/start 主
+    執行緒不同步 loadModels（全背景 dispatchModelLoad）；
+    冷啟動只允許一條模型載入路徑——prepare 啟動安全
+    載入 interfaceOnly、不退 cpuOnly、未確認下載元件
+    不 smoke 不 confirm，介面 ready/停止偵測後序列化
+    重載完整 smoke 確認；staging smoke 冷啟動閘門未開
+    不跑，服役載入與 staging 共用 compile 閘門序列化；
+    首幀前主執行緒零重活（CLLocationManager/RoadAhead
+    rate-limit/WebDiagnostics 快照皆 lazy 首幀後啟用）；
+    sceneCover 只在曾 active 後蓋；原生淺灰底首幀非黑。
     殼變更先記 attempted 落盤（crash 下次 quarantine），
     lease 主執行緒不等待，啟動耗時 log 齊備。"""
     engine = read("Sources/WarningEngine.swift")
     store = read("Sources/ModelStore.swift")
     detector = read("Sources/Detector.swift")
     depth = read("Sources/DepthEstimator.swift")
+    content = read("App/ContentView.swift")
+    app = read("App/PedestrianApp.swift")
+    shared_loc = read("Sources/SharedLocation.swift")
+    road = read("Sources/RoadAhead.swift")
+    diag = read("Sources/WebDiagnostics.swift")
     for name, sig in (("prepare", "func prepare()"),
                       ("start", "func start()")):
         body = _swift_func_body(engine, sig)
@@ -4917,18 +4968,51 @@ def check_launch_model_load_contract() -> None:
                 "not synchronously call loadModels on the "
                 "main thread (dispatchModelLoad background)")
     for e in needle_errors([
-        (engine, 'dispatchModelLoad(origin: "prepare")',
+        (engine, 'dispatchModelLoad(origin: "prepare",',
          "prepare 首次載入必須背景派工"),
+        (engine, "startupSafe: true",
+         "prepare 首次載入必須啟動安全（interfaceOnly/"
+         "不退 cpuOnly/未確認不 smoke）"),
         (engine, 'dispatchModelLoad(origin: "start")',
          "start 未 ready 必須背景補派工不堵主執行緒"),
         (engine, "DispatchQueue.global(qos: .utility).async",
          "模型載入必須 utility 背景佇列"),
         (engine, "interfaceOnly: downloaded.isConfirmed(.detector)",
-         "detector 僅已確認元件可免 smoke"),
+         "detector 已確認元件可免 smoke（啟動安全輪另以"
+         " || startupSafe 全 interfaceOnly）"),
         (engine, "interfaceOnly: downloaded.isConfirmed(.depth)",
-         "depth 僅已確認元件可免 smoke"),
-        (engine, "loadBundled(interfaceOnly: true)",
-         "bundled 介面驗證免 smoke"),
+         "depth 已確認元件可免 smoke（啟動安全輪另以"
+         " || startupSafe 全 interfaceOnly）"),
+        (engine, "allowCPUOnlyFallback: !startupSafe",
+         "啟動安全輪不退 cpuOnly 重試"),
+        (engine, "deferredSmokeConfirm",
+         "未確認元件啟動不 confirm、記延後 smoke 待辦"),
+        (engine, "func noteInterfaceReadyForModelWork(",
+         "介面 ready/停止偵測後才開延後模型工作"),
+        (engine, "func activateAfterFirstFrame()",
+         "首幀後啟用重活入口"),
+        (engine, "ModelStore.withModelCompileGate",
+         "服役載入與 staging smoke 共用 compile 閘門"),
+        (store, "func allowDeferredModelWork(",
+         "staging 冷啟動閘門開啟入口"),
+        (store, "guard isDeferredModelWorkAllowed else",
+         "staging smoke/重試冷啟動閘門未開不跑"),
+        (content, "engine.noteInterfaceReadyForModelWork()",
+         "bridge ready 開延後模型工作閘門"),
+        (content, "engine.activateAfterFirstFrame()",
+         "onAppear 後 async 首幀後啟用"),
+        (content, "guard hasBeenActive else { return }",
+         "sceneCover 只在曾 active 後蓋，冷啟動不誤蓋"),
+        (app, ".background(Color(red: 0.910, green: 0.910,",
+         "WindowGroup 原生淺灰底首幀非黑"),
+        (shared_loc, "private var managerStorage: CLLocationManager?",
+         "CLLocationManager lazy 建立不進 init"),
+        (road, "func activateIfNeeded()",
+         "RoadAheadService 延後啟用（rate-limit/廣播）"),
+        (diag, "func activateIfNeeded()",
+         "WebDiagnostics 快照還原延後啟用"),
+        (diag, "guard activated, pendingPersistTask == nil",
+         "WebDiagnostics 啟用前不落盤覆寫舊快照"),
         (engine, '"prepare timing prepareMs=',
          "prepare 返回耗時必須進診斷 log"),
         (engine, '"model load timing origin=',

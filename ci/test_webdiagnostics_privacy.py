@@ -152,10 +152,10 @@ class SnapshotRestoreHardening(unittest.TestCase):
         load = func_body(
             DIAG, "private static func loadSnapshot(")
         # 解碼後先 suffix(maxLines) 截尾，行數有界才
-        # 交 init 做 TTL/逐行過濾。
+        # 交 restoreSnapshot 做 TTL/逐行過濾。
         self.assertLess(load.index("JSONDecoder().decode"),
                         load.index("suffix(maxLines)"))
-        init = func_body(DIAG, "private init() {")
+        init = func_body(DIAG, "private func restoreSnapshot() {")
         self.assertLess(
             init.index("Self.loadSnapshot("),
             init.index("Self.isExpired(savedAt"))
@@ -207,7 +207,7 @@ class SnapshotRestoreHardening(unittest.TestCase):
             DIAG, "private static func loadSnapshot(")
         self.assertIn("droppedLegacyMapLines", load)
         self.assertIn("isMapLine($0)", load)
-        init = func_body(DIAG, "private init() {")
+        init = func_body(DIAG, "private func restoreSnapshot() {")
         self.assertIn(
             "loaded.droppedLegacyMapLines", init)
         legacy_branch = init[init.index(

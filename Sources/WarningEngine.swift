@@ -867,8 +867,50 @@ final class WarningEngine: ObservableObject {
             shellVersion: shell,
             isDetectionRunning: { [weak self] in
                 self?.detectionRunningMirror ?? false
+            },
+            onInstalled: { [weak self] in
+                // deferred 安裝成功只換指標：閒置成對
+                // reload 載入確認；偵測中排隊停止後補。
+                self?.reloadModelsFromStoreIfIdle()
             })
     }
+    /// 首幀後啟用（ContentView onAppear 後 async
+    /// 呼叫，once）：診斷快照還原、共用定位 manager、
+    /// RoadAhead rate-limit 載入與授權 guidance 推導
+    /// 全部在此才做，init/首幀前不碰檔案 IO 與
+    /// CLLocationManager（v1.42 閃退修復）。
+    func activateAfterFirstFrame() {
+        guard !postFirstFrameActivated else { return }
+        postFirstFrameActivated = true
+        WebDiagnostics.shared.activateIfNeeded()
+        SharedLocationAuthorization.shared.activateIfNeeded()
+        roadAheadService.activateIfNeeded()
+        if roadAheadEnabled {
+            roadAheadService.refreshAuthorizationGuidance()
+        }
+        authorizationCoordinator.handle(
+            .coldLaunch, context: authorizationContext)
+        refreshAuthorizationGuidance()
+        refreshAutoSpeedIdleStatusText()
+    }
+
+    /// 介面 ready（bridge ready 正向證明）或使用者
+    /// 已啟動/停止偵測：開啟延後模型工作閘門
+    /// （staging smoke/安裝），並在閒置時序列化
+    /// 重載跑未確認元件完整 smoke 確認。偵測即將
+    /// 啟動時傳 dispatchDeferredSmoke=false，只開
+    /// 閘門不換模型，待停止後補 smoke（v1.42）。
+    func noteInterfaceReadyForModelWork(
+        dispatchDeferredSmoke: Bool = true) {
+        interfaceReadyForModelWork = true
+        ModelStore.allowDeferredModelWork(
+            reason: "interfaceReady")
+        guard dispatchDeferredSmoke,
+              startupSmokeConfirmPending, !isRunning,
+              !modelRetryInFlight else { return }
+        dispatchModelLoad(origin: "deferredSmoke")
+    }
+
     /// 本幀警告目標/最近障礙 id（publish 寫入；未評估/
     /// 無目標為 nil，誠實不沿用上一幀）。
     @Published private(set) var warnTargetId: String?
@@ -1285,6 +1327,11 @@ final class WarningEngine: ObservableObject {
     /// 停止後請求）。協調者 onChange、授權廣播、
     /// motion 狀態變化共用；MainActor 同步。
     private func refreshAuthorizationGuidance() {
+        // 首幀前不推導：authorizationContext 會建立
+        // CLLocationManager、健康 log 會觸發
+        // WebDiagnostics 快照還原，皆延後到
+        // activateAfterFirstFrame 統一執行（v1.42）。
+        guard postFirstFrameActivated else { return }
         let context = authorizationContext
         authorizationCoordinator.prune(context: context)
         let guidance = AuthorizationPlan.guidance(
@@ -2309,6 +2356,13 @@ final class WarningEngine: ObservableObject {
         var depth: Bool
         var swapGeneration: Int
         var requestedBackend: DepthEstimator.Backend
+        /// 本輪是否啟動安全載入（interfaceOnly/不退
+        /// cpuOnly）：完成回呼據此維護待延後 smoke。
+        var startupSafe: Bool = false
+        /// 本輪載入了未確認下載元件但未 smoke/confirm
+        /// （啟動安全路徑）：介面 ready 後須序列化
+        /// 重載完整 smoke 才 confirm。
+        var deferredSmokeConfirm: Bool = false
     }
     /// 背景載入派工序號（主執行緒）：apply 只認最新派工，
     /// 舊派工的遲到回呼不清除新派工的 inFlight 旗標。
@@ -2318,6 +2372,21 @@ final class WarningEngine: ObservableObject {
     /// 重載，不因旗標被吞。偵測中一般切換不排隊（下次
     /// 啟動生效，start/stop 核對補上）。
     private var modelReloadQueued = false
+    /// 啟動安全載入（v1.42）：prepare 首次載入只做
+    /// interfaceOnly、不退 cpuOnly 重試、未確認下載
+    /// 元件不 smoke 也不 confirm；待介面 ready（或
+    /// 使用者停止偵測）後序列化重載跑完整 smoke
+    /// 確認。此旗標 = 有未確認元件待延後 smoke。
+    private var startupSmokeConfirmPending = false
+    /// 介面 ready（bridge ready 正向證明）或使用者
+    /// 已啟動/停止偵測：延後模型工作（staging smoke/
+    /// 未確認 smoke 確認）才允許，冷啟動期不並行。
+    private var interfaceReadyForModelWork = false
+    /// 首幀後啟用（activateAfterFirstFrame）once：
+    /// CLLocationManager/RoadAhead rate-limit/
+    /// WebDiagnostics 快照還原/授權 guidance 推導
+    /// 全部延後到首幀後，init/首幀前主執行緒零重活。
+    private var postFirstFrameActivated = false
     /// 派工背景成對載入（呼叫端已確認不在飛）：ready
     /// 先誠實清 false，換版窗口不宣稱舊模型就緒。
     /// F1：首次載入（prepare）亦走此路——全量 hash/
@@ -2325,7 +2394,8 @@ final class WarningEngine: ObservableObject {
     /// 主執行緒只派工與回呼更新狀態，不堵首幀。
     private func dispatchModelLoad(
         needDetector: Bool = true, needDepth: Bool = true,
-        origin: String = "background") {
+        origin: String = "background",
+        startupSafe: Bool = false) {
         modelRetryInFlight = true
         modelLoadDispatchID += 1
         let dispatchID = modelLoadDispatchID
@@ -2335,7 +2405,8 @@ final class WarningEngine: ObservableObject {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
             let loaded = self.loadModels(
-                needDetector: needDetector, needDepth: needDepth)
+                needDetector: needDetector, needDepth: needDepth,
+                startupSafe: startupSafe)
             let backgroundMs = Int(
                 (ProcessInfo.processInfo.systemUptime
                     - dispatchedAt) * 1000)
@@ -2372,6 +2443,14 @@ final class WarningEngine: ObservableObject {
             return   // 新派工擁有旗標與排隊評估權
         }
         modelRetryInFlight = false
+        // 待延後 smoke 維護：啟動安全輪載入未確認元件
+        // 記 pending；非啟動安全輪（完整 smoke/隔離
+        // 退回/bundled）完成即清 pending，不殘留重跑。
+        if loaded.deferredSmokeConfirm {
+            startupSmokeConfirmPending = true
+        } else if !loaded.startupSafe {
+            startupSmokeConfirmPending = false
+        }
         let swapNow = currentModelSwapState()
         if swapNow.swapping {
             // 另一輪換版進行中：排隊意圖保留，待其完成
@@ -2402,6 +2481,12 @@ final class WarningEngine: ObservableObject {
         } else if !isRunning,
                   depthBackend != loaded.requestedBackend {
             reloadModelsFromStoreIfIdle()
+        } else if startupSmokeConfirmPending,
+                  interfaceReadyForModelWork, !isRunning {
+            // 介面已 ready 且閒置：序列化重載跑完整
+            // smoke 確認未確認元件（compile 閘門與
+            // staging smoke 互斥，不並行）。
+            dispatchModelLoad(origin: "deferredSmoke")
         }
         // 閒置橫幅同步（F1 背景載入完成回呼）：載入中
         // 文案不可在成功/失敗後殘留；偵測中由 publish/
@@ -2480,8 +2565,23 @@ final class WarningEngine: ObservableObject {
     /// 本函式）。已在此殼確認的下載元件與 bundled 只
     /// 做介面驗證免 smoke；pending/殼試用必 smoke。
     nonisolated func loadModels(needDetector: Bool = true,
-                                needDepth: Bool = true)
+                                needDepth: Bool = true,
+                                startupSafe: Bool = false)
         -> ModelLoadResult {
+        // 全域 compile/smoke 序列化：與 ModelStore
+        // staging smoke 共用閘門，任一時刻只有一條
+        // 路徑 compile/smoke（v1.42 單一路徑）。
+        ModelStore.withModelCompileGate {
+            loadModelsLocked(
+                needDetector: needDetector,
+                needDepth: needDepth,
+                startupSafe: startupSafe)
+        }
+    }
+
+    nonisolated private func loadModelsLocked(
+        needDetector: Bool, needDepth: Bool,
+        startupSafe: Bool) -> ModelLoadResult {
         let chosenBackend = DepthEstimator.Backend(
             rawValue: UserDefaults.standard
                 .object(forKey: "depthBackend") as? String ?? "")
@@ -2502,6 +2602,10 @@ final class WarningEngine: ObservableObject {
         // apply 核對；不可完成後才讀當下世代。
         let swapGeneration = beginModelSwap()
         defer { endModelSwap() }
+        // 啟動安全輪載入未確認元件（interfaceOnly 未
+        // smoke/confirm）時置 true，隨結果回報延後
+        // smoke 確認待辦。
+        var deferredSmokeConfirm = false
         func outcome(_ detectorOK: Bool, _ depthOK: Bool)
             -> ModelLoadResult {
             logDepthBackendOutcome(
@@ -2509,7 +2613,10 @@ final class WarningEngine: ObservableObject {
                 result: ModelLoadResult(
                     detector: detectorOK, depth: depthOK,
                     swapGeneration: swapGeneration,
-                    requestedBackend: chosenBackend))
+                    requestedBackend: chosenBackend,
+                    startupSafe: startupSafe,
+                    deferredSmokeConfirm:
+                        deferredSmokeConfirm))
         }
         // 相對深度模式（DepthAnythingV2/DA3-Small）：偵測
         // 模型照舊（下載版優先）+ bundled 相對深度成對
@@ -2526,14 +2633,24 @@ final class WarningEngine: ObservableObject {
                 detectorOK = detector.load(
                     modelURL: downloaded.detectorURL,
                     version: "downloaded-\(downloaded.version)",
-                    interfaceOnly: downloaded.isConfirmed(.detector))
+                    allowCPUOnlyFallback: !startupSafe,
+                    interfaceOnly: downloaded.isConfirmed(.detector)
+                        || startupSafe)
                 if detectorOK {
                     // detector 已證明即 confirm 該元件：
                     // 之後 bundled 相對深度失敗不撤銷此
                     // 確認（整體仍誠實 not-ready），depth
                     // 元件不 confirm、不消耗 attempt。
-                    ModelStore.confirmVersionHealthy(
-                        downloaded.version, components: [.detector])
+                    // 啟動安全輪未確認元件只 interfaceOnly
+                    // 未 smoke，不 confirm，記延後待辦。
+                    if startupSafe,
+                       !downloaded.isConfirmed(.detector) {
+                        deferredSmokeConfirm = true
+                    } else {
+                        ModelStore.confirmVersionHealthy(
+                            downloaded.version,
+                            components: [.detector])
+                    }
                 } else {
                     detector.unload()
                     ModelStore.quarantineFailedVersion(
@@ -2543,10 +2660,12 @@ final class WarningEngine: ObservableObject {
             }
             if !detectorOK {
                 detectorOK = detector.loadBundled(
-                    interfaceOnly: true)
+                    interfaceOnly: true,
+                    allowCPUOnlyFallback: !startupSafe)
             }
             let depthOK = depth.loadBundled(
-                backend: chosenBackend, interfaceOnly: true)
+                backend: chosenBackend, interfaceOnly: true,
+                allowCPUOnlyFallback: !startupSafe)
             guard detectorOK, depthOK else {
                 detector.unload()
                 depth.unload()
@@ -2578,14 +2697,34 @@ final class WarningEngine: ObservableObject {
             // 成功雙 confirm，失敗/crash 下一程序隔離。
             let detectorOK = detector.load(
                 modelURL: downloaded.detectorURL, version: version,
-                interfaceOnly: downloaded.isConfirmed(.detector))
+                allowCPUOnlyFallback: !startupSafe,
+                interfaceOnly: downloaded.isConfirmed(.detector)
+                    || startupSafe)
             let depthOK = depth.load(
                 modelURL: downloaded.depthURL, version: version,
-                interfaceOnly: downloaded.isConfirmed(.depth))
+                allowCPUOnlyFallback: !startupSafe,
+                interfaceOnly: downloaded.isConfirmed(.depth)
+                    || startupSafe)
             if detectorOK, depthOK {
-                ModelStore.confirmVersionHealthy(
-                    downloaded.version,
-                    components: [.detector, .depth])
+                // 啟動安全輪：已確認元件照常 confirm，
+                // 未確認元件未 smoke 不 confirm，記
+                // 延後待辦（attempted 已落盤，crash
+                // 下次啟動 quarantine 不 crash-loop）。
+                var confirmComponents: Set<ModelComponent> = []
+                for component in [ModelComponent.detector,
+                                  .depth] {
+                    if !startupSafe
+                        || downloaded.isConfirmed(component) {
+                        confirmComponents.insert(component)
+                    } else {
+                        deferredSmokeConfirm = true
+                    }
+                }
+                if !confirmComponents.isEmpty {
+                    ModelStore.confirmVersionHealthy(
+                        downloaded.version,
+                        components: confirmComponents)
+                }
                 downloaded.lease?.release()
                 return outcome(true, true)
             }
@@ -2608,8 +2747,12 @@ final class WarningEngine: ObservableObject {
         // unload 雙顆回 (false, false)：成功的那顆
         // bundled 不得單獨服役、更不得與先前殘留
         // 的下載版混搭，誠實未就緒等 watchdog 重試。
-        let detectorOK = detector.loadBundled(interfaceOnly: true)
-        let depthOK = depth.loadBundled(interfaceOnly: true)
+        let detectorOK = detector.loadBundled(
+            interfaceOnly: true,
+            allowCPUOnlyFallback: !startupSafe)
+        let depthOK = depth.loadBundled(
+            interfaceOnly: true,
+            allowCPUOnlyFallback: !startupSafe)
         guard detectorOK, depthOK else {
             detector.unload()
             depth.unload()
@@ -3162,11 +3305,10 @@ final class WarningEngine: ObservableObject {
         // 設定按鈕、定位未決定有「授權定位」按鈕、
         // motion notDetermined 有「授權步態」按鈕，
         // 皆打破跨 session 迴圈）。
-        if roadAheadEnabled {
-            roadAheadService.refreshAuthorizationGuidance()
-        }
-        authorizationCoordinator.handle(
-            .coldLaunch, context: authorizationContext)
+        // 冷啟動 guidance/coldLaunch 延後到首幀後
+        // activateAfterFirstFrame：此處推導會建立
+        // CLLocationManager 並觸發診斷快照還原，
+        // 首幀前主執行緒零重活（v1.42）。
         speedFusion.onEstimate = { [weak self] estimate in
             guard let self else { return }
             self.measuredSpeedMps = estimate?.speedMps
@@ -3658,7 +3800,8 @@ final class WarningEngine: ObservableObject {
             detectorLoadFailure = nil
             depthReady = true
         } else if !modelRetryInFlight {
-            dispatchModelLoad(origin: "prepare")
+            dispatchModelLoad(origin: "prepare",
+                              startupSafe: true)
         }
         // P0 #10：震動運行中失效（被系統停掉/播放失敗）立即回報降級，
         // 不等下一幀 publish 才撤綠；每幀 degraded 清單另持續呈現。
@@ -3830,6 +3973,11 @@ final class WarningEngine: ObservableObject {
             return
         }
         prepare()
+        // 使用者啟動偵測 = 介面已呈現：開延後模型
+        // 工作閘門（staging 偵測中仍不搶 ANE），但
+        // 不在此換模型跑 smoke，待停止後補（v1.42）。
+        noteInterfaceReadyForModelWork(
+            dispatchDeferredSmoke: false)
         // start 前核對 selected≠actual（偵測中切換、閒置
         // 切換被在飛載入排隊、或上次載入失敗未就緒）：
         // 補重載不被吞——閒置立即派工，在飛則排隊完成
@@ -4309,6 +4457,14 @@ final class WarningEngine: ObservableObject {
         // 即新後端（文案承諾）。
         if depth.loadedBackend != depthBackend {
             reloadModelsFromStoreIfIdle()
+        } else {
+            // 停止偵測 = 使用者已與介面互動：開延後
+            // 模型工作閘門並補未確認元件 smoke 確認
+            // （序列化，不與 staging 並行，v1.42）。
+            noteInterfaceReadyForModelWork(
+                dispatchDeferredSmoke:
+                    UIApplication.shared.applicationState
+                        == .active)
         }
         // 偵測已完全停止才兌現延後授權（背景 suspend
         // 時 applicationState 非 active，helper 保留

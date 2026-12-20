@@ -72,6 +72,12 @@ struct PedestrianApp: App {
             ContentView()
                 .environmentObject(engine)
                 .environmentObject(hotSession)
+                // 原生淺灰底 #E8E8E6（與 ContentView
+                // PedNativeTheme.canvas/Web --canvas
+                // 同值）：首幀非黑判別——冷啟動應見淺灰，
+                // 全黑即首幀前閃退/未呈現（v1.42）。
+                .background(Color(red: 0.910, green: 0.910,
+                                  blue: 0.902))
         }
         .onChange(of: scenePhase) { _, phase in
             // 本 closure 在 @MainActor App 內，engine 存取同隔離。

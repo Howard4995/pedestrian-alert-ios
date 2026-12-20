@@ -1712,6 +1712,10 @@ final class HotUpdateSession: ObservableObject {
         }
         bridgeReadyVersion = version
         bridgeReadySource = source
+        // 介面 ready 正向證明：開啟延後模型工作閘門
+        // （staging smoke/未確認 smoke 確認序列化
+        // 執行），冷啟動期不並行 compile（v1.42）。
+        engine.noteInterfaceReadyForModelWork()
         // 實際載入版覆寫 requested 預測（凍結舊版重載時
         // requested 可能誤記 pending 新版）。
         requestedUIVersion = source == .hotUpdate ? version : nil
@@ -2377,6 +2381,12 @@ struct ContentView: View {
     /// WebUI 可能還停在切出前的綠色畫面，不可閃現假安全。
     @State private var sceneCoverVisible = false
     @State private var sceneCoverReason = "已切出 App"
+    /// 本次程序是否曾真的進過前景（scenePhase
+    /// .active）：sceneCover 只在曾 active 後切出才
+    /// 蓋，冷啟動 inactive/background 預熱不誤蓋
+    /// （v1.42 全黑判別：冷啟動首幀應為淺灰介面，
+    /// 不是遮罩/黑屏）。
+    @State private var hasBeenActive = false
     /// 回前景新鮮度檢查的 task 身分；每次 phase/遮罩變化遞增重跑。
     @State private var foregroundCheckToken = 0
     /// inactive 寬限 token：截圖/短暫系統畫面不立即蓋遮罩，
@@ -2587,15 +2597,26 @@ struct ContentView: View {
         .preferredColorScheme(.light)
         .tint(PedNativeTheme.amber)
         .onAppear {
+            if scenePhase == .active {
+                hasBeenActive = true
+            }
             engine.prepare()
             // 熱更新 once 消費/檢查在 session 內把關，
             // 重入與背景預熱不重跑（見 HotUpdateSession）。
             hot.onAppear(engine: engine, phase: scenePhase)
+            // 冷啟動未曾 active 不蓋遮罩（raiseSceneCover
+            // 內把關）；曾 active 後重掛載且不在前景才蓋。
             if scenePhase != .active {
-                sceneCoverReason = "App 不在前景"
-                sceneCoverVisible = true
+                raiseSceneCover(reason: "App 不在前景")
             }
             syncIdleTimer()
+            // 首幀後 async 啟用重活（診斷快照還原/
+            // CLLocationManager/RoadAhead rate-limit/
+            // 授權 guidance），不堵首幀（v1.42）。
+            Task { @MainActor in
+                await Task.yield()
+                engine.activateAfterFirstFrame()
+            }
         }
         .onDisappear {
             // 畫面離開即恢復自動熄屏，不把 idle timer 停用狀態
@@ -2616,10 +2637,8 @@ struct ContentView: View {
                     for: .seconds(WarningEngine.screenshotGraceSeconds))
                 guard token == inactiveCoverToken,
                       scenePhase == .inactive else { return }
-                sceneCoverReason = "畫面被中斷（鎖屏、來電或系統畫面）"
-                sceneCoverVisible = true
-                coverAwaitingFreshSinceUptime = nil
-                foregroundCheckToken += 1
+                raiseSceneCover(
+                    reason: "畫面被中斷（鎖屏、來電或系統畫面）")
             }
         }
         .onChange(of: engine.isRunning) { _, running in
@@ -2807,6 +2826,19 @@ struct ContentView: View {
         }
     }
 
+    /// 蓋切出前景遮罩：只在本次程序曾真的 active
+    /// 後才蓋。冷啟動 inactive/background 預熱（未曾
+    /// 前景）不誤蓋——首幀應呈現淺灰介面而非遮罩，
+    /// 全黑/遮罩判別由此分明（v1.42）。停偵測由
+    /// 呼叫端一律執行，不受此把關影響。
+    private func raiseSceneCover(reason: String) {
+        guard hasBeenActive else { return }
+        sceneCoverReason = reason
+        sceneCoverVisible = true
+        coverAwaitingFreshSinceUptime = nil
+        foregroundCheckToken += 1
+    }
+
     private func handleScenePhase(_ phase: ScenePhase) {
         switch phase {
         case .background:
@@ -2835,18 +2867,13 @@ struct ContentView: View {
                     for: .seconds(WarningEngine.inactiveGraceSeconds))
                 guard token == inactiveCoverToken,
                       scenePhase == .inactive else { return }
-                sceneCoverReason = "畫面被中斷（鎖屏、來電或系統畫面）"
-                sceneCoverVisible = true
-                coverAwaitingFreshSinceUptime = nil
-                foregroundCheckToken += 1
+                raiseSceneCover(
+                    reason: "畫面被中斷（鎖屏、來電或系統畫面）")
             }
             engine.suspendForInactive()
         case .background:
             inactiveCoverToken += 1
-            sceneCoverReason = "已切出 App"
-            sceneCoverVisible = true
-            coverAwaitingFreshSinceUptime = nil
-            foregroundCheckToken += 1
+            raiseSceneCover(reason: "已切出 App")
             engine.suspendForBackground()
             if !engine.isRunning {
                 // 未偵測時 suspend 不走 stop，sheet 旗標不會被清；
@@ -2855,9 +2882,18 @@ struct ContentView: View {
                 engine.webSettingsOpen = false
             }
         case .active:
+            let wasActiveBefore = hasBeenActive
+            hasBeenActive = true
             inactiveCoverToken += 1
             cameraAuthRefresh += 1
             foregroundCheckToken += 1
+            // 回前景（非冷啟動首次 active）補延後模型
+            // 工作：背景停止時未派的未確認 smoke 確認
+            // 在此序列化補上；冷啟動首次 active 仍等
+            // bridge ready 才開閘門（v1.42）。
+            if wasActiveBefore {
+                engine.noteInterfaceReadyForModelWork()
+            }
             // 先記 phase 再收窗：PedestrianApp 可能已先呼叫
             // handleReturnToForeground 把 active/armed 洗回
             // idle，故以 lastNonIdlePiPPhase 為準補結果。
@@ -2918,11 +2954,9 @@ struct ContentView: View {
             lastNonIdlePiPPhase = engine.pipPhase != .idle
                 ? engine.pipPhase : nil
         @unknown default:
-            // 未知 phase 一律當不在前景（fail-closed）：蓋遮罩停偵測。
-            sceneCoverReason = "App 不在前景"
-            sceneCoverVisible = true
-            coverAwaitingFreshSinceUptime = nil
-            foregroundCheckToken += 1
+            // 未知 phase 一律當不在前景（fail-closed）：曾
+            // active 才蓋遮罩、停偵測一律執行。
+            raiseSceneCover(reason: "App 不在前景")
             engine.suspendForBackground()
         }
         // 遮罩/停偵測先行，熱更新結算在後：inactive/background

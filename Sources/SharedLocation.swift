@@ -253,7 +253,32 @@ final class SharedLocationAuthorization:
     NSObject, CLLocationManagerDelegate {
     static let shared = SharedLocationAuthorization()
 
-    private let manager = CLLocationManager()
+    /// CLLocationManager 延後建立（v1.42）：init 與
+    /// handler 註冊不建 manager，首幀後
+    /// activateIfNeeded 或首次讀 state/請求授權才建，
+    /// 冷啟動首幀前主執行緒不碰 CoreLocation。
+    private var managerStorage: CLLocationManager?
+    private var manager: CLLocationManager {
+        if let managerStorage { return managerStorage }
+        let created = CLLocationManager()
+        created.delegate = self
+        managerStorage = created
+        if lastBroadcastState == nil {
+            lastBroadcastState = SharedLocationAuthorizationState(
+                status: created.authorizationStatus,
+                accuracy: created.accuracyAuthorization)
+        }
+        if lastBroadcastLoad == nil {
+            lastBroadcastLoad = currentLoadParams()
+        }
+        return created
+    }
+
+    /// 首幀後啟用：建立 manager 並種下廣播基準，
+    /// 之後授權變化回呼去重廣播（冪等）。
+    func activateIfNeeded() {
+        _ = manager
+    }
     private var authorizationHandlers:
         [UUID: @MainActor (SharedLocationAuthorizationState)
             -> Void] = [:]
@@ -265,9 +290,9 @@ final class SharedLocationAuthorization:
 
     private override init() {
         super.init()
-        manager.delegate = self
-        lastBroadcastState = state
-        lastBroadcastLoad = currentLoadParams()
+        // 不建 CLLocationManager、不讀授權現值（延後
+        // 到 activateIfNeeded/首次使用，v1.42）；熱/
+        // 低電量觀察者註冊本身輕量，保留。
         let center = NotificationCenter.default
         center.addObserver(
             forName: ProcessInfo

@@ -448,6 +448,54 @@ final class ModelStore {
     private static var deferredRetryHealthCheck:
         ((DownloadedModels) async -> Bool)?
     private static var deferredRetryObserverInstalled = false
+    /// 延後模型工作閘門（v1.42 閃退修復）：冷啟動期
+    /// 只允許一條模型載入路徑（WarningEngine prepare
+    /// 背景 interfaceOnly 載入），staging smoke/安裝
+    /// 在介面 ready（bridge ready）或使用者啟動/停止
+    /// 偵測前一律不跑，避免與啟動載入並行 compile/
+    /// smoke 搶 ANE/記憶體。預設關閉，allowDeferred-
+    /// ModelWork 開啟後才排 retained staging 重試；
+    /// 未開啟期間 staging 原地保留不丟棄。
+    private static var deferredModelWorkAllowedStorage = false
+    /// deferred 安裝成功回呼（MainActor）：安裝只換
+    /// 指標不換服役模型，呼叫端（WarningEngine）據此
+    /// 閒置 reload 成對載入確認，不留已裝未載。
+    private static var deferredRetryOnInstalled:
+        (@MainActor () -> Void)?
+    /// 模型 compile/smoke 全域序列化閘門：服役成對
+    /// 載入（WarningEngine.loadModels）與 staging
+    /// smoke 共用同一把鎖，任一時刻只有一條路徑在
+    /// compile/smoke，不並行搶 ANE。只在背景執行緒
+    /// 持有（detached/utility），主執行緒不取此鎖。
+    private static let modelCompileGate = NSLock()
+
+    /// 在 compile/smoke 序列化閘門內執行（背景限定）。
+    static func withModelCompileGate<T>(
+        _ body: () -> T) -> T {
+        modelCompileGate.lock()
+        defer { modelCompileGate.unlock() }
+        return body()
+    }
+
+    static var isDeferredModelWorkAllowed: Bool {
+        storeLock.lock(); defer { storeLock.unlock() }
+        return deferredModelWorkAllowedStorage
+    }
+
+    /// 開啟延後模型工作（介面 ready/使用者啟動或停止
+    /// 偵測後由 WarningEngine 呼叫）：開啟後立即排一
+    /// 次 retained staging 重試（偵測中仍由
+    /// isDetectionRunning 把關不搶 ANE）。
+    static func allowDeferredModelWork(reason: String) {
+        storeLock.lock()
+        let wasAllowed = deferredModelWorkAllowedStorage
+        deferredModelWorkAllowedStorage = true
+        storeLock.unlock()
+        if !wasAllowed {
+            log.info("deferred model work allowed reason=\(reason, privacy: .public)")
+        }
+        scheduleDeferredRetry(reason: reason)
+    }
     private static var confirmStatusStorage = ModelConfirmStatus()
     /// 最近一次 smoke 降級揭露（cpuOnly 緊急服役/統計擋
     /// 切換等），供 UI/log 查，不冒充正常 ANE 確認。
@@ -1726,11 +1774,15 @@ final class ModelStore {
     static func configureDeferredRetry(
         shellVersion: String,
         isDetectionRunning provider: (() -> Bool)? = nil,
-        healthCheck: ((DownloadedModels) async -> Bool)? = nil) {
+        healthCheck: ((DownloadedModels) async -> Bool)? = nil,
+        onInstalled: (@MainActor () -> Void)? = nil) {
         storeLock.lock()
         deferredRetryShellVersion = shellVersion
         detectionRunningProvider = provider
         deferredRetryHealthCheck = healthCheck
+        if let onInstalled {
+            deferredRetryOnInstalled = onInstalled
+        }
         let installObserver = !deferredRetryObserverInstalled
         deferredRetryObserverInstalled = true
         storeLock.unlock()
@@ -1746,18 +1798,30 @@ final class ModelStore {
     }
 
     private static func scheduleDeferredRetry(reason: String) {
+        // 冷啟動閘門未開（介面未 ready、使用者未啟動/
+        // 停止偵測）：不掃目錄、不 smoke，retained
+        // staging 原地保留，allowDeferredModelWork
+        // 開啟時再排（v1.42 單一路徑）。
+        guard isDeferredModelWorkAllowed else { return }
         storeLock.lock()
         let shell = deferredRetryShellVersion
         let healthCheck = deferredRetryHealthCheck
+        let onInstalled = deferredRetryOnInstalled
         storeLock.unlock()
         guard let shell else { return }
         // F1：retained 目錄掃描亦在 detached 內做，
         // configure（engine init/主執行緒）不同步碰 FS。
         Task.detached(priority: .utility) {
             guard deferredInstallStatus().retained else { return }
-            _ = await retryDeferredInstallIfIdle(
+            let outcome = await retryDeferredInstallIfIdle(
                 shellVersion: shell, healthCheck: healthCheck,
                 trigger: reason)
+            // 安裝成功只換指標：通知呼叫端閒置 reload
+            // 成對載入確認（偵測中由呼叫端排隊/停止後
+            // 補上，不在此換服役模型）。
+            if case .installed = outcome, let onInstalled {
+                await MainActor.run { onInstalled() }
+            }
         }
     }
 
@@ -2584,6 +2648,22 @@ final class ModelStore {
     private static func stagingSmoke(
         _ models: DownloadedModels,
         defaults: UserDefaults) -> SmokeOutcome {
+        // 冷啟動閘門未開：staging smoke 一律延後
+        // （回 deferred 保留 staging 待安裝），啟動期
+        // 只有服役載入一條 compile 路徑（v1.42）。
+        guard isDeferredModelWorkAllowed else {
+            return .deferred
+        }
+        // 與服役成對載入共用 compile 閘門序列化，
+        // 不並行 compile/smoke。
+        return withModelCompileGate {
+            stagingSmokeLocked(models, defaults: defaults)
+        }
+    }
+
+    private static func stagingSmokeLocked(
+        _ models: DownloadedModels,
+        defaults: UserDefaults) -> SmokeOutcome {
         recoverIncompleteSmokeWAL(defaults: defaults)
         for component in ModelComponent.allCases {
             if smokeWALPhase(
@@ -2799,7 +2879,10 @@ final class ModelStore {
         case .deferred:
             return retainStagingDeferred(
                 staging: staging, base: base, version: version,
-                reason: "detectionRunning", defaults: defaults)
+                reason: isDeferredModelWorkAllowed
+                    ? "detectionRunning"
+                    : "awaitingInterfaceReady",
+                defaults: defaults)
         case .passed:
             break
         }

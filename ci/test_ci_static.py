@@ -1739,9 +1739,12 @@ class DistLayoutTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
             self.build_dist(base)
-            # 版號未嚴格大於 bundle 標記
+            # dist 等於 bundle 標記 = 同步常態（v1.42），
+            # 不再判紅；dist 落後標記才紅。
+            self.assertEqual(self.errors(
+                base, bundled="2026.12.20-1"), [])
             self.assertTrue(self.errors(base,
-                                        bundled="2026.12.20-1"))
+                                        bundled="2026.12.20-2"))
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
             # 低於 minimumPackVersion（重播下限）
@@ -2677,11 +2680,29 @@ class VerifyFalseGreenTests(unittest.TestCase):
             {"version": "2026.12.21-48",
              "minShellVersion": "0.1.4"},
             "2026.12.21-47", "0.1.4", bridge), [])
-        # -47 stale（等於標記）不觸發，stale 另報
+        # 等於標記（v1.42 同步常態）不觸發
         self.assertEqual(static_checks.dist_minshell_errors(
             {"version": "2026.12.21-47",
              "minShellVersion": "0.1.3"},
             "2026.12.21-47", "0.1.4", bridge), [])
+
+    def test_marker_dist_sync(self):
+        # 同步相等通過；標記落後/超前/缺失皆紅（v1.42）
+        self.assertEqual(
+            static_checks.marker_dist_sync_errors(
+                "2026.12.21-48", "2026.12.21-48"), [])
+        self.assertTrue(
+            static_checks.marker_dist_sync_errors(
+                "2026.12.21-47", "2026.12.21-48"))
+        self.assertTrue(
+            static_checks.marker_dist_sync_errors(
+                "2026.12.21-49", "2026.12.21-48"))
+        self.assertTrue(
+            static_checks.marker_dist_sync_errors(
+                None, "2026.12.21-48"))
+        self.assertTrue(
+            static_checks.marker_dist_sync_errors(
+                "2026.12.21-48", None))
 
 
 class WorkflowBypassShapeTests(unittest.TestCase):
