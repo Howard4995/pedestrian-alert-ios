@@ -3432,6 +3432,28 @@ def check_road_filter_contract() -> None:
         err("RoadAhead QL 必須含 trunk/trunk_link 且不含 motorway")
 
 
+def check_road_width_contract() -> None:
+    """前方車路預設路寬契約（Howard 2026-12-21）：原預設與
+    法規下限推估取最大值；lanes×法規車道寬與預設取大；
+    width 真值優先。數值漂移即紅。"""
+    road = read("Sources/RoadAhead.swift")
+    for needle in ('case "trunk": return 13',
+                   'case "primary": return 12',
+                   'case "secondary": return 10',
+                   'case "tertiary": return 7',
+                   'case "unclassified", "service": return 5.6',
+                   'case "residential": return 4.5',
+                   'case "living_street": return 4',
+                   'case "trunk_link": return 6.5',
+                   'case "primary_link": return 6',
+                   'case "secondary_link": return 5',
+                   'case "tertiary_link": return 4.5',
+                   'case "trunk", "trunk_link": return 3.25',
+                   'max(byLanes, fallback)'):
+        if needle not in road:
+            err(f"RoadAhead 路寬契約缺 {needle}")
+
+
 def main() -> int:
     check_workflow()
     check_project()
@@ -3451,6 +3473,7 @@ def main() -> int:
     check_tracking_filter_contract()
     check_corridor_60cm_contract()
     check_road_filter_contract()
+    check_road_width_contract()
     for w in warnings:
         print(f"::warning::static checks: {w}")
     for e in errors:

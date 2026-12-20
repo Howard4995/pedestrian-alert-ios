@@ -58,10 +58,45 @@ enum RoadAhead {
         var isArea: Bool = false  // area:highway 路面多邊形真寬度
     }
 
-    /// 路寬：優先 OSM 實測標籤 width/est_width（可帶 "m"），
-    /// 次 lanes 總數或 lanes:forward+backward ×3.2m，
-    /// 都沒有才依等級預設（巷弄窄，不用6m提早觸發）；
-    /// 預設值是估計，文案/log 誠實標示。
+    /// 無標籤時的等級預設寬：原預設與法規下限推估取最大值
+    /// （Howard 定案）。法規下限：trunk 13（2車道×2向×3.25）、
+    /// primary 12（4×3.0）、secondary 10（(3.0+2.0)×2）、
+    /// tertiary/unclassified/service 5.6（2×2.8）、
+    /// residential/living_street 3.5–4。_link 是匝道非主線，
+    /// 取所屬等級半寬、下限 4.5m，避免主線全寬高估。
+    static func defaultWidth(highway: String) -> Double {
+        switch highway {
+        case "trunk": return 13
+        case "primary": return 12
+        case "secondary": return 10
+        case "tertiary": return 7
+        case "unclassified", "service": return 5.6
+        case "residential": return 4.5
+        case "living_street": return 4
+        case "trunk_link": return 6.5
+        case "primary_link": return 6
+        case "secondary_link": return 5
+        case "tertiary_link": return 4.5
+        default: return 4.5
+        }
+    }
+
+    /// 法規車道寬下限：快速 3.25m、主要/次要 3.0m、
+    /// 服務 2.8m；未明定等級（tertiary 以下）取 2.8m。
+    static func laneWidth(highway: String) -> Double {
+        switch highway {
+        case "trunk", "trunk_link": return 3.25
+        case "primary", "primary_link",
+             "secondary", "secondary_link",
+             "tertiary", "tertiary_link": return 3.0
+        default: return 2.8
+        }
+    }
+
+    /// 路寬：優先 OSM 實測標籤 width/est_width（可帶 "m"，真值
+    /// 不與預設取大）；次 lanes × 法規車道寬，與等級預設取
+    /// 較大者避免低估（lanes 常只標快車道）；都沒有才依等級
+    /// 預設。預設值是估計，文案/log 誠實標示。
     static func widthEstimate(tags: [String: String]) -> Double {
         func num(_ v: String?) -> Double? {
             guard let v else { return nil }
@@ -75,6 +110,8 @@ enum RoadAhead {
                 return min(max(w, 2), 25)
             }
         }
+        let highway = tags["highway"] ?? tags["area:highway"] ?? ""
+        let fallback = defaultWidth(highway: highway)
         var lanes = num(tags["lanes"]) ?? 0
         if lanes <= 0 {
             lanes = (num(tags["lanes:forward"]) ?? 0)
@@ -82,19 +119,10 @@ enum RoadAhead {
                 + (num(tags["lanes:both_ways"]) ?? 0)
         }
         if lanes > 0, lanes.isFinite {
-            return min(max(lanes * 3.2, 2.5), 25)
+            let byLanes = lanes * laneWidth(highway: highway)
+            return min(max(max(byLanes, fallback), 2.5), 25)
         }
-        switch tags["highway"] ?? "" {
-        case "trunk": return 10
-        case "primary": return 9
-        case "secondary": return 8
-        case "tertiary": return 7
-        case "unclassified": return 5
-        case "residential": return 4.5
-        case "living_street": return 4
-        case "service": return 3.5
-        default: return 4.5
-        }
+        return fallback
     }
 
     // 機車可走的車行道路；高速公路與行人專用道不顯示。

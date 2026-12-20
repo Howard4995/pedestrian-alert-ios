@@ -8,9 +8,12 @@ widthEstimate 與 RoadAheadService 過期/重查邏輯）。
    fwd 是否落在 [0, 10.5]。顯示多邊形不裁到走廊（只算距離/觸發）。
    舊 AABB min(fwd) 在斜交時會把走廊外的近角算進來而誤報過近，
    甚至走廊內路段還在 10.5m 外就誤觸發。
-2. 寬度標籤優先：width > lanes*3.2 > highway 預設，皆 clamp 3–25；
-   無效標籤往下 fallback。service 預設 3.5m、living_street 4.0m
-   （巷道/服務道比一般 residential 6m 窄，避免近緣提早 1–1.5m 觸發）。
+2. 寬度標籤優先：width 真值 > max(lanes×法規車道寬, 等級預設)
+   > 等級預設，clamp 上限 25；無效標籤往下 fallback。等級預設
+   為原預設與法規下限推估取最大值：trunk13/primary12/
+   secondary10/tertiary7/unclassified5.6/service5.6/
+   residential4.5/living_street4，_link 取所屬等級半寬下限4.5。
+   法規車道寬：trunk3.25、primary/secondary/tertiary3.0、其餘2.8。
 3. 分類：service / living_street 納入車路；停車場排除
    （service=parking_aisle 或 amenity=parking），其餘既有排除不變
    （tunnel/covered/bridge/layer≠0/access=no|private/motor_vehicle=no）。
@@ -93,6 +96,16 @@ def _parse_float(value):
         return None
     return v if math.isfinite(v) else None
 
+DEFAULT_WIDTH = {"trunk": 13, "primary": 12, "secondary": 10,
+                 "tertiary": 7, "unclassified": 5.6, "service": 5.6,
+                 "residential": 4.5, "living_street": 4,
+                 "trunk_link": 6.5, "primary_link": 6,
+                 "secondary_link": 5, "tertiary_link": 4.5}
+LANE_WIDTH = {"trunk": 3.25, "trunk_link": 3.25,
+              "primary": 3.0, "primary_link": 3.0,
+              "secondary": 3.0, "secondary_link": 3.0,
+              "tertiary": 3.0, "tertiary_link": 3.0}
+
 def width_estimate(tags):
     def num(v):
         if v is None: return None
@@ -101,16 +114,16 @@ def width_estimate(tags):
         w = num(tags.get(key))
         if w is not None and w > 0:
             return min(max(w, 2), 25)
+    highway = tags.get("highway") or tags.get("area:highway") or ""
+    fallback = DEFAULT_WIDTH.get(highway, 4.5)
     lanes = num(tags.get("lanes")) or 0
     if lanes <= 0:
         lanes = sum(num(tags.get(k)) or 0 for k in
                     ("lanes:forward", "lanes:backward", "lanes:both_ways"))
     if lanes > 0:
-        return min(max(lanes * 3.2, 2.5), 25)
-    return {"trunk": 10, "primary": 9, "secondary": 8, "tertiary": 7,
-            "unclassified": 5, "residential": 4.5,
-            "living_street": 4, "service": 3.5}.get(
-                tags.get("highway", ""), 4.5)
+        by_lanes = lanes * LANE_WIDTH.get(highway, 2.8)
+        return min(max(max(by_lanes, fallback), 2.5), 25)
+    return fallback
 
 def accept(tags):
     h = tags.get("highway") or tags.get("area:highway") or ""
@@ -272,16 +285,36 @@ class WidthEstimate(unittest.TestCase):
         self.assertEqual(width_estimate(
             {"highway": "service", "width": "5.5", "lanes": "1"}), 5.5)
     def test_lanes_beats_default(self):
+        # residential 2車道×2.8=5.6 > 預設4.5
         self.assertAlmostEqual(width_estimate(
-            {"highway": "residential", "lanes": "2"}), 6.4)
+            {"highway": "residential", "lanes": "2"}), 5.6)
+        # service 3車道×2.8=8.4 > 預設5.6
         self.assertAlmostEqual(width_estimate(
-            {"highway": "service", "lanes": "2"}), 6.4)
+            {"highway": "service", "lanes": "3"}), 8.4)
+    def test_lanes_below_default_keeps_default(self):
+        # lanes常只標快車道，與等級預設取大避免低估
+        self.assertEqual(width_estimate(
+            {"highway": "primary", "lanes": "2"}), 12)
+        self.assertEqual(width_estimate(
+            {"highway": "trunk", "lanes": "2"}), 13)
+        self.assertEqual(width_estimate(
+            {"highway": "service", "lanes": "1"}), 5.6)
+    def test_lanes_legal_lane_widths(self):
+        self.assertAlmostEqual(width_estimate(
+            {"highway": "trunk", "lanes": "6"}), 19.5)
+        self.assertAlmostEqual(width_estimate(
+            {"highway": "primary", "lanes": "6"}), 18)
+        self.assertAlmostEqual(width_estimate(
+            {"highway": "secondary", "lanes": "4"}), 12)
+        self.assertAlmostEqual(width_estimate(
+            {"highway": "primary", "lanes:forward": "3",
+             "lanes:backward": "3"}), 18)
     def test_invalid_width_falls_back_to_lanes(self):
         for bad in ("", "abc", "nan", "inf"):
             with self.subTest(width=bad):
                 self.assertAlmostEqual(width_estimate(
                     {"highway": "residential", "width": bad,
-                     "lanes": "2"}), 6.4)
+                     "lanes": "2"}), 5.6)
     def test_invalid_lanes_falls_back_to_default(self):
         for bad in ("", "abc", "0", "-1", "nan"):
             with self.subTest(lanes=bad):
@@ -292,20 +325,25 @@ class WidthEstimate(unittest.TestCase):
         self.assertEqual(width_estimate({"width": "40"}), 25)
         self.assertEqual(width_estimate({"lanes": "20"}), 25)
     def test_highway_defaults(self):
-        expected = {"trunk": 10, "primary": 9,
-                    "secondary": 8, "tertiary": 7, "residential": 4.5,
-                    "unclassified": 5, "service": 3.5,
-                    "living_street": 4.0}
+        # 原預設與法規下限推估取最大值（Howard定案）
+        expected = {"trunk": 13, "primary": 12,
+                    "secondary": 10, "tertiary": 7, "residential": 4.5,
+                    "unclassified": 5.6, "service": 5.6,
+                    "living_street": 4.0,
+                    "trunk_link": 6.5, "primary_link": 6,
+                    "secondary_link": 5, "tertiary_link": 4.5}
         for highway, width in expected.items():
             with self.subTest(highway=highway):
                 self.assertEqual(
                     width_estimate({"highway": highway}), width)
-    def test_service_default_narrower_near_edge(self):
-        # 同一條中心線在前方6m的巷道：service預設3.5m近緣4.25m，
-        # 不像 residential 預設6m把近緣提前到3m。
+    def test_area_highway_default(self):
+        self.assertEqual(width_estimate(
+            {"area:highway": "primary"}), 12)
+    def test_service_default_near_edge(self):
+        # 中心線在前方6m：service預設5.6m近緣3.2m
         _, near = evaluate([([(-10, 6), (10, 6)],
                              width_estimate({"highway": "service"}))])
-        self.assertAlmostEqual(near, 4.25, places=6)
+        self.assertAlmostEqual(near, 3.2, places=6)
         _, near = evaluate([([(-10, 6), (10, 6)],
                              width_estimate({"highway": "residential",
                                              "width": "3"}))])
