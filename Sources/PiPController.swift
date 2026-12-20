@@ -107,6 +107,26 @@ enum PiPWarningLevel: Sendable, Equatable {
     case degraded
 }
 
+/// PiP 雷達圖單一障礙物（引擎映射，不依賴 WarningEngine 型別）。
+struct PiPRadarObstacle: Sendable, Equatable {
+    var distM: Double?
+    var latM: Double?
+    var bearingDeg: Double
+    var widthM: Double?
+    var level: PiPWarningLevel
+    var tooClose: Bool
+    var isTarget: Bool
+}
+
+/// PiP 雷達圖狀態：淺色底 BEV、自己在下方、3D 正方體。
+struct PiPRadarState: Sendable, Equatable {
+    var obstacles: [PiPRadarObstacle] = []
+    var isRunning: Bool = false
+    var gateReady: Bool = false
+    var tiltDeg: Double? = nil
+    var stale: Bool = true
+}
+
 /// PiP 視訊通話型浮窗（運行時開關、預設關，見
 /// WarningEngine.pipEnabled）：窗內全屏相機預覽
 /// （AVCaptureVideoPreviewLayer）＋頂部警告狀態橫幅，
@@ -439,6 +459,15 @@ final class PiPController: NSObject {
         }
     }
 
+    private var radarState = PiPRadarState()
+
+    /// 更新 PiP 雷達圖（與橫幅同源同幀由引擎呼叫）。
+    func updateRadar(_ state: PiPRadarState) {
+        radarState = state
+        current?.callVC.applyRadar(state)
+        retiring?.callVC.applyRadar(state)
+    }
+
     /// 武裝自動浮起：建立視訊通話型 controller 並開
     /// canStartPictureInPictureAutomaticallyFromInline，
     /// 之後使用者切到背景時由系統浮起預覽＋橫幅窗。
@@ -515,6 +544,8 @@ final class PiPController: NSObject {
         let callVC = PiPVideoCallViewController(
             previewLayer: previewLayer)
         callVC.applyWarning(text: warningText, level: warningLevel)
+        radarState = PiPRadarState()
+        callVC.applyRadar(radarState)
 
         let source = AVPictureInPictureController.ContentSource(
             activeVideoCallSourceView: anchorView,
@@ -731,6 +762,10 @@ final class PiPController: NSObject {
         lastAppliedWarningAt = Date()
         lastAppliedWarningLevel = .degraded
         applyWarningToSlots(text: warningText, level: .degraded)
+        radarState.stale = true
+        radarState.gateReady = false
+        current?.callVC.applyRadar(radarState)
+        retiring?.callVC.applyRadar(radarState)
     }
 
     private func scheduleWarningThrottleFlush(after delay: TimeInterval) {
@@ -1331,6 +1366,8 @@ private final class PiPVideoCallViewController:
     AVPictureInPictureVideoCallViewController {
 
     private let previewLayer: AVCaptureVideoPreviewLayer
+    private let radarView = PiPRadarView()
+    private var pendingRadar = PiPRadarState()
     private let bannerView = UIView()
     private let bannerLabel = UILabel()
     /// view 尚未載入時 applyWarning 先存狀態，viewDidLoad
@@ -1352,7 +1389,7 @@ private final class PiPVideoCallViewController:
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .black
+        view.backgroundColor = UIColor(red: 0.914, green: 0.922, blue: 0.933, alpha: 1)
         view.isOpaque = true
 
         // 預覽層全屏墊底（frame 在 viewDidLayoutSubviews
@@ -1361,9 +1398,23 @@ private final class PiPVideoCallViewController:
         // PiPController 在 retiring 未 didStop（含逾時）
         // 前不建立新 VC/controller，故此處不會把 layer
         // 從仍顯示的舊窗偷走。
+        // 相機預覽層保留掛 session（多工相機資格/attach 驗證），
+        // 但不顯示：PiP 內容是雷達圖，不是相機畫面（黑屏問題）。
         previewLayer.videoGravity = .resizeAspectFill
         previewLayer.removeFromSuperlayer()
+        previewLayer.isHidden = true
         view.layer.addSublayer(previewLayer)
+
+        radarView.translatesAutoresizingMaskIntoConstraints = false
+        radarView.isUserInteractionEnabled = false
+        view.addSubview(radarView)
+        NSLayoutConstraint.activate([
+            radarView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            radarView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            radarView.topAnchor.constraint(equalTo: view.topAnchor),
+            radarView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+        ])
+        radarView.state = pendingRadar
 
         bannerView.translatesAutoresizingMaskIntoConstraints = false
         bannerView.isUserInteractionEnabled = false
@@ -1413,7 +1464,7 @@ private final class PiPVideoCallViewController:
         if previewLayer.superlayer === view.layer {
             previewLayer.frame = view.bounds
         }
-        // 橫幅永遠在預覽之上。
+        view.bringSubviewToFront(radarView)
         view.bringSubviewToFront(bannerView)
     }
 
@@ -1443,5 +1494,170 @@ private final class PiPVideoCallViewController:
                 red: 0.35, green: 0.35, blue: 0.38, alpha: 0.95)
             bannerLabel.textColor = .white
         }
+    
+    func applyRadar(_ state: PiPRadarState) {
+        pendingRadar = state
+        guard isViewLoaded else { return }
+        radarView.state = state
+    }
+}
+}
+/// PiP 雷達圖（BEV）：淺色底、自己在下方、障礙物 3D 正方體
+/// （邊長 = 實測 widthM）、角度左上角數字、距離圈 3/6m。
+/// stale/未運行時灰化並明示，不假綠、不畫殘留障礙冒充即時。
+private final class PiPRadarView: UIView {
+    var state = PiPRadarState() { didSet { setNeedsDisplay() } }
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = UIColor(red: 0.914, green: 0.922, blue: 0.933, alpha: 1)
+        isOpaque = true
+        contentMode = .redraw
+    }
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("不支援 storyboard") }
+
+    override func draw(_ rect: CGRect) {
+        guard let ctx = UIGraphicsGetCurrentContext() else { return }
+        let w = bounds.width, h = bounds.height
+        guard w > 40, h > 40 else { return }
+        let rangeM = 6.0
+        let egoX = w / 2, egoY = h - 34
+        let scale = min(w / 7.6, max(0, h - 120) / (rangeM + 0.6))
+        guard scale > 0 else { return }
+        // 淺色底
+        ctx.setFillColor(UIColor(red: 0.914, green: 0.922, blue: 0.933, alpha: 1).cgColor)
+        ctx.fill(bounds)
+        let live = state.isRunning && !state.stale
+        // 通道帶
+        ctx.setFillColor(UIColor(red: 0.43, green: 0.67, blue: 0.88, alpha: live ? 0.30 : 0.12).cgColor)
+        ctx.fill(CGRect(x: egoX - 0.6 * scale, y: egoY - rangeM * scale,
+                        width: 1.2 * scale, height: rangeM * scale))
+        // 距離圈
+        ctx.setStrokeColor(UIColor(red: 0.31, green: 0.37, blue: 0.43, alpha: 0.7).cgColor)
+        ctx.setLineWidth(1.4)
+        for d in [3.0, 6.0] {
+            ctx.addArc(center: CGPoint(x: egoX, y: egoY), radius: d * scale,
+                       startAngle: .pi, endAngle: 2 * .pi, clockwise: false)
+            ctx.strokePath()
+            drawText("\(Int(d))m", at: CGPoint(x: egoX + 6, y: egoY - d * scale - 8),
+                     size: 13, color: UIColor(red: 0.2, green: 0.24, blue: 0.29, alpha: 0.95))
+        }
+        // 角度左上角數字（橫幅下方）
+        let tiltText = state.tiltDeg.map { "\(Int($0.rounded()))°" } ?? "—°"
+        drawText(tiltText, at: CGPoint(x: 10, y: 76), size: 22, bold: true,
+                 color: UIColor(red: 0.1, green: 0.12, blue: 0.15, alpha: 1))
+        if !live {
+            drawText(state.isRunning ? "結果已過期" : "未偵測 · 前方未知",
+                     at: CGPoint(x: egoX, y: 110), size: 17, bold: true,
+                     color: UIColor(red: 0.35, green: 0.35, blue: 0.38, alpha: 1),
+                     centered: true)
+        }
+        // 障礙物正方體（遠先畫、目標最後）
+        if live {
+            let sorted = state.obstacles.sorted {
+                if $0.isTarget != $1.isTarget { return !$0.isTarget }
+                return ($0.distM ?? 99) > ($1.distM ?? 99)
+            }
+            for o in sorted {
+                var x: CGFloat, y: CGFloat
+                if o.tooClose {
+                    let br = min(max(o.bearingDeg, -60), 60) * .pi / 180
+                    x = egoX + sin(br) * scale * 0.9
+                    y = egoY - cos(br) * scale * 0.9
+                } else if let dist = o.distM {
+                    let lat = o.latM ?? sin(min(max(o.bearingDeg, -60), 60) * .pi / 180) * dist
+                    x = min(max(egoX + lat * scale, 44), w - 44)
+                    y = min(max(egoY - min(dist, rangeM) * scale, 110), h - 44)
+                } else {
+                    let a = min(max(o.bearingDeg * .pi / 180, -1.05), 1.05)
+                    x = egoX + sin(a) * (rangeM * scale - 14)
+                    y = egoY - cos(a) * (rangeM * scale - 14)
+                }
+                drawCube(ctx, cx: x, cy: y, sizeM: min(max(o.widthM ?? 0.3, 0.15), 4.0),
+                         scale: scale, level: o.level, isTarget: o.isTarget)
+                if let dist = o.distM, o.isTarget {
+                    drawText(String(format: "%.1fm", dist),
+                             at: CGPoint(x: x, y: y - 58), size: 15, bold: true,
+                             color: .black, centered: true)
+                }
+            }
+        }
+        // 自己：下方行人朝上
+        ctx.setFillColor(UIColor(red: 0.17, green: 0.18, blue: 0.21, alpha: 1).cgColor)
+        ctx.beginPath()
+        ctx.move(to: CGPoint(x: egoX, y: egoY - 36))
+        ctx.addLine(to: CGPoint(x: egoX - 8, y: egoY - 23))
+        ctx.addLine(to: CGPoint(x: egoX + 8, y: egoY - 23))
+        ctx.closePath(); ctx.fillPath()
+        ctx.fillEllipse(in: CGRect(x: egoX - 8, y: egoY - 24, width: 16, height: 16))
+        let body = UIBezierPath(roundedRect: CGRect(x: egoX - 9, y: egoY - 7, width: 18, height: 24),
+                                cornerRadius: 9)
+        body.fill()
+    }
+
+    private func drawCube(_ ctx: CGContext, cx: CGFloat, cy: CGFloat,
+                          sizeM: Double, scale: CGFloat,
+                          level: PiPWarningLevel, isTarget: Bool) {
+        let side = min(max(sizeM * scale * 1.15, 32), 84)
+        let dx = side * 0.32, dy = -side * 0.32
+        let x0 = cx - side / 2 - dx / 2, y0 = cy - side - dy / 2
+        let faces: [UIColor]
+        if !state.gateReady {
+            faces = [UIColor(red: 0.89, green: 0.91, blue: 0.92, alpha: 1),
+                     UIColor(red: 0.83, green: 0.85, blue: 0.87, alpha: 1),
+                     UIColor(red: 0.75, green: 0.78, blue: 0.80, alpha: 1)]
+        } else {
+            switch level {
+            case .danger:
+                faces = [UIColor(red: 0.91, green: 0.64, blue: 0.60, alpha: 1),
+                         UIColor(red: 0.85, green: 0.48, blue: 0.42, alpha: 1),
+                         UIColor(red: 0.76, green: 0.27, blue: 0.18, alpha: 1)]
+            case .caution:
+                faces = [UIColor(red: 0.95, green: 0.83, blue: 0.58, alpha: 1),
+                         UIColor(red: 0.91, green: 0.71, blue: 0.36, alpha: 1),
+                         UIColor(red: 0.71, green: 0.47, blue: 0.12, alpha: 1)]
+            case .clear:
+                faces = [UIColor(red: 0.62, green: 0.91, blue: 0.71, alpha: 1),
+                         UIColor(red: 0.37, green: 0.84, blue: 0.54, alpha: 1),
+                         UIColor(red: 0.18, green: 0.62, blue: 0.34, alpha: 1)]
+            case .degraded:
+                faces = [UIColor(red: 0.79, green: 0.81, blue: 0.83, alpha: 1),
+                         UIColor(red: 0.68, green: 0.71, blue: 0.75, alpha: 1),
+                         UIColor(red: 0.54, green: 0.58, blue: 0.62, alpha: 1)]
+            }
+        }
+        ctx.setFillColor(UIColor(red: 0.16, green: 0.2, blue: 0.24, alpha: 0.22).cgColor)
+        ctx.fillEllipse(in: CGRect(x: cx - side * 0.62, y: cy + 4 - side * 0.14,
+                                    width: side * 1.24, height: side * 0.28))
+        func poly(_ pts: [CGPoint], _ color: UIColor) {
+            ctx.beginPath(); ctx.move(to: pts[0])
+            for pt in pts.dropFirst() { ctx.addLine(to: pt) }
+            ctx.closePath(); ctx.setFillColor(color.cgColor); ctx.fillPath()
+        }
+        poly([CGPoint(x: x0, y: y0), CGPoint(x: x0 + dx, y: y0 + dy),
+              CGPoint(x: x0 + side + dx, y: y0 + dy), CGPoint(x: x0 + side, y: y0)], faces[0])
+        poly([CGPoint(x: x0 + side, y: y0), CGPoint(x: x0 + side + dx, y: y0 + dy),
+              CGPoint(x: x0 + side + dx, y: y0 + side + dy),
+              CGPoint(x: x0 + side, y: y0 + side)], faces[1])
+        ctx.setFillColor(faces[2].cgColor)
+        ctx.fill(CGRect(x: x0, y: y0, width: side, height: side))
+        ctx.setStrokeColor(isTarget && state.gateReady
+            ? UIColor.black.cgColor
+            : UIColor(red: 0.22, green: 0.25, blue: 0.29, alpha: 0.65).cgColor)
+        ctx.setLineWidth(isTarget ? 2.2 : 1.2)
+        ctx.stroke(CGRect(x: x0, y: y0, width: side, height: side))
+    }
+
+    private func drawText(_ text: String, at point: CGPoint, size: CGFloat,
+                          bold: Bool = false, color: UIColor, centered: Bool = false) {
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: bold ? UIFont.systemFont(ofSize: size, weight: .bold)
+                        : UIFont.systemFont(ofSize: size),
+            .foregroundColor: color,
+        ]
+        let str = text as NSString
+        let sz = str.size(withAttributes: attrs)
+        str.draw(at: CGPoint(x: centered ? point.x - sz.width / 2 : point.x, y: point.y),
+                 withAttributes: attrs)
     }
 }

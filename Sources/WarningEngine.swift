@@ -3086,6 +3086,22 @@ final class WarningEngine: ObservableObject {
         guard pipEnabled, let pip,
               pipPhase == .armed || pipPhase == .active
         else { return }
+        // PiP 雷達圖與橫幅同源同幀；過期/未運行 stale 灰化。
+        pip.updateRadar(PiPRadarState(
+            obstacles: obstacles.map { o in
+                PiPRadarObstacle(
+                    distM: o.dist, latM: o.lat, bearingDeg: o.bearing,
+                    widthM: o.widthM,
+                    level: o.level == .danger ? .danger
+                        : o.level == .caution ? .caution
+                        : o.level == .clear ? .clear : .degraded,
+                    tooClose: o.tooClose,
+                    isTarget: o.id == nearestId)
+            },
+            isRunning: isRunning,
+            gateReady: state.gateReady && isRunning && stateAgeMs <= 700,
+            tiltDeg: motionReady ? tiltDeg : nil,
+            stale: !isRunning || stateAgeMs > 700))
         let level: PiPController.WarningLevel
         switch state.level {
         case .danger: level = .danger
