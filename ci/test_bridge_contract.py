@@ -22,7 +22,7 @@
      == gate knownTypes == handler switch case == 協定 v1 定版集合。
   2. 設定鍵：knownSettingKeys == WebUIPayload.Settings 欄位 ==
      applySettings 讀的 values 鍵 == bridge.js settingEls 鍵 ==
-     validatePayload 驗的 s.* 欄位 == 定版 9 鍵；型別（Double/Bool
+     validatePayload 驗的 s.* 欄位 == 定版 8 鍵；型別（Double/Bool
      ↔ num/bool ↔ input type）與數值範圍（Swift clamp == JS validate
      == HTML min/max）一併對照。
   3. DOM id：bridge.js 引用的 id（$("..")、shown("..")、settingEls

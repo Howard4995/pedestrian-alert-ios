@@ -41,7 +41,14 @@ final class DepthEstimator {
     ///   4 幀、MLState 跨幀），function res_640x360、
     ///   輸入 frame fp16 [1,3,360,640] RGB [0,1]、輸出
     ///   inverse_depth [1,360,640]，C = f_fed/(640·Z)。
-    ///   官方 GPU 匯出，.cpuAndGPU 釘死、不退 ANE/CPU；
+    ///   官方 GPU 匯出，.cpuAndGPU 釘死、不退 ANE/CPU
+    ///   （v1.54 查證：Apple demo README 明言套件為 GPU
+    ///   匯出、ANE 大尺寸可能 build 失敗須先驗證才可
+    ///   倚賴，HF 官方 Swift 範例亦 .cpuAndGPU；模型
+    ///   metadata 無 ANE 目標宣告，iPhone 上 w4 state
+    ///   的 ANE 分區/速度未驗證，故不跟其他深度回 ANE，
+    ///   也不靜默 fallback——ANE 化須先真機 smoke+計時
+    ///   實測再改此釘死值）；
     ///   20fps 為排程目標（depthTargetFps），實際受
     ///   推論耗時封頂。與 B 並存、非預設。
     /// 相對後端進既有公尺管線前以地面幾何做仿射錨定
@@ -84,7 +91,8 @@ final class DepthEstimator {
         }
         /// .cpuOnly 是否允許作退路。DepthPro2-B 在 CPU
         /// 後端會靜默算錯（BNNSGraph 誤編譯 attention，
-        /// smoke 抓不到），一律禁止；無 ANE 誠實未就緒。
+        /// smoke 抓不到），一律禁止；首選路徑不可用
+        /// 誠實未就緒，不退 cpuOnly 冒充可用。
         var allowsCPUOnlyFallback: Bool { !isMetricInverseDepth }
         /// 相對 inverse depth 後端（須地面錨定、永遠降級、
         /// 不可宣稱捲尺校準）；yolo26Depth 為 metric。
@@ -123,13 +131,28 @@ final class DepthEstimator {
         var functionName: String? {
             self == .depthPro2S ? "res_640x360" : nil
         }
-        /// 首選 computeUnits：全部深度模型走 GPU
-        /// （Howard 2026-12-21 指定；與 YOLO 偵測的
-        /// ANE 分流、不搶同一顆）。不靜默退 ANE；
+        /// 首選 computeUnits（per-backend，Howard
+        /// 2026-12-21 v1.54 指定偵測改 GPU、深度回
+        /// ANE，兩者分流不搶同一顆）：YOLO深度/DA2/
+        /// DA3/DP2-B 走 .cpuAndNeuralEngine（DP2-B 為
+        /// ANE 優化 LUT8，GPU 實測僅 5fps、ANE 時
+        /// 10fps）；DP2-S 為 Apple 官方 GPU 匯出+w4
+        /// MLState，查證後保留 .cpuAndGPU（證據見
+        /// depthPro2S 註解）。不靜默退另一條路徑；
         /// cpuOnly 退路僅無舊模型且後端允許時（metric
         /// 後端禁 cpuOnly，見 allowsCPUOnlyFallback）。
+        /// 注意 .cpuAndNeuralEngine 仍允許 CoreML 把
+        /// 不支援 op 分區到 CPU，smoke 通過不證明
+        /// 全程 ANE，實際速度看單張推論計時
+        /// （lastInferenceTiming）。
         var preferredComputeUnits: MLComputeUnits {
-            .cpuAndGPU
+            switch self {
+            case .yolo26Depth, .depthAnythingV2,
+                 .depthAnythingV3Small, .depthPro2B:
+                return .cpuAndNeuralEngine
+            case .depthPro2S:
+                return .cpuAndGPU
+            }
         }
         /// 相對後端的永遠降級文案（帶後端名）；metric 回 nil，
         /// 其降級只看尺度是否捲尺校準。DepthEstimator 與
@@ -194,6 +217,23 @@ final class DepthEstimator {
         var degraded: Bool = false
         var backend: Backend = .yolo26Depth
     }
+    /// 單張深度推論計時（只量 prediction 本身，不含
+    /// letterbox/錨定/後處理/排隊；WarningEngine 的
+    /// depth fps avgMs 是 capture→完成全程且不分
+    /// backend/units，判 ANE/GPU 實際速度看本值）。
+    /// backend+computeUnits 隨量測成對記錄，換後端/
+    /// 換路徑即重置聚合，不把舊路徑數字混進新路徑。
+    struct InferenceTiming {
+        var backend: Backend
+        var computeUnits: String
+        var lastMs: Double
+        var avgMs: Double
+        var maxMs: Double
+        var count: Int
+        var summary: String {
+            "backend=\(backend.displayName) units=\(computeUnits) lastMs=\(String(format: "%.1f", lastMs)) avgMs=\(String(format: "%.1f", avgMs)) maxMs=\(String(format: "%.1f", maxMs)) n=\(count)"
+        }
+    }
     private var backendStorage: Backend = .yolo26Depth
     var backend: Backend {
         stateLock.lock(); defer { stateLock.unlock() }
@@ -252,9 +292,18 @@ final class DepthEstimator {
     // （凍結緩衝被重新蓋章成熟成 fresh）一律拒絕。
     private var lastEstimateCaptureT: TimeInterval = -.infinity
     private var lastEstimateFingerprint: UInt64?
-    /// 目前模型是否因 ANE smoke 失敗退 .cpuOnly 服役
-    /// （無舊模型時才允許，降級須記錄/呈現，不假裝 ANE）。
+    /// 目前模型是否因首選路徑 smoke 失敗退 .cpuOnly
+    /// 服役（無舊模型時才允許，降級須記錄/呈現，
+    /// 不假裝走首選 ANE/GPU 路徑）。
     private var cpuOnlyDegradedStorage = false
+    /// 實際服役 computeUnits（load 成功當下記下，與
+    /// model/backend 成對；unload 清除）。計時標籤與
+    /// 校準 identity 的 units 段都以此為準，不由
+    /// preferredComputeUnits 反推（cpuOnly 退路服役
+    /// 時兩者不同）。
+    private var computeUnitsStorage: MLComputeUnits?
+    private var inferenceTimingStorage: InferenceTiming?
+    private var inferenceMsSumStorage: Double = 0
     /// 最近一次 load smoke 抽樣統計（finite/zero 比例、
     /// min/max/mean、units），供真機基準判讀。
     private var lastSmokeStatsStorage: String?
@@ -287,6 +336,52 @@ final class DepthEstimator {
     var lastSmokeStats: String? {
         stateLock.lock(); defer { stateLock.unlock() }
         return lastSmokeStatsStorage
+    }
+    /// 實際服役 computeUnits 字串（未載入回 nil）。
+    var servingComputeUnits: String? {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return model != nil
+            ? computeUnitsStorage.map { "\($0)" } : nil
+    }
+    /// 最近單張推論計時聚合（分 backend/units；
+    /// 尚未推論或已卸載回 nil）。
+    var lastInferenceTiming: InferenceTiming? {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return model != nil ? inferenceTimingStorage : nil
+    }
+    /// 記錄一張成功推論耗時（estimate 串行呼叫；
+    /// generation 已換版的晚完成不污染新模型聚合）。
+    private func recordInferenceTiming(
+        backend: Backend, units: MLComputeUnits?,
+        ms: Double, generation: Int) {
+        guard ms.isFinite, ms >= 0 else { return }
+        stateLock.lock(); defer { stateLock.unlock() }
+        guard generationStorage == generation, model != nil
+        else { return }
+        let unitsLabel = units.map { "\($0)" } ?? "unknown"
+        if var timing = inferenceTimingStorage,
+           timing.backend == backend,
+           timing.computeUnits == unitsLabel {
+            timing.lastMs = ms
+            timing.maxMs = max(timing.maxMs, ms)
+            timing.count += 1
+            inferenceMsSumStorage += ms
+            timing.avgMs = inferenceMsSumStorage
+                / Double(timing.count)
+            inferenceTimingStorage = timing
+        } else {
+            inferenceMsSumStorage = ms
+            inferenceTimingStorage = InferenceTiming(
+                backend: backend, computeUnits: unitsLabel,
+                lastMs: ms, avgMs: ms, maxMs: ms, count: 1)
+        }
+        // 每 100 張一筆聚合 log（20fps 約 5 秒一筆，
+        // 與 WarningEngine depth fps stats 同節奏對照；
+        // 不逐幀 log 淹沒診斷）。
+        if let timing = inferenceTimingStorage,
+           timing.count % 100 == 0 {
+            Self.log.info("depth inference timing \(timing.summary, privacy: .public)")
+        }
     }
     // letterbox 目標緩衝池（P1）：同尺寸/格式重用，不逐幀配置。
     private var letterboxPool: CVPixelBufferPool?
@@ -526,9 +621,11 @@ final class DepthEstimator {
     /// 特性不同，舊倍率本身也不再適用，退回 1.0 未
     /// 校準）；同 version 重載保留。
     ///
-    /// computeUnits：先 .cpuAndGPU（全部深度模型）；有舊模型
-    /// 時只試 ANE（以慢速 cpuOnly 新模型換掉 ANE 舊模型
-    /// 是降級不是修復）；無舊模型且 smoke/載入失敗才退
+    /// computeUnits：先 backend.preferredComputeUnits
+    /// （YOLO深度/DA2/DA3/DP2-B 走 ANE、DP2-S 走
+    /// GPU，見 Backend）；有舊模型時只試首選路徑
+    /// （以慢速 cpuOnly 新模型換掉舊模型是降級不是
+    /// 修復）；無舊模型且 smoke/載入失敗才退
     /// .cpuOnly 並記錄降級（isCPUOnlyDegraded，慢但不盲）。
     /// 介面不符與 computeUnits 無關，不退 cpuOnly 重試。
     /// interfaceOnly（F1）：僅供已在此殼確認的下載版與
@@ -581,8 +678,9 @@ final class DepthEstimator {
         let imgsz = backend.letterboxTargetSize.map {
             "\($0.width)x\($0.height)"
         } ?? "\(Self.inputSide)x\(Self.inputSide)"
-        // computeUnits 亦綁 identity：ANE→GPU 數值路徑
-        // 不同，舊校準宣稱不得無條件繼承（見迴圈內）。
+        // computeUnits 亦綁 identity：ANE↔GPU 數值路徑
+        // 不同（v1.54 深度 GPU→ANE 即換 identity），
+        // 舊校準宣稱不得無條件繼承（見迴圈內）。
         let identityBase = "\(version)#sha256:\(contentHash)"
             + "#backend=\(backend.rawValue);imgsz=\(imgsz)"
         var compiledTemp: URL?
@@ -687,6 +785,12 @@ final class DepthEstimator {
                 ? newModel.makeState() : nil
             lastStateCaptureT = -.infinity
             cpuOnlyDegradedStorage = units == .cpuOnly
+            if computeUnitsStorage != units
+                || backendChanged || versionChanged {
+                inferenceTimingStorage = nil
+                inferenceMsSumStorage = 0
+            }
+            computeUnitsStorage = units
             lastSmokeStatsStorage = smoke.stats
             lastSmokeDiagnosticsStorage = smoke.diagnostics
             if versionChanged || backendChanged {
@@ -709,7 +813,7 @@ final class DepthEstimator {
                 Self.removeCompiledTemp(oldTemp)
             }
             if units == .cpuOnly {
-                Self.log.error("depth model (\(version, privacy: .public), \(backend.displayName, privacy: .public)) running CPU-only (GPU smoke failed, no previous model); degraded, expect low fps")
+                Self.log.error("depth model (\(version, privacy: .public), \(backend.displayName, privacy: .public)) running CPU-only (preferred \(backend.preferredComputeUnits) smoke failed, no previous model); degraded, expect low fps")
             }
             Self.log.info("depth load ok interfaceOnly=\(interfaceOnly) \(smoke.stats, privacy: .public) backend=\(backend.rawValue, privacy: .public) semanticsUnknown=\(!backend.isRelativeAnchored)")
             return result(true, units: "\(units)",
@@ -1376,6 +1480,9 @@ final class DepthEstimator {
         lastEstimateCaptureT = -.infinity
         lastEstimateFingerprint = nil
         cpuOnlyDegradedStorage = false
+        computeUnitsStorage = nil
+        inferenceTimingStorage = nil
+        inferenceMsSumStorage = 0
         generationStorage += 1
         lastAnchorDiagnosticsStorage = nil
         let oldTemp = compiledTempStorage
@@ -1440,6 +1547,12 @@ final class DepthEstimator {
         /// YOLO depth z/radial 語意未真機證實：calibrated
         /// 維持 false，未校準距離不宣稱精確。
         var semanticsUnknown: Bool = true
+        /// 產圖單張推論耗時（ms，只量 prediction）與
+        /// 實際服役 computeUnits：分 backend/units 判
+        /// ANE/GPU 速度，不與 capture→完成全程耗時混。
+        /// 手工組圖為 nil，不冒充量測。
+        var inferenceMs: Double?
+        var computeUnits: String?
         /// validRect 侵蝕一像素後的取樣邊界（pad 鄰接
         /// 像素不取樣）；座標換算仍用 validRect。
         var erodedValidRect: CGRect {
@@ -1595,6 +1708,7 @@ final class DepthEstimator {
             && versionStorage != "none"
         let identitySnapshot = versionStorage
         let generationSnapshot = generationStorage
+        let computeUnitsSnapshot = computeUnitsStorage
         stateLock.unlock()
         guard let model, let inputName, let outputName else {
             Self.log.error("depth estimate called with no validated model loaded")
@@ -1640,6 +1754,8 @@ final class DepthEstimator {
                 .map { ($0.width, $0.height) }) else {
             return nil   // letterbox 已 os_log 原因
         }
+        var inferenceStartUptime: TimeInterval?
+        var inferenceMsSnapshot: Double?
         do {
             let provider: MLDictionaryFeatureProvider
             if backendSnapshot == .depthPro2S {
@@ -1659,6 +1775,8 @@ final class DepthEstimator {
                             pixelBuffer: prepared.buffer)])
             }
             let out: MLFeatureProvider
+            inferenceStartUptime =
+                ProcessInfo.processInfo.systemUptime
             if backendSnapshot.isStateful {
                 // w4 時間窗：間隔 >0.5s（中斷/背景/切換）
                 // 或無 state 時重置新串流，不拿舊場景幀
@@ -1689,6 +1807,16 @@ final class DepthEstimator {
                     from: provider, options: options)
             } else {
                 out = try model.prediction(from: provider)
+            }
+            if let inferenceStartUptime {
+                let ms = (ProcessInfo.processInfo
+                    .systemUptime - inferenceStartUptime)
+                    * 1000
+                inferenceMsSnapshot = ms
+                recordInferenceTiming(
+                    backend: backendSnapshot,
+                    units: computeUnitsSnapshot, ms: ms,
+                    generation: generationSnapshot)
             }
             if backendSnapshot.isRelativeAnchored {
                 // 相對 inverse depth（越大越近、非公尺）：
@@ -1761,7 +1889,9 @@ final class DepthEstimator {
                     saturatedNearCount: anchorResult.diagnostics
                         .saturatedNearCount,
                     anchorDiagnostics: anchorResult.diagnostics,
-                    semanticsUnknown: false)
+                    semanticsUnknown: false,
+                    inferenceMs: inferenceMsSnapshot,
+                    computeUnits: computeUnitsSnapshot.map { "\($0)" })
                 guard isGenerationCurrent(generationSnapshot)
                 else {
                     Self.log.error("depth late result generation stale; discarding")
@@ -1855,7 +1985,9 @@ final class DepthEstimator {
                     generation: generationSnapshot,
                     focalPx512: f512,
                     focalPxFed: fFed,
-                    semanticsUnknown: true)
+                    semanticsUnknown: true,
+                    inferenceMs: inferenceMsSnapshot,
+                    computeUnits: computeUnitsSnapshot.map { "\($0)" })
                 guard isGenerationCurrent(generationSnapshot)
                 else {
                     Self.log.error("depth late result generation stale; discarding")
@@ -1908,7 +2040,9 @@ final class DepthEstimator {
                                poseRollDeg: poseRollDeg,
                                backend: backendSnapshot,
                                generation: generationSnapshot,
-                               semanticsUnknown: true)
+                               semanticsUnknown: true,
+                               inferenceMs: inferenceMsSnapshot,
+                               computeUnits: computeUnitsSnapshot.map { "\($0)" })
             guard isGenerationCurrent(generationSnapshot)
             else {
                 Self.log.error("depth late result generation stale; discarding")
@@ -1918,7 +2052,11 @@ final class DepthEstimator {
             guard acceptIfNotFrozen(map) else { return nil }
             return map
         } catch {
-            Self.log.error("depth prediction failed: \(error.localizedDescription, privacy: .public)")
+            let failedMs = inferenceStartUptime.map {
+                (ProcessInfo.processInfo.systemUptime - $0)
+                    * 1000
+            }
+            Self.log.error("depth prediction failed backend=\(backendSnapshot.displayName, privacy: .public) units=\(computeUnitsSnapshot.map { "\($0)" } ?? "unknown", privacy: .public) ms=\(failedMs.map { String(format: "%.1f", $0) } ?? "n/a", privacy: .public): \(error.localizedDescription, privacy: .public)")
             if backendSnapshot.isStateful {
                 invalidateState(generation: generationSnapshot)
             }

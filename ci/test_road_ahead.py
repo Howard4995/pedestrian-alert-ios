@@ -3871,7 +3871,7 @@ def user_agent(bundle_version):
     clean = "".join(c for c in (bundle_version or "")
                     if (c.isascii() and c.isalnum())
                     or c in ".-")
-    return f"PedestrianAlert/{clean or '0.1.4'} (personal)"
+    return f"PedestrianAlert/{clean or '0.1.8'} (personal)"
 
 
 def update_precise_latch(previous, accuracy_m, heading_accuracy_deg):

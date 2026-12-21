@@ -148,6 +148,16 @@ final class Detector {
         var cpuOnlyDegraded: Bool = false
         var failureReason: String?
         var generation: Int = 0
+        /// v1.54 雙槽揭露：前景槽（GPU 優先）/背景槽
+        /// （ANE 優先，PiP 用）實際 units；"none" = 該
+        /// 情境無可用槽。cpuOnlyDegraded 只在 cpuOnly
+        /// 為唯一槽時 true（ModelStore 降級記錄語意不變）。
+        var foregroundUnits: String = "none"
+        var backgroundUnits: String = "none"
+        var foregroundGPUAvailable: Bool = false
+        /// false = PiP 背景偵測不可用（GPU-only），呼叫端
+        /// 必須降級呈現，不可宣稱 PiP 警告續跑。
+        var backgroundDetectionAvailable: Bool = false
     }
     /// Vision/direct 分數分佈診斷（不猜語意、不改乘法）：
     /// observation/label/product 分開記錄供真機配對。
@@ -214,16 +224,83 @@ final class Detector {
     // 兩次熱更新競速不可後完成者覆蓋先完成的新版。
     private let stateLock = NSLock()
     private let loadLock = NSLock()
-    private var model: VNCoreMLModel?
-    /// 直接 CoreML 模型（Vision 路徑不可用時的備援解碼路徑，
-    /// 見 load/smokeVision；Vision 可用時亦保留供備援）。
-    private var mlModelStorage: MLModel?
-    /// true = Vision smoke 失敗、改走直接 prediction 解碼
-    /// coordinates/confidence（標籤以 expectedClassLabels
-    /// 索引 confidence 欄位）。mlProgram NMS 模型在部分
-    /// iOS 版本 Vision 可能拒載/回空標籤，直接路徑不依賴
-    /// Vision 的標籤管線，不可因 Vision 不相容就整顆失明。
-    private var useDirectStorage = false
+    /// 執行情境（v1.54）：foreground 才可用 GPU 槽；
+    /// backgroundSafe 涵蓋 inactive/background/未知——
+    /// iOS 背景 GPU 可用性未真機驗證（Metal 背景提交
+    /// 可能 throw/楔死），偵測是警告主線，背景絕不
+    /// 提交 GPU 推論，改走預載的 ANE 槽。初始值
+    /// backgroundSafe（fail-safe）：整合者未接線前
+    /// 前景也走 ANE（= v1.53 行為），不盲、不冒險，
+    /// 只是吃不到 GPU 幀率；log 明示狀態切換。
+    /// 切換由 WarningEngine 生命週期通知呼叫
+    /// setExecutionState（willResignActive/didEnter-
+    /// Background → backgroundSafe，didBecomeActive →
+    /// foreground；willEnterForeground 仍 inactive，
+    /// 不可提早切 GPU）。Detector 本身不 import UIKit、
+    /// 不讀 UIApplication（ModelStore staging 亦建
+    /// Detector，非 MainActor 情境）。
+    enum ExecutionState: String {
+        case foreground
+        case backgroundSafe
+    }
+    /// 單一 computeUnits 槽：同一模型檔以不同 units
+    /// 各建一份 MLModel。YOLO26n .mlpackage 約 4.9MB，
+    /// 雙槽權重/編譯圖各一份，量級 ~10MB（相對深度
+    /// 模型 48–105MB 可忽略）；推論在相機 serial queue
+    /// 上只跑一槽，activation 峰值不疊加。切換只是
+    /// lock 內挑槽，零重載成本；兩槽在 load 時都跑
+    /// smoke 暖機（interfaceOnly 除外，首幀各付一次
+    /// 暖機，見 load 文件）。
+    private struct Slot {
+        var units: MLComputeUnits
+        var mlModel: MLModel
+        var vnModel: VNCoreMLModel?
+        /// true = Vision smoke 失敗、改走直接 prediction
+        /// 解碼 coordinates/confidence（標籤以
+        /// expectedClassLabels 索引 confidence 欄位）。
+        /// 雙槽強制同值（joint，見 loadDetailed）：
+        /// scorePath 不因 PiP 切換改變，WarningEngine
+        /// 不會因 scorePath 變更清 tracks。
+        var useDirect: Bool
+        var label: String { "\(units)" }
+    }
+    /// 背景載入時 GPU 槽延後建立的待辦（背景不建/
+    /// 不 smoke GPU，見 loadDetailed）；回前景由
+    /// setExecutionState 觸發背景佇列補建，generation/
+    /// version 核對防卸載/換版後誤裝。
+    private struct PendingGPUBuild {
+        var compiledURL: URL
+        var version: String
+        var pixelFormat: OSType
+        var forceDirect: Bool
+        var generation: Int
+    }
+    private struct RawObservation {
+        var box: CGRect
+        var labels: [(identifier: String, confidence: Float)]
+        var observationConfidence: Float?
+        var rawLabelConfidences: [Float] = []
+    }
+    private var gpuSlot: Slot?
+    private var aneSlot: Slot?
+    /// cpuOnly 只在 GPU+ANE 皆失敗且允許 fallback 時
+    /// 作為唯一槽存在（慢但不盲，雙情境皆可用）。
+    private var cpuSlot: Slot?
+    private var executionStateStorage: ExecutionState =
+        .backgroundSafe
+    /// GPU 推論失敗後黏住停用（前景改走 ANE），下次
+    /// backgroundSafe→foreground 轉換或重新 load 才
+    /// 再試：轉場競態（前景起跑、背景完成）的一次
+    /// 失敗不永久殺 GPU，但也不逐幀重試楔死的 GPU。
+    private var gpuFailedSticky = false
+    private var pendingGPUBuild: PendingGPUBuild?
+    private var scorePathStorage = "unknown"
+    private var lastBackgroundUnavailableLogUptime:
+        TimeInterval = -.infinity
+    /// stateLock 持有中呼叫。
+    private var hasAnySlotLocked: Bool {
+        gpuSlot != nil || aneSlot != nil || cpuSlot != nil
+    }
     /// 最近一次載入失敗原因（短字串，供 UI 明示診斷；
     /// 成功載入後清除）。真機「模型未載入」不可只有結論
     /// 沒有原因，否則無法分辨契約拒載與檔案缺失。
@@ -234,8 +311,8 @@ final class Detector {
     /// 換模型後刪舊的、載入失敗刪當次的，不在暫存區累積
     /// （第5輪 P1-8）。bundle 內建 .mlmodelc 不是暫存，不刪。
     private var compiledTempStorage: URL?
-    /// 目前模型是否退 .cpuOnly 服役（無舊模型 ANE smoke
-    /// 失敗時，降級記錄供呈現）。
+    /// 目前模型是否退 .cpuOnly 唯一槽服役（GPU+ANE 皆
+    /// 失敗且無舊模型時，降級記錄供呈現）。
     private var cpuOnlyDegradedStorage = false
     private var generationStorage = 0
     private var scoreDiagnosticsStorage = ScoreDiagnostics()
@@ -251,13 +328,11 @@ final class Detector {
     /// unload/失敗保留舊模型語意見 load）。
     var verifiedServingVersion: String? {
         stateLock.lock(); defer { stateLock.unlock() }
-        return (model != nil || mlModelStorage != nil)
-            ? versionStorage : nil
+        return hasAnySlotLocked ? versionStorage : nil
     }
     var isCPUOnlyDegraded: Bool {
         stateLock.lock(); defer { stateLock.unlock() }
-        return (model != nil || mlModelStorage != nil)
-            && cpuOnlyDegradedStorage
+        return hasAnySlotLocked && cpuOnlyDegradedStorage
     }
     // letterbox 目標緩衝池（640×640）：逐幀 alloc IOSurface
     // 成本高，池化重用；格式隨模型，變更時重建。池本身
@@ -273,7 +348,124 @@ final class Detector {
 
     var isReady: Bool {
         stateLock.lock(); defer { stateLock.unlock() }
-        return model != nil || mlModelStorage != nil
+        return hasAnySlotLocked
+    }
+
+    /// PiP 背景偵測是否可用（ANE 或 cpuOnly 槽存在）。
+    /// false 而 isReady true = GPU-only：前景可偵測、
+    /// 背景 detectBatch 誠實回 nil，呼叫端須降級呈現。
+    var isBackgroundDetectionAvailable: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return aneSlot != nil || cpuSlot != nil
+    }
+    var isForegroundGPUAvailable: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return gpuSlot != nil && !gpuFailedSticky
+    }
+    var executionState: ExecutionState {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return executionStateStorage
+    }
+    /// 當下情境實際會用的槽 units（診斷/UI/log 用，
+    /// 不以意圖冒充：GPU 黏住停用時回 ANE）。
+    var activeComputeUnitsDescription: String {
+        stateLock.lock(); defer { stateLock.unlock() }
+        let slot: Slot? = executionStateStorage == .foreground
+            ? ((gpuFailedSticky ? nil : gpuSlot) ?? aneSlot
+                ?? cpuSlot)
+            : (aneSlot ?? cpuSlot)
+        return slot?.label ?? "none"
+    }
+
+    /// 生命週期切換（WarningEngine 通知接線，見
+    /// ExecutionState 文件）。切換不 bump generation、
+    /// 不清 score history：同模型同 scorePath，tracks
+    /// 續命；在途幀持舊槽快照跑完（GPU 幀若跨進背景
+    /// 失敗，detectBatch 同幀以 ANE 重試，不丟幀）。
+    func setExecutionState(_ newState: ExecutionState) {
+        var pending: PendingGPUBuild?
+        stateLock.lock()
+        let oldState = executionStateStorage
+        executionStateStorage = newState
+        if newState == .foreground, oldState != .foreground {
+            gpuFailedSticky = false
+            if gpuSlot == nil { pending = pendingGPUBuild }
+        }
+        stateLock.unlock()
+        if oldState != newState {
+            Self.log.info("detector execution state \(oldState.rawValue, privacy: .public) -> \(newState.rawValue, privacy: .public) activeUnits=\(self.activeComputeUnitsDescription, privacy: .public) backgroundAvailable=\(self.isBackgroundDetectionAvailable)")
+        }
+        if let pending {
+            scheduleDeferredGPUBuild(pending)
+        }
+    }
+
+    /// 回前景補建背景載入時延後的 GPU 槽：背景佇列
+    /// 跑完整 smoke（不堵主執行緒/相機 queue，ANE 槽
+    /// 同期照常服役），loadLock 串行化防與 load/unload
+    /// 交錯，安裝前核對 generation/version/仍前景。
+    private func scheduleDeferredGPUBuild(
+        _ pending: PendingGPUBuild) {
+        DispatchQueue.global(qos: .utility).async {
+            [weak self] in
+            guard let self else { return }
+            self.loadLock.lock()
+            defer { self.loadLock.unlock() }
+            self.stateLock.lock()
+            let stillValid = self.gpuSlot == nil
+                && self.pendingGPUBuild?.generation
+                    == pending.generation
+                && self.generationStorage == pending.generation
+                && self.versionStorage == pending.version
+                && self.executionStateStorage == .foreground
+            self.stateLock.unlock()
+            guard stillValid else { return }
+            let build = Self.buildSlot(
+                compiledURL: pending.compiledURL,
+                units: .cpuAndGPU, interfaceOnly: false)
+            guard var slot = build.slot else {
+                Self.log.error("detector deferred GPU build failed: \(build.failure ?? "unknown", privacy: .public); foreground stays ANE")
+                self.stateLock.lock()
+                if self.pendingGPUBuild?.generation
+                    == pending.generation {
+                    self.pendingGPUBuild = nil
+                }
+                self.stateLock.unlock()
+                return
+            }
+            self.stateLock.lock()
+            if self.gpuSlot == nil,
+               self.generationStorage == pending.generation,
+               self.versionStorage == pending.version {
+                // joint useDirect：與 ANE 槽同 scorePath。
+                // ANE 已 direct → GPU 跟隨，不變 path；
+                // GPU 須 direct 而 ANE 在 vision → 雙槽
+                // 翻 direct 屬 scorePath 切換，bump
+                // generation 清 history/tracks（同 load）。
+                if self.aneSlot?.useDirect == true {
+                    slot.useDirect = true
+                } else if slot.useDirect,
+                          self.aneSlot != nil {
+                    self.aneSlot?.useDirect = true
+                    self.scorePathStorage = "direct"
+                    self.generationStorage += 1
+                    self.scoreDiagnosticsStorage =
+                        ScoreDiagnostics(
+                            path: "direct",
+                            generation:
+                                self.generationStorage)
+                    self.lastSaturatedStorage = true
+                }
+                self.gpuSlot = slot
+                self.gpuFailedSticky = false
+                self.pendingGPUBuild = nil
+                self.stateLock.unlock()
+                Self.log.info("detector deferred GPU slot installed version=\(pending.version, privacy: .public)")
+            } else {
+                self.stateLock.unlock()
+                Self.log.error("detector deferred GPU build discarded (model changed during build)")
+            }
+        }
     }
 
     var lastLoadFailureReason: String? {
@@ -285,7 +477,7 @@ final class Detector {
     /// 雙顆一起呼叫，禁止成功的那顆留著與退回版混搭）：
     /// 清模型參照與版本，isReady 立即 false；lastLoadFailure
     /// 保留供 UI 診斷。在途 detect 持舊模型快照跑完該幀，
-    /// 新幀因 model/mlModel 皆 nil 誠實回 nil（fail-closed）。
+    /// 新幀因雙槽皆 nil 誠實回 nil（fail-closed）。
     /// loadLock 串行化避免與並行 load 交錯成卸載後被舊
     /// load 覆寫回來。
     func unload() {
@@ -293,9 +485,12 @@ final class Detector {
         defer { loadLock.unlock() }
         stateLock.lock()
         let oldTemp = compiledTempStorage
-        model = nil
-        mlModelStorage = nil
-        useDirectStorage = false
+        gpuSlot = nil
+        aneSlot = nil
+        cpuSlot = nil
+        gpuFailedSticky = false
+        pendingGPUBuild = nil
+        scorePathStorage = "unknown"
         versionStorage = "none"
         pixelFormatStorage = kCVPixelFormatType_32BGRA
         compiledTempStorage = nil
@@ -322,13 +517,31 @@ final class Detector {
     /// 打掉）。無舊模型時失敗維持 not-ready，不可用「沒有
     /// 偵測到」假裝「前方安全」。
     ///
-    /// computeUnits：先 .cpuAndNeuralEngine；smoke 失敗且
-    /// 無舊模型時才退 .cpuOnly（慢但不盲，呼叫端節流＋
-    /// watchdog 降級呈現）。有舊模型時不退 CPU 版取代
-    /// 正常運作的舊模型——以慢速新模型換掉 ANE 舊模型是
-    /// 降級不是修復（第5輪 P1-1 ANE-only 風險）。注意
-    /// cpuAndNeuralEngine 對不支援 op 會靜默部分落 CPU，
-    /// smoke 通過不證明全程 ANE，幀率仍須真機觀察。
+    /// computeUnits（v1.54 雙槽）：同一模型檔建兩份
+    /// MLModel——前景 .cpuAndGPU（Howard 指示偵測改
+    /// GPU、深度回 ANE，兩者不搶同一加速器）、背景/
+    /// inactive/未知 .cpuAndNeuralEngine（PiP 背景 GPU
+    /// 可用性未驗，背景絕不提交 GPU）。兩槽都在 load
+    /// 當下建好＋smoke（interfaceOnly 除外），切背景
+    /// 不需臨時載入（背景載入失敗即失明，正是要避開
+    /// 的形狀）；唯一例外是 load 本身在 backgroundSafe
+    /// 發生（PiP 背景 heal）：當下不建/不 smoke GPU
+    /// （連載入都不碰 GPU），ANE 槽先服役，GPU 槽回
+    /// 前景補建（scheduleDeferredGPUBuild）。
+    /// 降級階梯（皆 log＋LoadResult 欄位揭露，不靜默）：
+    /// 雙槽 > ANE-only（前景慢、PiP 安全）> GPU-only
+    /// （前景快、背景誠實 nil）/ cpuOnly 唯一槽（雙
+    /// 情境皆慢但不盲）。cpuOnly 只在 GPU+ANE 皆失敗、
+    /// 允許 fallback 時才建，永不掩蓋單槽失敗去取代
+    /// 可用的 GPU/ANE 槽。舊模型有背景槽（ANE/cpu）
+    /// 而新模型只有 GPU 槽時拒載保留舊模型——PiP
+    /// 背景偵測是硬要求，新版不可把背景打掉（類比
+    /// 第5輪 P1-1 cpuOnly 不取代 ANE incumbent）。
+    /// GPU 槽單獨失敗（ANE 可用）接受 ANE-only 並揭露
+    /// foregroundGPUAvailable=false，不 quarantine 整版。
+    /// 注意 cpuAndGPU/cpuAndNeuralEngine 對不支援 op
+    /// 都可能靜默部分落 CPU，smoke 通過不證明全程在
+    /// 指定加速器，幀率仍須真機觀察。
     /// interfaceOnly（F1）：僅供已在此殼確認的下載版與
     /// bundled——跳過 smoke 推論只做介面驗證降冷啟動
     /// 成本；staging/pending/殼試用未確認版呼叫端必傳
@@ -353,14 +566,24 @@ final class Detector {
         func result(_ success: Bool, units: String = "none",
                     path: String = "unknown",
                     cpuOnly: Bool = false,
-                    failure: String? = nil) -> LoadResult {
+                    failure: String? = nil,
+                    foregroundUnits: String = "none",
+                    backgroundUnits: String = "none",
+                    foregroundGPU: Bool = false,
+                    backgroundAvailable: Bool = false)
+            -> LoadResult {
             LoadResult(
                 success: success, computeUnits: units,
                 smokeLatencyMs: (ProcessInfo.processInfo
                     .systemUptime - loadStart) * 1000,
                 scorePath: path, cpuOnlyDegraded: cpuOnly,
                 failureReason: failure,
-                generation: loadGeneration)
+                generation: loadGeneration,
+                foregroundUnits: foregroundUnits,
+                backgroundUnits: backgroundUnits,
+                foregroundGPUAvailable: foregroundGPU,
+                backgroundDetectionAvailable:
+                    backgroundAvailable)
         }
         loadLock.lock()
         defer { loadLock.unlock() }
@@ -386,108 +609,238 @@ final class Detector {
                 compiledTemp = compiledURL
             }
             stateLock.lock()
-            let hasPrevious = model != nil || mlModelStorage != nil
+            let incumbentHasBackground =
+                aneSlot != nil || cpuSlot != nil
+            let loadState = executionStateStorage
             stateLock.unlock()
-            let unitAttempts: [MLComputeUnits] =
-                hasPrevious || !allowCPUOnlyFallback
-                ? [.cpuAndNeuralEngine]
-                : [.cpuAndNeuralEngine, .cpuOnly]
-            for units in unitAttempts {
-                let config = MLModelConfiguration()
-                config.computeUnits = units
-                do {
-                    let mlModel = try MLModel(contentsOf: compiledURL,
-                                              configuration: config)
-                    let (pixelFormatOpt, interfaceReason,
-                         forceDirect) =
-                        Self.validateInterface(mlModel)
-                    guard let pixelFormat = pixelFormatOpt else {
-                        // 介面不符與 computeUnits 無關，不再試 CPU 版。
-                        recordLoadFailure(
-                            "interface: \(interfaceReason ?? "invalid")")
-                        Self.removeCompiledTemp(compiledTemp)
-                        return result(
-                            false, units: "\(units)",
-                            failure: interfaceReason ?? "interface")
-                    }
-                    if !interfaceOnly,
-                       let smokeReason = Self.smokeDirect(
-                        mlModel, pixelFormat: pixelFormat) {
-                        recordLoadFailure(
-                            "smoke: \(smokeReason) (\(units))")
-                        continue
-                    }
-                    // Vision 路徑：可用就用；不可用（mlProgram
-                    // NMS 相容性/標籤管線）改直接解碼，不因
-                    // Vision 拒載就整顆失明。直接 smoke 已驗
-                    // coordinates/confidence 實際形狀與數值；
-                    // interfaceOnly 跳過雙路 smoke（已確認/
-                    // bundled），Vision 模型建立失敗仍退
-                    // 直接解碼，不假裝 Vision 可用。
-                    var vnModel: VNCoreMLModel?
-                    var useDirect = forceDirect
-                    if forceDirect {
-                        Self.log.error("detector classLabels absent, metadata names verified; using direct CoreML decode")
-                    } else if !interfaceOnly,
-                              let visionReason = Self.smokeVision(
-                        mlModel, pixelFormat: pixelFormat) {
-                        useDirect = true
-                        Self.log.error("detector Vision path unavailable (\(visionReason, privacy: .public)); using direct CoreML decode")
-                    } else {
-                        vnModel = try? VNCoreMLModel(for: mlModel)
-                        if vnModel == nil { useDirect = true }
-                    }
-                    stateLock.lock()
-                    let pathChanged = useDirectStorage != useDirect
-                        || versionStorage != version
-                    if pathChanged {
-                        // generation/backend/score-path 切換：
-                        // 清 score history、飽和 latch 回未知，
-                        // 舊 generation 在途結果由 detect 丟棄。
-                        generationStorage += 1
-                        scoreDiagnosticsStorage = ScoreDiagnostics(
-                            path: useDirect ? "direct" : "vision",
-                            generation: generationStorage)
-                        lastSaturatedStorage = true
-                    }
-                    let oldTemp = compiledTempStorage
-                    model = vnModel
-                    mlModelStorage = mlModel
-                    useDirectStorage = useDirect
-                    lastLoadFailureStorage = nil
-                    versionStorage = version
-                    pixelFormatStorage = pixelFormat
-                    compiledTempStorage = compiledTemp
-                    cpuOnlyDegradedStorage = units == .cpuOnly
-                    stateLock.unlock()
-                    // 舊模型暫存此時才刪：換上前舊模型仍在服役。
-                    // 在途 detect 持舊 VNCoreMLModel 快照，POSIX
-                    // unlink 後已 mmap/open 的檔案仍可讀；舊模型
-                    // 已跑過 smoke＋實際推論，lazy load 已完成。
-                    if oldTemp != compiledTemp {
-                        Self.removeCompiledTemp(oldTemp)
-                    }
-                    if units == .cpuOnly {
-                        Self.log.error("detector model (\(version, privacy: .public)) running CPU-only (ANE smoke failed, no previous model); expect low fps")
-                    }
-                    return result(
-                        true, units: "\(units)",
-                        path: useDirect ? "direct" : "vision",
-                        cpuOnly: units == .cpuOnly)
-                } catch {
-                    recordLoadFailure(
-                        "load (\(units)): \(error.localizedDescription)")
-                    continue
-                }
+            // 背景槽先建（PiP 硬要求）；介面不符與 units
+            // 無關，任一槽驗出即拒載、不再試其他槽。
+            let aneBuild = Self.buildSlot(
+                compiledURL: compiledURL,
+                units: .cpuAndNeuralEngine,
+                interfaceOnly: interfaceOnly)
+            if aneBuild.interfaceFailure {
+                recordLoadFailure(
+                    aneBuild.failure ?? "interface")
+                Self.removeCompiledTemp(compiledTemp)
+                return result(false,
+                              failure: aneBuild.failure)
             }
-            Self.removeCompiledTemp(compiledTemp)
-            return result(false, failure: lastLoadFailureReason)
+            // load 在 backgroundSafe：不建 GPU 槽（連
+            // MLModel init/smoke 都不碰 GPU），回前景補建。
+            let gpuBuild: (slot: Slot?, failure: String?,
+                           pixelFormat: OSType?,
+                           forceDirect: Bool,
+                           interfaceFailure: Bool)
+            if loadState == .foreground {
+                gpuBuild = Self.buildSlot(
+                    compiledURL: compiledURL,
+                    units: .cpuAndGPU,
+                    interfaceOnly: interfaceOnly)
+                if gpuBuild.interfaceFailure {
+                    recordLoadFailure(
+                        gpuBuild.failure ?? "interface")
+                    Self.removeCompiledTemp(compiledTemp)
+                    return result(false,
+                                  failure: gpuBuild.failure)
+                }
+            } else {
+                gpuBuild = (nil,
+                            "deferred: load in backgroundSafe",
+                            nil, false, false)
+            }
+            var ane = aneBuild.slot
+            var gpu = gpuBuild.slot
+            var cpu: Slot?
+            var cpuPixelFormat: OSType?
+            var cpuForceDirect = false
+            if ane == nil, gpu == nil, allowCPUOnlyFallback {
+                // cpuOnly 只作最後唯一槽，不掩蓋單槽失敗：
+                // GPU 或 ANE 任一可用就不建 CPU 槽。
+                let cpuBuild = Self.buildSlot(
+                    compiledURL: compiledURL,
+                    units: .cpuOnly,
+                    interfaceOnly: interfaceOnly)
+                if cpuBuild.interfaceFailure {
+                    recordLoadFailure(
+                        cpuBuild.failure ?? "interface")
+                    Self.removeCompiledTemp(compiledTemp)
+                    return result(false,
+                                  failure: cpuBuild.failure)
+                }
+                cpu = cpuBuild.slot
+                cpuPixelFormat = cpuBuild.pixelFormat
+                cpuForceDirect = cpuBuild.forceDirect
+            }
+            guard ane != nil || gpu != nil || cpu != nil else {
+                let reason = "all slots failed ane=[\(aneBuild.failure ?? "?")] gpu=[\(gpuBuild.failure ?? "?")]"
+                recordLoadFailure(reason)
+                Self.removeCompiledTemp(compiledTemp)
+                return result(false, failure: reason)
+            }
+            // PiP 回歸把關：舊模型背景可偵測、新模型只剩
+            // GPU 槽 → 拒載保留舊模型，不以前景幀率換
+            // 背景失明。
+            if incumbentHasBackground, ane == nil, cpu == nil {
+                let reason = "background slot unavailable (ANE: \(aneBuild.failure ?? "?")); keeping incumbent for PiP"
+                recordLoadFailure(reason)
+                Self.removeCompiledTemp(compiledTemp)
+                return result(false, failure: reason)
+            }
+            guard let pixelFormat = aneBuild.pixelFormat
+                    ?? gpuBuild.pixelFormat ?? cpuPixelFormat
+            else {
+                recordLoadFailure("interface: no pixel format")
+                Self.removeCompiledTemp(compiledTemp)
+                return result(false,
+                              failure: "interface: no pixel format")
+            }
+            // joint useDirect：任一槽 Vision 不可用，全部
+            // 改直接解碼，scorePath 跨情境切換不變。
+            let jointDirect = [gpu, ane, cpu]
+                .compactMap { $0 }.contains { $0.useDirect }
+            if jointDirect {
+                gpu?.useDirect = true
+                ane?.useDirect = true
+                cpu?.useDirect = true
+            }
+            let path = jointDirect ? "direct" : "vision"
+            let cpuOnlySole = cpu != nil && gpu == nil
+                && ane == nil
+            stateLock.lock()
+            if versionStorage != version
+                || !hasAnySlotLocked
+                || scorePathStorage != path {
+                // generation/backend/score-path 切換：
+                // 清 score history、飽和 latch 回未知，
+                // 舊 generation 在途結果由 detect 丟棄。
+                // 純情境切換（GPU↔ANE）不走此路。
+                generationStorage += 1
+                scoreDiagnosticsStorage = ScoreDiagnostics(
+                    path: path, generation: generationStorage)
+                lastSaturatedStorage = true
+            }
+            let oldTemp = compiledTempStorage
+            gpuSlot = gpu
+            aneSlot = ane
+            cpuSlot = cpu
+            scorePathStorage = path
+            gpuFailedSticky = false
+            // 背景載入且 GPU 延後：登記補建待辦（前景
+            // 載入 GPU 真失敗不登記，不逐次回前景重試
+            // 已證壞的 GPU 路徑）。
+            pendingGPUBuild =
+                (gpu == nil && ane != nil
+                    && loadState != .foreground)
+                ? PendingGPUBuild(
+                    compiledURL: compiledURL,
+                    version: version,
+                    pixelFormat: pixelFormat,
+                    forceDirect: aneBuild.forceDirect
+                        || gpuBuild.forceDirect
+                        || cpuForceDirect,
+                    generation: generationStorage)
+                : nil
+            lastLoadFailureStorage = nil
+            versionStorage = version
+            pixelFormatStorage = pixelFormat
+            compiledTempStorage = compiledTemp
+            cpuOnlyDegradedStorage = cpuOnlySole
+            stateLock.unlock()
+            // 舊模型暫存此時才刪：換上前舊模型仍在服役。
+            // 在途 detect 持舊槽快照，POSIX unlink 後已
+            // mmap/open 的檔案仍可讀；舊模型已跑過
+            // smoke＋實際推論，lazy load 已完成。
+            if oldTemp != compiledTemp {
+                Self.removeCompiledTemp(oldTemp)
+            }
+            let foregroundUnits = gpu?.label ?? ane?.label
+                ?? cpu?.label ?? "none"
+            let backgroundUnits = ane?.label ?? cpu?.label
+                ?? "none"
+            if gpu == nil, ane != nil {
+                Self.log.error("detector model (\(version, privacy: .public)) ANE-only foreground (GPU: \(gpuBuild.failure ?? "?", privacy: .public)); PiP background OK, foreground fps = ANE")
+            }
+            if ane == nil, cpu == nil, gpu != nil {
+                Self.log.error("detector model (\(version, privacy: .public)) GPU-only (ANE: \(aneBuild.failure ?? "?", privacy: .public)); PiP background detection UNAVAILABLE, background frames fail-closed nil")
+            }
+            if cpuOnlySole {
+                Self.log.error("detector model (\(version, privacy: .public)) running CPU-only sole slot (GPU+ANE failed, no incumbent); expect low fps")
+            }
+            Self.log.info("detector loaded version=\(version, privacy: .public) fgUnits=\(foregroundUnits, privacy: .public) bgUnits=\(backgroundUnits, privacy: .public) path=\(path, privacy: .public) interfaceOnly=\(interfaceOnly) loadState=\(loadState.rawValue, privacy: .public)")
+            return result(
+                true,
+                units: "fg=\(foregroundUnits) bg=\(backgroundUnits)",
+                path: path, cpuOnly: cpuOnlySole,
+                foregroundUnits: foregroundUnits,
+                backgroundUnits: backgroundUnits,
+                foregroundGPU: gpu != nil,
+                backgroundAvailable: ane != nil || cpu != nil)
         } catch {
             recordLoadFailure(
                 "compile: \(error.localizedDescription)")
             Self.removeCompiledTemp(compiledTemp)
             return result(false, failure: lastLoadFailureReason)
         }
+    }
+
+    /// 建單一 units 槽：MLModel init＋介面驗證＋
+    /// （非 interfaceOnly）direct smoke＋Vision smoke
+    /// 決定 useDirect。interfaceFailure=true 表示介面
+    /// 契約不符（與 units 無關，呼叫端整體拒載）；
+    /// 其餘失敗只廢此槽，另一槽照常服役並揭露。
+    /// Vision 不可用不廢槽，改直接解碼（mlProgram
+    /// NMS 相容性/標籤管線，見 smokeVision）。
+    private static func buildSlot(
+        compiledURL: URL, units: MLComputeUnits,
+        interfaceOnly: Bool)
+        -> (slot: Slot?, failure: String?,
+            pixelFormat: OSType?, forceDirect: Bool,
+            interfaceFailure: Bool) {
+        let config = MLModelConfiguration()
+        config.computeUnits = units
+        let mlModel: MLModel
+        do {
+            mlModel = try MLModel(contentsOf: compiledURL,
+                                  configuration: config)
+        } catch {
+            return (nil,
+                    "load (\(units)): \(error.localizedDescription)",
+                    nil, false, false)
+        }
+        let (pixelFormatOpt, interfaceReason, forceDirect) =
+            validateInterface(mlModel)
+        guard let pixelFormat = pixelFormatOpt else {
+            return (nil,
+                    "interface: \(interfaceReason ?? "invalid")",
+                    nil, forceDirect, true)
+        }
+        if !interfaceOnly,
+           let smokeReason = smokeDirect(
+            mlModel, pixelFormat: pixelFormat) {
+            return (nil, "smoke (\(units)): \(smokeReason)",
+                    pixelFormat, forceDirect, false)
+        }
+        var vnModel: VNCoreMLModel?
+        var useDirect = forceDirect
+        if forceDirect {
+            log.error("detector classLabels absent, metadata names verified; using direct CoreML decode (\(units))")
+        } else if !interfaceOnly,
+                  let visionReason = smokeVision(
+                    mlModel, pixelFormat: pixelFormat) {
+            useDirect = true
+            log.error("detector Vision path unavailable (\(visionReason, privacy: .public), \(units)); using direct CoreML decode")
+        } else {
+            // interfaceOnly 跳過雙路 smoke（已確認/
+            // bundled），Vision 模型建立失敗仍退直接
+            // 解碼，不假裝 Vision 可用；首幀推論失敗
+            // 由 detectBatch 同幀換槽重試把關。
+            vnModel = try? VNCoreMLModel(for: mlModel)
+            if vnModel == nil { useDirect = true }
+        }
+        return (Slot(units: units, mlModel: mlModel,
+                     vnModel: vnModel, useDirect: useDirect),
+                nil, pixelFormat, forceDirect, false)
     }
 
     private static func removeCompiledTemp(_ url: URL?) {
@@ -767,6 +1120,130 @@ final class Detector {
             dictionary: dictionary)
     }
 
+    /// 單槽單幀推論（direct 解碼或 Vision），失敗回
+    /// nil 由 detectBatch 同幀換下一槽重試；全部槽
+    /// 失敗才整幀 nil（fail-closed）。原始觀測統一
+    /// 形狀（Vision 框原點左下＋標籤清單）；直接解碼
+    /// 把 coordinates 的 xywh（中心、正規化、左上
+    /// 原點）換成同一形狀，後處理共用一份。
+    private static func runInference(
+        slot: Slot, buffer: CVPixelBuffer)
+        -> [RawObservation]? {
+        if slot.useDirect || slot.vnModel == nil {
+            let mlModel = slot.mlModel
+            do {
+                // direct 路徑每次 prediction 明填 NMS 契約
+                // 門檻（依 modelDescription 有輸入才填）。
+                let provider = try directProvider(
+                    mlModel, buffer: buffer)
+                let result = try mlModel.prediction(from: provider)
+                guard let coords = result.featureValue(
+                        for: "coordinates")?.multiArrayValue,
+                      let conf = result.featureValue(
+                        for: "confidence")?.multiArrayValue,
+                      coords.shape.count == 2,
+                      conf.shape.count == 2,
+                      coords.shape[1].intValue == 4,
+                      conf.shape[1].intValue == 80,
+                      coords.shape[0].intValue
+                        == conf.shape[0].intValue else {
+                    log.error("detector direct decode: bad output shapes units=\(slot.label, privacy: .public)")
+                    return nil
+                }
+                let rows = coords.shape[0].intValue
+                guard (0...4096).contains(rows) else {
+                    log.error("detector direct decode: rows \(rows) out of range")
+                    return nil
+                }
+                var decoded: [RawObservation] = []
+                decoded.reserveCapacity(rows)
+                for row in 0..<rows {
+                    let cx = coords[[NSNumber(value: row), NSNumber(value: 0)]]
+                        .doubleValue
+                    let cy = coords[[NSNumber(value: row), NSNumber(value: 1)]]
+                        .doubleValue
+                    let w = coords[[NSNumber(value: row), NSNumber(value: 2)]]
+                        .doubleValue
+                    let h = coords[[NSNumber(value: row), NSNumber(value: 3)]]
+                        .doubleValue
+                    var labels: [(identifier: String,
+                                  confidence: Float)] = []
+                    for col in 0..<80 {
+                        let v = conf[[NSNumber(value: row),
+                                      NSNumber(value: col)]]
+                            .floatValue
+                        guard v.isFinite else {
+                            log.error("detector direct decode: non-finite confidence")
+                            return nil
+                        }
+                        if v >= 0.15 {
+                            labels.append((
+                                expectedClassLabels[col], v))
+                        }
+                    }
+                    // 全信心 <0.15 的 padding 列在解碼層跳過，
+                    // 不進下游被靜默丟棄（空標籤框在下游視為
+                    // 損壞標籤標 saturated，兩者須區分）。
+                    if labels.isEmpty { continue }
+                    guard cx.isFinite, cy.isFinite,
+                          w.isFinite, h.isFinite else {
+                        log.error("detector direct decode: non-finite coordinates")
+                        return nil
+                    }
+                    // xywh 中心（左上原點）→ Vision 框
+                    // （左下原點 minX/minY）。
+                    decoded.append(RawObservation(
+                        box: CGRect(x: cx - w / 2,
+                                     y: 1 - (cy + h / 2),
+                                     width: w, height: h),
+                        labels: labels))
+                }
+                return decoded
+            } catch {
+                log.error("detector direct prediction failed units=\(slot.label, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                return nil
+            }
+        }
+        guard let vnModel = slot.vnModel else { return nil }
+        let request = VNCoreMLRequest(model: vnModel)
+        // 輸入已是 640×640 letterbox 成品，scaleFill 直通，
+        // 不讓 Vision 再裁切/縮放/pad（前處理契約見類別註解）。
+        request.imageCropAndScaleOption = .scaleFill
+        let handler = VNImageRequestHandler(
+            cvPixelBuffer: buffer, options: [:])
+        do {
+            try handler.perform([request])
+        } catch {
+            log.error("detector perform failed units=\(slot.label, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+        // results nil = request 失敗，fail-closed 回 nil；
+        // 零偵測是空陣列，才代表真無障礙。型別不符亦 nil。
+        guard let rawResults = request.results,
+              let observations = rawResults
+                as? [VNRecognizedObjectObservation] else {
+            log.error("detector Vision results nil/wrong type units=\(slot.label, privacy: .public); fail-closed")
+            return nil
+        }
+        return observations.map { obs in
+            RawObservation(
+                box: obs.boundingBox,
+                // NMS pipeline 的 label confidence 是相對
+                // 正規化值（首位約 1.0），絕對分數在
+                // observation confidence；相乘還原絕對
+                // 信心，進場門檻才有意義。直接解碼路徑
+                // confidence 欄位本身即絕對值，不乘。
+                labels: obs.labels.map {
+                    (identifier: canonicalLabel($0.identifier),
+                     confidence: $0.confidence
+                         * obs.confidence)
+                },
+                observationConfidence: obs.confidence,
+                rawLabelConfidences: obs.labels.map(
+                    \.confidence))
+        }
+    }
+
     private static func smokeDirect(_ mlModel: MLModel,
                                     pixelFormat: OSType) -> String? {
         guard let buffer = syntheticBuffer(pixelFormat: pixelFormat)
@@ -926,6 +1403,9 @@ final class Detector {
         /// nil batch = 推論失敗/unevaluable；[] = 真無偵測；
         /// saturated = 清單不完整須降級。三者分明。
         var evaluable: Bool = true
+        /// 本幀實際服役槽 units（GPU 同幀失敗退 ANE 時
+        /// 為 ANE，不以意圖冒充）；診斷/log 用。
+        var computeUnits: String = "none"
     }
     private var lastSaturatedStorage = false
     /// 最近一次 detect/detectBatch 的飽和旗標（stateLock
@@ -1002,143 +1482,61 @@ final class Detector {
             stateLock.unlock()
         }
         stateLock.lock()
-        let model = self.model
-        let mlModel = mlModelStorage
-        let useDirect = useDirectStorage
+        let execState = executionStateStorage
+        let gpu = gpuFailedSticky ? nil : gpuSlot
+        let ane = aneSlot
+        let cpu = cpuSlot
         let pixelFormat = pixelFormatStorage
         let generationSnapshot = generationStorage
         stateLock.unlock()
-        guard model != nil || mlModel != nil else { return nil }
+        // 情境挑槽：foreground GPU→ANE→cpu 依序同幀
+        // 重試；backgroundSafe 只准 ANE/cpu，GPU 槽
+        // 存在也不碰（背景 GPU 未驗，見 ExecutionState）。
+        let attempts: [Slot] = execState == .foreground
+            ? [gpu, ane, cpu].compactMap { $0 }
+            : [ane, cpu].compactMap { $0 }
+        guard !attempts.isEmpty else {
+            stateLock.lock()
+            let now = ProcessInfo.processInfo.systemUptime
+            let shouldLog =
+                now - lastBackgroundUnavailableLogUptime > 5
+            if shouldLog {
+                lastBackgroundUnavailableLogUptime = now
+            }
+            stateLock.unlock()
+            if shouldLog {
+                Self.log.error("detector no usable slot state=\(execState.rawValue, privacy: .public) gpuSlotPresentButForbidden=\(gpu != nil); fail-closed nil")
+            }
+            return nil
+        }
         guard let prepared = letterbox(pixelBuffer,
                                        destFormat: pixelFormat) else {
             Self.log.error("detector letterbox failed; fail-closed")
             return nil
         }
-        // 原始觀測統一形狀（Vision 框原點左下＋標籤清單）；
-        // 直接解碼路徑把 coordinates 的 xywh（中心、正規化、
-        // 左上原點）換成同一形狀，後處理共用一份。
-        struct RawObservation {
-            var box: CGRect
-            var labels: [(identifier: String, confidence: Float)]
-            var observationConfidence: Float?
-            var rawLabelConfidences: [Float] = []
-        }
-        let results: [RawObservation]
-        if useDirect || model == nil {
-            guard let mlModel else { return nil }
-            do {
-                // direct 路徑每次 prediction 明填 NMS 契約
-                // 門檻（依 modelDescription 有輸入才填）。
-                let provider = try Self.directProvider(
-                    mlModel, buffer: prepared.buffer)
-                let result = try mlModel.prediction(from: provider)
-                guard let coords = result.featureValue(
-                        for: "coordinates")?.multiArrayValue,
-                      let conf = result.featureValue(
-                        for: "confidence")?.multiArrayValue,
-                      coords.shape.count == 2,
-                      conf.shape.count == 2,
-                      coords.shape[1].intValue == 4,
-                      conf.shape[1].intValue == 80,
-                      coords.shape[0].intValue
-                        == conf.shape[0].intValue else {
-                    Self.log.error("detector direct decode: bad output shapes")
-                    return nil
-                }
-                let rows = coords.shape[0].intValue
-                guard (0...4096).contains(rows) else {
-                    Self.log.error("detector direct decode: rows \(rows) out of range")
-                    return nil
-                }
-                var decoded: [RawObservation] = []
-                decoded.reserveCapacity(rows)
-                for row in 0..<rows {
-                    let cx = coords[[NSNumber(value: row), NSNumber(value: 0)]]
-                        .doubleValue
-                    let cy = coords[[NSNumber(value: row), NSNumber(value: 1)]]
-                        .doubleValue
-                    let w = coords[[NSNumber(value: row), NSNumber(value: 2)]]
-                        .doubleValue
-                    let h = coords[[NSNumber(value: row), NSNumber(value: 3)]]
-                        .doubleValue
-                    var labels: [(identifier: String,
-                                  confidence: Float)] = []
-                    for col in 0..<80 {
-                        let v = conf[[NSNumber(value: row),
-                                      NSNumber(value: col)]]
-                            .floatValue
-                        guard v.isFinite else {
-                            Self.log.error("detector direct decode: non-finite confidence")
-                            return nil
-                        }
-                        if v >= 0.15 {
-                            labels.append((
-                                Self.expectedClassLabels[col], v))
-                        }
-                    }
-                    // 全信心 <0.15 的 padding 列在解碼層跳過，
-                    // 不進下游被靜默丟棄（空標籤框在下游視為
-                    // 損壞標籤標 saturated，兩者須區分）。
-                    if labels.isEmpty { continue }
-                    guard cx.isFinite, cy.isFinite,
-                          w.isFinite, h.isFinite else {
-                        Self.log.error("detector direct decode: non-finite coordinates")
-                        return nil
-                    }
-                    // xywh 中心（左上原點）→ Vision 框
-                    // （左下原點 minX/minY）。
-                    decoded.append(RawObservation(
-                        box: CGRect(x: cx - w / 2,
-                                     y: 1 - (cy + h / 2),
-                                     width: w, height: h),
-                        labels: labels))
-                }
-                results = decoded
-            } catch {
-                Self.log.error("detector direct prediction failed: \(error.localizedDescription, privacy: .public)")
-                return nil
+        var results: [RawObservation]?
+        var usedSlot: Slot?
+        for (index, slot) in attempts.enumerated() {
+            if let inferred = Self.runInference(
+                slot: slot, buffer: prepared.buffer) {
+                results = inferred
+                usedSlot = slot
+                break
             }
-        } else {
-            guard let model else { return nil }
-            let request = VNCoreMLRequest(model: model)
-            // 輸入已是 640×640 letterbox 成品，scaleFill 直通，
-            // 不讓 Vision 再裁切/縮放/pad（前處理契約見類別註解）。
-            request.imageCropAndScaleOption = .scaleFill
-            let handler = VNImageRequestHandler(
-                cvPixelBuffer: prepared.buffer, options: [:])
-            do {
-                try handler.perform([request])
-            } catch {
-                Self.log.error("detector perform failed: \(error.localizedDescription, privacy: .public)")
-                return nil
-            }
-            // results nil = request 失敗，fail-closed 回 nil；
-            // 零偵測是空陣列，才代表真無障礙。型別不符亦 nil。
-            guard let rawResults = request.results,
-                  let observations = rawResults
-                    as? [VNRecognizedObjectObservation] else {
-                Self.log.error("detector Vision results nil/wrong type; fail-closed")
-                return nil
-            }
-            results = observations.map { obs in
-                RawObservation(
-                    box: obs.boundingBox,
-                    // NMS pipeline 的 label confidence 是相對
-                    // 正規化值（首位約 1.0），絕對分數在
-                    // observation confidence；相乘還原絕對
-                    // 信心，進場門檻才有意義。直接解碼路徑
-                    // confidence 欄位本身即絕對值，不乘。
-                    labels: obs.labels.map {
-                        (identifier: Self.canonicalLabel(
-                            $0.identifier),
-                         confidence: $0.confidence
-                             * obs.confidence)
-                    },
-                    observationConfidence: obs.confidence,
-                    rawLabelConfidences: obs.labels.map(
-                        \.confidence))
+            let hasFallback = index + 1 < attempts.count
+            Self.log.error("detector inference failed units=\(slot.label, privacy: .public) state=\(execState.rawValue, privacy: .public) sameFrameFallback=\(hasFallback)")
+            if slot.units == .cpuAndGPU {
+                // GPU 失敗黏住停用至下次回前景/load，
+                // 本幀已由下一槽重試，不丟幀、不沉默。
+                stateLock.lock()
+                if generationStorage == generationSnapshot {
+                    gpuFailedSticky = true
+                }
+                stateLock.unlock()
             }
         }
+        guard let results, let usedSlot else { return nil }
+        let useDirect = usedSlot.useDirect
         // 分數分佈診斷（不改乘法、不猜語意）：Vision
         // observation/label/product 分開，direct 只有
         // label 絕對值。path 切換已在 load 清 history。
@@ -1156,11 +1554,11 @@ final class Detector {
             .map { Double($0.confidence) }
         let (oMin, oMax, oMean) = stats(obsScores)
         let (lMin, lMax, lMean) = stats(
-            useDirect || model == nil ? productScores
+            useDirect ? productScores
                 : rawLabelScores)
         let (pMin, pMax, pMean) = stats(productScores)
         let scoreDiagnostics = ScoreDiagnostics(
-            path: useDirect || model == nil ? "direct" : "vision",
+            path: useDirect ? "direct" : "vision",
             generation: generationSnapshot,
             observationCount: obsScores.count,
             labelCount: productScores.count,
@@ -1174,7 +1572,7 @@ final class Detector {
             scoreDiagnosticsStorage = scoreDiagnostics
         }
         stateLock.unlock()
-        Self.log.debug("detector scores path=\(scoreDiagnostics.path, privacy: .public) gen=\(generationSnapshot) obsMean=\(oMean ?? -1) labelMean=\(lMean ?? -1) productMean=\(pMean ?? -1) semanticsUnknown=true")
+        Self.log.debug("detector scores units=\(usedSlot.label, privacy: .public) state=\(execState.rawValue, privacy: .public) path=\(scoreDiagnostics.path, privacy: .public) gen=\(generationSnapshot) obsMean=\(oMean ?? -1) labelMean=\(lMean ?? -1) productMean=\(pMean ?? -1) semanticsUnknown=true")
         let valid = prepared.validRect
         // 丟棄飽和旗標（P0）：低信心（0.15–0.25）/非白名單
         // 壓制/框異常而丟棄「近距」候選時不可沉默，否則
@@ -1488,7 +1886,8 @@ final class Detector {
             scorePath: scoreDiagnostics.path,
             captureT: captureT,
             scoreDiagnostics: scoreDiagnostics,
-            evaluable: true)
+            evaluable: true,
+            computeUnits: usedSlot.label)
     }
 
     // MARK: - Letterbox 前處理

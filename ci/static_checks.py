@@ -5167,6 +5167,13 @@ def check_launch_model_load_contract() -> None:
          "depth load 預設必 smoke"),
         (depth, 'smokeSkipped=confirmedOrBundled"',
          "depth 免 smoke 必須明示不冒充 liveness"),
+        # v1.54 compute 分流鎖定：偵測 GPU、深度 ANE
+        # （Howard 指定互換；註解提及不算，須真程式碼）。
+        # 只鎖首選存在、不禁退路（PiP 背景退路另案）。
+        (detector, ".cpuAndGPU",
+         "v1.54 偵測首選 computeUnits 必須含 GPU 路徑"),
+        (depth, ".cpuAndNeuralEngine",
+         "v1.54 深度首選 computeUnits 必須含 ANE 路徑"),
     ], "launch model-load contract"):
         err(e)
     if needle_in_code(store, "interfaceOnly"):

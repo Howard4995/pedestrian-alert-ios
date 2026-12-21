@@ -1,5 +1,6 @@
 import Foundation
 import os
+import UIKit
 
 /// 模型下載式（與 UI/參數熱更新分開的模型通道）：
 /// 首次連網下載雙模型到 Application Support/Models/<version>/，
@@ -2680,6 +2681,13 @@ final class ModelStore {
             defaults: defaults)
         let allowCPU = !incumbent
         let detector = Detector()
+        // v1.54 雙槽 staging：僅前景 active 才宣告前景，
+        // 使 GPU 槽一併 smoke；背景 staging 維持
+        // backgroundSafe，不在背景碰 GPU（GPU 槽延後
+        // 回前景補建，staging 只證明 ANE 槽）。
+        if UIApplication.shared.applicationState == .active {
+            detector.setExecutionState(.foreground)
+        }
         let depth = DepthEstimator()
         defer {
             detector.unload()
@@ -2708,6 +2716,13 @@ final class ModelStore {
         if detectorResult.cpuOnlyDegraded {
             recordSmokeDegradation(
                 "detector cpuOnly emergency (no incumbent/bundled) version=\(models.version)")
+        }
+        // v1.54 雙槽揭露：缺 GPU 槽（前景慢）或缺背景
+        // 槽（PiP 背景不可續跑）不靜默，記降級供診斷。
+        if !detectorResult.foregroundGPUAvailable
+            || !detectorResult.backgroundDetectionAvailable {
+            recordSmokeDegradation(
+                "detector slot degraded fgGPU=\(detectorResult.foregroundGPUAvailable) bgANE=\(detectorResult.backgroundDetectionAvailable) version=\(models.version)")
         }
         // detector/depth smoke 之間再查：偵測已啟動就
         // 保留 staging 待閒置，不搶 ANE 跑 depth smoke。

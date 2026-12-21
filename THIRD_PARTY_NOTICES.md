@@ -97,7 +97,7 @@ Apple Machine Learning Research Model is licensed under the Apple Machine Learni
   逐檔雜湊驗證後更名就位為 `Models/DepthPro2B.mlpackage`
   （weight.bin 109MB 超 GitHub 單檔上限，故不隨 repo
   提交、亦不進公開 hot-update dist）；原生端以
-  `.cpuAndGPU`（全部深度模型走 GPU、禁 `.cpuOnly`）推論並以相機
+  `.cpuAndNeuralEngine`（v1.54 深度回 ANE、禁 `.cpuOnly`；DepthPro2-S 例外走 GPU）推論並以相機
   焦距把 focal-normalized inverse depth 換算公尺。
 - DepthPro2-S（並存）：來源 Hugging Face
   `apple/DepthPro2-coreml` 官方包，釘版 revision

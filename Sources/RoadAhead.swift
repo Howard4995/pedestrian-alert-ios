@@ -1188,7 +1188,7 @@ enum RoadAhead {
             ($0.isASCII && ($0.isLetter || $0.isNumber))
                 || $0 == "." || $0 == "-"
         }
-        return "PedestrianAlert/\(clean.isEmpty ? "0.1.4" : clean)"
+        return "PedestrianAlert/\(clean.isEmpty ? "0.1.8" : clean)"
             + " (personal)"
     }
 

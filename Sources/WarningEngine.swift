@@ -4,6 +4,7 @@ import AVFoundation
 import CoreMedia
 import CoreMotion
 import CoreVideo
+import CoreML
 import Foundation
 import Darwin
 import os
@@ -3197,6 +3198,12 @@ final class WarningEngine: ObservableObject {
         var fovKnowledge: FOVKnowledge = .assumed
         var calibration: GeometryCalibration?
         var hardwareFov: Double?
+        /// App 在背景（主執行緒 refresh 時以
+        /// applicationState 蓋章；進/回前景 handler 明示
+        /// refresh）。推論/相機佇列不可直讀 UIKit 狀態，
+        /// 背景 GPU 深度閘門與（整合後）偵測背景退路
+        /// 皆讀此旗標。
+        var appInBackground = false
     }
     nonisolated private let settingsLock = NSLock()
     nonisolated(unsafe) private var settingsSnapshotValue =
@@ -3220,7 +3227,9 @@ final class WarningEngine: ObservableObject {
             depthOn: depthOn, hot: hotParameters,
             fovKnowledge: currentFovKnowledge,
             calibration: geometryCalibrationRecord,
-            hardwareFov: hardwareFovDeg)
+            hardwareFov: hardwareFovDeg,
+            appInBackground: UIApplication.shared
+                .applicationState == .background)
         settingsLock.lock()
         settingsSnapshotValue = snap
         settingsLock.unlock()
@@ -3351,9 +3360,28 @@ final class WarningEngine: ObservableObject {
           t: TimeInterval, firstT: TimeInterval,
           firstArea: Double,
           confirmation: DistinctCaptureConfirmation)] = []
-    /// fps 上限節流（busyLock 保護）：推論再快也不超過上限，
-    /// 省電/降熱；過熱時上限再降（見 handleFrame）。
-    nonisolated(unsafe) private var lastAcceptedFrameUptime: TimeInterval = 0
+    /// 偵測閘門相位鎖定（busyLock 保護，v1.54）：下次
+    /// 偵測到期時刻（uptime）。鏡像深度端
+    /// nextDepthAttemptAt：接受時下次到期 = 本次到期
+    /// + interval，而非接受時刻 + interval，否則 30fps
+    /// 供幀格點把 20fps 目標量化成 15fps
+    /// （0/66.7/133.3ms…）；相位鎖定後接受間隔交替
+    /// 66.7/33.3ms，平均 50ms = 20fps。0 = 立即到期
+    /// （啟動/自癒重置）。
+    nonisolated(unsafe) private var nextDetectionDueUptime: TimeInterval = 0
+    /// processFrame 分段計時聚合（inferenceQueue 存取，
+    /// 5 秒窗）：總/detect/scan/側牆 avgMs 診斷 log 用，
+    /// 只記帳不進警告決策。scan/側牆只在新深度圖掃描
+    /// 幀執行，計數分開（scanN/sideWallN），avg 分母
+    /// 用各自計數，不被未掃描幀稀釋。
+    nonisolated(unsafe) private var frameTimingCount = 0
+    nonisolated(unsafe) private var frameTimingTotalSum: TimeInterval = 0
+    nonisolated(unsafe) private var frameTimingDetectSum: TimeInterval = 0
+    nonisolated(unsafe) private var frameTimingScanCount = 0
+    nonisolated(unsafe) private var frameTimingScanSum: TimeInterval = 0
+    nonisolated(unsafe) private var frameTimingSideWallCount = 0
+    nonisolated(unsafe) private var frameTimingSideWallSum: TimeInterval = 0
+    nonisolated(unsafe) private var frameTimingWindowStart: TimeInterval = 0
 
     init() {
         let d = UserDefaults.standard
@@ -3535,6 +3563,11 @@ final class WarningEngine: ObservableObject {
         // 冷啟動文案由 guidance 推導，不寫死。
         refreshAutoSpeedIdleStatusText()
         refreshSettingsSnapshot()
+        // v1.54 冷啟動：已 active 先宣告前景，首載即建
+        // GPU+ANE 雙槽；否則延後回前景補建（仍正確）。
+        if UIApplication.shared.applicationState == .active {
+            detector.setExecutionState(.foreground)
+        }
         // Q6：deferred retry 設定（啟動掃 retained
         // staging；回前景/停止偵測再觸發）。
         configureModelDeferredRetry()
@@ -3551,7 +3584,12 @@ final class WarningEngine: ObservableObject {
         _ = center.addObserver(
             forName: UIApplication.willResignActiveNotification,
             object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.suspendForInactive() }
+            MainActor.assumeIsolated {
+                // v1.54 偵測雙槽：inactive 即切 ANE 背景槽，
+                // GPU 槽只在真正 active 使用（背景 GPU 未驗）。
+                self?.detector.setExecutionState(.backgroundSafe)
+                self?.suspendForInactive()
+            }
         }
         _ = center.addObserver(
             forName: UIApplication.didEnterBackgroundNotification,
@@ -4837,7 +4875,12 @@ final class WarningEngine: ObservableObject {
     /// 專用 armed 排 no-start watchdog，系統靜默不浮也要
     /// 標 failed。
     private func handleDidEnterBackground() {
+        detector.setExecutionState(.backgroundSafe)
         cancelInactiveGrace()   // 真背景不走寬限
+        // 背景旗標進設定快照（v1.54）：PiP 續跑路徑不經
+        // stop/refresh，GPU 深度閘門讀快照 appInBackground，
+        // 不在此刷新閘門永遠讀到前景值。
+        refreshSettingsSnapshot()
         if isRunning {
             if pipBackgroundContinuationEligible {
                 pipBackgroundContinuationActive = true
@@ -5958,9 +6001,27 @@ final class WarningEngine: ObservableObject {
     /// - 未偵測：收窗/解除武裝，偵測維持暫停不自動恢復；
     ///   failed/dismissed 文案保留給使用者看，不在此洗掉。
     func handleReturnToForeground() {
+        // 背景旗標清除（v1.54）：willEnterForeground 當下
+        // applicationState=inactive（非 background），快照
+        // 旗標即清，GPU 深度閘門開啟、第一幀自動恢復排
+        // 深度，不需使用者操作。背景期間在途 GPU 深度若
+        // 失敗寫了退避（nextDepthAttemptAt 最長 4 秒），
+        // 一併歸零到期/失敗計數，回前景不被背景退避拖住；
+        // ANE 後端背景照常運作，不動其退避。
+        refreshSettingsSnapshot()
+        if depthBackendUsesGPU() {
+            depthLock.lock()
+            nextDepthAttemptAt = 0
+            depthFailures = 0
+            depthLock.unlock()
+        }
         // 只在真正 active 才取消寬限；willEnterForeground
         // 當下仍 inactive，取消了又卡 inactive 會無到期停。
         if UIApplication.shared.applicationState == .active {
+            // v1.54：只有真正 active（didBecomeActive）才
+            // 切回 GPU 前景槽；willEnterForeground 仍
+            // inactive，不可提早提交 GPU。
+            detector.setExecutionState(.foreground)
             cancelInactiveGrace()
             // Q6 回前景：deferred retry 掃 retained
             // staging（偵測中 ModelStore 內部不搶）。
@@ -6484,6 +6545,16 @@ final class WarningEngine: ObservableObject {
         let settings = currentSettingsSnapshot()
         guard settings.running, !settings.interrupted,
               settings.depthOn, depth.isReady else { return }
+        // PiP 背景 GPU 深度閘門（v1.54）：背景不排 GPU
+        // 深度（iOS 背景 GPU 受限，prediction 可能失敗/
+        // 卡死）；廉價先擋，省 IMU 配對。scheduleDepthIfDue
+        // 內同閘門為唯一 choke point（processFrame 後備
+        // offer 亦擋）。不推進 nextDepthAttemptAt，回前景
+        // 第一幀即到期自動恢復；期間深度圖過期由 publish
+        // 誠實降級（見 publish 背景 GPU 深度文案）。
+        if settings.appInBackground, depthBackendUsesGPU() {
+            return
+        }
         let captureNow = Date().timeIntervalSince1970
             - max(0, ProcessInfo.processInfo.systemUptime
                   - info.receivedUptime)
@@ -6578,21 +6649,35 @@ final class WarningEngine: ObservableObject {
         busyLock.lock()
         if inferenceBusy { busyLock.unlock(); return }
         // fps 上限：偵測目標 detectionTargetFps（熱更新
-        // 可調，預設 15，Howard 2026-12-21 訂定）；
-        // 過熱不降速（Howard 同日確認）：thermalState
-        // 不封頂，系統硬體節流造成的實際 fps 下跌由
-        // fps<3 降級與雷達實時 fps 顯示誠實呈現。
-        // 丟新幀不是舊幀，幀齡不受影響。
+        // 可調，bundled 預設 15、熱更新 -70 起 20）；
+        // 過熱不降速（Howard
+        // 2026-12-21 確認）：thermalState 不封頂，系統
+        // 硬體節流造成的實際 fps 下跌由 fps<3 降級與
+        // 雷達實時 fps 顯示誠實呈現。丟新幀不是舊幀，
+        // 幀齡不受影響。
+        // 相位鎖定（v1.54，鏡像深度端 dueAt）：到期時刻
+        // 逐 interval 推進，不以接受時刻重算，30fps
+        // 格點下 20fps 目標接受間隔交替 66.7/33.3ms。
+        // busy 拒幀（上方 inferenceBusy 返回）不推進
+        // 到期時刻：推論慢時到期時刻停在過去、busy 一
+        // 釋放下一幀立即接受，不額外疊加節流延遲造成
+        // 偵測空窗（空窗期間 publish 年齡/fps 降級照常
+        // 把關，不假安全）。接受遲到超過一個 interval
+        // （busy 卡頓/啟動）則重定相位為 uptime+interval，
+        // 丟棄錯過的格點、不追趕連發把 fps 衝過上限。
         let detectionTarget = currentSettingsSnapshot()
             .hot.detectionTargetFps
         let detectionFps = detectionTarget.isFinite
             ? min(max(detectionTarget, 1), 20) : 15
-        let minInterval: TimeInterval = 1.0 / detectionFps
+        let interval: TimeInterval = 1.0 / detectionFps
         let uptime = ProcessInfo.processInfo.systemUptime
-        if uptime - lastAcceptedFrameUptime < minInterval {
+        if uptime < nextDetectionDueUptime {
             busyLock.unlock(); return
         }
-        lastAcceptedFrameUptime = uptime
+        let dueAt = nextDetectionDueUptime
+        nextDetectionDueUptime = uptime - dueAt > interval
+            ? uptime + interval
+            : dueAt + interval
         inferenceBusy = true
         inferenceBusySince = uptime
         inferenceAttemptID += 1
@@ -6675,7 +6760,7 @@ final class WarningEngine: ObservableObject {
         inferenceEpoch += 1       // 舊任務返回後在核對點中止
         inferenceBusy = false
         inferenceBusySince = 0
-        lastAcceptedFrameUptime = 0   // 下一幀立即進新管線
+        nextDetectionDueUptime = 0   // 下一幀立即進新管線
         inferenceQueue = DispatchQueue(
             label: "pedestrian.inference", qos: .userInitiated)
         consecutiveInferenceHeals += 1
@@ -6725,6 +6810,14 @@ final class WarningEngine: ObservableObject {
     /// 在 inferenceQueue 上執行：偵測先行 → 融合（用上一張新鮮深度圖）
     /// → 發布主執行緒；深度在 depthQueue 非同步降頻更新，不擋本幀。
     private nonisolated func processFrame(_ buffer: CVPixelBuffer, frame: FrameStamp, epoch: Int) {
+        // 分段計時（v1.54 診斷）：只量測不進決策；
+        // detect/scan/側牆分段由下方各段填入，publish
+        // 前聚合（見 recordFrameTiming）。提早返回幀
+        // （notReady/換版）不計入，avg 只反映完整幀。
+        let timingFrameStart = ProcessInfo.processInfo.systemUptime
+        var timingDetect: TimeInterval = 0
+        var timingScan: TimeInterval?
+        var timingSideWall: TimeInterval?
         // 已被自癒/session 切換放棄的舊 epoch 任務：入口即
         // 中止，不碰 tracks（新 queue 可能已在並行處理）。
         guard isCurrentInferenceEpoch(epoch) else { return }
@@ -6851,10 +6944,13 @@ final class WarningEngine: ObservableObject {
         // 降級＋擋方向，不把截斷清單當完整場景給閃避方向。
         // 標籤挑選門檻與本幀進場判定同源（snap.hot）：
         // 熱更新調低/調高門檻不被 Detector 內建值繞過。
+        let timingDetectStart = ProcessInfo.processInfo.systemUptime
         let detectedBatch = detector.detectBatch(
             pixelBuffer: buffer,
             vehicleThreshold: snap.hot.vehicleNightThreshold,
             personThreshold: snap.hot.personThreshold)
+        timingDetect = ProcessInfo.processInfo.systemUptime
+            - timingDetectStart
         // detect 是主要卡死點（ANE/模型楔死）：返回後核
         // epoch，被自癒放棄者丟棄結果、不排深度、不改
         // tracks、不 publish，新管線已接手。
@@ -8829,6 +8925,7 @@ final class WarningEngine: ObservableObject {
                 // 真走廊語意（牆面分類依此）；maxCount 3→8
                 // 防擠掉，truncated 標飽和。用 detailed 版
                 // 取得 evaluable/truncated，不再以 [] 猜語意。
+                let timingScanStart = ProcessInfo.processInfo.systemUptime
                 let scan = depth.unknownObstaclesDetailed(
                     in: depthMap,
                     corridorHalfM: GroundGeometry.corridorHalfWidthM, maxCount: 8,
@@ -8850,6 +8947,8 @@ final class WarningEngine: ObservableObject {
                             u: u, v: v, tiltDeg: depthPose.tiltDeg,
                             rollDeg: depthPose.rollDeg)
                     })
+                timingScan = ProcessInfo.processInfo.systemUptime
+                    - timingScanStart
                 let unknowns = scan.evaluable ? scan.obstacles : []
                 // 左右側牆（深度點雲 RANSAC）：與未知掃描同圖
                 // 同姿態，只在新圖可評估時更新平滑窗；結果只供
@@ -8864,11 +8963,15 @@ final class WarningEngine: ObservableObject {
                         sideWallTracker.reset()
                         sideWallSmoothed = SideWallDetector.Pair()
                     } else {
+                        let timingWallStart = ProcessInfo
+                            .processInfo.systemUptime
                         let rawSideWalls = SideWallDetector.detect(
                             map: depthMap, geometry: depthGeo,
                             correction: depthPose.correction)
                         sideWallSmoothed = sideWallTracker.update(
                             rawSideWalls)
+                        timingSideWall = ProcessInfo.processInfo
+                            .systemUptime - timingWallStart
                     }
                 }
                 if !scan.evaluable {
@@ -9487,6 +9590,18 @@ final class WarningEngine: ObservableObject {
         let final = result
         let sideWallsNow = depthFresh ? sideWallSmoothed
             : SideWallDetector.Pair()
+        // 分段計時聚合（5 秒一筆，見 recordFrameTiming）：
+        // 總含融合/publish 前全部工作，detect/scan/側牆
+        // 為子段；只記帳，不影響本幀任何判定。
+        // epoch 已被自癒放棄者不計（聚合變數只在現行
+        // inferenceQueue 存取，防舊 queue 晚返回競寫）。
+        if isCurrentInferenceEpoch(epoch) {
+            recordFrameTiming(
+                total: ProcessInfo.processInfo.systemUptime
+                    - timingFrameStart,
+                detect: timingDetect, scan: timingScan,
+                sideWall: timingSideWall)
+        }
         // 警告發布（含聲震派送）以 userInitiated 排入
         // MainActor；road 的 MainActor 工作一律 utility
         // （第28項），display-only 不與警告同優先級排隊。
@@ -9538,6 +9653,72 @@ final class WarningEngine: ObservableObject {
         }
     }
 
+    /// processFrame 分段計時聚合 log（v1.54）：完整幀
+    /// 總/detect/scan/側牆 avgMs 每 5 秒一筆，格式沿用
+    /// depth fps stats 慣例（key=value 單行）。雙通道：
+    /// Self.log（OSLog）＋ WebDiagnostics（診斷面板/
+    /// 匯出可見，真機複製回報看得到；depth fps stats
+    /// 原只進 OSLog 匯出看不到，一併補上）。只在
+    /// inferenceQueue 呼叫，聚合變數無鎖。scan/側牆
+    /// avg 以各自執行幀數為分母（scanN/sideWallN），
+    /// 未執行窗內回 -1 不冒充 0ms。
+    private nonisolated func recordFrameTiming(
+        total: TimeInterval, detect: TimeInterval,
+        scan: TimeInterval?, sideWall: TimeInterval?) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if frameTimingWindowStart == 0 {
+            frameTimingWindowStart = now
+        }
+        frameTimingCount += 1
+        frameTimingTotalSum += max(total, 0)
+        frameTimingDetectSum += max(detect, 0)
+        if let scan {
+            frameTimingScanCount += 1
+            frameTimingScanSum += max(scan, 0)
+        }
+        if let sideWall {
+            frameTimingSideWallCount += 1
+            frameTimingSideWallSum += max(sideWall, 0)
+        }
+        guard now - frameTimingWindowStart >= 5 else { return }
+        let n = frameTimingCount
+        let window = now - frameTimingWindowStart
+        func avgMs(_ sum: TimeInterval, _ count: Int) -> String {
+            count > 0
+                ? String(format: "%.1f",
+                         sum / Double(count) * 1000)
+                : "-1"
+        }
+        let line = "processFrame timing stats"
+            + " n=\(n)"
+            + " actualFps="
+            + String(format: "%.1f",
+                     Double(n) / max(window, 0.001))
+            + " totalAvgMs=" + avgMs(frameTimingTotalSum, n)
+            + " detectAvgMs=" + avgMs(frameTimingDetectSum, n)
+            + " scanAvgMs="
+            + avgMs(frameTimingScanSum, frameTimingScanCount)
+            + " scanN=\(frameTimingScanCount)"
+            + " sideWallAvgMs="
+            + avgMs(frameTimingSideWallSum,
+                    frameTimingSideWallCount)
+            + " sideWallN=\(frameTimingSideWallCount)"
+            + " thermal="
+            + "\(ProcessInfo.processInfo.thermalState.rawValue)"
+        Self.log.info("\(line, privacy: .public)")
+        Task { @MainActor in
+            WebDiagnostics.shared.log(line)
+        }
+        frameTimingCount = 0
+        frameTimingTotalSum = 0
+        frameTimingDetectSum = 0
+        frameTimingScanCount = 0
+        frameTimingScanSum = 0
+        frameTimingSideWallCount = 0
+        frameTimingSideWallSum = 0
+        frameTimingWindowStart = now
+    }
+
     /// 上一張成功深度圖（擷取後 1.2 秒內才回傳，否則視為無深度）。
     /// 以 DepthMap.isFresh 判定（captureT 圖齡，含未來時間戳防護）：
     /// 舊版 2.5 秒，步行 1.4m/s 已移動 3.5m，舊圖距離進融合會
@@ -9554,6 +9735,20 @@ final class WarningEngine: ObservableObject {
               snapshot.map.modelVersion == depth.modelVersion,
               snapshot.map.isFresh(now: now) else { return nil }
         return snapshot
+    }
+
+    /// 現行深度後端是否走 GPU（v1.54 背景閘門判定）：
+    /// 以 loadedBackend.preferredComputeUnits 為準——
+    /// v1.54 深度回 ANE、DP2-S 可能留 GPU，preferred
+    /// 即實際嘗試值（退路只有 cpuOnly，實際永不比
+    /// preferred 多用 GPU；cpuOnly 退路時本判定保守
+    /// 擋背景排程，誠實降級不假安全）。未載入回 false
+    /// （depth.isReady 把關在前，不排程）。
+    /// 整合需求：DepthEstimator 若新增實際載入 units
+    /// 存取器（loadedComputeUnits），改讀實際值。
+    private nonisolated func depthBackendUsesGPU() -> Bool {
+        depth.loadedBackend?.preferredComputeUnits
+            == .cpuAndGPU
     }
 
     /// P0 #4：深度到期才在 depthQueue 非同步跑一張，永遠不擋偵測。
@@ -9586,6 +9781,15 @@ final class WarningEngine: ObservableObject {
         // 過熱不降速/不暫停（Howard 2026-12-21 確認）：
         // thermal critical 亦照常排深度（含相對/DepthPro
         // 後端）；系統硬體節流的實際下跌由實時 fps 顯示。
+        // PiP 背景 GPU 深度閘門（v1.54）：背景且後端走
+        // GPU 不排深度，不推進 nextDepthAttemptAt/失敗
+        // 計數（不是失敗、不退避），回前景第一幀即到期
+        // 自動恢復。ANE/CPU 後端背景照常排。期間深度圖
+        // 1.2 秒後過期，publish 誠實降級＋擋方向。
+        if currentSettingsSnapshot().appInBackground,
+           depthBackendUsesGPU() {
+            return
+        }
         depthLock.lock()
         // 在途逾時作廢（第4輪A P1-12 修訂）：推論卡死超過
         // 10 秒，序號遞增作廢其結果（晚完成不覆寫快照/退避、
@@ -9743,6 +9947,11 @@ final class WarningEngine: ObservableObject {
                             + " thermal="
                             + "\(ProcessInfo.processInfo.thermalState.rawValue)"
                         Self.log.info("\(line, privacy: .public)")
+                        // 匯出可見（v1.54）：原只進 OSLog，
+                        // 診斷面板/複製回報看不到深度 fps。
+                        Task { @MainActor in
+                            WebDiagnostics.shared.log(line)
+                        }
                         self.depthCompletionCount = 0
                         self.depthDurationSum = 0
                         self.depthStatsWindowStart = finishedAt
@@ -10346,6 +10555,18 @@ final class WarningEngine: ObservableObject {
         } else if !depthOn {
             degraded.append("深度輔助已關閉")
             directionBlocked.append("深度輔助已關閉")
+        }
+        // PiP 背景 GPU 深度暫停（v1.54）：背景不排 GPU
+        // 深度（scheduleDepthIfDue 閘門），即使舊圖尚在
+        // 1.2 秒新鮮窗內亦明示降級＋擋方向，不等過期才
+        // 誠實；回前景自動恢復排深度、新圖到達後本項
+        // 自然消失。ANE 後端背景照常，不進此項。
+        if depthOn,
+           UIApplication.shared.applicationState == .background,
+           depthBackendUsesGPU() {
+            degraded.append(
+                "PiP 背景：GPU 深度後端已暫停（實際後端 \(actualBackendName)），未知障礙層未確認")
+            directionBlocked.append("背景 GPU 深度暫停")
         }
         if obstacleSaturated {
             degraded.append("障礙物過多或近距目標未確認，部分可能未列入")

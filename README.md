@@ -31,7 +31,7 @@
 > **未完成捲尺校準前永不給綠色 clear**（幾何與深度尺度任一未校準即恆降級；
 > 且校準宣稱入口尚無 UI/捲尺流程接線，見「已知限制」）。
 >
-> 釘版一覽（升版須同步程式/CI/文件）：App 版本 `MARKETING_VERSION 0.1.7`
+> 釘版一覽（升版須同步程式/CI/文件）：App 版本 `MARKETING_VERSION 0.1.8`
 > （`project.yml` 單一來源，CI 斷言與 Info.plist 一致；本機 build 預設 1，
 > CI build number = `run_number*100 + run_attempt`）、Bundle ID
 > `com.howard.pedestrian`、Deployment Target / MinimumOSVersion iOS 18.0、

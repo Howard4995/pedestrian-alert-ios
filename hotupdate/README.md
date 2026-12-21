@@ -1,7 +1,7 @@
 # 熱更新：打包工具、發版流程與金鑰保管
 
 狀態：**已部署至公開 dist repo**（2026-12-21 查證：本機與公開
-`Howard4995/pedestrian-alert-dist` 皆目前 dist `2026.12.21-65`，
+`Howard4995/pedestrian-alert-dist` 皆目前 dist `2026.12.21-72`，
 主 repo `pedestrian-alert-ios` 本機工作樹同版、遠端待推送；
 bundle 標記 `WebUI/version.json` 為 `2026.12.21-64`，dist -65
 （minShell 0.1.5，FPS 參數 depthTargetFps=20/detectionTargetFps=15）與標記同步相等，bundled 三檔即 dist 三檔，新殼不被同內容包接管）。客戶端（`../Sources/HotUpdate.swift`、
@@ -9,7 +9,7 @@ bundle 標記 `WebUI/version.json` 為 `2026.12.21-64`，dist -65
 A/B 槽切換、試啟動確認、discard 分級與 rollback 只認 lastKnownGood
 （§5.9）；打包工具 `hotupdate.py` 有 `keygen` / `pack` / `verify` /
 `verify-dist` 四個指令，CI static gate 驗 dist 根佈局、同步常數與
-seed 形狀（§6）。目前 dist `2026.12.21-65`：`hotupdate-dist/`
+seed 形狀（§6）。目前 dist `2026.12.21-72`：`hotupdate-dist/`
 根目錄放 manifest + 三檔，`hotupdate-dist/packs/2026.12.21-65/`
 為同版存檔（packs 恰一版）；三檔與現行 WebUI 一致、
 `parameters` 為 `{}`。首包 `2026.12.20-1` 為歷史。公開 dist repo
@@ -48,7 +48,7 @@ bundle 標記以 `WebUI/version.json` 為準（工具每次讀取該檔，
 **不硬編碼** bundled 版號，讀不到/解析失敗直接失敗，見 §3）；
 殼內重播下限
 `minimumPackVersion = "2026.12.20-1"`（低於此版的已簽包一律拒絕）；
-首包 `2026.12.20-1`（歷史）；目前 dist `2026.12.21-65`；新 WebUI/FPS 參數依賴殼 0.1.5 的 depthTargetFps/detectionTargetFps 消費，故 UI dist 的 minShell 隨殼升 0.1.5；bundle 標記 `2026.12.21-64`，dist -65 帶 FPS parameters 必須 > 標記才勝出（等於標記帶參數為同版不同內容），三檔與現行 WebUI 一致；未來發新包須同批升標記，新包版號 > 標記才勝出舊殼。舊殼 0.1.4 收到 -65 會以 minShell 不相容拒絕並繼續使用內建 UI，文案提示更新 App；降版/重裝舊殼路徑未驗。model pack 的 IO 契約未變，minShell 獨立維持 0.1.3，不隨 UI 升版。manifest URL（寫死在殼內）=
+首包 `2026.12.20-1`（歷史）；目前 dist `2026.12.21-72`；新 WebUI/FPS 參數依賴殼 0.1.5 的 depthTargetFps/detectionTargetFps 消費，故 UI dist 的 minShell 隨殼升 0.1.5；bundle 標記 `2026.12.21-64`，dist -65 帶 FPS parameters 必須 > 標記才勝出（等於標記帶參數為同版不同內容），三檔與現行 WebUI 一致；未來發新包須同批升標記，新包版號 > 標記才勝出舊殼。舊殼 0.1.4 收到 -65 會以 minShell 不相容拒絕並繼續使用內建 UI，文案提示更新 App；降版/重裝舊殼路徑未驗。model pack 的 IO 契約未變，minShell 獨立維持 0.1.3，不隨 UI 升版。manifest URL（寫死在殼內）=
 `https://raw.githubusercontent.com/Howard4995/pedestrian-alert-dist/main/hotupdate-dist/manifest.json`；
 公鑰已寫入殼；seed 在 repo 外
 `~/workspace/pedestrian-hotupdate-keys/seed.b64`（權限 0600、**無離線
@@ -80,7 +80,7 @@ App（原生殼）
 - **部署現況**：已採 (b)：公開 repo
   `Howard4995/pedestrian-alert-dist` 託管 `hotupdate-dist/`，
   主 repo 維持 private。2026-12-20 查證本機、公開 dist repo
-  皆目前 dist `2026.12.21-65`（主 repo 本機工作樹同版）。
+  皆目前 dist `2026.12.21-72`（主 repo 本機工作樹同版）。
 - **託管三選項（歷史決策記錄，現行採 (b)）：**
 
   **(a) 公開整個 repo**（現行 URL 不變，殼不用改）。後果必須先講清：
@@ -204,7 +204,7 @@ manifest + 三檔 + `packs/`、manifest files 恰為三檔，loader 也只
   `../WebUI/version.json`，讀不到/解析失敗/形狀不對直接
   die，不退回任何硬編碼值），格式與包版號相同、seq
   同樣 ≥ 1（**沒有 seq 0**，舊文件寫 seq 0 是錯的，已統一）。
-  目前 dist `2026.12.21-65`（首包 `2026.12.20-1` 為歷史）數值比較
+  目前 dist `2026.12.21-72`（首包 `2026.12.20-1` 為歷史）數值比較
   勝出 bundle 標記才會被採用；殼升級
   內建了更新的 UI 時，舊熱更新包不得遮蔽新內建版。低於殼內重播下限
   `minimumPackVersion = "2026.12.20-1"` 的已簽包一律拒絕。
@@ -318,7 +318,7 @@ manifest + 三檔 + `packs/`、manifest files 恰為三檔，loader 也只
 
 前提：託管已採 (b) 公開 dist repo（§1），發版須同步推送本機、
 公開 dist repo、主 repo 三邊，版號一致。範例版號用變數表示：
-`2026.12.20-1` 至目前 dist `2026.12.21-65` 皆已用掉，範例不可
+`2026.12.20-1` 至目前 dist `2026.12.21-72` 皆已用掉，範例不可
 原樣重跑——每次發版先選一個**未用過、且大於裝置已安裝版號**的新版號（真實日期 + seq ≥ 1）。
 
 ### 5.1 打包與驗證 packs 存檔
@@ -544,7 +544,7 @@ python3 hotupdate/hotupdate.py pack --src /tmp/killswitch-staging/ \
 ### 5.6 首包 smoke 強度與第二包建議
 
 首包 `2026.12.20-1`（歷史）三檔與當時內建逐位元組相同、
-`parameters {depthTargetFps:20, detectionTargetFps:15}`；目前 dist `2026.12.21-65` 三檔與現行 WebUI
+`parameters {depthTargetFps:20, detectionTargetFps:15}`；目前 dist `2026.12.21-72` 三檔與現行 WebUI
 逐位元組相同、`parameters {}`，
 smoke 強度同理。部署
 驗證**只能證明「抓得到、驗得過、切得過去」**，證明不了換 UI 或換
@@ -664,7 +664,7 @@ Swift canonical 向量；bundle/IPA 斷言 WebUI 恰四檔（含
 
 ## 7. 同步狀態 / 待處理（2026-12-20 查證）
 
-- **三邊 dist 版號**：本機目前 dist `2026.12.21-65`、公開
+- **三邊 dist 版號**：本機目前 dist `2026.12.21-72`、公開
   `Howard4995/pedestrian-alert-dist` 已推送同版（2026-12-21
   curl 查證 manifest -58），主 repo `pedestrian-alert-ios`
   本機工作樹同版、遠端待推送；bundle

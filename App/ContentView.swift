@@ -3577,15 +3577,15 @@ struct ContentView: View {
         let timing = "閒置切換立即重載，偵測中切換待停止後生效（停止時重載）；切換不刪舊模型，隨時切回。本選擇會保存，下次開啟 App 仍保持；清除已存設定會重置為 YOLO26n-depth。"
         switch engine.depthBackend {
         case .yolo26Depth:
-            return "YOLO26n-depth：metric 公尺深度（預設），深度尺度可捲尺校準。\(timing)"
+            return "YOLO26n-depth：metric 公尺深度（預設）、ANE 推論，深度尺度可捲尺校準。\(timing)"
         case .depthAnythingV2:
-            return "DepthAnythingV2：相對深度經地面幾何錨定轉距離，非公尺校準、永遠降級，距離僅供參考，深度尺度倍率不適用；錨定失敗時誠實無深度。\(timing)"
+            return "DepthAnythingV2：ANE 推論；相對深度經地面幾何錨定轉距離，非公尺校準、永遠降級，距離僅供參考，深度尺度倍率不適用；錨定失敗時誠實無深度。\(timing)"
         case .depthAnythingV3Small:
-            return "DA3-Small：相對深度（inverse depth，越大越近）經地面幾何錨定轉距離，非公尺校準、永遠降級，距離僅供參考，深度尺度倍率不適用；錨定失敗時誠實無深度。\(timing)"
+            return "DA3-Small：ANE 推論；相對深度（inverse depth，越大越近）經地面幾何錨定轉距離，非公尺校準、永遠降級，距離僅供參考，深度尺度倍率不適用；錨定失敗時誠實無深度。\(timing)"
         case .depthPro2B:
-            return "DepthPro2-B：公制 inverse depth，以相機焦距換算公尺；焦距/尺度未捲尺校準前距離僅供參考。\(timing)"
+            return "DepthPro2-B：ANE 推論；公制 inverse depth，以相機焦距換算公尺；焦距/尺度未捲尺校準前距離僅供參考。\(timing)"
         case .depthPro2S:
-            return "DepthPro2-S：官方 w4 時間窗、640×360、GPU 推論，目標 20fps（實際受推論耗時封頂）；公制 inverse depth 以焦距換算公尺，未捲尺校準前距離僅供參考。\(timing)"
+            return "DepthPro2-S：官方 w4 時間窗、640×360、官方 GPU 匯出故例外以 GPU 推論（其餘深度模型走 ANE、偵測走 GPU），實際幀率受推論耗時封頂；公制 inverse depth 以焦距換算公尺，未捲尺校準前距離僅供參考。\(timing)"
         }
     }
 
@@ -4285,7 +4285,8 @@ struct ContentView: View {
     /// ModelStore 狀態接線（Q6）：deferredInstallStatus
     /// 待安裝、confirmStatus 確認失敗、lastSmoke-
     /// Degradation（cpuOnly 等）誠實揭露，不冒充
-    /// 正常 ANE 確認。開啟 sheet 與偵測狀態變化時
+    /// 正常加速器（偵測 GPU／深度 ANE，DepthPro2-S
+    /// 例外 GPU）確認。開啟 sheet 與偵測狀態變化時
     /// 刷新（deferredInstallStatus 掃目錄，不每幀跑）。
     private func refreshModelStatusLines() {
         var lines: [String] = []
@@ -4328,7 +4329,7 @@ struct ContentView: View {
         if let smoke = ModelStore.lastSmokeDegradation {
             lines.append("模型 smoke 降級：\(smoke)。"
                 + "此為降級服役（如 cpuOnly），"
-                + "不代表已通過正常 ANE 確認。")
+                + "不代表已通過正常加速器（GPU／ANE）確認。")
         }
         if lines.isEmpty {
             lines.append("模型安裝：無待安裝、"

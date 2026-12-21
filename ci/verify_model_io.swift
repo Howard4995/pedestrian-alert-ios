@@ -650,8 +650,8 @@ for path in paths {
         // Detector/DepthEstimator 載入路徑一致）；.mlmodelc 直接載入。
         // CPU only：合成推論求可重現，且 macOS runner 無 ANE 保證。
         let config = MLModelConfiguration()
-        // 全部深度模型與 App 端同走 GPU；偵測模型
-        // 合成推論走 cpuOnly 求可重現。
+        // CI 合成推論：深度走 GPU 求 runner 可跑（App 端
+        // v1.54 深度 ANE、S 例外 GPU）；偵測 cpuOnly。
         config.computeUnits = base == "YOLO26n"
             ? .cpuOnly : .cpuAndGPU
         if base == "DepthPro2S" {

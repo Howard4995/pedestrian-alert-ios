@@ -125,6 +125,8 @@ def build_ipa(path, exec_data=None, exec_mode=0o100755, plist=None,
         "DepthAnythingV3Small.mlmodelc"]
     dp_wmin = verify_ipa.MLMODELC_WEIGHT_MIN[
         "DepthPro2B.mlmodelc"]
+    dps_wmin = verify_ipa.MLMODELC_WEIGHT_MIN[
+        "DepthPro2S.mlmodelc"]
     for rel, data in [
             ("YOLO26n.mlmodelc/coremldata.bin", b"x" * 100),
             ("YOLO26n.mlmodelc/analytics/coremldata.bin", b"x" * 50),
@@ -160,7 +162,13 @@ def build_ipa(path, exec_data=None, exec_mode=0o100755, plist=None,
              b"x" * 50),
             ("DepthPro2B.mlmodelc/model.mil", b"mil"),
             ("DepthPro2B.mlmodelc/weights/weight.bin",
-             b"\x00" * (dp_wmin + 10))]:
+             b"\x00" * (dp_wmin + 10)),
+            ("DepthPro2S.mlmodelc/coremldata.bin", b"x" * 100),
+            ("DepthPro2S.mlmodelc/analytics/coremldata.bin",
+             b"x" * 50),
+            ("DepthPro2S.mlmodelc/model.mil", b"mil"),
+            ("DepthPro2S.mlmodelc/weights/weight.bin",
+             b"\x00" * (dps_wmin + 10))]:
         entries[prefix + rel] = (data, 0o100644)
     entries.update(extra or {})
     # ZIP_STORED：合成權重是零 bytes，壓縮後 IPA 會小於
@@ -368,7 +376,7 @@ class ModelShapeTests(unittest.TestCase):
         self.assertEqual(da3["exact_shape"], [1, 504, 504])
         self.assertTrue(da3["inverse_depth"])
         self.assertFalse(da3.get("image_output"))
-        self.assertEqual(len(verify_models.MODELS), 5)
+        self.assertEqual(len(verify_models.MODELS), 6)
         self.assertEqual(
             set(verify_models.MODELS),
             set(verify_models.IO_EXPECT))
@@ -377,12 +385,12 @@ class ModelShapeTests(unittest.TestCase):
             {"YOLO26n.mlmodelc", "YOLO26nDepth.mlmodelc",
              "DepthAnythingV2SmallF16.mlmodelc",
              "DepthAnythingV3Small.mlmodelc",
-             "DepthPro2B.mlmodelc"})
+             "DepthPro2B.mlmodelc", "DepthPro2S.mlmodelc"})
         self.assertTrue({
             "YOLO26n.mlmodelc", "YOLO26nDepth.mlmodelc",
             "DepthAnythingV2SmallF16.mlmodelc",
             "DepthAnythingV3Small.mlmodelc",
-            "DepthPro2B.mlmodelc"}
+            "DepthPro2B.mlmodelc", "DepthPro2S.mlmodelc"}
             <= verify_ipa.APP_TOP_LEVEL_ALLOWED)
 
     def test_da3_exact_shape(self):

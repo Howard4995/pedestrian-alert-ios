@@ -51,8 +51,31 @@ BUNDLED = hotupdate.bundled_pack_version()
 _BUNDLED_DATE, _BUNDLED_SEQ = BUNDLED.rsplit("-", 1)
 
 
+def _version_key(v):
+    date, seq = v.rsplit("-", 1)
+    return (date, int(seq))
+
+
+# verify-dist takes the MAX of all last-published sources, so a
+# weaker explicit --release-record cannot isolate test dists
+# from the real hotupdate/last-published.json once it passes
+# the bundled marker (marker -68 / published -70 broke V(2)).
+# Test dist versions must therefore clear BOTH baselines;
+# V(0) stays the bundled marker itself for floor-refusal cases.
+_BASE = BUNDLED
+_record = HERE / "last-published.json"
+if _record.is_file():
+    _published = json.loads(
+        _record.read_text())["version"]
+    if _version_key(_published) > _version_key(_BASE):
+        _BASE = _published
+_BASE_DATE, _BASE_SEQ = _BASE.rsplit("-", 1)
+
+
 def V(offset):
-    return f"{_BUNDLED_DATE}-{int(_BUNDLED_SEQ) + offset}"
+    if offset == 0:
+        return BUNDLED
+    return f"{_BASE_DATE}-{int(_BASE_SEQ) + offset}"
 
 
 def day_before(version):
@@ -1057,10 +1080,13 @@ with tempfile.TemporaryDirectory() as td:
         "--release-record", str(record), *TK, expect=1)
     # Post-publish passes only if the explicit record is not
     # contradicted by a same-version default record hash.
-    _post_ok = _recorded != BUNDLED or json.loads(
+    _post_ok = (_recorded is None
+                or hotupdate.version_key(_recorded)
+                < hotupdate.version_key(BUNDLED)
+                or (_recorded == BUNDLED and json.loads(
         _default_record.read_text()).get("manifestSha256") == \
         hashlib.sha256(
-            (equal_dist / "manifest.json").read_bytes()).hexdigest()
+            (equal_dist / "manifest.json").read_bytes()).hexdigest()))
     run("verify-dist", "--dist", str(equal_dist),
         "--pubkey", str(td / "public.b64"),
         "--release-record", str(record), "--post-publish", *TK,
