@@ -2004,7 +2004,7 @@ private final class PiPVideoCallViewController:
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = UIColor(red: 0.851, green: 0.875, blue: 0.902, alpha: 1) // #D9DFE6 雷達島（與 Web 同階）
+        view.backgroundColor = UIColor(red: 0.784, green: 0.800, blue: 0.812, alpha: 1) // #C8CCCF 雷達島（與 Web 同階）
         view.isOpaque = true
 
         // 預覽層全屏墊底（frame 在 viewDidLayoutSubviews
@@ -2450,7 +2450,7 @@ private final class PiPRadarView: UIView {
     }
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundColor = UIColor(red: 0.851, green: 0.875, blue: 0.902, alpha: 1) // #D9DFE6 雷達島（與 Web 同階）
+        backgroundColor = UIColor(red: 0.784, green: 0.800, blue: 0.812, alpha: 1) // #C8CCCF 雷達島（與 Web 同階）
         isOpaque = true
         contentMode = .redraw
         isAccessibilityElement = true
@@ -2624,8 +2624,8 @@ private final class PiPRadarView: UIView {
         guard let ctx = UIGraphicsGetCurrentContext() else { return }
         let w = bounds.width, h = bounds.height
         // 淺色底先畫：任何窗尺寸都不留空白（第 6 項）。
-        // #D9DFE6 雷達島（與 Web 同階）
-        ctx.setFillColor(UIColor(red: 0.851, green: 0.875, blue: 0.902, alpha: 1).cgColor)
+        // #C8CCCF 雷達島（與 Web 同階）
+        ctx.setFillColor(UIColor(red: 0.784, green: 0.800, blue: 0.812, alpha: 1).cgColor)
         ctx.fill(bounds)
         guard w > 40, h > 40 else { return }
         // 新鮮度共用謂詞（draw/VO/計時器同源，單調
@@ -3390,7 +3390,7 @@ private final class PiPRadarView: UIView {
                 ink = UIColor(red: 0.42, green: 0.29,
                               blue: 0.03, alpha: 1)
             case .info:
-                fill = UIColor(red: 0.91, green: 0.91, blue: 0.90, alpha: 0.88)
+                fill = UIColor(red: 0.784, green: 0.800, blue: 0.812, alpha: 0.88)
                 ink = UIColor(red: 0.20, green: 0.23,
                               blue: 0.27, alpha: 1)
             }
@@ -3408,7 +3408,7 @@ private final class PiPRadarView: UIView {
         // 自己：下方平面原點（與主雷達一致，白外圈＋
         // 深色內點；半徑隨窗等比，第 6 項）
         let egoR = 10 * uiScale, egoInnerR = 6 * uiScale
-        ctx.setFillColor(UIColor(red: 0.91, green: 0.91, blue: 0.90, alpha: 1).cgColor)
+        ctx.setFillColor(UIColor(red: 0.784, green: 0.800, blue: 0.812, alpha: 1).cgColor)
         ctx.fillEllipse(in: CGRect(x: egoX - egoR, y: egoY - egoR,
                                    width: egoR * 2, height: egoR * 2))
         ctx.setStrokeColor(UIColor(red: 0.45, green: 0.48, blue: 0.52, alpha: 1).cgColor)
@@ -3424,7 +3424,7 @@ private final class PiPRadarView: UIView {
         if let legendText, let legendFit,
            let legendRect = layout.legendRect {
             ctx.setFillColor(UIColor(
-                red: 0.91, green: 0.91, blue: 0.90, alpha: 0.82).cgColor)
+                red: 0.784, green: 0.800, blue: 0.812, alpha: 0.82).cgColor)
             ctx.fill(legendRect)
             drawTextInRect(
                 legendText,
@@ -3492,7 +3492,7 @@ private final class PiPRadarView: UIView {
         placed.append(rect)
         let path = UIBezierPath(roundedRect: rect,
                                 cornerRadius: ph / 2)
-        ctx.setFillColor(UIColor(red: 0.91, green: 0.91, blue: 0.90, alpha: 0.88).cgColor)
+        ctx.setFillColor(UIColor(red: 0.784, green: 0.800, blue: 0.812, alpha: 0.88).cgColor)
         ctx.addPath(path.cgPath)
         ctx.fillPath()
         ctx.setStrokeColor(accent.withAlphaComponent(0.7)

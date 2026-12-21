@@ -1415,6 +1415,10 @@ class BridgeRoadSemanticBehaviorTest(unittest.TestCase):
             " drawBevCalls = 0;"
             "function drawBev(p) { drawBevCalls++; }",
         ]
+        m = re.search(r"var HIDDEN_DEGRADED_RE =\s*\n?\s*/[^;]+;",
+                      js)
+        self.assertIsNotNone(m, "bridge.js 缺 HIDDEN_DEGRADED_RE")
+        parts.append(m.group(0))
         for name in ("DETECT_CAP_M", "CORRIDOR_HALF"):
             m = re.search(r"var %s = [0-9.]+;" % name, js)
             self.assertIsNotNone(m, "bridge.js 缺 %s" % name)
@@ -1449,6 +1453,8 @@ class BridgeRoadSemanticBehaviorTest(unittest.TestCase):
                 "function depthBackendKind(p)",
                 "function calibrationOk(p)",
                 "function nativeVisiblePolygon(p)",
+                "function hiddenDegradedSegment(seg)",
+                "function visibleDegradedText(text)",
                 "function degradedReasonItems(p, displayOnly)",
                 "function sanitizeDegradedReasons(p)",
                 "function roadAttributionText(ra)",
@@ -2421,8 +2427,8 @@ class UiLayoutContractTest(unittest.TestCase):
             r"/\*.*?\*/", "", css, flags=re.S))
 
         # 全版灰底同值、無氛圍漸層、語意字色定版值
-        self.assertIn("--canvas:#E8E8E6", css)
-        self.assertIn("#E8E8E6", content)
+        self.assertIn("--canvas:#C8CCCF", css)
+        self.assertIn("#C8CCCF", content)
         self.assertIn("--atmosphere-scenic:none", css)
         self.assertNotIn("radial-gradient(50vw", css)
         for needle in ("--danger:#A83A24", "--amber:#7C5514",

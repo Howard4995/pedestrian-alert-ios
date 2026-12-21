@@ -1062,15 +1062,15 @@ struct WebUIView: UIViewRepresentable {
         // 不透明全屏備援（原生 banner + 啟動/停止/靜音/重載按鈕）
         // 完整覆蓋 WebView，凍結的綠色 clear 看不到也點不到。
         webView.isOpaque = true
-        // 載入期底色（F4）：固定淺灰 #E8E8E6，與 Q1 全版
+        // 載入期底色（F4）：固定框框灰 #C8CCCF，與 Q1 全版
         // 灰底/Web --canvas 同值，不用 dynamic color——
         // 介面強制淺色（UIUserInterfaceStyle=Light +
         // preferredColorScheme .light），系統深色模式下
         // 載入期亦不閃黑、墨色字對比維持灰底設計值。
         // webView/scrollView/underPage 三層同色，任一層
         // 露出（首幀前、overscroll、頁面底色未定）皆灰。
-        let canvasColor = UIColor(red: 0.910, green: 0.910,
-                                  blue: 0.902, alpha: 1)
+        let canvasColor = UIColor(red: 0.784, green: 0.800,
+                                  blue: 0.812, alpha: 1)
         webView.backgroundColor = canvasColor
         webView.scrollView.backgroundColor = canvasColor
         webView.underPageBackgroundColor = canvasColor

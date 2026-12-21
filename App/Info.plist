@@ -35,10 +35,10 @@
                須移除 voip 並停用 PiP 浮窗。背景/鎖屏續跑
                耗電/發熱未真機量測。
   - UILaunchScreen + UIUserInterfaceStyle=Light：launch
-    不再全黑（F4）。介面為 Q1 全版淺灰底 #E8E8E6 且
+    不再全黑（F4）。介面為 Q1 全版框框灰底 #C8CCCF 且
     強制淺色；Light 使空 launch screen 在系統深色模式
     亦以淺色（白）底呈現，與灰底內容同色系且可區分。
-    精確 #E8E8E6 底色需 asset catalog 色票供
+    精確 #C8CCCF 底色需 asset catalog 色票供
     UIColorName 引用，現無色票，不假稱精確同色。
     須與 project.yml info.properties 逐值一致。
 -->

@@ -8828,7 +8828,7 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         // 等不繼承限制，見 relationInheritsRestrictions，
         // 不再把長路線 relation 的全成員清單 out body
         // 撐爆 maxsize 打死整層）；multipolygon 成員 way
-        // 另以 way(r.roads) out tags 輸出（set 語意
+        // 另以 way(r.roads) 後 out tags 輸出（set 語意
         // 去重、不重複輸出幾何撐爆 maxsize），補
         // out geom 成員無 tags 的死碼（成員自身橋面/
         // 分類標籤逐段判定才有效；巢狀 subrelation 的
@@ -8839,11 +8839,17 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         // degraded/incomplete Relevant），單一 QL
         // 無法只失敗父 relation 一段，此為殘留。
         // wayOnly 降級：只查 way 路面，不查任何 relation。
+        // QL 分號（2026-12-21 實測 error400 根因）：
+        // print 是獨立 statement，union/query 後必須
+        // 先分號再 out，否則伺服器回 parse error
+        // （';' expected - 'out' found）。
+        // union 內每個子 statement 也各需 `;`，故
+        // wayOnly 結尾是 `];); out geom qt;`。
         let q = wayOnly ? """
         [out:json][timeout:5][maxsize:2097152];\
         (way(around:\(radiusText),\(lat),\(lon))[~"\(highwayKeyRe)"~"\(roadRe)",i];\
         way(around:\(radiusText),\(lat),\(lon))[~"\(highwayKeyRe)"~"\(slowRe)",i][~"^motor[-_ ]?cycle(:forward|:backward)?$"~"\(designatedRe)",i];\
-        way(around:\(radiusText),\(lat),\(lon))[~"\(highwayKeyRe)"~"\(trackPedRe)",i][~"^motor[ _-]vehicle(:forward|:backward)?$"~"\(yesRe)",i];) out geom qt;
+        way(around:\(radiusText),\(lat),\(lon))[~"\(highwayKeyRe)"~"\(trackPedRe)",i][~"^motor[ _-]vehicle(:forward|:backward)?$"~"\(yesRe)",i];); out geom qt;
         """ : """
         [out:json][timeout:5][maxsize:2097152];\
         (way(around:\(radiusText),\(lat),\(lon))[~"\(highwayKeyRe)"~"\(roadRe)",i];\
@@ -8852,9 +8858,9 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         rel(around:\(radiusText),\(lat),\(lon))[~"\(highwayKeyRe)"~"\(slowRe)",i][~"^motor[-_ ]?cycle(:forward|:backward)?$"~"\(designatedRe)",i];\
         way(around:\(radiusText),\(lat),\(lon))[~"\(highwayKeyRe)"~"\(trackPedRe)",i][~"^motor[ _-]vehicle(:forward|:backward)?$"~"\(yesRe)",i];\
         rel(around:\(radiusText),\(lat),\(lon))[~"\(highwayKeyRe)"~"\(trackPedRe)",i][~"^motor[ _-]vehicle(:forward|:backward)?$"~"\(yesRe)",i];)->.roads;\
-        rel(bw.roads)["type"~"^ *multipolygon *$",i][~"^(access|vehicle|motor[ _-]vehicle|motor[-_ ]?cycle|bridge|tunnel|covered|indoor|location|layer|level|motorroad|expressway|service|amenity|man_made|disused|abandoned|razed|demolished|destroyed|removed|nonexistent|ruined|erased|construction|proposed|planned|opening_date|start_date|end_date)(:.*)?$"~".",i] out body qt;\
+        rel(bw.roads)["type"~"^ *multipolygon *$",i][~"^(access|vehicle|motor[ _-]vehicle|motor[-_ ]?cycle|bridge|tunnel|covered|indoor|location|layer|level|motorroad|expressway|service|amenity|man_made|disused|abandoned|razed|demolished|destroyed|removed|nonexistent|ruined|erased|construction|proposed|planned|opening_date|start_date|end_date)(:.*)?$"~".",i]; out body qt;\
         .roads out geom qt;\
-        way(r.roads) out tags qt;
+        way(r.roads); out tags qt;
         """
         var req = URLRequest(
             url: URL(string: endpoint)!,

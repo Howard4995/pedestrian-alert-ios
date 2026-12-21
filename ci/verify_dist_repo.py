@@ -10,12 +10,15 @@ hotupdate-dist/。兩邊之間靠人工複製推送：漏推、推舊版、推�
 本機全綠、裝置卻抓到舊包或 404，沒有任何自動檢查會紅。
 
 本腳本對公開 dist repo 的 checkout 做兩件事，任一不符 exit 1：
-1. verify-dist：以本 repo 的 hotupdate/hotupdate.py 對被服務的
-   dist 目錄跑 verify-dist（根佈局、簽章以殼內公鑰驗證、版號
-   下限 minimumPackVersion 與 bundled 標記、參數白名單/範圍）。
-   錨點（公鑰/下限/bundled）由 hotupdate.py 依自身位置解析
-   ../Sources/HotUpdate.swift 與 ../WebUI/version.json，即以
-   「現行殼」的契約驗公開包，不是拿公開 repo 自證。
+1. verify-dist --post-publish：以本 repo 的 hotupdate/hotupdate.py
+   對被服務的 dist 目錄跑 post-publish 稽核（根佈局、簽章以
+   殼內公鑰驗證、版號下限 minimumPackVersion 與 bundled 標記、
+   參數白名單/範圍；有發布紀錄時被服務版號與 manifest 雜湊
+   必須等於紀錄，紀錄落後即紅）。錨點（公鑰/下限/bundled）
+   由 hotupdate.py 依自身位置解析 ../Sources/HotUpdate.swift
+   與 ../WebUI/version.json，即以「現行殼」的契約驗公開包，
+   不是拿公開 repo 自證。candidate 的嚴格 > 上次發布關係是
+   發布前本機 verify-dist 的事，不在此重演。
 2. 逐 byte 比對：被服務 dist 目錄與本機 hotupdate-dist/ 的
    檔案清單與每個檔案的位元組必須完全相同（多檔/缺檔/內容
    不同/symlink/空目錄差異都紅）。本機那份已由 static gate
@@ -162,12 +165,14 @@ def version_drift_errors(served: Path, local: Path) -> list:
 
 
 def run_verify_dist(served: Path) -> list:
-    """以本 repo 的 hotupdate.py 對被服務目錄跑 verify-dist。"""
+    """以本 repo 的 hotupdate.py 對被服務目錄跑 verify-dist
+    --post-publish（已服務的 dist 應等於發布紀錄，不是
+    candidate 的嚴格大於關係）。"""
     if not HOTUPDATE_PY.is_file():
         return [f"missing {HOTUPDATE_PY}; cannot verify-dist"]
     proc = subprocess.run(
         [sys.executable, str(HOTUPDATE_PY), "verify-dist",
-         "--dist", str(served)],
+         "--dist", str(served), "--post-publish"],
         capture_output=True, text=True)
     out = (proc.stdout + proc.stderr).strip()
     if out:

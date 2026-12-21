@@ -1,16 +1,16 @@
 # 熱更新：打包工具、發版流程與金鑰保管
 
-狀態：**已部署至公開 dist repo**（2026-12-20 查證：本機、公開
-`Howard4995/pedestrian-alert-dist` 與主 repo
-`pedestrian-alert-ios` 三邊皆目前 dist `2026.12.21-57`；
-bundle 標記 `WebUI/version.json` 為 `2026.12.21-57`，dist -57
+狀態：**已部署至公開 dist repo**（2026-12-21 查證：本機與公開
+`Howard4995/pedestrian-alert-dist` 皆目前 dist `2026.12.21-60`，
+主 repo `pedestrian-alert-ios` 本機工作樹同版、遠端待推送；
+bundle 標記 `WebUI/version.json` 為 `2026.12.21-60`，dist -58
 （minShell 0.1.4）與標記同步相等，bundled 三檔即 dist 三檔，新殼不被同內容包接管）。客戶端（`../Sources/HotUpdate.swift`、
 `../Sources/WebUILoader.swift`）已實作啟動檢查、Ed25519 驗簽、逐檔雜湊、
 A/B 槽切換、試啟動確認、discard 分級與 rollback 只認 lastKnownGood
 （§5.9）；打包工具 `hotupdate.py` 有 `keygen` / `pack` / `verify` /
 `verify-dist` 四個指令，CI static gate 驗 dist 根佈局、同步常數與
-seed 形狀（§6）。目前 dist `2026.12.21-57`：`hotupdate-dist/`
-根目錄放 manifest + 三檔，`hotupdate-dist/packs/2026.12.21-57/`
+seed 形狀（§6）。目前 dist `2026.12.21-60`：`hotupdate-dist/`
+根目錄放 manifest + 三檔，`hotupdate-dist/packs/2026.12.21-60/`
 為同版存檔（packs 恰一版）；三檔與現行 WebUI 一致、
 `parameters` 為 `{}`。首包 `2026.12.20-1` 為歷史。公開 dist repo
 已推送同版（裝置實際抓的那份）；本機 workflow 尚未部署至
@@ -48,7 +48,7 @@ bundle 標記以 `WebUI/version.json` 為準（工具每次讀取該檔，
 **不硬編碼** bundled 版號，讀不到/解析失敗直接失敗，見 §3）；
 殼內重播下限
 `minimumPackVersion = "2026.12.20-1"`（低於此版的已簽包一律拒絕）；
-首包 `2026.12.20-1`（歷史）；目前 dist `2026.12.21-57`；新 WebUI 依賴殼 0.1.4 才有的 `openNativeControl` 橋接，故 UI dist 的 minShell 必須隨殼升 0.1.4；bundle 標記已同步升至 `2026.12.21-57` 與 dist 相等（v1.42），三檔與現行 WebUI 一致；未來發新包須同批升標記，新包版號 > 標記才勝出舊殼。舊殼 0.1.3 收到 -57 會以 minShell 不相容拒絕並繼續使用內建 UI，文案提示更新 App；降版/重裝舊殼路徑未驗。model pack 的 IO 契約未變，minShell 獨立維持 0.1.3，不隨 UI 升版。manifest URL（寫死在殼內）=
+首包 `2026.12.20-1`（歷史）；目前 dist `2026.12.21-60`；新 WebUI 依賴殼 0.1.4 才有的 `openNativeControl` 橋接，故 UI dist 的 minShell 必須隨殼升 0.1.4；bundle 標記已同步升至 `2026.12.21-60` 與 dist 相等，三檔與現行 WebUI 一致；未來發新包須同批升標記，新包版號 > 標記才勝出舊殼。舊殼 0.1.3 收到 -58 會以 minShell 不相容拒絕並繼續使用內建 UI，文案提示更新 App；降版/重裝舊殼路徑未驗。model pack 的 IO 契約未變，minShell 獨立維持 0.1.3，不隨 UI 升版。manifest URL（寫死在殼內）=
 `https://raw.githubusercontent.com/Howard4995/pedestrian-alert-dist/main/hotupdate-dist/manifest.json`；
 公鑰已寫入殼；seed 在 repo 外
 `~/workspace/pedestrian-hotupdate-keys/seed.b64`（權限 0600、**無離線
@@ -80,7 +80,7 @@ App（原生殼）
 - **部署現況**：已採 (b)：公開 repo
   `Howard4995/pedestrian-alert-dist` 託管 `hotupdate-dist/`，
   主 repo 維持 private。2026-12-20 查證本機、公開 dist repo
-  與主 repo 三邊皆目前 dist `2026.12.21-57`。
+  皆目前 dist `2026.12.21-60`（主 repo 本機工作樹同版）。
 - **託管三選項（歷史決策記錄，現行採 (b)）：**
 
   **(a) 公開整個 repo**（現行 URL 不變，殼不用改）。後果必須先講清：
@@ -202,7 +202,7 @@ manifest + 三檔 + `packs/`、manifest files 恰為三檔，loader 也只
   `../WebUI/version.json`，讀不到/解析失敗/形狀不對直接
   die，不退回任何硬編碼值），格式與包版號相同、seq
   同樣 ≥ 1（**沒有 seq 0**，舊文件寫 seq 0 是錯的，已統一）。
-  目前 dist `2026.12.21-57`（首包 `2026.12.20-1` 為歷史）數值比較
+  目前 dist `2026.12.21-60`（首包 `2026.12.20-1` 為歷史）數值比較
   勝出 bundle 標記才會被採用；殼升級
   內建了更新的 UI 時，舊熱更新包不得遮蔽新內建版。低於殼內重播下限
   `minimumPackVersion = "2026.12.20-1"` 的已簽包一律拒絕。
@@ -316,7 +316,7 @@ manifest + 三檔 + `packs/`、manifest files 恰為三檔，loader 也只
 
 前提：託管已採 (b) 公開 dist repo（§1），發版須同步推送本機、
 公開 dist repo、主 repo 三邊，版號一致。範例版號用變數表示：
-`2026.12.20-1` 至目前 dist `2026.12.21-57` 皆已用掉，範例不可
+`2026.12.20-1` 至目前 dist `2026.12.21-60` 皆已用掉，範例不可
 原樣重跑——每次發版先選一個**未用過、且大於裝置已安裝版號**的新版號（真實日期 + seq ≥ 1）。
 
 ### 5.1 打包與驗證 packs 存檔
@@ -358,9 +358,24 @@ python3 hotupdate/hotupdate.py verify \
 
 pack/verify/verify-dist 的硬擋（任一命中直接失敗、不是
 警告）：UI 三檔不齊；版號 `< 2026.12.20-1`（殼內重播下限
-`minimumPackVersion`）或 `≤` bundle 標記版號（每次讀
-`WebUI/version.json`，永遠贏不了內建版；標記讀不到/解析
-失敗同樣直接失敗）；`minShellVersion` 超過現行殼
+`minimumPackVersion`）；pack/verify 版號 `≤` bundle 標記
+（每次讀 `WebUI/version.json`，新包永遠贏不了內建版；
+標記讀不到/解析失敗同樣直接失敗）。verify-dist 版號關係
+不同（Howard 2026-12-21 定案，解 static 要求 marker ==
+dist、舊 verify-dist 要求 dist > marker 的矛盾）：dist
+必須 `>=` bundle 標記；有上次真正發布來源
+（`hotupdate/last-published.json` 發布紀錄，或明示
+`--release-record` / `--git-tags-from` 的
+`hotupdate-<版號>` tag）時，candidate 必須嚴格大於該
+發布版號；無來源退回 `>=` 標記並印警告。dist == 標記時
+另加內容雜湊檢查：manifest 恰 WebUI 三檔、`parameters {}`、
+`minShellVersion` 等於現行殼，且逐檔 `(path, sha256, size)`
+聚合雜湊等於現行 `WebUI/` 三檔才放行，同版號不同內容
+直接紅。來源取所有可用來源的最大值，明示較弱來源不能
+繞過預設紀錄；紀錄已建立後 static gate 要求它存在，
+刪除紀錄即紅。`--post-publish` 是已服務
+dist 稽核模式：有紀錄時版號與 manifest 位元組雜湊必須
+等於紀錄，紀錄落後即紅。`minShellVersion` 超過現行殼
 （`project.yml` `MARKETING_VERSION`）——pack、verify、
 verify-dist 三邊都硬失敗，明加 `--allow-future-min-shell`
 才放行並印警告（只供預簽未來殼，正式發版不加）；同步來源
@@ -400,7 +415,10 @@ cp "hotupdate-dist/packs/$VER/manifest.json" hotupdate-dist/manifest.json
 #    一次驗完：根 manifest 簽名、根三檔 hash/size、根 manifest 與
 #    packs/$VER/manifest.json 逐位元組相同、根與存檔兩棵樹無多餘
 #    檔案（seed 掉進 dist 或 dist 旁邊都擋）、packs/ 恰只有
-#    $VER 一個版本目錄。不過不推。
+#    $VER 一個版本目錄、版號 > hotupdate/last-published.json
+#    記錄的上次真正發布版號（無紀錄才退 >= bundle 標記 +
+#    相等內容雜湊）。同批把 WebUI/version.json 標記升到 $VER
+#    後再跑（marker == dist、內容雜湊相等才過）。不過不推。
 python3 hotupdate/hotupdate.py verify-dist --dist hotupdate-dist
 ```
 
@@ -447,6 +465,15 @@ git push origin main
   整包丟棄、維持現行版，絕不半套用。切槽後進入試啟動：健康確認
   前不算 lastKnownGood，未確認啟動上限 3 次自動回退；discard 分級
   與 rollback 只認 lastKnownGood，操作者須知見 §5.9。
+- **更新發布紀錄**：公開推送 + 未登入 curl 確認 `$VER` 真正
+  被服務之後，才把 `hotupdate/last-published.json` 更新為
+  `{"version": "$VER", "manifestSha256": "<根 manifest.json
+  位元組 sha256>"}` 並 commit。紀錄是下一個 candidate 的
+  「上次真正發布」基準（verify-dist 要求嚴格大於它）與
+  `--post-publish` 稽核基準（版號 + manifest 雜湊相等）。
+  不要在真正服務前先寫紀錄；推送與紀錄 commit 之間
+  verify-dist-repo 紅燈是未完成發布步驟，修法是補紀錄，
+  不是加旗標繞過。
 
 ### 5.4 部署前 App 顯示檢查失敗屬預期（如何判斷託管前提）
 
@@ -515,7 +542,7 @@ python3 hotupdate/hotupdate.py pack --src /tmp/killswitch-staging/ \
 ### 5.6 首包 smoke 強度與第二包建議
 
 首包 `2026.12.20-1`（歷史）三檔與當時內建逐位元組相同、
-`parameters {}`；目前 dist `2026.12.21-57` 三檔與現行 WebUI
+`parameters {}`；目前 dist `2026.12.21-60` 三檔與現行 WebUI
 逐位元組相同、`parameters {}`，
 smoke 強度同理。部署
 驗證**只能證明「抓得到、驗得過、切得過去」**，證明不了換 UI 或換
@@ -610,6 +637,7 @@ repo 刪掉也收不回已下載副本與 git 歷史中的內容——發出去�
 | 檔案 | 用途 |
 |---|---|
 | `hotupdate.py` | `keygen` / `pack` / `verify` / `verify-dist`，純標準函式庫 |
+| `last-published.json` | 上次真正發布紀錄（版號 + 根 manifest 位元組 sha256），verify-dist candidate 嚴格大於它、post-publish 等於它 |
 | `ed25519.py` | 純 Python Ed25519（離線簽名用，已與 OpenSSL 交叉驗證） |
 | `test_hotupdate.py` | 自測：簽名向量、canonical 位元組、打包/竄改/超限/執行檔拒絕 |
 
@@ -617,8 +645,9 @@ CI（`../.github/workflows/ios.yml`）：static gate（ubuntu，
 `static-checks` job，永遠跑、trigger 無 paths filter）跑
 `ci/static_checks.py`（dist 根佈局驗證：根恰 manifest + 三檔 +
 `packs/`、根 manifest 以殼內公鑰驗簽、根三檔 hash、根與
-`packs/<根版號>/` 逐位元組相同、版號 > bundle 標記且
-≥ `minimumPackVersion`、minShell ≤ 現行殼、參數白名單/包絡/
+`packs/<根版號>/` 逐位元組相同、版號 == bundle 標記（同步）
+且 ≥ `minimumPackVersion`、發布紀錄不超前 dist（相等時
+manifest 雜湊符）、minShell ≤ 現行殼、參數白名單/包絡/
 跨參數規則；同步常數交叉比對：參數上下限/預設/gap 0.8/ratio
 1.4、UI 三檔與副檔名白名單、殼版號、manifest URL 三處一致；
 seed 檔名 + 44 字元 base64 形狀內容掃描，殘留見 §4）+
@@ -633,14 +662,18 @@ Swift canonical 向量；bundle/IPA 斷言 WebUI 恰四檔（含
 
 ## 7. 同步狀態 / 待處理（2026-12-20 查證）
 
-- **三邊 dist 版號**：本機目前 dist `2026.12.21-57`、公開
-  `Howard4995/pedestrian-alert-dist` 與主 repo
-  `pedestrian-alert-ios` 遠端隨 v1.41 建置推送同為 -49；bundle
-  標記為 `2026.12.21-57`（與 dist 同步相等）。公開 dist 的 packs/ 恰留 -57
+- **三邊 dist 版號**：本機目前 dist `2026.12.21-60`、公開
+  `Howard4995/pedestrian-alert-dist` 已推送同版（2026-12-21
+  curl 查證 manifest -58），主 repo `pedestrian-alert-ios`
+  本機工作樹同版、遠端待推送；bundle
+  標記為 `2026.12.21-60`（與 dist 同步相等）。公開 dist 的 packs/ 恰留 -58
   一版（歷史版已移出 dist 至本機存檔區）。
   `ci/verify_dist_repo.py` 明示公開 vs 本機版號漂移；
   `ci/static_checks.py` 另驗本文件「目前 dist」標記與
-  manifest 一致，文件漂移即紅。
+  manifest 一致，文件漂移即紅。發布紀錄
+  `hotupdate/last-published.json` 已依公開 manifest 查證
+  建立為 -58（manifestSha256 為根 manifest 位元組雜湊）；
+  下一個 candidate 必須 > -58。
 - **workflow 未部署**：本機 `.github/workflows/ios.yml`
   （含 static-checks / verify-dist-repo job）尚未推上主 repo
   遠端——遠端仍是舊版 workflow（約 2KB、無 static gate），

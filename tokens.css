@@ -30,12 +30,12 @@
 
 :root{
   /* ---------- 顏色：Canvas 與表面（淺色，預設） ---------- */
-  --canvas:#E8E8E6;            /* 全版淺灰底（Howard 定案），與原生 theme 同值 */
-  --well:#D9D9D6;              /* 凹陷填色：分段控制軌道、選取 pill、進度軌 */
+  --canvas:#C8CCCF;            /* 全版框框灰底（Howard 定案），與原生 theme 同值 */
+  --well:#C8CCCF;              /* 凹陷填色：分段控制軌道、選取 pill、進度軌 */
   --hairline:#C2C2BE;          /* 0.5px 列分隔線、1px 圖表基線 */
   --glass-panel:transparent;       /* 毛玻璃面板（配 blur） */
   --glass-clear:transparent;       /* 疊在景色上的清透玻璃 */
-  --glass-opaque:#E8E8E6;      /* 無 blur 時的替代填色 */
+  --glass-opaque:#C8CCCF;      /* 無 blur 時的替代填色 */
   --rim:transparent;                /* 面板邊緣（平面替代值） */
   --rim-gradient:linear-gradient(180deg,
     transparent, transparent); /* 上亮下淡的受光邊 */
@@ -48,8 +48,9 @@
 
   /* ---------- 顏色：唯一 tint 與氛圍（只在玻璃後面） ---------- */
   --amber:#7C5514; /* caution，對比灰底 5.41:1 */             /* 選取狀態、目前列、圖表已走段、now 點 */
-  --glow:#F2C97A;              /* amber 的淺色同胞：光暈、面積填色、主按鈕 */
-  --mist:#DCE5EB;              /* 頂部冷色霧面漸層 */
+  --glow:#F2C97A;              /* amber 的淺色同胞：光暈、面積填色 */
+  --btn-theme:#2786EE;         /* 按鈕主題色（Howard 定案） */
+  --mist:#C8CCCF;              /* 頂部冷色霧面漸層 */
   --haze:#F7EAD7;              /* 暖色氛圍變體（黃昏／慶祝主題） */
   --dusk:#F4E2C8;              /* 暖色氛圍變體（較深） */
   --scenic-mid:#F3EFE8;        /* scenic 漸層中段 */
@@ -59,7 +60,7 @@
   --caution:var(--amber);
   --ok:#2F6245; /* 對比灰底 5.79:1 */
 
-  /* ---------- 氛圍背景：已移除（全版灰底 #E8E8E6） ---------- */
+  /* ---------- 氛圍背景：已移除（全版灰底 #C8CCCF） ---------- */
   --atmosphere-quiet:none;
   --atmosphere-scenic:none;
 

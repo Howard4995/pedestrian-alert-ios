@@ -3761,6 +3761,76 @@ def dist_readme_version_errors(readme_text: str,
             for v in found if v != dist_version]
 
 
+def release_record_errors(record_path: Path, dist: Path,
+                          dist_version) -> list:
+    """發布紀錄 hotupdate/last-published.json 同步（Howard
+    2026-12-21 verify-dist 關係）：紀錄已建立，缺席即紅
+    （刪除紀錄不得成為退回 fallback 的降級路徑；工具本身
+    無來源 fallback 只供紀錄建立前的 bootstrap）；格式
+    必須正確、版號
+    不得超前 dist（紀錄宣稱已發布比候選還新的版 = 造假/
+    漂移）；紀錄 == dist 時 manifestSha256 必須等於根
+    manifest 位元組雜湊（同版號不同被服務產物即紅）；
+    紀錄 < dist 放行（candidate 批次，發布後補紀錄）。"""
+    if record_path.is_symlink():
+        return [f"release record {record_path} is a symlink; "
+                "refusing"]
+    if not record_path.is_file():
+        return [f"release record {record_path} absent; it is "
+                "the last-published baseline and deleting it "
+                "must not downgrade verify-dist to fallback"]
+    try:
+        raw = record_path.read_bytes()
+    except OSError as exc:
+        return [f"release record unreadable: {exc}"]
+    if len(raw) > 64 * 1024 or b"\\" in raw:
+        return ["release record too large or contains backslash "
+                "escapes; refusing"]
+    def no_dupes(pairs):
+        keys = [k for k, _ in pairs]
+        if len(keys) != len(set(keys)):
+            raise ValueError("duplicate keys")
+        return dict(pairs)
+    try:
+        record = json.loads(raw, object_pairs_hook=no_dupes)
+    except ValueError as exc:
+        return [f"release record unparseable: {exc}"]
+    if not isinstance(record, dict) \
+            or set(record) != {"version", "manifestSha256"}:
+        return ['release record must be exactly {"version": '
+                '"YYYY.MM.DD-<seq>", "manifestSha256": '
+                '"<64 lowercase hex>"}']
+    digest = record.get("manifestSha256")
+    if not isinstance(digest, str) \
+            or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        return ["release record manifestSha256 must be 64 "
+                "lowercase hex chars"]
+    record_key = pack_version_key(record.get("version"))
+    dist_key = pack_version_key(dist_version)
+    if record_key is None or dist_key is None:
+        return [f"release record version {record.get('version')!r} "
+                f"/ dist version {dist_version!r} malformed; "
+                "sync unverifiable (fail-closed)"]
+    if record_key > dist_key:
+        return [f"release record {record['version']} is ahead "
+                f"of dist {dist_version} (record claims a newer "
+                "release than the candidate; fix the record or "
+                "the dist, do not publish against it)"]
+    if record_key == dist_key:
+        try:
+            manifest_sha256 = hashlib.sha256(
+                (dist / "manifest.json").read_bytes()).hexdigest()
+        except OSError as exc:
+            return [f"dist manifest unreadable for release "
+                    f"record check: {exc}"]
+        if manifest_sha256 != digest:
+            return [f"release record {record['version']} "
+                    f"manifestSha256 {digest} != dist manifest "
+                    f"{manifest_sha256} (same version, different "
+                    "served manifest)"]
+    return []
+
+
 def check_hotupdate():
     swift_text = read("Sources/HotUpdate.swift")
     py_text = read("hotupdate/hotupdate.py")
@@ -3838,6 +3908,10 @@ def check_hotupdate():
             err(e)
         for e in marker_dist_sync_errors(
                 bundled_version, dist_version):
+            err(e)
+        for e in release_record_errors(
+                ROOT / "hotupdate" / "last-published.json",
+                dist, dist_version):
             err(e)
         try:
             dist_manifest = json.loads(
@@ -4588,7 +4662,7 @@ def check_road_filter_contract() -> None:
                    # 不得退回無集合來源的 way 查詢。
                    ")->.roads;",
                    ".roads out geom qt;",
-                   "way(r.roads) out tags qt;",
+                   "way(r.roads); out tags qt;",
                    "relationInheritsRestrictions(",
                    "shouldDegradeToWayOnly(",
                    "degradedWayOnlyCooldownS = 300.0",
@@ -4990,7 +5064,7 @@ def check_launch_model_load_contract() -> None:
     不跑，服役載入與 staging 共用 compile 閘門序列化；
     首幀前主執行緒零重活（CLLocationManager/RoadAhead
     rate-limit/WebDiagnostics 快照皆 lazy 首幀後啟用）；
-    sceneCover 只在曾 active 後蓋；原生淺灰底首幀非黑。
+    sceneCover 只在曾 active 後蓋；原生框框灰底首幀非黑。
     殼變更先記 attempted 落盤（crash 下次 quarantine），
     lease 主執行緒不等待，啟動耗時 log 齊備。"""
     engine = read("Sources/WarningEngine.swift")
@@ -5048,8 +5122,8 @@ def check_launch_model_load_contract() -> None:
          "onAppear 後 async 首幀後啟用"),
         (content, "guard hasBeenActive else { return }",
          "sceneCover 只在曾 active 後蓋，冷啟動不誤蓋"),
-        (app, ".background(Color(red: 0.910, green: 0.910,",
-         "WindowGroup 原生淺灰底首幀非黑"),
+        (app, ".background(Color(red: 0.784, green: 0.800,",
+         "WindowGroup 原生框框灰底首幀非黑"),
         (shared_loc, "private var managerStorage: CLLocationManager?",
          "CLLocationManager lazy 建立不進 init"),
         (road, "func activateIfNeeded()",
@@ -5128,6 +5202,7 @@ TEST_MANIFEST = [
     "test_bridge_contract.py",
     "test_ci_static.py",
     "test_depth_direction.py",
+    "test_hidden_degraded_display.py",
     "test_road_ahead.py",
     "test_shared_location.py",
     "test_sidewall_imu.py",

@@ -9001,7 +9001,7 @@ class ParseRelationGroup(unittest.TestCase):
                  / "Sources" / "RoadAhead.swift").read_text()
         for needle in (
                 'rel(bw.roads)["type"~"^ *multipolygon *$",i]',
-                "way(r.roads) out tags qt;",
+                "way(r.roads); out tags qt;",
                 "private func startQuery(",
                 "wayOnly: t < wayOnlyUntil",
                 'phase: "degradedWayOnly"',
@@ -9144,7 +9144,7 @@ class LoadSheddingAndCaps(unittest.TestCase):
                 "$0.tier != $1.tier",
                 "relationInheritsRestrictions(", 
                 "shouldDegradeToWayOnly(", 
-                "way(r.roads) out tags qt;",
+                "way(r.roads); out tags qt;",
                 "degraded=wayOnly",
                 "incompleteNoRoad",
                 "candidates.sort { $0.minDistSq < $1.minDistSq }",
@@ -11964,7 +11964,20 @@ class Q3IncompleteCoveredRegression(unittest.TestCase):
             swift.count("incompleteRelevant = true"), 1)
         self.assertEqual(swift.count("incompleteFar = true"), 1)
         self.assertNotIn("centerSq", swift)
-        self.assertIn("way(r.roads) out tags qt;", swift)
+        self.assertIn("way(r.roads); out tags qt;", swift)
+
+    def test_overpass_ql_print_semicolons_static(self):
+        # 2026-12-21 實測 error400：print 是獨立
+        # statement，union/query 後少 `;` 直接 `out`
+        # 伺服器回 parse error ';' expected。
+        swift = (pathlib.Path(__file__).resolve().parent.parent
+                 / "Sources" / "RoadAhead.swift").read_text()
+        self.assertIn("];); out geom qt;", swift)
+        self.assertIn('~".",i]; out body qt;', swift)
+        self.assertIn("way(r.roads); out tags qt;", swift)
+        self.assertNotIn(";) out geom", swift)
+        self.assertNotIn('~".",i] out body', swift)
+        self.assertNotIn("way(r.roads) out tags", swift)
 
     def test_u_shape_protrusion_truncated_relevant(self):
         # U 型/長 way 前綴全在遠處、尾段凸出進決策區

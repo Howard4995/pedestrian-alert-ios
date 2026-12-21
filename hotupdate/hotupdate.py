@@ -39,6 +39,15 @@ Usage:
   hotupdate.py verify-dist --dist hotupdate-dist/
       # pubkey defaults to the shell trust anchor in
       # ../Sources/HotUpdate.swift; --pubkey must match it.
+      # Version relation: dist >= bundled marker. If a last-
+      # published source exists (hotupdate/last-published.json or
+      # an explicit --release-record/--git-tags-from), a release
+      # candidate must be strictly greater than that published
+      # version. With no source, dist == marker is allowed only
+      # when the signed content hash exactly matches the bundled
+      # WebUI trio. --post-publish audits the already-served dist
+      # instead: dist must equal the recorded published version
+      # and manifest hash when a source exists.
 """
 import argparse
 import base64
@@ -49,6 +58,7 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import zipfile
@@ -176,7 +186,18 @@ TOOL_DIR = Path(__file__).resolve().parent
 REPO_DIR = TOOL_DIR.parent
 SHELL_SWIFT = REPO_DIR / "Sources" / "HotUpdate.swift"
 PROJECT_YML = REPO_DIR / "project.yml"
-BUNDLED_VERSION_JSON = REPO_DIR / "WebUI" / "version.json"
+BUNDLED_WEBUI_DIR = REPO_DIR / "WebUI"
+BUNDLED_VERSION_JSON = BUNDLED_WEBUI_DIR / "version.json"
+# Optional release ledger for verify-dist's "last truly
+# published" baseline. Absent = no source (fallback relation);
+# present-but-malformed = fail closed, never silently fallback.
+# Schema: {"version": "YYYY.MM.DD-<seq>",
+# "manifestSha256": "<root manifest.json bytes sha256>"}.
+# The manifest hash is required: post-publish audit compares
+# the served manifest bytes against the recorded release, so
+# same-version re-signed content cannot pass as the release.
+RELEASE_RECORD_JSON = TOOL_DIR / "last-published.json"
+PUBLISHED_TAG_PREFIX = "hotupdate-"
 # Replay floor + bundled marker. Sync points (client):
 # HotUpdater.minimumPackVersion in ../Sources/HotUpdate.swift
 # (pack/verify parse it and die on drift or if unreadable) and
@@ -184,10 +205,16 @@ BUNDLED_VERSION_JSON = REPO_DIR / "WebUI" / "version.json"
 # below MINIMUM_PACK_VERSION (belowReplayFloor) and packs
 # <= the bundled version can never win over the bundle;
 # signing either is a release-day trap, so pack AND verify
-# hard-refuse both. The bundled version is READ from
-# ../WebUI/version.json at every check (bundled_pack_version)
-# -- never hardcode it here: a stale copy silently lets the
-# signer mint packs the current bundle already beats.
+# hard-refuse both. verify-dist is the one exception to the
+# strict marker relation: static sync keeps marker == dist,
+# so it accepts dist >= marker and instead requires dist >
+# the last truly published version when a release source is
+# available (equal-to-marker additionally needs an exact
+# bundled-content hash match; see cmd_verify_dist). The
+# bundled version is READ from ../WebUI/version.json at every
+# check (bundled_pack_version) -- never hardcode it here: a
+# stale copy silently lets the signer mint packs the current
+# bundle already beats.
 MINIMUM_PACK_VERSION = "2026.12.20-1"
 # Known test keys (test_hotupdate.py / RFC 8032). The client trust
 # anchor rejects these outright; the tool only warns, because the
@@ -305,11 +332,19 @@ def bundled_pack_version() -> str:
     return marker["version"]
 
 
-def check_version_floor(version: str, ui_pack: bool = True) -> None:
+def check_version_floor(version: str, ui_pack: bool = True,
+                        allow_bundled_equal: bool = False) -> None:
     """Hard replay-floor gate for pack/verify (client:
     belowReplayFloor + bundled-version comparison). Model packs
     have their own version line: only the replay floor applies,
-    not the bundled UI marker."""
+    not the bundled UI marker.
+
+    allow_bundled_equal is verify-dist only: marker == dist is
+    the static-sync steady state, so equality is not by itself
+    stale there. cmd_verify_dist still rejects dist < marker,
+    requires dist > last-published when a source exists, and
+    hash-checks equality against the bundled trio. pack/verify
+    never pass it -- a newly signed pack must beat the bundle."""
     key = version_key(version)
     if key is None:
         die(f"invalid version: {version!r}")
@@ -320,10 +355,256 @@ def check_version_floor(version: str, ui_pack: bool = True) -> None:
     if not ui_pack:
         return
     bundled = bundled_pack_version()
-    if key <= version_key(bundled):
-        die(f"version {version} is <= the bundled version "
+    bundled_key = version_key(bundled)
+    if key < bundled_key or (key == bundled_key
+                             and not allow_bundled_equal):
+        relation = "<" if allow_bundled_equal else "<="
+        die(f"version {version} is {relation} the bundled version "
             f"{bundled} (WebUI/version.json); it can never "
             "replace the bundle -- refusing to sign/accept")
+
+
+def _validate_published_version(version, source: str) -> str:
+    """A last-published baseline must itself be a plausible,
+    non-replay pack version. A bogus/ancient baseline would
+    silently weaken verify-dist to the fallback relation."""
+    if not valid_version(version) or not sane_version(version):
+        die(f"last-published version from {source} is invalid or "
+            f"implausible: {version!r}; refusing to verify-dist "
+            "against an untrusted baseline")
+    if version_key(version) < version_key(MINIMUM_PACK_VERSION):
+        die(f"last-published version {version} from {source} is "
+            f"below the replay floor {MINIMUM_PACK_VERSION}; "
+            "refusing to verify-dist against an untrusted baseline")
+    return version
+
+
+def _published_from_release_record(path, explicit: bool):
+    """(version, source, manifest_sha256) from a release-record
+    JSON file, or (None, None, None) only when the default
+    record is absent.
+    An explicitly named record that is missing/malformed dies:
+    asking for a source and silently falling back would turn a
+    typo into a weaker check."""
+    path = Path(path)
+    if path.is_symlink():
+        die(f"release record is a symlink; refusing: {path}")
+    if not path.is_file():
+        if explicit:
+            die(f"release record missing: {path}; refusing to "
+                "fall back silently from an explicit source")
+        return None, None, None
+    try:
+        raw = _read_bounded(path, 64 * 1024, "release record")
+    except OSError as e:
+        die(f"cannot read release record {path}: {e}")
+    if b"\\" in raw:
+        die(f"release record contains backslash escapes; "
+            f"refusing: {path}")
+    try:
+        record = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_reject_duplicate_keys)
+    except SystemExit:
+        raise
+    except Exception as e:
+        die(f"release record is not valid JSON ({path}): {e}")
+    if not isinstance(record, dict) \
+            or set(record) != {"version", "manifestSha256"}:
+        die(f'release record must be exactly {{"version": '
+            f'"YYYY.MM.DD-<seq>", "manifestSha256": '
+            f'"<64 lowercase hex>"}}: {path}')
+    digest = record.get("manifestSha256")
+    if not isinstance(digest, str) \
+            or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        die(f"release record manifestSha256 must be 64 lowercase "
+            f"hex chars: {path}")
+    return (_validate_published_version(
+                record.get("version"), f"release record {path}"),
+            f"release record {path}", digest)
+
+
+def _git(repo, *argv):
+    """git subprocess with environment injection scrubbed:
+    GIT_DIR/GIT_WORK_TREE/GIT_CONFIG_* from the caller must not
+    redirect tag discovery to a fake repo, and repo config
+    must not execute helpers (fsmonitor/hooks) during a check."""
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("GIT_")}
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    try:
+        return subprocess.run(
+            ["git", "--no-pager",
+             "-c", "core.fsmonitor=false",
+             "-c", "core.hooksPath=/dev/null",
+             "-C", str(repo), *argv],
+            capture_output=True, text=True, timeout=30, env=env)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        die(f"cannot run git in {repo}: {e}")
+
+
+def _published_from_git_tags(repo):
+    """(version, source, None) from hotupdate-<version> git
+    tags in an explicitly named repo. No such tag dies (no
+    silent fallback: a shallow checkout without fetched tags
+    must not masquerade as "no source"). A prefix-matching but
+    malformed tag also dies -- silently skipping it would
+    lower the baseline. The highest tag must peel to a commit
+    (a tag pointing at a blob/tree is not a release record).
+    Tags carry no manifest hash, so post-publish audit against
+    tags checks version equality only; the release record is
+    the stronger source."""
+    repo = Path(repo)
+    if repo.is_symlink() or not repo.is_dir():
+        die(f"--git-tags-from is not a directory (or is a "
+            f"symlink): {repo}")
+    proc = _git(repo, "tag", "--list", PUBLISHED_TAG_PREFIX + "*")
+    if proc.returncode != 0:
+        die(f"cannot list git tags in {repo}: "
+            f"{proc.stderr.strip() or proc.returncode}")
+    versions = []
+    for tag in proc.stdout.splitlines():
+        tag = tag.strip()
+        if not tag.startswith(PUBLISHED_TAG_PREFIX):
+            continue
+        version = tag[len(PUBLISHED_TAG_PREFIX):]
+        if not valid_version(version):
+            die(f"malformed published tag {tag!r} in {repo}; "
+                "refusing to silently lower the baseline by "
+                "ignoring it")
+        versions.append(version)
+    if not versions:
+        die(f"no {PUBLISHED_TAG_PREFIX}<version> git tags in "
+            f"{repo}; refusing to fall back silently from "
+            "an explicit source")
+    version = max(versions, key=version_key)
+    peel = _git(repo, "rev-parse", "--verify", "--quiet",
+                f"refs/tags/{PUBLISHED_TAG_PREFIX}{version}"
+                "^{commit}")
+    if peel.returncode != 0 or not peel.stdout.strip():
+        die(f"published tag {PUBLISHED_TAG_PREFIX}{version} in "
+            f"{repo} does not peel to a commit; refusing it as "
+            "a release record")
+    return (_validate_published_version(
+                version, f"git tags in {repo}"),
+            f"git tag {PUBLISHED_TAG_PREFIX}{version} in {repo}",
+            None)
+
+
+def resolve_last_published(args):
+    """Last truly published version for verify-dist: the MAX
+    of every available source, so an explicit weaker source
+    can only raise the floor, never bypass the default record.
+
+    Sources: explicit --release-record / --git-tags-from
+    (argparse enforces at most one) and the default release
+    ledger hotupdate/last-published.json. There is deliberately
+    no --last-published-version flag (a typed-in lower version
+    would be a fake-pass entry) and no auto git-tag discovery
+    (a shallow checkout without fetched tags is indistinguishable
+    from "no tags" and would silently fall back). Equal-version
+    records with different manifest hashes die (conflicting
+    release identity).
+    Returns (version|None, source, manifest_sha256|None)."""
+    candidates = []
+    record = getattr(args, "release_record", None)
+    tags_from = getattr(args, "git_tags_from", None)
+    if record:
+        candidates.append(_published_from_release_record(
+            record, explicit=True))
+    elif tags_from:
+        candidates.append(_published_from_git_tags(tags_from))
+    default = _published_from_release_record(
+        RELEASE_RECORD_JSON, explicit=False)
+    if default[0] is not None:
+        # Default record wins ties (its manifest hash is the
+        # stronger identity); append last for max() stability
+        # only after the conflict check below.
+        for version, source, digest in candidates:
+            if version == default[0] and digest is not None \
+                    and default[2] is not None \
+                    and digest != default[2]:
+                die(f"conflicting release records for "
+                    f"{version}: {source} manifestSha256 "
+                    f"{digest} != {default[1]} {default[2]}")
+        candidates.append(default)
+    if not candidates:
+        return None, "no release record source", None
+    return max(candidates, key=lambda c: version_key(c[0]))
+
+
+def _content_digest(entries) -> str:
+    """Aggregate content hash over (path, sha256, size) entries.
+    Domain-separated and order-independent; this is the hash
+    compared when dist version == bundled marker."""
+    h = hashlib.sha256()
+    h.update(b"pedestrian-hotupdate-content-v1\0")
+    for path, digest, size in sorted(entries):
+        h.update(path.encode("utf-8") + b"\0"
+                 + digest.encode("ascii") + b"\0"
+                 + str(size).encode("ascii") + b"\n")
+    return h.hexdigest()
+
+
+def check_bundled_equal_content(manifest, bundled: str) -> None:
+    """dist == bundled marker only passes with identical content.
+
+    The bundle carries exactly the WebUI trio and no parameters,
+    so an equal-version dist must sign exactly that trio with
+    parameters {}, minShell pinned to the current shell, and
+    per-file hashes equal to ../WebUI. Any
+    extra file or parameter is content the bundle does not have
+    at the same version -- same version, different content is
+    precisely the drift this check exists to red on. Actual
+    dist bytes were already hash-verified against the manifest
+    by _verify_files_tree before this runs."""
+    if manifest["version"] != bundled:
+        return
+    if manifest["minShellVersion"] != CURRENT_SHELL_VERSION:
+        die(f"dist version {manifest['version']} equals the "
+            f"bundled marker {bundled} but minShellVersion "
+            f"{manifest['minShellVersion']} != current shell "
+            f"{CURRENT_SHELL_VERSION}; an equal-version pack "
+            "with a different shell floor splits the fleet "
+            "(old shells install it, new shells ignore it) -- "
+            "bump the pack version")
+    if manifest["parameters"]:
+        die(f"dist version {manifest['version']} equals the "
+            f"bundled marker {bundled} but carries parameters "
+            f"{sorted(manifest['parameters'])}; the bundle has "
+            "no parameters at that version (same version, "
+            "different content) -- bump the pack version")
+    manifest_entries = [(f["path"], f["sha256"], f["size"])
+                        for f in manifest["files"]]
+    if {p for p, _d, _s in manifest_entries} != UI_RESOURCE_PATHS:
+        die(f"dist version {manifest['version']} equals the "
+            f"bundled marker {bundled} but its files "
+            f"{sorted(p for p, _d, _s in manifest_entries)} are "
+            f"not exactly the bundled WebUI trio "
+            f"{sorted(UI_RESOURCE_PATHS)} (same version, "
+            "different content) -- bump the pack version")
+    bundled_entries = []
+    for name in sorted(UI_RESOURCE_PATHS):
+        path = BUNDLED_WEBUI_DIR / name
+        if path.is_symlink() or not path.is_file():
+            die(f"bundled WebUI file missing/symlink: {path}; "
+                "cannot hash-check dist == bundled marker")
+        digest, size = _hash_file(path)
+        bundled_entries.append((name, digest, size))
+    dist_digest = _content_digest(manifest_entries)
+    bundled_digest = _content_digest(bundled_entries)
+    if dist_digest != bundled_digest:
+        by_path = {p: (d, s) for p, d, s in manifest_entries}
+        drift = [name for name, digest, size in bundled_entries
+                 if by_path.get(name) != (digest, size)]
+        die(f"dist version {manifest['version']} equals the "
+            f"bundled marker {bundled} but content hash differs "
+            f"(dist {dist_digest} != bundled {bundled_digest}; "
+            f"drifted: {', '.join(drift)}); same version must "
+            "mean same content -- bump the pack version or sync "
+            "the bundled trio")
+    print(f"bundled-equal content hash ok: {dist_digest}")
 
 
 def check_ui_trio(paths, where: str) -> None:
@@ -1418,7 +1699,8 @@ def cmd_pack(args):
 
 
 def _validate_manifest(manifest, allow_model: bool,
-                       allow_future_min_shell: bool = False) -> None:
+                       allow_future_min_shell: bool = False,
+                       allow_bundled_equal: bool = False) -> None:
     """Structural + client-contract validation shared by verify
     and verify-dist (and model_pack verify, which passes no
     future-min-shell allowance): fields, version floor, UI
@@ -1443,7 +1725,9 @@ def _validate_manifest(manifest, allow_model: bool,
     if not sane_version(manifest["version"]):
         die(f"implausible version date (anti-lockout cap): "
             f"{manifest['version']!r}")
-    check_version_floor(manifest["version"], ui_pack=not allow_model)
+    check_version_floor(manifest["version"],
+                        ui_pack=not allow_model,
+                        allow_bundled_equal=allow_bundled_equal)
     if not isinstance(manifest["minShellVersion"], str) \
             or not valid_shell(manifest["minShellVersion"]):
         die(f"invalid minShellVersion: {manifest['minShellVersion']!r}")
@@ -1639,7 +1923,18 @@ def cmd_verify_dist(args):
     Root manifest must be byte-identical to the archive manifest,
     the archive dir name must equal the manifest version, root
     files must hash-match, and nothing else may live in the tree
-    (a seed dropped in dist -- or beside it -- fails here)."""
+    (a seed dropped in dist -- or beside it -- fails here).
+
+    Version relation (Howard 2026-12-21): dist >= bundled
+    marker always. When a last-published source exists (release
+    record / git tag / explicit flag), dist must be strictly
+    greater than that published version. With no source the
+    relation falls back to >= marker, and dist == marker only
+    passes when the signed content hash exactly matches the
+    bundled WebUI trio -- same version, different content reds.
+    --post-publish instead audits the served dist: equal to the
+    recorded version/manifest hash. pack/verify keep the strict
+    > marker rule for new packs."""
     canonical_test_vectors()
     _check_model_flags(args)
     dist = Path(args.dist)
@@ -1663,8 +1958,65 @@ def cmd_verify_dist(args):
     _validate_manifest(
         manifest, args.allow_model,
         allow_future_min_shell=getattr(
-            args, "allow_future_min_shell", False))
+            args, "allow_future_min_shell", False),
+        allow_bundled_equal=True)
     version = manifest["version"]
+    # Model packs have their own version line (see
+    # check_version_floor): no bundled-marker or last-published
+    # UI relation applies to an --allow-model verify-dist.
+    bundled = None if args.allow_model else bundled_pack_version()
+    if args.allow_model:
+        print("version relation: skipped for --allow-model "
+              "(model version line is independent)")
+    else:
+        (last_published, published_source,
+         published_manifest_sha256) = resolve_last_published(args)
+        post_publish = getattr(args, "post_publish", False)
+        if last_published is not None and post_publish:
+            # Audit of the already-served dist: it must BE the
+            # recorded release -- same version and, for a
+            # release record, byte-identical manifest. A lagging
+            # record (dist newer) reds until the record commit
+            # lands; that red is the unfinished release step,
+            # not noise to bypass.
+            if version != last_published:
+                die(f"post-publish audit: dist version {version} "
+                    f"!= last published {last_published} "
+                    f"({published_source}); update the release "
+                    "record after publishing, or investigate "
+                    "which copy is actually served")
+            if published_manifest_sha256 is not None:
+                manifest_sha256 = hashlib.sha256(_read_bounded(
+                    root_manifest, MAX_MANIFEST_BYTES,
+                    "manifest")).hexdigest()
+                if manifest_sha256 != published_manifest_sha256:
+                    die(f"post-publish audit: dist manifest "
+                        f"sha256 {manifest_sha256} != recorded "
+                        f"{published_manifest_sha256} "
+                        f"({published_source}); same version, "
+                        "different served manifest -- refusing")
+            print(f"version relation: post-publish dist "
+                  f"{version} == last published "
+                  f"({published_source}); bundled marker {bundled}")
+        elif last_published is not None:
+            if version_key(version) <= version_key(last_published):
+                die(f"dist version {version} is not greater than "
+                    f"the last published version {last_published} "
+                    f"({published_source}); verify-dist requires "
+                    "a newer dist than the last truly published "
+                    "one -- bump the pack version (re-publishing "
+                    "the same/older version is refused)")
+            print(f"version relation: dist {version} > last "
+                  f"published {last_published} "
+                  f"({published_source}); bundled marker {bundled}")
+        else:
+            print(f"WARNING: no last-published source "
+                  f"({published_source}); fallback version "
+                  f"relation dist {version} >= bundled marker "
+                  f"{bundled}"
+                  + (" with bundled-equal content hash check"
+                     if version == bundled else ""),
+                  file=sys.stderr)
     if args.pubkey:
         pub = _load_pubkey_arg(args)
     else:
@@ -1713,6 +2065,9 @@ def cmd_verify_dist(args):
     print("archive layout:")
     _verify_files_tree(archive, manifest, archive_manifest,
                        allow_placeholder_zip=args.allow_placeholder_zip)
+    # Equal-to-marker content identity, after actual dist bytes
+    # are hash-verified against the signed manifest above.
+    check_bundled_equal_content(manifest, bundled)
     print(f"dist ok: version {version} "
           f"minShell {manifest['minShellVersion']} "
           f"(root + packs/{version}/ byte-identical manifest)")
@@ -1827,6 +2182,27 @@ def main():
                         "newer than " + CURRENT_SHELL_VERSION
                         + " (default: minShell above the current "
                         "shell hard-fails verification)")
+    published = p.add_mutually_exclusive_group()
+    published.add_argument(
+        "--release-record",
+        help='release-record JSON {"version": "YYYY.MM.DD-'
+             '<seq>", "manifestSha256": "<hex>"} naming the '
+             "last truly published version (default: hotupdate/"
+             "last-published.json if present, else fallback "
+             ">= bundled marker with equal-content hash check); "
+             "missing/malformed refuses, never falls back")
+    published.add_argument(
+        "--git-tags-from",
+        help="repo whose hotupdate-<version> git tags name the "
+             "last truly published version (highest wins); "
+             "no such tag refuses, never falls back")
+    p.add_argument(
+        "--post-publish", action="store_true",
+        help="audit the already-served dist instead of a "
+             "release candidate: with a published source, dist "
+             "must equal the recorded version (and manifest "
+             "hash for a release record); without one, the "
+             "fallback >= bundled marker relation applies")
     _add_dangerous_flags(p, verify_side=True)
     p.set_defaults(fn=cmd_verify_dist)
 

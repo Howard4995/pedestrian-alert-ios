@@ -2259,10 +2259,10 @@ final class HotUpdateSession: ObservableObject {
 }
 
 
-// MARK: - Native 視覺主題（全版淺灰底，與 WebUI style.css 同值）
+// MARK: - Native 視覺主題（全版框框灰底，與 WebUI style.css 同值）
 
 /// 原生備援/遮罩/控制 pill 的唯一色票：全版淺灰
-/// #E8E8E6（Howard 定案，與 Web --canvas 同值，
+/// #C8CCCF（Howard 定案，與 Web --canvas 同值，
 /// 氛圍漸層已移除）；語意字色在灰底對比皆 ≥4.5:1
 /// （danger #A83A24 5.19、caution/amber #7C5514
 /// 5.41、次字 #4A4A4F 7.18）。警告語意色只用於
@@ -2270,13 +2270,13 @@ final class HotUpdateSession: ObservableObject {
 /// 凍結 WebUI 的殘留綠色永遠透不出來；疊在 WebUI
 /// 上的 pill 用近不透明填色，同理不透色。
 private enum PedNativeTheme {
-    static let canvas = Color(red: 0.910, green: 0.910, blue: 0.902) // #E8E8E6
-    static let well = Color(red: 0.851, green: 0.851, blue: 0.839) // #D9D9D6
+    static let canvas = Color(red: 0.784, green: 0.800, blue: 0.812) // #C8CCCF
+    static let well = Color(red: 0.784, green: 0.800, blue: 0.812) // #C8CCCF 與 canvas 同色融合
     static let hairline = Color(red: 0.761, green: 0.761, blue: 0.745) // #C2C2BE
     static let ink = Color(red: 0.067, green: 0.067, blue: 0.075) // #111113
     static let ink2 = Color(red: 0.290, green: 0.290, blue: 0.310) // #4A4A4F 對比灰底 7.18:1
     static let amber = Color(red: 0.486, green: 0.333, blue: 0.078) // #7C5514 對比灰底 5.41:1
-    static let glow = Color(red: 0.949, green: 0.788, blue: 0.478) // #F2C97A 主按鈕填色（ink 字）
+    static let buttonTheme = Color(red: 0.153, green: 0.525, blue: 0.933) // #2786EE 按鈕主題色（Howard 定案，ink 字對比 5.15:1）
     static let danger = Color(red: 0.659, green: 0.227, blue: 0.141) // #A83A24 對比灰底 5.19:1
     static let ok = Color(red: 0.184, green: 0.384, blue: 0.271) // #2F6245 對比灰底 5.79:1
     /// 疊在 WebUI 上的近不透明填色（不透出下層警告色假裝狀態）。
@@ -2285,7 +2285,7 @@ private enum PedNativeTheme {
     static let glassPanel = canvas
 }
 
-/// 全版淺灰底（不透明、無漸層）：備援/遮罩/主畫面
+/// 全版框框灰底（不透明、無漸層）：備援/遮罩/主畫面
 /// 共用，凍結 WebUI 一點都透不出來。
 private struct PedNativeAtmosphere: View {
     var body: some View {
@@ -2329,7 +2329,7 @@ private extension View {
     }
 
     /// 膠囊按鈕/pill 底：iOS 26 Liquid Glass
-    /// （Howard 定案），淺灰 tint 融合背景、零白色；
+    /// （Howard 定案），框框灰 tint 融合背景、零白色；
     /// 舊系統降級同色填底、無框無影。
     @ViewBuilder
     func pedNativeCapsule(fill: Color) -> some View {
@@ -2501,7 +2501,7 @@ struct ContentView: View {
     /// 本檔不另存 @State 副本，避免雙份/重建遺失。
     var body: some View {
         ZStack {
-            // 全版淺灰底 #E8E8E6（與 WebUI --canvas
+            // 全版框框灰底 #C8CCCF（與 WebUI --canvas
             // 同值，載入不閃色、無氛圍漸層）
             PedNativeAtmosphere()
             WebUIView(engine: engine,
@@ -2618,7 +2618,7 @@ struct ContentView: View {
             }
         }
         .preferredColorScheme(.light)
-        .tint(PedNativeTheme.amber)
+        .tint(PedNativeTheme.buttonTheme)
         .onAppear {
             // 黑屏 P0：onAppear 不做同步 prepare/
             // hot.onAppear（相機接線/模型派工/熱更新
@@ -3129,24 +3129,26 @@ struct ContentView: View {
         return 12
     }
 
-    private var degradedReasons: [String] {
+    /// 未濾降級清單（安全判定專用）：engine 本體＋
+    /// instant 推導去重排序，定案不顯示五項與
+    /// instant 替身都在內——fallbackBannerColor 等
+    /// 安全判定讀此清單，不因顯示濾除假綠。
+    private var degradedReasonsUnfiltered: [String] {
         // 盲區理由只在偵測中成立：停機後引擎殘留的盲區降級
         // （角度太直/左右視野不足等）不得繼續顯示，否則未
         // 偵測畫面殘留與當下無關的降級理由。
         let engineReasons = engine.isRunning
             ? engine.degradedReasons
             : engine.degradedReasons.filter { !$0.contains("盲區") }
-        // Howard 定案不顯示的降級項：不列文案、不計數
-        // （pill/sheet/VO/備援同源此清單；安全判定不讀它）。
-        let hiddenNeedles = ["音量為 0", "警告聲聽不到",
-            "幾何與深度不一致", "框底裁切", "落差",
-            "障礙物過多"]
+        return Self.dedupSortedDegraded(
+            engineReasons + instantDegradedReasons)
+    }
+
+    private static func dedupSortedDegraded(
+        _ reasons: [String]) -> [String] {
         var seen = Set<String>()
         var unique: [String] = []
-        for reason in engineReasons + instantDegradedReasons
-        where !hiddenNeedles.contains(where: {
-            reason.contains($0)
-        }) {
+        for reason in reasons {
             let normalized = reason
                 .split(whereSeparator: { $0.isWhitespace })
                 .joined(separator: " ")
@@ -3162,6 +3164,35 @@ struct ContentView: View {
             let rb = Self.degradedSeverityRank(b.element)
             return ra != rb ? ra < rb : a.offset < b.offset
         }.map(\.element)
+    }
+
+    /// 顯示用降級清單（pill/sheet/備援同源）：單一
+    /// predicate 切段濾定案不顯示五項（含飽和變體，
+    /// 落差針修正為「落差」涵蓋原文「落差偵測無法
+    /// 評估」），不列文案、不計數。instant 泛稱替身
+    /// 「警告聲音不可用」不進顯示：成因音量0 直接
+    /// 丟（VO 短句另播）、成因可見（音量過低等）以
+    /// 原文顯示且與 engine 本體去重只計一項、成因
+    /// 未明才保留泛稱。安全判定不讀此清單。
+    private var degradedReasons: [String] {
+        var display: [String] = []
+        for reason in degradedReasonsUnfiltered {
+            if reason == "警告聲音不可用",
+               let specific = engine.soundDegradationReason {
+                let visibleSpecific = HiddenDegradedDisplay
+                    .visibleText(specific)
+                if !visibleSpecific.isEmpty {
+                    display.append(visibleSpecific)
+                }
+                continue
+            }
+            let visible = HiddenDegradedDisplay
+                .visibleText(reason)
+            if !visible.isEmpty {
+                display.append(visible)
+            }
+        }
+        return Self.dedupSortedDegraded(display)
     }
 
     private var instantDegradedReasons: [String] {
@@ -3471,7 +3502,7 @@ struct ContentView: View {
                     .font(.headline)
                     .foregroundStyle(PedNativeTheme.ink)
             }
-            .tint(PedNativeTheme.amber)
+            .tint(PedNativeTheme.buttonTheme)
             .frame(minHeight: 44)
             .accessibilityHint(engine.pipEnabled
                 ? "關閉後解除武裝並收起浮窗（收起完成前 anchor 暫留畫面）；背景或鎖屏續跑中關閉即暫停偵測，之後切背景或鎖屏偵測暫停且無浮窗。關閉狀態會保存"
@@ -3564,7 +3595,7 @@ struct ContentView: View {
                     .font(.headline)
                     .foregroundStyle(PedNativeTheme.ink)
             }
-            .tint(PedNativeTheme.amber)
+            .tint(PedNativeTheme.buttonTheme)
             .frame(minHeight: 44)
             .accessibilityHint(engine.arWallEnabled
                 ? "關閉後下次啟動偵測恢復 YOLO 與深度偵測"
@@ -3627,7 +3658,7 @@ struct ContentView: View {
                     .font(.headline)
                     .foregroundStyle(PedNativeTheme.ink)
             }
-            .tint(PedNativeTheme.amber)
+            .tint(PedNativeTheme.buttonTheme)
             .frame(minHeight: 44)
             .accessibilityHint(autoSpeedDescription)
             longDisclosure(fold: foldDisclosure) {
@@ -3708,7 +3739,7 @@ struct ContentView: View {
                     .font(.headline)
                     .foregroundStyle(PedNativeTheme.ink)
             }
-            .tint(PedNativeTheme.amber)
+            .tint(PedNativeTheme.buttonTheme)
             .frame(minHeight: 44)
             .accessibilityHint(engine.roadAheadEnabled ? "目前開啟；關閉後立即停止查詢並清除快取，不再送出座標，雷達顯示維持 6 公尺，障礙偵測上限仍為 6 公尺。" : "僅地圖提示：雷達顯示擴大至 10 公尺時障礙偵測上限仍為 6 公尺，6 到 10 公尺未偵測。開啟後偵測期間會反覆查詢（移動時約每 9–15 公尺或數秒至十餘秒一次，靜止較少）：查詢座標四捨五入到小數 5 位（約 1.1 公尺），移動中可能沿行進方向前移最多 10 公尺，送至 Overpass 伺服器（主站 overpass-api.de 或備援站 overpass.kumi.systems，資料來自 OpenStreetMap），不附帳號或裝置 ID、不送也不保存 cookie。伺服器會看到你的 IP 位址與 User-Agent（PedestrianAlert/〈App 版號〉 (personal)，只含 App 名稱與版號），並可能依其政策記錄查詢座標與時間；多次查詢的記錄可拼出約略移動軌跡，App 無法控制該記錄。座標與地圖快取僅保留於記憶體，App 不在本機儲存座標歷史，關閉本開關或停止偵測即停止查詢並清除座標與快取；車路診斷僅保留於記憶體、不落盤，其他診斷 log 本機保留 7 天，可於診斷面板清除。本開關預設關、狀態會保存，下次開啟 App 仍保持，啟動偵測即依開關定位並查詢，不會每次再問；清除已存設定會重置為關。")
             Text(roadAheadStatusText)
@@ -4022,14 +4053,29 @@ struct ContentView: View {
         return "⚙控制›"
     }
 
-    /// VO 全真相：降級全部原因＋roadPillText.fullText
-    /// ＋pipStatusText＋idle 持久開關＋sheet 意圖
-    /// （與 sheet 同源同數，不隨視覺分級縮減）。
+    /// VO 全真相：可見降級全部原因（與 sheet 同源
+    /// 同數，不隨視覺分級縮減）＋定案不顯示五項的
+    /// VO 短句（視覺不列、VO 不可全刪，幾何除外）
+    /// ＋roadPillText.fullText＋pipStatusText＋idle
+    /// 持久開關＋sheet 意圖。
     private var controlPillAccessibilityLabel: String {
+        var shorts = engine.voiceOverHiddenShortSentences
+        // publish 前 instant 空窗：音量0 替身已不進
+        // 顯示，VO 短句仍須在（engine 本體未含時補）。
+        if let specific = engine.soundDegradationReason,
+           HiddenDegradedDisplay.visibleText(specific).isEmpty,
+           !shorts.contains(where: { $0.contains("音量為0") }) {
+            shorts.insert(
+                "音量為0，警告聲聽不到，請調高音量", at: 0)
+        }
         let degraded = degradedReasons.isEmpty
-            ? "目前無降級原因（不代表前方安全）"
+            ? (shorts.isEmpty
+                ? "目前無降級原因（不代表前方安全）"
+                : shorts.joined(separator: "。"))
             : "降級原因全部 \(degradedReasons.count) 項："
                 + degradedReasons.joined(separator: "；")
+                + (shorts.isEmpty ? ""
+                    : "。" + shorts.joined(separator: "。"))
         var label = "原生控制。\(degraded)。"
             + engine.roadPillText.fullText + "。"
             + engine.pipStatusText
@@ -4227,7 +4273,7 @@ struct ContentView: View {
         }
         .presentationDetents([.medium, .large])
         .preferredColorScheme(.light)
-        .tint(PedNativeTheme.amber)
+        .tint(PedNativeTheme.buttonTheme)
         .onAppear { refreshModelStatusLines() }
         .onChange(of: engine.isRunning) { _, _ in
             refreshModelStatusLines()
@@ -4753,10 +4799,10 @@ struct ContentView: View {
         .foregroundStyle(engine.isRunning
             ? PedNativeTheme.canvas : PedNativeTheme.ink)
         // 緊急停止鈕不要任何玻璃效果（Howard 定案）：
-        // 實色填底（停止=紅、啟動=黃），不用
+        // 實色填底（停止=紅、啟動=主題藍 #2786EE），不用
         // .glassEffect/.buttonStyle(.glass)/.glassProminent。
         .background(engine.isRunning
-            ? PedNativeTheme.danger : PedNativeTheme.glow)
+            ? PedNativeTheme.danger : PedNativeTheme.buttonTheme)
         .clipShape(Capsule())
         .accessibilityLabel(engine.isRunning ? "停止偵測" : "啟動鏡頭開始偵測")
         .accessibilityHint(engine.isRunning
@@ -4785,7 +4831,7 @@ struct ContentView: View {
                         .foregroundStyle(PedNativeTheme.ink)
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text(engine.state.bannerText)
+                    Text(fallbackBannerText)
                         .font(.title3.weight(.semibold))
                         .foregroundStyle(PedNativeTheme.ink)
                         .multilineTextAlignment(.center)
@@ -4803,7 +4849,7 @@ struct ContentView: View {
                                     fallbackBannerColor.opacity(0.45),
                                     lineWidth: 1)
                         }
-                        .accessibilityLabel("目前狀態：\(engine.state.bannerText)\(roadAccessibilitySuffix)")
+                        .accessibilityLabel("目前狀態：\(fallbackBannerText)\(roadAccessibilitySuffix)")
                     Text(engine.isRunning
                          ? "\(sceneCoverReason)期間畫面不可信；偵測尚未驗證新鮮結果前，請先停下，不要靠畫面判斷前方是否安全。"
                          : "\(sceneCoverReason)，偵測已停止且不會自動恢復，目前沒有在保護你。回到 App 後請重新啟動鏡頭，啟動後等待第一幀結果前同樣無法確認前方是否安全。")
@@ -4877,7 +4923,7 @@ struct ContentView: View {
                     Text("⚠ 介面未就緒")
                         .font(.title.weight(.bold))
                         .foregroundStyle(PedNativeTheme.ink)
-                    Text(engine.state.bannerText)
+                    Text(fallbackBannerText)
                         .font(.title3.weight(.semibold))
                         .foregroundStyle(PedNativeTheme.ink)
                         .multilineTextAlignment(.center)
@@ -4895,7 +4941,7 @@ struct ContentView: View {
                                     fallbackBannerColor.opacity(0.45),
                                     lineWidth: 1)
                         }
-                        .accessibilityLabel("目前狀態：\(engine.state.bannerText)\(roadAccessibilitySuffix)")
+                        .accessibilityLabel("目前狀態：\(fallbackBannerText)\(roadAccessibilitySuffix)")
                     // 最近障礙只在偵測中且結果新鮮時顯示：
                     // stale（>1.2 秒未更新，watchdog 旗標或
                     // 當下年齡任一判定）或未偵測時，nearest
@@ -4926,8 +4972,8 @@ struct ContentView: View {
                                     .fixedSize(horizontal: false,
                                                vertical: true)
                             }
-                            if !engine.state.nearestSub.isEmpty {
-                                Text(engine.state.nearestSub)
+                            if !fallbackNearestSubText.isEmpty {
+                                Text(fallbackNearestSubText)
                                     .font(.subheadline)
                                     .foregroundStyle(PedNativeTheme.ink2)
                                     .multilineTextAlignment(.center)
@@ -5178,6 +5224,21 @@ struct ContentView: View {
         .onChange(of: webDiag.lines.last) { _, _ in logCopied = false }
     }
 
+    /// 備援/遮罩顯示防禦濾：banner/nearestSub 顯示前
+    /// 切段濾定案不顯示五項（原生組裝點已濾，此為
+    /// 殘留/舊狀態防禦）；濾後空 banner 給泛稱、
+    /// nearestSub 不顯示。安全判定不讀此文案。
+    private var fallbackBannerText: String {
+        let visible = HiddenDegradedDisplay
+            .visibleText(engine.state.bannerText)
+        return visible.isEmpty
+            ? "⚠ 無法確認前方是否安全" : visible
+    }
+    private var fallbackNearestSubText: String {
+        HiddenDegradedDisplay
+            .visibleText(engine.state.nearestSub)
+    }
+
     /// 備援橫幅色只由原生等級決定；clear 且閘門未開不給綠（fail-closed）。
     /// clear 但已有即時降級理由（設定剛關通道/靜音等、publish 未跟上）
     /// 亦不給綠，避免過期綠。
@@ -5186,11 +5247,13 @@ struct ContentView: View {
         case .danger: return PedNativeTheme.danger
         case .caution, .degraded: return PedNativeTheme.amber
         case .clear:
-            // stateStale 明示不給綠（degradedReasons 亦含凍結
-            // 理由，雙重把關，watchdog 翻旗標即降級）；閘門
-            // 未開/有降級理由時以 amber 警告色呈現，不給綠。
+            // stateStale 明示不給綠（未濾清單亦含凍結
+            // 理由，雙重把關，watchdog 翻旗標即降級）；
+            // 安全判定讀未濾來源：定案不顯示五項/instant
+            // 替身雖不進顯示，仍擋綠不假綠。閘門未開/
+            // 有降級理由時以 amber 警告色呈現，不給綠。
             return engine.state.gateReady && !stateStale
-                && degradedReasons.isEmpty
+                && degradedReasonsUnfiltered.isEmpty
                 ? PedNativeTheme.ok
                 : PedNativeTheme.amber
         case .notReady: return PedNativeTheme.ink2

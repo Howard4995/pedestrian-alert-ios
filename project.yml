@@ -162,11 +162,11 @@ targets:
         UIDeviceFamily:
           - 1
         # Launch 不再全黑（F4）：介面為 Q1 全版淺灰底
-        # #E8E8E6 且 ContentView 強制 .light；此處明示
+        # #C8CCCF 且 ContentView 強制 .light；此處明示
         # UIUserInterfaceStyle=Light，讓空 UILaunchScreen
         # 在系統深色模式亦以淺色（白）底呈現、不落黑底，
         # 與灰底內容同色系且可區分（launch 白、內容灰）。
-        # 精確 #E8E8E6 launch 底色需 asset catalog 色票
+        # 精確 #C8CCCF launch 底色需 asset catalog 色票
         # 供 UILaunchScreen.UIColorName 引用，現行
         # Assets.xcassets 無色票，不假稱已精確同色。
         # 須與 App/Info.plist 片段逐值一致。

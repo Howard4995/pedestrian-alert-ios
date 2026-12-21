@@ -48,7 +48,7 @@ import UIKit
 /// HotUpdateSession——兩者建構含 UserDefaults 讀取、
 /// 觀察者註冊、熱更新試啟動檔案 IO 等主執行緒工作，
 /// 不得堵在首幀呈現之前（全黑閃退判別）。首幀先呈現
-/// 淺灰 shell「啟動中」，sleep 80ms 讓首幀真的上屏後
+/// 框框灰 shell「啟動中」，sleep 80ms 讓首幀真的上屏後
 /// 才 activate 建構兩者並切 ContentView。試啟動檢查
 /// 語意保留：activate 內建 session 後立即
 /// beginLaunchTrialCheckEarly，仍在 ContentView/
@@ -63,7 +63,7 @@ import UIKit
 @main
 @MainActor   // WarningEngine 為 @MainActor，activate 建構須在主執行緒隔離內
 struct PedestrianApp: App {
-    /// Shell-gate：activate 前皆 nil，只呈現淺灰 shell。
+    /// Shell-gate：activate 前皆 nil，只呈現框框灰 shell。
     /// 以 @State 持有 optional 參考（非 @StateObject，
     /// 因建構延後至首幀後）；ContentView 以
     /// @EnvironmentObject 訂閱兩者 @Published，本檔
@@ -83,7 +83,7 @@ struct PedestrianApp: App {
     }
 
     /// 首幀 shell 呈現後啟用（once）：sleep 80ms 讓
-    /// 淺灰 shell 真的上屏，再建 session（試啟動檢查
+    /// 框框灰 shell 真的上屏，再建 session（試啟動檢查
     /// 在 ContentView/WebView 之前，語意同舊 init 路徑）
     /// 與 engine，成對賦值切換至 ContentView。task 被
     /// 取消（視窗拆除）時重置 once 旗標，重掛載可重跑，
@@ -105,12 +105,12 @@ struct PedestrianApp: App {
         engine = newEngine
     }
 
-    /// 淺灰 shell（首幀）：#E8E8E6 與 ContentView
+    /// 框框灰 shell（首幀）：#C8CCCF 與 ContentView
     /// PedNativeTheme.canvas/Web --canvas 同值，冷啟動
     /// 應見淺灰「啟動中」，全黑即首幀前閃退/未呈現。
     private var launchShell: some View {
         ZStack {
-            Color(red: 0.910, green: 0.910, blue: 0.902)
+            Color(red: 0.784, green: 0.800, blue: 0.812)
                 .ignoresSafeArea()
             Text("啟動中")
                 .font(.body)
@@ -131,12 +131,12 @@ struct PedestrianApp: App {
                     launchShell
                 }
             }
-            // 原生淺灰底 #E8E8E6（與 ContentView
+            // 原生框框灰底 #C8CCCF（與 ContentView
             // PedNativeTheme.canvas/Web --canvas
             // 同值）：首幀非黑判別——冷啟動應見淺灰，
             // 全黑即首幀前閃退/未呈現（v1.42）。
-            .background(Color(red: 0.910, green: 0.910,
-                              blue: 0.902))
+            .background(Color(red: 0.784, green: 0.800,
+                              blue: 0.812))
             // task 綁外層 Group（跨 shell→ContentView
             // 切換不拆除重跑）；activate 內 once 把關。
             .task {

@@ -153,7 +153,7 @@ struct WarningState {
     var nearestArrow: String = "—"
     var nearestTitle: String = "尚未開始"
     var nearestDistance: String = ""
-    var nearestSub: String = "樓梯、坑洞、三角錐、玻璃門認不出；柱子靠深度補，細桿遠距可能漏"
+    var nearestSub: String = "未偵測，不會警告。按下方啟動鏡頭。"
     var gateReady: Bool = false
     var modeLabel: String = "待機"
 
@@ -411,6 +411,106 @@ enum DegradedReasonClassifier {
                         blocksDirection: true)
         }
         return builder.sorted
+    }
+}
+
+/// Howard 定案不顯示不計數的降級項（顯示層單一
+/// predicate，ContentView/PiP/VO 共用，JS 鏡像
+/// bridge.js hiddenDegradedSegment）：聲音0、幾何與
+/// 深度不一致、框底裁切、落差無法評估、障礙物過多
+/// （含飽和變體文案：寬塊被拒/近距深度飽和/障礙
+/// 飽和短詞）。只濾顯示組裝點——degraded/
+/// directionBlocked/DTO 本體與安全閘門判斷一律讀
+/// 未濾來源，不因不顯示而放行或假綠。音量過低
+/// （非 0）不在針內，照常顯示計數。
+enum HiddenDegradedDisplay {
+    static let needles = ["音量為 0", "警告聲聽不到",
+        "幾何與深度不一致", "框底裁切", "落差",
+        "障礙物過多", "前方寬塊阻擋被拒絕判讀",
+        "近距深度飽和", "障礙飽和", "部分可能未列入"]
+
+    static func isHiddenSegment(_ segment: String) -> Bool {
+        needles.contains { segment.contains($0) }
+    }
+
+    /// 切段濾：以 ·/；/; 切段，隱藏段移除、其餘段
+    /// 保留（混合文案不整條吞掉）；無隱藏段原樣回傳。
+    static func visibleText(_ text: String) -> String {
+        let segments = text
+            .split(whereSeparator: { "·；;".contains($0) })
+            .map {
+                $0.trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+            }
+            .filter { !$0.isEmpty }
+        guard segments.contains(where: isHiddenSegment)
+        else { return text }
+        let kept = segments.filter { !isHiddenSegment($0) }
+        return kept.joined(
+            separator: text.contains("·") ? " · " : "；")
+    }
+
+    static func visibleTexts(_ texts: [String]) -> [String] {
+        texts.map(visibleText).filter { !$0.isEmpty }
+    }
+
+    /// VO 短句類別（視覺不顯示、VO 不可全刪）：
+    /// 幾何不一致無短句（刪除不替代）；其餘四類各
+    /// 一短句。類別集合供播報 key 用——同類文案
+    /// 變體互換不重播，首次出現才播。
+    enum VoiceOverCategory: String, CaseIterable {
+        case volumeZero, boxBottomClipped, dropOff, saturated
+    }
+
+    static func voiceOverCategories(
+        texts: [String], boxBottomClipped: Bool)
+        -> Set<VoiceOverCategory> {
+        var out: Set<VoiceOverCategory> = []
+        for text in texts {
+            if text.contains("音量為 0")
+                || text.contains("警告聲聽不到") {
+                out.insert(.volumeZero)
+            }
+            if text.contains("框底裁切") {
+                out.insert(.boxBottomClipped)
+            }
+            if text.contains("落差") {
+                out.insert(.dropOff)
+            }
+            if text.contains("障礙物過多")
+                || text.contains("前方寬塊阻擋被拒絕判讀")
+                || text.contains("近距深度飽和")
+                || text.contains("障礙飽和")
+                || text.contains("部分可能未列入") {
+                out.insert(.saturated)
+            }
+        }
+        if boxBottomClipped {
+            out.insert(.boxBottomClipped)
+        }
+        return out
+    }
+
+    /// VO 短句（固定順序去重）：框底已顯示太近盲區
+    /// 時不重複「已很近」。
+    static func voiceOverShortSentences(
+        categories: Set<VoiceOverCategory>,
+        alreadyTooCloseBlind: Bool) -> [String] {
+        var out: [String] = []
+        if categories.contains(.volumeZero) {
+            out.append("音量為0，警告聲聽不到，請調高音量")
+        }
+        if categories.contains(.boxBottomClipped),
+           !alreadyTooCloseBlind {
+            out.append("已很近，距離可能更近")
+        }
+        if categories.contains(.dropOff) {
+            out.append("落差可能漏檢，不給閃避方向，請停下確認地面")
+        }
+        if categories.contains(.saturated) {
+            out.append("可能還有未列入障礙，不給閃避方向，請停下確認")
+        }
+        return out
     }
 }
 
@@ -783,24 +883,59 @@ final class WarningEngine: ObservableObject {
             + "（no-green 模式），警告照常；"
             + "請提高手機或修正高度設定"
     }
-    /// VoiceOver 全文（Q5 原生側）：橫幅＋降級全部
-    /// 項目＋擋方向項目。與 JS live region 協調：
-    /// WebUI 顯示時 JS 負責播報、原生只在
-    /// degraded 集合變化時播（見
+    /// 顯示中最近障礙 src 含框底裁切（publish 每幀
+    /// 更新、傾角暫停/未就緒清）：視覺 sub 已濾掉
+    /// 術語，VO 短句靠此旗標，不從顯示文案反推。
+    private var nearestSrcBoxBottomClipped = false
+    /// VO 隱藏項短句類別（未濾 degraded/direction
+    /// 本體推導＋框底旗標；幾何不一致無類別不播）。
+    private var voiceOverHiddenCategories:
+        Set<HiddenDegradedDisplay.VoiceOverCategory> {
+        HiddenDegradedDisplay.voiceOverCategories(
+            texts: degradedReasons + directionBlockedReasons,
+            boxBottomClipped: nearestSrcBoxBottomClipped)
+    }
+    /// VO 隱藏項短句（ContentView pill VO 共用）：
+    /// 已顯示太近盲區時框底短句不重複。
+    var voiceOverHiddenShortSentences: [String] {
+        HiddenDegradedDisplay.voiceOverShortSentences(
+            categories: voiceOverHiddenCategories,
+            alreadyTooCloseBlind:
+                state.nearestDistance.contains("太近")
+                || state.nearestSub.contains("太近"))
+    }
+    /// VoiceOver 全文（Q5 原生側）：橫幅＋可見降級
+    /// 項目＋擋方向可見短詞；定案不顯示五項不進
+    /// 全文，改短句（音量0/框底/落差/過多，幾何
+    /// 刪除不替代）。與 JS live region 協調：WebUI
+    /// 顯示時 JS 負責播報、原生只在濾後集合或短句
+    /// 類別首次出現時播（見
     /// noteAccessibilityDegradedState），不逐幀轟炸。
     var accessibilityText: String {
-        var parts = [state.bannerText]
-        if !degradedReasonItems.isEmpty {
+        let banner = HiddenDegradedDisplay
+            .visibleText(state.bannerText)
+        var parts = [banner.isEmpty
+            ? "⚠ 無法確認前方是否安全" : banner]
+        let visibleDegraded = HiddenDegradedDisplay
+            .visibleTexts(degradedReasonItems.map(\.text))
+        if !visibleDegraded.isEmpty {
             parts.append("降級原因："
-                + degradedReasonItems.map(\.text)
-                    .joined(separator: "；"))
+                + visibleDegraded.joined(separator: "；"))
         }
+        parts += voiceOverHiddenShortSentences
         let blocked = directionBlockedItems
-        if !blocked.isEmpty {
+        let visibleBlockedShorts = HiddenDegradedDisplay
+            .visibleTexts(blocked.map(\.short))
+        if !visibleBlockedShorts.isEmpty {
             parts.append("不給閃避方向："
-                + blocked.map(\.short)
-                    .joined(separator: "、")
+                + visibleBlockedShorts.joined(separator: "、")
                 + "，請停下確認")
+        } else if !blocked.isEmpty,
+                  !voiceOverHiddenCategories.contains(.dropOff),
+                  !voiceOverHiddenCategories.contains(.saturated) {
+            // 擋方向只剩隱藏項且短句未涵蓋不給方向
+            // 語意時，泛稱補上（不露隱藏項名稱）。
+            parts.append("不給閃避方向，請停下確認")
         }
         if noGreenMode {
             parts.append("目前高度無法覆蓋6公尺，"
@@ -808,31 +943,51 @@ final class WarningEngine: ObservableObject {
         }
         return parts.joined(separator: "。")
     }
-    private var lastAnnouncedDegradedKey: String?
+    private var lastAnnouncedVisibleDegradedKey: String?
+    private var lastAnnouncedVoiceOverCategories:
+        Set<HiddenDegradedDisplay.VoiceOverCategory> = []
     private var lastCoverageShadowKey: String?
     private var degradedRecoveryPendingSince: Date?
-    /// VO 播報節流（Q5）：首次進入降級不節流立即
-    /// 播、重複集合合併不重播、恢復須穩定 0.8 秒
-    /// 才播（防閃爍誤報恢復）。JS live region 同時
-    /// 存在時以 id 集合為鍵，兩邊播同一集合變化；
-    /// 原生不播逐幀文案變化（距離數字等）。
+    /// VO 播報節流（Q5）：播報 key 用濾後集合
+    /// （可見降級 id）＋短句類別——隱藏項文案變體
+    /// 互換/消失不觸發泛播報，短句類別首次出現
+    /// 才播；首次進入降級不節流立即播、重複集合
+    /// 合併不重播、恢復（濾後集合與類別皆空）須
+    /// 穩定 0.8 秒才播（防閃爍誤報恢復）。原生不播
+    /// 逐幀文案變化（距離數字等）。
     private func noteAccessibilityDegradedState() {
-        let key = degradedReasonItems.map(\.id.rawValue)
+        let visibleKey = degradedReasonItems
+            .filter {
+                !HiddenDegradedDisplay
+                    .visibleText($0.text).isEmpty
+            }
+            .map(\.id.rawValue)
             .joined(separator: ",")
-        if !key.isEmpty {
+        let categories = voiceOverHiddenCategories
+        if !visibleKey.isEmpty || !categories.isEmpty {
             degradedRecoveryPendingSince = nil
-            guard key != lastAnnouncedDegradedKey else {
+            let newCategoryAppeared = !categories
+                .isSubset(of: lastAnnouncedVoiceOverCategories)
+            guard visibleKey
+                    != lastAnnouncedVisibleDegradedKey
+                    || newCategoryAppeared else {
+                // 隱藏項消失/變體互換：更新類別基準
+                // （再出現時視為首次），不泛播報。
+                lastAnnouncedVoiceOverCategories = categories
                 return
             }
-            lastAnnouncedDegradedKey = key
+            lastAnnouncedVisibleDegradedKey = visibleKey
+            lastAnnouncedVoiceOverCategories = categories
             UIAccessibility.post(
                 notification: .announcement,
                 argument: accessibilityText)
-        } else if lastAnnouncedDegradedKey != nil {
+        } else if lastAnnouncedVisibleDegradedKey != nil
+                    || !lastAnnouncedVoiceOverCategories.isEmpty {
             let now = Date()
             if let since = degradedRecoveryPendingSince {
                 if now.timeIntervalSince(since) >= 0.8 {
-                    lastAnnouncedDegradedKey = nil
+                    lastAnnouncedVisibleDegradedKey = nil
+                    lastAnnouncedVoiceOverCategories = []
                     degradedRecoveryPendingSince = nil
                     UIAccessibility.post(
                         notification: .announcement,
@@ -951,6 +1106,12 @@ final class WarningEngine: ObservableObject {
         isRunning && motionReady && motionAgeSeconds() < 1
     }
     var soundChannelReady: Bool { soundOn && sound.isReady }
+    /// 聲音通道實際降級原因（ContentView instant
+    /// 替身判定用：音量0 替身不進顯示、音量過低
+    /// 以原文顯示計數，不與泛稱替身重複計）。
+    var soundDegradationReason: String? {
+        sound.degradationReason
+    }
     var vibrationChannelReady: Bool { vibrationOn && haptics.isReady }
     var cameraReady: Bool {
         // 第5輪整合：併入 CameraSession readiness（合格首幀
@@ -3861,9 +4022,18 @@ final class WarningEngine: ObservableObject {
                     self.state.level = .degraded
                     self.state.bannerText = "⚠ 偵測中，但警告聲音不可用，仍請自己看路"
                 }
+                // 音量0 定案不顯示：nearestSub 只 append
+                // 可見段（音量過低照顯示）；degradedReasons
+                // 本體照進，安全判定/VO 短句讀未濾來源。
+                let visibleReason = HiddenDegradedDisplay
+                    .visibleText(reason)
                 if self.state.level >= .degraded,
+                   !visibleReason.isEmpty,
                    !self.state.nearestSub.contains("警告聲音") {
-                    self.state.nearestSub = [self.state.nearestSub, reason]
+                    self.state.nearestSub = [
+                        HiddenDegradedDisplay
+                            .visibleText(self.state.nearestSub),
+                        visibleReason]
                         .filter { !$0.isEmpty }.joined(separator: " · ")
                 }
                 if !self.degradedReasons.contains(reason) {
@@ -5360,10 +5530,21 @@ final class WarningEngine: ObservableObject {
         case .clear: level = .clear
         case .degraded, .notReady: level = .degraded
         }
-        var text = state.bannerText
-        if !degradedReasons.isEmpty, state.level >= .caution {
-            // 警告橫幅本身不含降級清單，浮窗小窗須一併揭露。
-            text += "（降級：" + degradedReasons.joined(separator: "、") + "）"
+        let visibleBanner = HiddenDegradedDisplay
+            .visibleText(state.bannerText)
+        var text = visibleBanner.isEmpty
+            ? "⚠ 無法確認前方是否安全" : visibleBanner
+        if state.level >= .caution {
+            // 警告橫幅本身不含降級清單，浮窗小窗須一併
+            // 揭露；定案不顯示五項 joined 前濾，濾後
+            // 空則不加括號（等級/閘門讀未濾本體不變）。
+            let visibleDegraded = HiddenDegradedDisplay
+                .visibleTexts(degradedReasons)
+            if !visibleDegraded.isEmpty {
+                text += "（降級："
+                    + visibleDegraded.joined(separator: "、")
+                    + "）"
+            }
         }
         if !isRunning {
             // 偵測已停/暫停：舊 clear/caution/danger 一律
@@ -9873,6 +10054,7 @@ final class WarningEngine: ObservableObject {
                 directionBlocked: degradedReasonItems)
             sideWalls = SideWallDetector.Pair()
             warnTargetId = nil; nearestId = nil
+            nearestSrcBoxBottomClipped = false
             state = WarningState(level: .degraded,
                                  bannerText: "⚠ \(reason)，無法確認前方是否安全",
                                  nearestArrow: "?",
@@ -9930,6 +10112,11 @@ final class WarningEngine: ObservableObject {
 
         warnTargetId = warnTarget?.id
         nearestId = nearest?.id
+        // VO 框底短句旗標：顯示中目標（warn/side/
+        // nearest 優先序同 sub 組裝）src 含框底裁切。
+        nearestSrcBoxBottomClipped =
+            (warnTarget ?? sideTarget ?? nearest)?
+                .srcText.contains("框底裁切") ?? false
         var degraded: [String] = []
         // 擋方向的降級（第5輪P1 degraded仍給方向）：幾何/
         // 掃描/姿態不可信時方向一律 stop；未校準亦擋方向
@@ -10252,11 +10439,25 @@ final class WarningEngine: ObservableObject {
         // 分支（side caution 等）遺漏。等級不因
         // 降級掩蓋警告，聲震不變。
         func composeSub(_ parts: [String]) -> String {
-            var out = parts.filter { !$0.isEmpty }
-            if !directionBlocked.isEmpty {
-                let visibleBlocked = directionBlocked.filter {
-                    !$0.contains("障礙物過多")
+            // Howard 定案不顯示五項：parts 切段濾
+            // （srcText 幾何/框底段移除、其他段保留），
+            // directionBlocked 全濾（落差/過多/飽和
+            // 變體不露名，只留泛稱不給閃避方向）；
+            // 安全判定讀未濾 directionBlocked/degraded
+            // 本體，不因顯示濾除放行。
+            var out = parts
+                .map(HiddenDegradedDisplay.visibleText)
+                .flatMap {
+                    $0.split(whereSeparator: { "·；;".contains($0) })
+                        .map {
+                            $0.trimmingCharacters(
+                                in: .whitespacesAndNewlines)
+                        }
                 }
+                .filter { !$0.isEmpty }
+            if !directionBlocked.isEmpty {
+                let visibleBlocked = HiddenDegradedDisplay
+                    .visibleTexts(directionBlocked)
                 let text = (visibleBlocked.isEmpty
                     ? "不給閃避方向"
                     : visibleBlocked.joined(separator: "、")
@@ -10265,17 +10466,11 @@ final class WarningEngine: ObservableObject {
                     $0.contains("不給閃避方向")
                 }) { out.append(text) }
             }
-            // Howard：廢話不要。降級理由全文不進 sub，
-            // 只給可見項數；詳情在設定 sheet。定案不顯示
-            // 項（音量0/幾何深度不一致/框底裁切/落差無法
-            // 評估/障礙物過多）不計數。
-            let hiddenNeedles = ["音量為 0", "警告聲聽不到",
-                "幾何與深度不一致", "框底裁切", "落差",
-                "障礙物過多"]
-            let visibleCount = degraded.filter { reason in
-                !hiddenNeedles.contains(where: {
-                    reason.contains($0)
-                })
+            // 降級理由全文不進 sub，只給可見項數；
+            // 詳情在設定 sheet。定案不顯示項不計數
+            // （單一 predicate，含飽和變體）。
+            let visibleCount = degraded.filter {
+                !HiddenDegradedDisplay.visibleText($0).isEmpty
             }.count
             if visibleCount > 0,
                !out.contains(where: {
@@ -10392,7 +10587,13 @@ final class WarningEngine: ObservableObject {
             }
             if soundOn, Date() >= mutedUntil,
                let reason = sound.degradationReason {
-                subParts.append(reason)
+                // 音量0 不進顯示（composeSub 亦切段濾，
+                // 雙重把關）；音量過低照顯示。
+                let visibleReason = HiddenDegradedDisplay
+                    .visibleText(reason)
+                if !visibleReason.isEmpty {
+                    subParts.append(visibleReason)
+                }
             }
             // 警告中 degraded 理由不截斷（第5輪P1）。
             sub = composeSub(subParts)
@@ -10525,8 +10726,18 @@ final class WarningEngine: ObservableObject {
                !state.nearestSub.contains("警告聲音") {
                 let reason = sound.degradationReason
                     ?? "警告聲音不可用，請靠震動與畫面"
-                state.nearestSub = [state.nearestSub, reason]
-                    .filter { !$0.isEmpty }.joined(separator: " · ")
+                // 音量0 不進顯示；degradedReasons 本體
+                // 照進（下方），不因不顯示假裝通道可用。
+                let visibleReason = HiddenDegradedDisplay
+                    .visibleText(reason)
+                if !visibleReason.isEmpty {
+                    state.nearestSub = [
+                        HiddenDegradedDisplay
+                            .visibleText(state.nearestSub),
+                        visibleReason]
+                        .filter { !$0.isEmpty }
+                        .joined(separator: " · ")
+                }
                 if !degradedReasons.contains(reason) {
                     degradedReasons.append(reason)
                 }
@@ -10901,6 +11112,7 @@ final class WarningEngine: ObservableObject {
     }
 
     private func applyNotReady(_ reason: String) {
+        nearestSrcBoxBottomClipped = false
         let next = WarningState(level: .notReady,
                                 bannerText: "⚠ \(reason)，無法確認前方是否安全",
                                 nearestArrow: "?", nearestTitle: "無法確認前方",

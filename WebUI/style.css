@@ -1,6 +1,6 @@
 /* ============================================================
-   行人障礙物警告 — 全版淺灰底（UI 改版共識）
-   canvas #E8E8E6 無氛圍漸層、提示無框直接寫灰底、
+   行人障礙物警告 — 全版框框灰底（UI 改版共識）
+   canvas #C8CCCF 無氛圍漸層、提示無框直接寫灰底、
    雷達島保留邊界/地面色階、系統字體；警告語意色
    只用在警告狀態，灰底對比皆 ≥4.5:1。
 
@@ -20,8 +20,8 @@
   color-scheme:light dark;
 
   /* --- Native token（同步自 tokens.css，淺色預設） --- */
-  --canvas:#E8E8E6; /* 全版淺灰底，與原生 theme 同值 */
-  --well:#D9D9D6;
+  --canvas:#C8CCCF; /* 全版框框灰底，與原生 theme 同值 */
+  --well:#C8CCCF;
   --hairline:#C2C2BE;
   --glass-panel:transparent;
   --glass-clear:transparent;
@@ -30,12 +30,13 @@
   --rim-gradient:linear-gradient(180deg,
     transparent, transparent);
   --ink:#111113;
-  --ink-2:#4A4A4F; /* 對比灰底 #E8E8E6 7.18:1 */
+  --ink-2:#4A4A4F; /* 對比灰底 #C8CCCF 7.18:1 */
   --ink-3:#B4B4B9;
   --ink-on-glow:#111113;
   --amber:#7C5514; /* caution，對比灰底 5.41:1 */
   --glow:#F2C97A;
-  --mist:#DCE5EB;
+  --btn-theme:#2786EE; /* 按鈕主題色（Howard 定案） */
+  --mist:#C8CCCF;
   --atmosphere-scenic:none; /* 氛圍漸層已移除，全版灰底 */
   --glass-blur:24px;
   --shadow-panel:none;
@@ -69,7 +70,7 @@
          （圖例/距離/盲區字皆淺色），CSS 底改淺色會洗掉對比，
          故 bev 視為地圖/影像內容島保留深底，外框走玻璃 rim。
          疊在其上的 idle/tilt/start-status 用 on-dark 文字。 --- */
-  --bev-bg:linear-gradient(180deg,#E8E8E6 0%,#E8E8E6 100%); /* 雷達底淺灰，與頁面底同色（Howard 定案，不要深灰） */
+  --bev-bg:linear-gradient(180deg,#C8CCCF 0%,#C8CCCF 100%); /* 雷達底框框灰，與頁面底同色（Howard 定案，不要深灰） */
   --on-dark:#1D2126;
   --on-dark-2:rgba(29,33,38,.68);
   --overlay-dark:transparent;
@@ -517,14 +518,14 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
   border-radius:var(--radius-full); font-size:calc(15.5px * var(--dt-scale,1)); font-weight:600;
   border:1px solid var(--rim); background:var(--glass-panel);
   color:var(--ink); }
-.consent-card .model-actions button.primary{ background:var(--glow);
+.consent-card .model-actions button.primary{ background:var(--btn-theme);
   border-color:var(--rim); color:var(--ink-on-glow); }
 
-/* ---------- 動作列：主膠囊 glow＋ink 字，側鈕玻璃膠囊 ---------- */
+/* ---------- 動作列：按鈕主題色 #2786EE＋ink 字，停止/靜音語意色覆寫 ---------- */
 .actions{ flex:none; display:flex; gap:9px; }
 .btn{ min-height:52px; white-space:normal; overflow-wrap:anywhere; border-radius:var(--radius-full);
-  border:1px solid var(--rim); background:var(--glass-panel);
-  color:var(--ink); font-size:calc(17px * var(--dt-scale,1)); font-weight:600;
+  border:1px solid var(--rim); background:var(--btn-theme);
+  color:var(--ink-on-glow); font-size:calc(17px * var(--dt-scale,1)); font-weight:600;
   padding:4px 6px; min-width:0; font-variant-numeric:tabular-nums; line-height:1.25;
   box-shadow:var(--shadow-panel);
   transition:transform .15s ease, opacity .15s ease; }
@@ -533,7 +534,7 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
 .btn:disabled{ opacity:.45; cursor:default; box-shadow:none; }
 /* 意圖待原生確認：鎖定防連按，但不淡到像壞掉 */
 .btn.pending:disabled{ opacity:.72; cursor:default; }
-.btn.primary{ flex:2.2; background:var(--glow);
+.btn.primary{ flex:2.2; background:var(--btn-theme);
   border-color:var(--rim); color:var(--ink-on-glow); }
 .btn.stop{ flex:1; color:var(--danger-ink);
   border-color:var(--danger-border); background:var(--danger-bg); }
@@ -612,7 +613,7 @@ canvas.bev{ flex:1 1 auto; min-height:0; width:100%; display:block;
 .anglebar .needle{ position:absolute; top:2px; bottom:2px; width:5px;
   margin-left:-2.5px; left:var(--needle-left,65%);
   background:var(--amber); border-radius:var(--radius-full);
-  box-shadow:0 0 0 2px #E8E8E6, 0 0 10px var(--caution-border); }
+  box-shadow:0 0 0 2px #C8CCCF, 0 0 10px var(--caution-border); }
 .anglebar .needle.bad{ background:var(--danger); }
 .anglebar .needle.needle-off{ opacity:0; }
 .angle-scale{ flex:none; position:relative; height:17px; font-size:13px;
@@ -738,7 +739,7 @@ canvas.bev{ flex:1 1 auto; min-height:0; width:100%; display:block;
   transition:background .18s ease; margin:0; }
 .toggle input[type=checkbox]::after{ content:""; position:absolute;
   top:2px; left:2px; width:25px; height:25px; border-radius:50%;
-  background:#E8E8E6; box-shadow:var(--shadow-chip);
+  background:#C8CCCF; box-shadow:var(--shadow-chip);
   transition:left .18s ease; }
 .toggle input[type=checkbox]:checked{ background:var(--ok);
   border-color:var(--ok-border); }

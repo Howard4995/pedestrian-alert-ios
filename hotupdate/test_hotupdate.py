@@ -77,7 +77,21 @@ def write_seed(dirpath, seed=SEED, pub=PUB):
 
 
 def make_runner():
+    # Baseline release record predating every test dist, so
+    # verify-dist layout cases are isolated from any real
+    # hotupdate/last-published.json the repo gains later.
+    # Relation cases pass a source flag explicitly instead.
+    baseline = tempfile.NamedTemporaryFile(
+        "w", suffix=".json", delete=False)
+    json.dump({"version": day_before(BUNDLED),
+               "manifestSha256": "0" * 64}, baseline)
+    baseline.close()
+
     def run(*argv, expect=0, env=None, stdin_text=None):
+        if argv[:1] == ("verify-dist",) and not {
+                "--release-record", "--git-tags-from",
+                } & set(argv):
+            argv = (*argv, "--release-record", baseline.name)
         r = subprocess.run([sys.executable, str(HERE / "hotupdate.py"),
                             *argv], capture_output=True, text=True,
                            env=env or CLEAN_ENV, input=stdin_text)
@@ -393,6 +407,112 @@ for partial in (["index.html"], ["index.html", "bridge.js"]):
         pass
 print("replay floor + UI trio unit gates ok")
 
+# --- verify-dist version relation unit gates (Howard 2026-12-21) ---
+# pack/verify stay strict > marker; verify-dist alone may allow
+# equality, and only with identical bundled content (CLI cases
+# below). Below-marker is refused in both relations.
+hotupdate.check_version_floor(V(0), allow_bundled_equal=True)
+for below in (day_before(BUNDLED),):
+    try:
+        hotupdate.check_version_floor(
+            below, allow_bundled_equal=True)
+        raise AssertionError(
+            f"below-marker version accepted: {below}")
+    except SystemExit:
+        pass
+# Aggregate content hash: order-independent, content-sensitive.
+_entries = [("bridge.js", "a" * 64, 3),
+            ("index.html", "b" * 64, 4),
+            ("style.css", "c" * 64, 5)]
+assert hotupdate._content_digest(_entries) == \
+    hotupdate._content_digest(list(reversed(_entries)))
+assert hotupdate._content_digest(_entries) != \
+    hotupdate._content_digest(
+        [("bridge.js", "d" * 64, 3)] + _entries[1:])
+# Equal-to-marker with parameters/extra files/wrong minShell
+# is different content by definition (bundle carries neither
+# parameters nor a different shell floor).
+for _manifest in (
+        {"version": BUNDLED,
+         "minShellVersion": hotupdate.CURRENT_SHELL_VERSION,
+         "parameters": {"dangerTtcSeconds": 1.8},
+         "files": []},
+        {"version": BUNDLED,
+         "minShellVersion": hotupdate.CURRENT_SHELL_VERSION,
+         "parameters": {},
+         "files": [{"path": "ui/strings.json",
+                    "sha256": "a" * 64, "size": 2}]},
+        {"version": BUNDLED, "minShellVersion": "0.1.0",
+         "parameters": {}, "files": []}):
+    try:
+        hotupdate.check_bundled_equal_content(_manifest, BUNDLED)
+        raise AssertionError(
+            f"equal-marker different content accepted: {_manifest}")
+    except SystemExit:
+        pass
+# No-source fallback resolution: default record absent ->
+# (None, ...) so cmd_verify_dist applies >= marker + equal
+# content hash; a present-but-malformed default record dies
+# instead of silently falling back.
+with tempfile.TemporaryDirectory() as _td:
+    _orig_record = hotupdate.RELEASE_RECORD_JSON
+    try:
+        hotupdate.RELEASE_RECORD_JSON = Path(_td) / "absent.json"
+        _args = type("Args", (), {"release_record": None,
+                                  "git_tags_from": None})()
+        assert hotupdate.resolve_last_published(_args)[0] is None
+        (Path(_td) / "absent.json").write_text('{"version": "x"}')
+        try:
+            hotupdate.resolve_last_published(_args)
+            raise AssertionError(
+                "malformed default release record fell back")
+        except SystemExit:
+            pass
+    finally:
+        hotupdate.RELEASE_RECORD_JSON = _orig_record
+# Source resolution takes the MAX: an explicit weaker record
+# cannot bypass a newer default record.
+with tempfile.TemporaryDirectory() as _td:
+    _td = Path(_td)
+    _orig_record = hotupdate.RELEASE_RECORD_JSON
+    try:
+        (_td / "default.json").write_text(json.dumps(
+            {"version": BUNDLED, "manifestSha256": "a" * 64}))
+        (_td / "explicit.json").write_text(json.dumps(
+            {"version": day_before(BUNDLED),
+             "manifestSha256": "b" * 64}))
+        hotupdate.RELEASE_RECORD_JSON = _td / "default.json"
+        _args = type("Args", (), {
+            "release_record": str(_td / "explicit.json"),
+            "git_tags_from": None})()
+        assert hotupdate.resolve_last_published(_args)[0] == BUNDLED
+    finally:
+        hotupdate.RELEASE_RECORD_JSON = _orig_record
+# Equal-to-marker identical content passes the hash check
+# (isolated bundled trio; CLI candidate relation additionally
+# depends on the real release record).
+with tempfile.TemporaryDirectory() as _td:
+    _td = Path(_td)
+    _trio = [("index.html", b"<html></html>"),
+             ("style.css", b"body{}"),
+             ("bridge.js", b"void 0")]
+    for _name, _data in _trio:
+        (_td / _name).write_bytes(_data)
+    _orig_webui = hotupdate.BUNDLED_WEBUI_DIR
+    try:
+        hotupdate.BUNDLED_WEBUI_DIR = _td
+        hotupdate.check_bundled_equal_content(
+            {"version": BUNDLED,
+             "minShellVersion": hotupdate.CURRENT_SHELL_VERSION,
+             "parameters": {},
+             "files": [{"path": n,
+                        "sha256": hashlib.sha256(d).hexdigest(),
+                        "size": len(d)} for n, d in _trio]},
+            BUNDLED)
+    finally:
+        hotupdate.BUNDLED_WEBUI_DIR = _orig_webui
+print("verify-dist version relation unit gates ok")
+
 # --- P0: bundled version is read from WebUI/version.json ---
 # No hardcoded copy may exist, the value must equal the marker
 # file read independently here, and an unreadable/malformed
@@ -460,11 +580,11 @@ hotupdate.check_client_sync(skip_anchor=True)  # real files pass
 print("bundled marker + check_client_sync fail-closed ok")
 
 
-def signed_manifest(path, version, files):
+def signed_manifest(path, version, files, min_shell="0.1.0"):
     """Craft a correctly-signed manifest (test key) for verify
     negative tests: files = [(path, bytes), ...]."""
     manifest = {
-        "version": version, "minShellVersion": "0.1.0",
+        "version": version, "minShellVersion": min_shell,
         "files": [{"path": p,
                    "sha256": hashlib.sha256(b).hexdigest(),
                    "size": len(b)} for p, b in files],
@@ -789,6 +909,173 @@ with tempfile.TemporaryDirectory() as td:
     (dist / "packs" / V(99)).rename(archive)
     run("verify-dist", "--dist", str(dist),
         "--pubkey", str(td / "public.b64"), *TK)
+
+    # --- verify-dist last-published relation (Howard 2026-12-21) ---
+    # With a source, a candidate dist must be strictly greater
+    # than the last truly published version; equal/older
+    # re-publish refuses. Explicit missing/malformed sources
+    # refuse instead of falling back.
+    record = td / "last-published.json"
+    def write_record(version, manifest_sha256="0" * 64):
+        # Same-version explicit record must not contradict the
+        # real default record's manifest identity (source
+        # resolution dies on conflicting records by design).
+        _default = HERE / "last-published.json"
+        if manifest_sha256 == "0" * 64 and _default.is_file():
+            _real = json.loads(_default.read_text())
+            if _real.get("version") == version:
+                manifest_sha256 = _real["manifestSha256"]
+        record.write_text(json.dumps(
+            {"version": version,
+             "manifestSha256": manifest_sha256}))
+    write_record(V(0))
+    run("verify-dist", "--dist", str(dist),
+        "--pubkey", str(td / "public.b64"),
+        "--release-record", str(record), *TK)
+    for published in (V(1), V(2), "not-a-version"):
+        write_record(published)
+        run("verify-dist", "--dist", str(dist),
+            "--pubkey", str(td / "public.b64"),
+            "--release-record", str(record), *TK, expect=1)
+    record.write_text('{"version": "' + V(0) + '"}')
+    run("verify-dist", "--dist", str(dist),
+        "--pubkey", str(td / "public.b64"),
+        "--release-record", str(record), *TK, expect=1)
+    record.write_text('{"version": "' + V(0) + '", '
+                      '"manifestSha256": "' + "0" * 64 + '", '
+                      '"extra": 1}')
+    run("verify-dist", "--dist", str(dist),
+        "--pubkey", str(td / "public.b64"),
+        "--release-record", str(record), *TK, expect=1)
+    run("verify-dist", "--dist", str(dist),
+        "--pubkey", str(td / "public.b64"),
+        "--release-record", str(td / "missing-record.json"),
+        *TK, expect=1)
+    # Post-publish audit: dist must BE the recorded release
+    # (same version + manifest bytes hash); lagging/leading
+    # record or same-version different manifest reds.
+    dist_manifest_sha256 = hashlib.sha256(
+        (dist / "manifest.json").read_bytes()).hexdigest()
+    write_record(V(1), dist_manifest_sha256)
+    run("verify-dist", "--dist", str(dist),
+        "--pubkey", str(td / "public.b64"),
+        "--release-record", str(record), "--post-publish", *TK)
+    write_record(V(1))
+    run("verify-dist", "--dist", str(dist),
+        "--pubkey", str(td / "public.b64"),
+        "--release-record", str(record), "--post-publish",
+        *TK, expect=1)
+    for published in (V(0), V(2)):
+        write_record(published, dist_manifest_sha256)
+        run("verify-dist", "--dist", str(dist),
+            "--pubkey", str(td / "public.b64"),
+            "--release-record", str(record), "--post-publish",
+            *TK, expect=1)
+    # Git tag source: highest hotupdate-<version> tag is the
+    # baseline; explicit repo without such a tag refuses.
+    tag_repo = td / "tag-repo"
+    tag_repo.mkdir()
+    def git(*argv):
+        subprocess.run(["git", "-C", str(tag_repo), *argv],
+                       check=True, capture_output=True, text=True)
+    git("init", "-q")
+    (tag_repo / "README").write_text("x")
+    git("add", "README")
+    git("-c", "user.name=test", "-c", "user.email=test@example.invalid",
+        "commit", "-qm", "init")
+    run("verify-dist", "--dist", str(dist),
+        "--pubkey", str(td / "public.b64"),
+        "--git-tags-from", str(tag_repo), *TK, expect=1)
+    git("tag", f"hotupdate-{V(0)}")
+    run("verify-dist", "--dist", str(dist),
+        "--pubkey", str(td / "public.b64"),
+        "--git-tags-from", str(tag_repo), *TK)
+    git("tag", f"hotupdate-{V(1)}")
+    run("verify-dist", "--dist", str(dist),
+        "--pubkey", str(td / "public.b64"),
+        "--git-tags-from", str(tag_repo), *TK, expect=1)
+    run("verify-dist", "--dist", str(dist),
+        "--pubkey", str(td / "public.b64"),
+        "--git-tags-from", str(tag_repo), "--post-publish", *TK)
+    git("tag", "hotupdate-not-a-version")
+    run("verify-dist", "--dist", str(dist),
+        "--pubkey", str(td / "public.b64"),
+        "--git-tags-from", str(tag_repo), *TK, expect=1)
+
+    # dist == bundled marker: identical signed content passes,
+    # different content reds -- in fallback (runner baseline
+    # record predates the marker) and with an older published
+    # baseline alike. Equal to the last published version
+    # still refuses for a candidate (strict > with a source).
+    def build_equal_dist(name, trio):
+        equal_dist = td / name / "dist"
+        equal_archive = equal_dist / "packs" / BUNDLED
+        equal_archive.mkdir(parents=True)
+        for fname, data in trio:
+            (equal_dist / fname).write_bytes(data)
+            (equal_archive / fname).write_bytes(data)
+        signed_manifest(equal_dist / "manifest.json", BUNDLED, trio,
+                        min_shell=hotupdate.CURRENT_SHELL_VERSION)
+        shutil.copyfile(equal_dist / "manifest.json",
+                        equal_archive / "manifest.json")
+        return equal_dist
+
+    bundled_trio = [
+        (name, (HERE.parent / "WebUI" / name).read_bytes())
+        for name in ("index.html", "style.css", "bridge.js")]
+    equal_dist = build_equal_dist("hosting-equal", bundled_trio)
+    # Candidate outcome depends on the real default record
+    # (source resolution takes the max, explicit weaker record
+    # cannot bypass it): identical content passes only when no
+    # recorded release has reached the marker yet. The hash
+    # identity itself is pinned by the unit case above.
+    _default_record = HERE / "last-published.json"
+    _recorded = None
+    if _default_record.is_file():
+        _recorded = json.loads(
+            _default_record.read_text()).get("version")
+    _equal_candidate_ok = (
+        _recorded is None
+        or hotupdate.version_key(_recorded)
+        < hotupdate.version_key(BUNDLED))
+    r = run("verify-dist", "--dist", str(equal_dist),
+            "--pubkey", str(td / "public.b64"), *TK,
+            expect=0 if _equal_candidate_ok else 1)
+    if _equal_candidate_ok:
+        assert "bundled-equal content hash ok" in r.stdout
+    write_record(day_before(BUNDLED))
+    run("verify-dist", "--dist", str(equal_dist),
+        "--pubkey", str(td / "public.b64"),
+        "--release-record", str(record), *TK,
+        expect=0 if _equal_candidate_ok else 1)
+    write_record(BUNDLED, hashlib.sha256(
+        (equal_dist / "manifest.json").read_bytes()).hexdigest())
+    run("verify-dist", "--dist", str(equal_dist),
+        "--pubkey", str(td / "public.b64"),
+        "--release-record", str(record), *TK, expect=1)
+    # Post-publish passes only if the explicit record is not
+    # contradicted by a same-version default record hash.
+    _post_ok = _recorded != BUNDLED or json.loads(
+        _default_record.read_text()).get("manifestSha256") == \
+        hashlib.sha256(
+            (equal_dist / "manifest.json").read_bytes()).hexdigest()
+    run("verify-dist", "--dist", str(equal_dist),
+        "--pubkey", str(td / "public.b64"),
+        "--release-record", str(record), "--post-publish", *TK,
+        expect=0 if _post_ok else 1)
+    drift_trio = [(name, data + b"\n<!-- drift -->"
+                   if name == "bridge.js" else data)
+                  for name, data in bundled_trio]
+    drift_dist = build_equal_dist("hosting-equal-drift", drift_trio)
+    r = run("verify-dist", "--dist", str(drift_dist),
+            "--pubkey", str(td / "public.b64"), *TK, expect=1)
+    if _equal_candidate_ok:
+        assert "content hash differs" in r.stderr
+    write_record(day_before(BUNDLED))
+    run("verify-dist", "--dist", str(drift_dist),
+        "--pubkey", str(td / "public.b64"),
+        "--release-record", str(record), *TK, expect=1)
+    print("verify-dist last-published/fallback relation ok")
 
     # keygen: seed.b64 (0600) + public.b64 in a 0700 directory,
     # pair matches, and packs/verifies end to end.

@@ -26,6 +26,7 @@ WebUI 三檔同步（舊包 900ms/416 落後 WebUI 1200ms/768 必紅、
 兩邊一起退回舊契約亦紅）、同步常數漂移、canonical 首包形狀
 與尾零參數。
 """
+import hashlib
 import io
 import json
 import plistlib
@@ -2511,6 +2512,75 @@ class VerifyDistRepoTests(unittest.TestCase):
                 verify_dist_repo.compare_trees(served, local))
             self.assertTrue(verify_dist_repo.compare_trees(
                 served, base / "absent-local"))
+
+    def test_run_verify_dist_is_post_publish(self):
+        # 已服務 dist 稽核必須走 --post-publish（等於發布
+        # 紀錄），不是 candidate 的嚴格大於關係。
+        captured = {}
+
+        class Proc:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        def fake_run(argv, **_kwargs):
+            captured["argv"] = argv
+            return Proc()
+
+        orig = verify_dist_repo.subprocess.run
+        verify_dist_repo.subprocess.run = fake_run
+        try:
+            self.assertEqual(
+                verify_dist_repo.run_verify_dist(Path("/tmp/dist")),
+                [])
+        finally:
+            verify_dist_repo.subprocess.run = orig
+        self.assertIn("--post-publish", captured["argv"])
+
+
+class ReleaseRecordTests(unittest.TestCase):
+    """發布紀錄同步：缺席放行、落後放行、相等雜湊符放行；
+    超前/相等雜湊不符/格式壞必紅。"""
+
+    def build(self, base, record_text):
+        dist = base / "hotupdate-dist"
+        dist.mkdir(parents=True)
+        manifest = b'{"version": "2026.12.21-58"}'
+        (dist / "manifest.json").write_bytes(manifest)
+        record = base / "last-published.json"
+        if record_text is not None:
+            record.write_text(record_text)
+        return record, dist, hashlib.sha256(manifest).hexdigest()
+
+    def errors(self, record_text):
+        with tempfile.TemporaryDirectory() as td:
+            record, dist, digest = self.build(
+                Path(td), record_text)
+            if record_text == "EQUAL_OK":
+                record.write_text(json.dumps(
+                    {"version": "2026.12.21-58",
+                     "manifestSha256": digest}))
+            return static_checks.release_record_errors(
+                record, dist, "2026.12.21-58")
+
+    def test_absent_record_fails_and_lagging_passes(self):
+        self.assertTrue(self.errors(None))
+        self.assertEqual(self.errors(json.dumps(
+            {"version": "2026.12.21-57",
+             "manifestSha256": "0" * 64})), [])
+
+    def test_equal_record_hash_must_match(self):
+        self.assertEqual(self.errors("EQUAL_OK"), [])
+        self.assertTrue(self.errors(json.dumps(
+            {"version": "2026.12.21-58",
+             "manifestSha256": "0" * 64})))
+
+    def test_ahead_and_malformed_record_fail(self):
+        self.assertTrue(self.errors(json.dumps(
+            {"version": "2026.12.21-59",
+             "manifestSha256": "0" * 64})))
+        self.assertTrue(self.errors('{"version": "2026.12.21-58"}'))
+        self.assertTrue(self.errors("not json"))
 
 
 

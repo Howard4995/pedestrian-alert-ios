@@ -880,7 +880,7 @@
      原生一直有送、顯示處卻沒畫，只在設定說明出現——
      地圖資料畫在哪、歸屬就跟到哪（3D/2D 雷達右下角，
      PiP 同步）。欄位缺失/畸形（舊殼）退回固定文案，
-     不讓任意字串上畫面。深灰面實際畫出才宣稱「深灰面=車路」（全版灰底 #E8E8E6 下避免與頁面灰混淆），
+     不讓任意字串上畫面。深灰面實際畫出才宣稱「深灰面=車路」（全版灰底 #C8CCCF 下避免與頁面灰混淆），
      只有膠囊（waiting/降級）時只顯示歸屬。 */
   var ROAD_ATTRIBUTION = "© OpenStreetMap contributors";
   function roadAttributionText(ra) {
@@ -955,7 +955,7 @@
     });
     var lw = tw + 12, lh = kept.length * 15 + 5;
     var x = Math.max(w / 2 + 16, w - lw - 6);
-    ctx.fillStyle = "rgba(232,232,230,.78)";
+    ctx.fillStyle = "rgba(200,203,208,.78)";
     ctx.fillRect(x, y, lw, lh);
     ctx.fillStyle = "rgba(60,70,80,.95)";
     ctx.textAlign = "left"; ctx.textBaseline = "middle";
@@ -967,7 +967,7 @@
   function drawRoadLegend(ctx, w, h, ra, roadDrawn, rect) {
     var r = rect || roadLegendRect(ctx, w, h, ra, roadDrawn);
     ctx.font = r.size + "px 'PingFang TC',sans-serif";
-    ctx.fillStyle = "rgba(232,232,230,.82)";
+    ctx.fillStyle = "rgba(200,203,208,.82)";
     ctx.fillRect(r.x, r.y, r.w, r.h);
     ctx.fillStyle = "rgba(60,70,80,.95)";
     ctx.textAlign = "left"; ctx.textBaseline = "middle";
@@ -1316,8 +1316,8 @@
     var dt = r.dt || dtScale();
     ctx.font = "700 " + (12 * dt) + "px 'PingFang TC',sans-serif";
     ctx.textAlign = "left";
-    ctx.fillStyle = r.degraded ? "rgba(255,243,214,.92)" :
-      "rgba(232,232,230,.88)";
+    ctx.fillStyle = r.degraded ? "rgba(200,203,208,.92)" :
+      "rgba(200,203,208,.88)";
     ctx.fillRect(r.x, r.y, r.w, r.h);
     ctx.fillStyle = r.degraded ? "#6B4A08" : "#333A44";
     ctx.textBaseline = "middle";
@@ -1520,11 +1520,31 @@
      結構化涵蓋者補成項目（計數取聯集，不少報），
      severity 高→低排序。舊殼兩欄皆缺回 []，JS 前置
      檢查照舊把關，不因缺欄假裝無降級。 */
-  /* Howard 定案不顯示的降級項：不列文案、不計數
-     （安全判定仍用未濾清單，displayOnly 才濾）。 */
+  /* Howard 定案不顯示的降級項（Swift
+     HiddenDegradedDisplay 鏡像，針須同步）：聲音0、
+     幾何與深度不一致、框底裁切、落差、障礙物過多
+     含飽和變體（寬塊被拒/近距深度飽和/障礙飽和）。
+     不列文案、不計數；安全判定仍用未濾清單，
+     displayOnly 才濾。音量過低（非 0）照顯示。 */
+  var HIDDEN_DEGRADED_RE =
+    /音量為 0|警告聲聽不到|幾何與深度不一致|框底裁切|落差|障礙物過多|前方寬塊阻擋被拒絕判讀|近距深度飽和|障礙飽和|部分可能未列入/;
+  function hiddenDegradedSegment(seg) {
+    return HIDDEN_DEGRADED_RE.test(seg || "");
+  }
+  /* 切段濾：以 ·/；/; 切段，隱藏段移除、其餘段
+     保留；無隱藏段原樣回傳（與 Swift visibleText
+     同語意）。 */
+  function visibleDegradedText(text) {
+    var raw = typeof text === "string" ? text : "";
+    var segs = raw.split(/[·；;]/).map(function (x) {
+      return x.trim(); }).filter(function (x) {
+      return !!x; });
+    if (!segs.some(hiddenDegradedSegment)) return raw;
+    return segs.filter(function (x) {
+      return !hiddenDegradedSegment(x);
+    }).join(raw.indexOf("·") >= 0 ? " · " : "；");
+  }
   function degradedReasonItems(p, displayOnly) {
-    var HIDDEN_DEGRADED_RE =
-      /音量為 0|警告聲聽不到|幾何與深度不一致|框底裁切|落差|障礙物過多/;
     var items = [], seenText = Object.create(null);
     var raw = p && Array.isArray(p.degradedReasons) ?
       p.degradedReasons : [];
@@ -1556,9 +1576,19 @@
     });
     items.sort(function (a, b) {
       return b.severity - a.severity; });
-    if (displayOnly) items = items.filter(function (it) {
-      return !HIDDEN_DEGRADED_RE.test(it.text) &&
-        !HIDDEN_DEGRADED_RE.test(it.short); });
+    if (displayOnly) {
+      /* 切段濾而非整項丟：混合文案保留可見段並
+         計一項；short 隱藏但 text 有可見段時以
+         可見段前段為 short，不露隱藏短詞。 */
+      items = items.map(function (it) {
+        var text = visibleDegradedText(it.text);
+        var short = visibleDegradedText(it.short);
+        if (!short && text) short = text.slice(0, 24);
+        return { id: it.id, severity: it.severity,
+          short: short, text: text,
+          blocksDirection: it.blocksDirection };
+      }).filter(function (it) { return !!it.text; });
+    }
     return items;
   }
   /* validate 用 sanitize：欄位缺失（舊殼）不動；帶了
@@ -1652,7 +1682,10 @@
       return "⚠ 偵測中，但前方未全覆蓋（" + reason +
         "），仍請自己看路";
     }
-    return text;
+    /* 防禦濾：定案不顯示五項不進橫幅/globalBanner/
+       VO（原生 banner 本不含，殘留/舊殼防禦）。 */
+    var visible = visibleDegradedText(text);
+    return visible || "⚠ 無法確認前方是否安全";
   }
   /* 主畫面 banner 短版（Q1 殘留）：只留等級＋動作＋
      降級項數，一行可讀完、不靠截斷；完整理由不丟——
@@ -1743,10 +1776,15 @@
       }
     }
     if (parts.length) return parts.join(" · ");
-    /* 無行動資訊：短原文照留，長文只留第一短句。 */
-    if (sub.length <= 24) return sub;
-    var first = sub.split(/[·。；]/)[0].trim();
-    return first.length <= 24 ? first : "仍請自己看路";
+    /* 無行動資訊：先切段濾定案不顯示五項，命中
+       隱藏段不照留原文；濾後空改「仍請自己看路」，
+       短可見原文照留，長文只留第一短句。 */
+    var visibleSub = visibleDegradedText(sub);
+    if (!visibleSub) return "仍請自己看路";
+    if (visibleSub.length <= 24) return visibleSub;
+    var first = visibleSub.split(/[·。；]/)[0].trim();
+    return first.length <= 24 && first ? first :
+      "仍請自己看路";
   }
   /* 方向阻擋短詞（VO 附播）：Q5 結構化
      blocksDirection 為真相優先；缺欄退回原生 sub
@@ -2727,7 +2765,7 @@
        超 cap 地面被誤讀已偵測。改暗灰（同 2D 暗罩色），
        只有可見環內亮、6–10m 只有淡路面疊在暗底上。 */
     g.groundQuad([-14,0,3],[14,0,3],[14,0,-rangeM-14],[-14,0,-rangeM-14],
-           rgba("#F8F8F6", 1));
+           rgba("#D6DADD", 1));
     /* 可見地面多邊形（原生幾何）亮區：原生環在
        nativeVisiblePolygon 固定驗證至 6m，重建直接以
        detectM 封頂 */
@@ -2747,13 +2785,13 @@
         strip.forEach(function (q) {
           g.groundQuad([q[0][0],0.012,-q[0][1]],
             [q[1][0],0.012,-q[1][1]], [q[2][0],0.012,-q[2][1]],
-            [q[3][0],0.012,-q[3][1]], rgba("#F8F8F6", 1));
+            [q[3][0],0.012,-q[3][1]], rgba("#D6DADD", 1));
         });
       } else {
         triangulatePolygon(ring).forEach(function (tri) {
           g.groundTri([tri[0][0],0.012,-tri[0][1]],
             [tri[1][0],0.012,-tri[1][1]],
-            [tri[2][0],0.012,-tri[2][1]], rgba("#F8F8F6", 1));
+            [tri[2][0],0.012,-tri[2][1]], rgba("#D6DADD", 1));
         });
       }
     }
@@ -3016,7 +3054,7 @@
                       rawLat: rawLat });
     });
     /* 自己：平面原點標記（貼地面圓點，無 3D 行人） */
-    [[0.22, "#E8E8E6", 0.04], [0.15, "#2B2F36", 0.05]].forEach(function (disc) {
+    [[0.22, "#C8CCCF", 0.04], [0.15, "#2B2F36", 0.05]].forEach(function (disc) {
       var r = disc[0], col = rgba(disc[1], 1), y = disc[2];
       for (var k = 0; k < 24; k++) {
         var a0 = k / 24 * 2 * Math.PI, a1 = (k + 1) / 24 * 2 * Math.PI;
@@ -3026,7 +3064,7 @@
       }
     });
     /* 渲染 */
-    var bg = hexRGB("#E8E8E6");
+    var bg = hexRGB("#C8CCCF");
     gl.clearColor(bg[0], bg[1], bg[2], 1);
     gl.enable(gl.DEPTH_TEST);
     gl.enable(gl.BLEND);
@@ -3364,7 +3402,7 @@
        近盲區 → 藍帶 → 距離圈 → 不確定帶/障礙 → 側牆/標籤
        → 車路膠囊 → 目標 pill。舊 2D 路面畫在藍帶之後，
        路面蓋掉藍帶與盲區，與 3D 相反。 */
-    ctx.fillStyle = "#E8E8E6"; ctx.fillRect(0, 0, w, h);
+    ctx.fillStyle = "#C8CCCF"; ctx.fillRect(0, 0, w, h);
     ctx.fillStyle = "rgba(90,100,112,.42)";
     ctx.beginPath(); ctx.rect(0, 0, w, h);
     if (visRunPolys) visRunPolys.forEach(function (poly) {
@@ -3382,7 +3420,7 @@
         ctx.lineTo(pt[0], pt[1]);
       });
       ctx.closePath();
-      ctx.fillStyle = "rgba(232,232,230,.55)"; ctx.fill();
+      ctx.fillStyle = "rgba(200,203,208,.55)"; ctx.fill();
       ctx.strokeStyle = "rgba(90,105,120,.85)"; ctx.lineWidth = 2;
       ctx.stroke();
     });
@@ -3812,7 +3850,7 @@
     }
     /* 自己：平面原點標記（圓點，無行人圖示） */
     ctx.beginPath(); ctx.arc(egoX, egoY, 9, 0, 2 * Math.PI);
-    ctx.fillStyle = "#E8E8E6"; ctx.fill();
+    ctx.fillStyle = "#C8CCCF"; ctx.fill();
     ctx.beginPath(); ctx.arc(egoX, egoY, 6, 0, 2 * Math.PI);
     ctx.fillStyle = "#2B2F36"; ctx.fill();
     /* 標籤避讓放置（第26項後半，同 3D placedLabels） */
@@ -5111,7 +5149,7 @@
       var s = fitCanvas(bev);
       bctx.setTransform(s.dpr, 0, 0, s.dpr, 0, 0);
       bctx.clearRect(0, 0, s.w, s.h);
-      bctx.fillStyle = "#E8E8E6"; bctx.fillRect(0, 0, s.w, s.h);
+      bctx.fillStyle = "#C8CCCF"; bctx.fillRect(0, 0, s.w, s.h);
       bctx.fillStyle = "rgba(60,70,80,.95)";
       bctx.font = "700 13px 'PingFang TC',sans-serif";
       bctx.textAlign = "center"; bctx.textBaseline = "middle";
@@ -5125,7 +5163,7 @@
       if (!(bev.width > 0) || !(bev.height > 0)) return false;
       bctx.setTransform(1, 0, 0, 1, 0, 0);
       bctx.clearRect(0, 0, bev.width, bev.height);
-      bctx.fillStyle = "#E8E8E6";
+      bctx.fillStyle = "#C8CCCF";
       bctx.fillRect(0, 0, bev.width, bev.height);
       return true;
     } catch (e) { return false; }
@@ -5425,7 +5463,7 @@
     $("permGyro").textContent = p.gyroReady ? "已就緒" : (p.isRunning ? "無資料/未就緒" : "尚未啟動");
     $("permAudio").textContent = !p.settings.soundOn ? "已關閉" :
       p.muted ? "靜音中（剩 " + Math.max(1, p.muteRemaining) + " 秒，只擋聲音）" :
-      (p.soundReady ? "已就緒" : (p.isRunning ? "未就緒（音量/中斷）" : "尚未啟動"));
+      (p.soundReady ? "已就緒" : (p.isRunning ? "未就緒" : "尚未啟動"));
     $("permVib").textContent = !p.settings.vibrationOn ? "已關閉" :
       (p.vibrationReady ? "已就緒" :
         (p.isRunning ? "不可用（請靠聲音與畫面）" : "尚未啟動"));
