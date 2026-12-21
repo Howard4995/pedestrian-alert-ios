@@ -7,6 +7,10 @@ def run(cmd, check=True):
     print(r.stdout[-2000:]); print(r.stderr[-2000:],file=sys.stderr)
     if check and r.returncode!=0: raise SystemExit(f"probe failed {cmd} rc={r.returncode}")
     return r
+
+_mp=ROOT/"Models/YOLO26n.mlpackage/Manifest.json"
+_mp.parent.mkdir(parents=True,exist_ok=True)
+_mp.write_bytes(base64.b64decode("ewogICAgImZpbGVGb3JtYXRWZXJzaW9uIjogIjEuMC4wIiwKICAgICJpdGVtSW5mb0VudHJpZXMiOiB7CiAgICAgICAgIjE1ZTc0OGRiLTc2OTktNGY0My05NWEzLTBhNDUzOTlhZGMyMCI6IHsKICAgICAgICAgICAgImF1dGhvciI6ICJjb20uYXBwbGUuQ29yZU1MIiwKICAgICAgICAgICAgImRlc2NyaXB0aW9uIjogIkNvcmVNTCBNb2RlbCBXZWlnaHRzIiwKICAgICAgICAgICAgIm5hbWUiOiAid2VpZ2h0cyIsCiAgICAgICAgICAgICJwYXRoIjogImNvbS5hcHBsZS5Db3JlTUwvd2VpZ2h0cyIKICAgICAgICB9LAogICAgICAgICI4ODAzZWI2MC1mZDljLTQ4MzctODc0Yi0zNzIyYTY2NmZkMjMiOiB7CiAgICAgICAgICAgICJhdXRob3IiOiAiY29tLmFwcGxlLkNvcmVNTCIsCiAgICAgICAgICAgICJkZXNjcmlwdGlvbiI6ICJDb3JlTUwgTW9kZWwgU3BlY2lmaWNhdGlvbiIsCiAgICAgICAgICAgICJuYW1lIjogIm1vZGVsLm1sbW9kZWwiLAogICAgICAgICAgICAicGF0aCI6ICJjb20uYXBwbGUuQ29yZU1ML21vZGVsLm1sbW9kZWwiCiAgICAgICAgfQogICAgfSwKICAgICJyb290TW9kZWxJZGVudGlmaWVyIjogIjg4MDNlYjYwLWZkOWMtNDgzNy04NzRiLTM3MjJhNjY2ZmQyMyIKfQo="))
 run(["xcodegen","generate"])
 run(["xcodebuild","-project","Pedestrian.xcodeproj","-scheme","Pedestrian","-configuration","Debug","-sdk","iphonesimulator","-destination","generic/platform=iOS Simulator","-derivedDataPath","/tmp/probe-dd","build"])
 apps=list(pathlib.Path("/tmp/probe-dd/Build/Products").rglob("Pedestrian.app")); assert apps
