@@ -2328,15 +2328,20 @@ private extension View {
                     radius: 30, x: 0, y: 10)
     }
 
-    /// 膠囊按鈕底（主按鈕 glow+ink、次按鈕玻璃、停止 danger）。
+    /// 膠囊按鈕/pill 底：iOS 26 Liquid Glass
+    /// （Howard 定案），淺灰 tint 融合背景、零白色；
+    /// 舊系統降級同色填底、無框無影。
+    @ViewBuilder
     func pedNativeCapsule(fill: Color) -> some View {
-        self
-            .background(fill)
-            .clipShape(Capsule())
-            .overlay {
-                Capsule().strokeBorder(Color.clear,
-                    lineWidth: 0)
-            }
+        if #available(iOS 26.0, *) {
+            self.glassEffect(
+                .regular.tint(PedNativeTheme.canvas),
+                in: Capsule())
+        } else {
+            self
+                .background(fill)
+                .clipShape(Capsule())
+        }
     }
 }
 
