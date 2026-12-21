@@ -35,7 +35,6 @@
   --ink-on-glow:#111113;
   --amber:#7C5514; /* caution，對比灰底 5.41:1 */
   --glow:#F2C97A;
-  --btn-theme:#2786EE; /* 按鈕主題色（Howard 定案） */
   --mist:#C8CCCF;
   --atmosphere-scenic:none; /* 氛圍漸層已移除，全版灰底 */
   --glass-blur:24px;
@@ -518,13 +517,13 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
   border-radius:var(--radius-full); font-size:calc(15.5px * var(--dt-scale,1)); font-weight:600;
   border:1px solid var(--rim); background:var(--glass-panel);
   color:var(--ink); }
-.consent-card .model-actions button.primary{ background:var(--btn-theme);
+.consent-card .model-actions button.primary{ background:var(--canvas);
   border-color:var(--rim); color:var(--ink-on-glow); }
 
-/* ---------- 動作列：按鈕主題色 #2786EE＋ink 字，停止/靜音語意色覆寫 ---------- */
+/* ---------- 動作列：無填色融合灰底＋ink 字，停止/靜音語意色覆寫 ---------- */
 .actions{ flex:none; display:flex; gap:9px; }
 .btn{ min-height:52px; white-space:normal; overflow-wrap:anywhere; border-radius:var(--radius-full);
-  border:1px solid var(--rim); background:var(--btn-theme);
+  border:1px solid var(--rim); background:var(--canvas);
   color:var(--ink-on-glow); font-size:calc(17px * var(--dt-scale,1)); font-weight:600;
   padding:4px 6px; min-width:0; font-variant-numeric:tabular-nums; line-height:1.25;
   box-shadow:var(--shadow-panel);
@@ -534,7 +533,7 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
 .btn:disabled{ opacity:.45; cursor:default; box-shadow:none; }
 /* 意圖待原生確認：鎖定防連按，但不淡到像壞掉 */
 .btn.pending:disabled{ opacity:.72; cursor:default; }
-.btn.primary{ flex:2.2; background:var(--btn-theme);
+.btn.primary{ flex:2.2; background:var(--canvas);
   border-color:var(--rim); color:var(--ink-on-glow); }
 .btn.stop{ flex:1; color:var(--danger-ink);
   border-color:var(--danger-border); background:var(--danger-bg); }

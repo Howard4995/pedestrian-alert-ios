@@ -2276,7 +2276,7 @@ private enum PedNativeTheme {
     static let ink = Color(red: 0.067, green: 0.067, blue: 0.075) // #111113
     static let ink2 = Color(red: 0.290, green: 0.290, blue: 0.310) // #4A4A4F 對比灰底 7.18:1
     static let amber = Color(red: 0.486, green: 0.333, blue: 0.078) // #7C5514 對比灰底 5.41:1
-    static let buttonTheme = Color(red: 0.153, green: 0.525, blue: 0.933) // #2786EE 按鈕主題色（Howard 定案，ink 字對比 5.15:1）
+    static let buttonTheme = Color(red: 0.153, green: 0.525, blue: 0.933) // #2786EE 僅開關/控制 tint，不作按鈕填底（Howard 定案按鈕無色融合灰底）
     static let danger = Color(red: 0.659, green: 0.227, blue: 0.141) // #A83A24 對比灰底 5.19:1
     static let ok = Color(red: 0.184, green: 0.384, blue: 0.271) // #2F6245 對比灰底 5.79:1
     /// 疊在 WebUI 上的近不透明填色（不透出下層警告色假裝狀態）。
@@ -3741,7 +3741,7 @@ struct ContentView: View {
             }
             .tint(PedNativeTheme.buttonTheme)
             .frame(minHeight: 44)
-            .accessibilityHint(engine.roadAheadEnabled ? "目前開啟；關閉後立即停止查詢並清除快取，不再送出座標，雷達顯示維持 6 公尺，障礙偵測上限仍為 6 公尺。" : "僅地圖提示：雷達顯示擴大至 10 公尺時障礙偵測上限仍為 6 公尺，6 到 10 公尺未偵測。開啟後偵測期間會反覆查詢（移動時約每 9–15 公尺或數秒至十餘秒一次，靜止較少）：查詢座標四捨五入到小數 5 位（約 1.1 公尺），移動中可能沿行進方向前移最多 10 公尺，送至 Overpass 伺服器（主站 overpass-api.de 或備援站 overpass.kumi.systems，資料來自 OpenStreetMap），不附帳號或裝置 ID、不送也不保存 cookie。伺服器會看到你的 IP 位址與 User-Agent（PedestrianAlert/〈App 版號〉 (personal)，只含 App 名稱與版號），並可能依其政策記錄查詢座標與時間；多次查詢的記錄可拼出約略移動軌跡，App 無法控制該記錄。座標與地圖快取僅保留於記憶體，App 不在本機儲存座標歷史，關閉本開關或停止偵測即停止查詢並清除座標與快取；車路診斷僅保留於記憶體、不落盤，其他診斷 log 本機保留 7 天，可於診斷面板清除。本開關預設關、狀態會保存，下次開啟 App 仍保持，啟動偵測即依開關定位並查詢，不會每次再問；清除已存設定會重置為關。")
+            .accessibilityHint(engine.roadAheadEnabled ? "目前開啟；關閉後立即停止查詢並清除快取，不再送出座標，雷達顯示維持 6 公尺，障礙偵測上限仍為 6 公尺。" : "僅地圖提示：雷達顯示擴大至 10 公尺時障礙偵測上限仍為 6 公尺，6 到 10 公尺未偵測。開啟後偵測期間會反覆查詢（移動時約每 9–15 公尺或數秒至十餘秒一次，靜止較少）：查詢座標四捨五入到小數 5 位（約 1.1 公尺），移動中可能沿行進方向前移最多 10 公尺，送至 Overpass 伺服器（主站 overpass-api.de 或備援站 z/lz4.overpass-api.de、overpass.private.coffee、ovp.dresel.systems（亞洲區，座標與 IP 可能保留 14 天），資料來自 OpenStreetMap），不附帳號或裝置 ID、不送也不保存 cookie。伺服器會看到你的 IP 位址與 User-Agent（PedestrianAlert/〈App 版號〉 (personal)，只含 App 名稱與版號），並可能依其政策記錄查詢座標與時間；多次查詢的記錄可拼出約略移動軌跡，App 無法控制該記錄。座標與地圖快取僅保留於記憶體，App 不在本機儲存座標歷史，關閉本開關或停止偵測即停止查詢並清除座標與快取；車路診斷僅保留於記憶體、不落盤，其他診斷 log 本機保留 7 天，可於診斷面板清除。本開關預設關、狀態會保存，下次開啟 App 仍保持，啟動偵測即依開關定位並查詢，不會每次再問；清除已存設定會重置為關。")
             Text(roadAheadStatusText)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(PedNativeTheme.amber)
@@ -3749,8 +3749,8 @@ struct ContentView: View {
                 .accessibilityAddTraits(.updatesFrequently)
             longDisclosure(fold: foldDisclosure) {
             Text(engine.roadAheadEnabled
-                 ? "偵測期間線上查詢周圍 \(Int(engine.hotParameters.roadQueryRadiusM.rounded())) 公尺機車可走的車行道路（高速公路、機車禁行路段與行人專用道不顯示），正前方有車路時雷達顯示範圍擴大到 10 公尺，僅多畫地圖車路淡化層，障礙偵測上限仍為 6 公尺，6–10 公尺未偵測、留空不代表安全；沒有車路顯示維持 6 公尺。偵測期間會反覆查詢（移動時約每 9–15 公尺或數秒至十餘秒一次，靜止較少）：查詢座標四捨五入到小數 5 位（約 1.1 公尺），移動中可能沿行進方向前移最多 10 公尺，送至 Overpass 伺服器（主站 overpass-api.de 或備援站 overpass.kumi.systems，資料來自 OpenStreetMap），不附帳號或裝置 ID、不送也不保存 cookie。伺服器會看到你的 IP 位址與 User-Agent（PedestrianAlert/〈App 版號〉 (personal)，只含 App 名稱與版號），並可能依其政策記錄查詢座標與時間；多次查詢的記錄可拼出約略移動軌跡，App 無法控制該記錄。座標與地圖快取僅保留於記憶體，App 不在本機儲存座標歷史，關閉本開關或停止偵測即停止查詢並清除座標與快取；車路診斷僅保留於記憶體、不落盤，其他診斷 log 本機保留 7 天，可於診斷面板清除。本開關預設關、狀態會保存，下次開啟 App 仍保持，啟動偵測即依開關定位並查詢，不會每次再問；清除已存設定會重置為關。未提示不代表無路口。© OpenStreetMap contributors"
-                 : "目前關閉：不查詢地圖、不送座標，雷達顯示維持 6 公尺，障礙偵測上限 6 公尺。未偵測時開啟會請求定位授權；偵測中開啟不會跳授權框打斷偵測，待停止偵測後才請求，在此之前道路層維持 6 公尺。授權後查詢周圍 \(Int(engine.hotParameters.roadQueryRadiusM.rounded())) 公尺機車可走的車行道路（高速公路、機車禁行路段與行人專用道不顯示）。偵測期間會反覆查詢（移動時約每 9–15 公尺或數秒至十餘秒一次，靜止較少）：查詢座標四捨五入到小數 5 位（約 1.1 公尺），移動中可能沿行進方向前移最多 10 公尺，送至 Overpass 伺服器（主站 overpass-api.de 或備援站 overpass.kumi.systems，資料來自 OpenStreetMap），不附帳號或裝置 ID、不送也不保存 cookie。伺服器會看到你的 IP 位址與 User-Agent（PedestrianAlert/〈App 版號〉 (personal)，只含 App 名稱與版號），並可能依其政策記錄查詢座標與時間；多次查詢的記錄可拼出約略移動軌跡，App 無法控制該記錄。座標與地圖快取僅保留於記憶體，App 不在本機儲存座標歷史，關閉本開關或停止偵測即停止查詢並清除座標與快取；車路診斷僅保留於記憶體、不落盤，其他診斷 log 本機保留 7 天，可於診斷面板清除。本開關預設關、狀態會保存，下次開啟 App 仍保持，啟動偵測即依開關定位並查詢，不會每次再問；清除已存設定會重置為關。")
+                 ? "偵測期間線上查詢周圍 \(Int(engine.hotParameters.roadQueryRadiusM.rounded())) 公尺機車可走的車行道路（高速公路、機車禁行路段與行人專用道不顯示），正前方有車路時雷達顯示範圍擴大到 10 公尺，僅多畫地圖車路淡化層，障礙偵測上限仍為 6 公尺，6–10 公尺未偵測、留空不代表安全；沒有車路顯示維持 6 公尺。偵測期間會反覆查詢（移動時約每 9–15 公尺或數秒至十餘秒一次，靜止較少）：查詢座標四捨五入到小數 5 位（約 1.1 公尺），移動中可能沿行進方向前移最多 10 公尺，送至 Overpass 伺服器（主站 overpass-api.de 或備援站 z/lz4.overpass-api.de、overpass.private.coffee、ovp.dresel.systems（亞洲區，座標與 IP 可能保留 14 天），資料來自 OpenStreetMap），不附帳號或裝置 ID、不送也不保存 cookie。伺服器會看到你的 IP 位址與 User-Agent（PedestrianAlert/〈App 版號〉 (personal)，只含 App 名稱與版號），並可能依其政策記錄查詢座標與時間；多次查詢的記錄可拼出約略移動軌跡，App 無法控制該記錄。座標與地圖快取僅保留於記憶體，App 不在本機儲存座標歷史，關閉本開關或停止偵測即停止查詢並清除座標與快取；車路診斷僅保留於記憶體、不落盤，其他診斷 log 本機保留 7 天，可於診斷面板清除。本開關預設關、狀態會保存，下次開啟 App 仍保持，啟動偵測即依開關定位並查詢，不會每次再問；清除已存設定會重置為關。未提示不代表無路口。© OpenStreetMap contributors"
+                 : "目前關閉：不查詢地圖、不送座標，雷達顯示維持 6 公尺，障礙偵測上限 6 公尺。未偵測時開啟會請求定位授權；偵測中開啟不會跳授權框打斷偵測，待停止偵測後才請求，在此之前道路層維持 6 公尺。授權後查詢周圍 \(Int(engine.hotParameters.roadQueryRadiusM.rounded())) 公尺機車可走的車行道路（高速公路、機車禁行路段與行人專用道不顯示）。偵測期間會反覆查詢（移動時約每 9–15 公尺或數秒至十餘秒一次，靜止較少）：查詢座標四捨五入到小數 5 位（約 1.1 公尺），移動中可能沿行進方向前移最多 10 公尺，送至 Overpass 伺服器（主站 overpass-api.de 或備援站 z/lz4.overpass-api.de、overpass.private.coffee、ovp.dresel.systems（亞洲區，座標與 IP 可能保留 14 天），資料來自 OpenStreetMap），不附帳號或裝置 ID、不送也不保存 cookie。伺服器會看到你的 IP 位址與 User-Agent（PedestrianAlert/〈App 版號〉 (personal)，只含 App 名稱與版號），並可能依其政策記錄查詢座標與時間；多次查詢的記錄可拼出約略移動軌跡，App 無法控制該記錄。座標與地圖快取僅保留於記憶體，App 不在本機儲存座標歷史，關閉本開關或停止偵測即停止查詢並清除座標與快取；車路診斷僅保留於記憶體、不落盤，其他診斷 log 本機保留 7 天，可於診斷面板清除。本開關預設關、狀態會保存，下次開啟 App 仍保持，啟動偵測即依開關定位並查詢，不會每次再問；清除已存設定會重置為關。")
                 .font(.footnote)
                 .foregroundStyle(PedNativeTheme.ink2)
                 .fixedSize(horizontal: false, vertical: true)
@@ -4799,10 +4799,10 @@ struct ContentView: View {
         .foregroundStyle(engine.isRunning
             ? PedNativeTheme.canvas : PedNativeTheme.ink)
         // 緊急停止鈕不要任何玻璃效果（Howard 定案）：
-        // 實色填底（停止=紅、啟動=主題藍 #2786EE），不用
+        // 停止=實色紅；啟動無填色融合灰底，不用
         // .glassEffect/.buttonStyle(.glass)/.glassProminent。
         .background(engine.isRunning
-            ? PedNativeTheme.danger : PedNativeTheme.buttonTheme)
+            ? PedNativeTheme.danger : PedNativeTheme.canvas)
         .clipShape(Capsule())
         .accessibilityLabel(engine.isRunning ? "停止偵測" : "啟動鏡頭開始偵測")
         .accessibilityHint(engine.isRunning

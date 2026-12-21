@@ -1348,7 +1348,7 @@ final class WarningEngine: ObservableObject {
     /// 偵測中查周圍30m車行道路，
     /// 前方有車路時雷達顯示擴大到10m（僅地圖層，偵測上限仍6m，6-10m未偵測留空），無則顯示6m。
     /// display-only，不影響警告/綠燈。座標四捨五入送
-    /// Overpass（主站 overpass-api.de 或備援站 overpass.kumi.systems），伺服器可能記錄 IP/UA，
+    /// Overpass（主站 overpass-api.de 或備援站 z/lz4.overpass-api.de、overpass.private.coffee、ovp.dresel.systems（亞洲區，座標與 IP 可能保留 14 天）），伺服器可能記錄 IP/UA，
     /// 關閉清快取。
     @Published var roadAheadEnabled: Bool = false {
         didSet {

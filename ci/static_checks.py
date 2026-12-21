@@ -4871,7 +4871,7 @@ MIRROR_SWIFT_CONSTANTS = {
     ("Sources/RoadAhead.swift", "queryMinIntervalS"): 12.0,
     ("Sources/RoadAhead.swift",
      "queryMinIntervalFloorS"): 8.0,
-    ("Sources/RoadAhead.swift", "cacheTTLS"): 60.0,
+    ("Sources/RoadAhead.swift", "cacheTTLS"): 300.0,
     ("Sources/RoadAhead.swift", "freshnessWindowS"): 6.0,
     ("Sources/HotUpdate.swift",
      "minimumRoadExitEnterGapM"): 0.5,

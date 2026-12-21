@@ -8,7 +8,9 @@ import Network
 /// 永不壓制視覺警告；6–10m 為未偵測區，空白≠安全。
 /// 開關預設關；開啟且偵測中才定位與連網，座標四捨五入
 /// 小數5位（約1.1m）送 Overpass 主站 overpass-api.de 或
-/// 備援站；移動中查詢中心可沿移動方向前移最多10m
+/// 備援站 z/lz4.overpass-api.de、
+/// overpass.private.coffee、ovp.dresel.systems
+/// （亞洲區，座標與 IP 可能保留 14 天）；移動中查詢中心可沿移動方向前移最多10m
 /// （prefetch，見 prefetchShiftM），仍是同一量級座標，
 /// 不附帳號/裝置ID，App
 /// 不存軌跡；伺服器端可能依其政策記錄 IP 位址、
@@ -202,7 +204,7 @@ enum RoadAhead {
         static let magneticDeclinationUncertaintyDeg = 25.0
         // 統一快取 TTL：顯示可用期限與靜止重查期限同一個值，
         // 不再有 60s 已過期、120s 才准重查的死區。
-        static let cacheTTLS = 60.0
+        static let cacheTTLS = 300.0
         // 空間有效半徑 = 查詢半徑30 - 顯示範圍10
         // （hot 衍生同式）；判定時再扣保守項：決策區
         // 遠角超出顯示的 hypot(max(10,roadExit),
@@ -236,7 +238,7 @@ enum RoadAhead {
         // 近處中心線提示不被遠處 area 吃掉。
         static let areaCoverLocalFraction = 0.25
         // 資源上限（第18項）：Overpass 回應/幾何不得無界
-        // 進 MainActor。maxsize 已限 2MiB，本地再驗一次
+        // 進 MainActor。maxsize 已限 16MiB，本地再驗一次
         // （備援站/代理不保證守 maxsize）；elements/ways/
         // 每way點數/總點數全封頂，parse 在背景佇列做，
         // evaluate 只掃封頂後的幾何。截斷優先保留離使用者
@@ -493,7 +495,10 @@ enum RoadAhead {
     /// 到期前不選，不是拿備援站繞 429 限流。
     static let endpoints = [
         "https://overpass-api.de/api/interpreter",
-        "https://overpass.kumi.systems/api/interpreter",
+        "https://z.overpass-api.de/api/interpreter",
+        "https://lz4.overpass-api.de/api/interpreter",
+        "https://overpass.private.coffee/api/interpreter",
+        "https://ovp.dresel.systems/api-as/interpreter",
     ]
 
     /// GPS 抖動門檻：位移須超過定位誤差半徑才算真的
@@ -8846,12 +8851,12 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         // union 內每個子 statement 也各需 `;`，故
         // wayOnly 結尾是 `];); out geom qt;`。
         let q = wayOnly ? """
-        [out:json][timeout:5][maxsize:2097152];\
+        [out:json][timeout:5][maxsize:16777216];\
         (way(around:\(radiusText),\(lat),\(lon))[~"\(highwayKeyRe)"~"\(roadRe)",i];\
         way(around:\(radiusText),\(lat),\(lon))[~"\(highwayKeyRe)"~"\(slowRe)",i][~"^motor[-_ ]?cycle(:forward|:backward)?$"~"\(designatedRe)",i];\
         way(around:\(radiusText),\(lat),\(lon))[~"\(highwayKeyRe)"~"\(trackPedRe)",i][~"^motor[ _-]vehicle(:forward|:backward)?$"~"\(yesRe)",i];); out geom qt;
         """ : """
-        [out:json][timeout:5][maxsize:2097152];\
+        [out:json][timeout:5][maxsize:16777216];\
         (way(around:\(radiusText),\(lat),\(lon))[~"\(highwayKeyRe)"~"\(roadRe)",i];\
         rel(around:\(radiusText),\(lat),\(lon))[~"\(highwayKeyRe)"~"\(roadRe)",i];\
         way(around:\(radiusText),\(lat),\(lon))[~"\(highwayKeyRe)"~"\(slowRe)",i][~"^motor[-_ ]?cycle(:forward|:backward)?$"~"\(designatedRe)",i];\
@@ -9051,14 +9056,9 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
                 let freshness = RoadAhead.dataFreshness(
                     osmBase: parsed.osmBaseTimestamp,
                     now: Date())
-                if freshness == .stale {
-                    self.handleQueryFailure(
-                        code: 200, retryAfterS: nil,
-                        urlErrorCode: nil,
-                        usedIndex: usedIndex, host: host,
-                        note: "staleData")
-                    return
-                }
+                // 舊資料降級接受：標 incomplete，
+                // 查無路只判 waiting 不判 noRoad，
+                // 不再整筆拒用導致永遠沒地圖。
                 self.failStreak = 0
                 self.lastFailureWasOffline = false
                 self.clearGlobalBackoffRecord()
@@ -9078,7 +9078,9 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
                         + (parsed.incomplete
                            ? ",incomplete=1" : "")
                         + (freshness == .unknown
-                           ? ",dataAge=unknown" : ""))
+                           ? ",dataAge=unknown"
+                           : freshness == .stale
+                           ? ",dataAge=stale" : ""))
                 // 換幾何重置路段遲滯：查詢中心或幾何集合
                 // 改變時，舊幾何的車路閂/hold/角度狀態不
                 // 得帶進新幾何（新幾何最近邊在退出帶內也
@@ -9097,7 +9099,7 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
                 // 可顯示標降級，查無路只能 waiting
                 // 不能 noRoad；queryDetail 保留
                 // degraded=wayOnly。
-                self.cacheIncomplete = parsed.incomplete || wayOnly
+                self.cacheIncomplete = parsed.incomplete || wayOnly || freshness == .stale
                 self.cacheDroppedNearestDistFromCenterM =
                     parsed.droppedNearestDistFromCenterM
                 self.cacheIncompleteRelevanceUnknown =

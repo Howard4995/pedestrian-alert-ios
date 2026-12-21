@@ -8,7 +8,7 @@
   - 唯一蒐集宣告：精確位置（NSPrivacyCollectedDataTypePreciseLocation）。
     前方車路（RoadAhead）開關預設關；使用者開啟且偵測中才定位，
     座標四捨五入小數 5 位（約 1.1m，仍屬 Apple 定義的 precise）
-    送 Overpass（主站 overpass-api.de 或備援站 overpass.kumi.systems）查前方車行路面，
+    送 Overpass（主站 overpass-api.de 或備援站 z/lz4.overpass-api.de、overpass.private.coffee、ovp.dresel.systems（亞洲區，座標與 IP 可能保留 14 天））查前方車行路面，
     不附帳號/裝置 ID、App 不存軌跡（車路 map 診斷僅記憶體、
     不落盤，重啟即消失；其他診斷 log 本機 7 天可清除）；
     伺服器端可能依其政策

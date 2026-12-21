@@ -198,7 +198,7 @@ SIDE_HINT_SHALLOW_DEG = 15.0
 ROAD_ENTER_M = 9.5
 ROAD_EXIT_M = 10.5
 ROAD_HOLD_S = 3.0
-CACHE_TTL_S = 60.0
+CACHE_TTL_S = 300.0
 QUERY_RADIUS_M = 30.0
 DISPLAY_ROAD_M = 10.0
 # 空間有效半徑（鏡像 HotParameters.cacheValidRadiusM）：
@@ -238,7 +238,10 @@ STREAK_DECAY_S = 3600.0
 OFFLINE_RETRY_S = 30.0
 OFFLINE_URL_ERROR_CODES = {-1009, -1005, -1018, -1019, -1020}
 ENDPOINTS = ["https://overpass-api.de/api/interpreter",
-             "https://overpass.kumi.systems/api/interpreter"]
+             "https://z.overpass-api.de/api/interpreter",
+             "https://lz4.overpass-api.de/api/interpreter",
+             "https://overpass.private.coffee/api/interpreter",
+             "https://ovp.dresel.systems/api-as/interpreter"]
 GPS_QUERY_MAX_ACCURACY_M = 20.0
 GPS_FIX_MAX_AGE_S = 5.0
 GPS_ENTER_ACCURACY_M = 5.0
@@ -6274,12 +6277,12 @@ class Accept(unittest.TestCase):
 
 class Expiry(unittest.TestCase):
     def test_fresh_boundary(self):
-        self.assertTrue(is_fresh(now=160.0, last_success_at=100.0))
-        self.assertFalse(is_fresh(now=160.1, last_success_at=100.0))
+        self.assertTrue(is_fresh(now=400.0, last_success_at=100.0))
+        self.assertFalse(is_fresh(now=400.1, last_success_at=100.0))
         self.assertFalse(is_fresh(now=100.0, last_success_at=None))
     def test_expired_shrinks_display_range(self):
         self.assertEqual(display_range_m(True, 150.0, 100.0), 10.0)
-        self.assertEqual(display_range_m(True, 161.0, 100.0), 6.0)
+        self.assertEqual(display_range_m(True, 401.0, 100.0), 6.0)
         self.assertEqual(display_range_m(False, 150.0, 100.0), 6.0)
         self.assertEqual(display_range_m(True, 150.0, None), 6.0)
     def test_stationary_no_requery_while_fresh(self):
@@ -6291,7 +6294,7 @@ class Expiry(unittest.TestCase):
             moved_m=14.9))
     def test_stationary_requery_once_stale_no_dead_zone(self):
         # 舊邏輯：60s已過期但120s cache擋重查，靜止時死區60秒。
-        for now in (160.1, 180.0, 219.9):
+        for now in (400.1, 500.0, 699.9):
             with self.subTest(now=now):
                 self.assertTrue(should_query(
                     now=now, last_attempt_at=100.0,
@@ -6331,13 +6334,13 @@ class Expiry(unittest.TestCase):
 
     def test_backoff_and_inflight_block(self):
         self.assertFalse(should_query(
-            now=200.0, last_attempt_at=100.0, last_success_at=100.0,
-            moved_m=50, backoff_until=200.1))
+            now=500.0, last_attempt_at=100.0, last_success_at=100.0,
+            moved_m=50, backoff_until=500.1))
         self.assertTrue(should_query(
-            now=200.1, last_attempt_at=100.0, last_success_at=100.0,
-            moved_m=50, backoff_until=200.1))
+            now=500.1, last_attempt_at=100.0, last_success_at=100.0,
+            moved_m=50, backoff_until=500.1))
         self.assertFalse(should_query(
-            now=200.0, last_attempt_at=100.0, last_success_at=100.0,
+            now=500.0, last_attempt_at=100.0, last_success_at=100.0,
             moved_m=50, task_running=True))
     def test_never_succeeded_retries_after_backoff(self):
         self.assertFalse(should_query(
@@ -6348,12 +6351,12 @@ class Expiry(unittest.TestCase):
             moved_m=0, backoff_until=130.0))
     def test_accuracy_gate(self):
         self.assertTrue(should_query(
-            now=200.0, last_attempt_at=100.0, last_success_at=100.0,
+            now=500.0, last_attempt_at=100.0, last_success_at=100.0,
             moved_m=50, accuracy_m=20.0))
         for acc in (-1, 20.1):
             with self.subTest(accuracy_m=acc):
                 self.assertFalse(should_query(
-                    now=200.0, last_attempt_at=100.0,
+                    now=500.0, last_attempt_at=100.0,
                     last_success_at=100.0, moved_m=50, accuracy_m=acc))
     def test_gps_fix_expiry(self):
         self.assertTrue(location_usable(age_s=5.0, accuracy_m=5))
@@ -6382,9 +6385,9 @@ class Expiry(unittest.TestCase):
         # 移動15m觸發刷新但失敗：舊快取沿用至 TTL/空間到期，
         # 之後判 waiting 重試，不判假 noRoad。
         self.assertEqual(no_road_status(130.0, 100.0, 15.0), "noRoad")
-        self.assertEqual(no_road_status(161.0, 100.0, 15.0), "waiting")
+        self.assertEqual(no_road_status(401.0, 100.0, 15.0), "waiting")
         self.assertTrue(should_query(
-            now=161.0, last_attempt_at=130.0, last_success_at=100.0,
+            now=401.0, last_attempt_at=130.0, last_success_at=100.0,
             moved_m=15.0, backoff_until=145.0))
     def test_spatial_expiry_no_false_no_road(self):
         # 基礎半徑20，判定扣 corner excess≈0.54
@@ -6411,21 +6414,21 @@ class Expiry(unittest.TestCase):
         # 年齡>15s 不拿舊座標查（不吃最小間隔預算擋新定位，
         # 舊版容忍60s：計時器查掉預算、新 fix 被擋12-18s）。
         self.assertFalse(should_query(
-            now=160.0, last_attempt_at=100.0, last_success_at=100.0,
+            now=400.0, last_attempt_at=100.0, last_success_at=100.0,
             moved_m=0, loc_age_s=10.0))
         self.assertTrue(should_query(
-            now=161.0, last_attempt_at=100.0, last_success_at=100.0,
+            now=401.0, last_attempt_at=100.0, last_success_at=100.0,
             moved_m=0, loc_age_s=15.0))
         for age in (15.1, 30.0, 60.0):
             with self.subTest(loc_age_s=age):
                 self.assertFalse(should_query(
-                    now=161.0, last_attempt_at=100.0,
+                    now=401.0, last_attempt_at=100.0,
                     last_success_at=100.0, moved_m=0,
                     loc_age_s=age))
         # 舊座標沒吃預算：新 fix 一進來（年齡0）立即查，
         # 不必等最小間隔（last_attempt 未被計時器改寫）。
         self.assertTrue(should_query(
-            now=162.0, last_attempt_at=100.0,
+            now=402.0, last_attempt_at=100.0,
             last_success_at=100.0, moved_m=0, loc_age_s=0.0))
         # 失敗退避結束，計時器 tick 即重試
         self.assertTrue(should_query(
@@ -8616,7 +8619,7 @@ class OverpassRateLimit(unittest.TestCase):
         self.assertEqual(failure_wait_s(503, 90.0, 1, 0.0), 90.0)
         self.assertEqual(failure_wait_s(503, 1.0, 4, 0.0), 80.0)
     def test_endpoint_rotation_policy(self):
-        self.assertEqual(len(ENDPOINTS), 2)
+        self.assertEqual(len(ENDPOINTS), 5)
         # 站別4xx/3xx/5xx/200內容不可用/非離線傳輸
         # 一律輪替（全域退避封頂總頻率）
         for code in (0, 200, 301, 400, 401, 403, 404, 405,
@@ -8652,7 +8655,7 @@ class OverpassRateLimit(unittest.TestCase):
                        "            min(Parameters.queryMoveTriggerM,\n"
                        "                cacheValidRadiusM - 5)\n"
                        "        }",
-                       "overpass.kumi.systems",
+                       "ovp.dresel.systems",
                        "parseRetryAfterS", "failureWaitS",
                        "shouldRotateEndpoint",
                        "RoadAhead.effectiveMoveTriggerM(\n"
@@ -8690,7 +8693,7 @@ class OverpassNetworkGroup(unittest.TestCase):
         ra = parse_retry_after_s("3600")
         self.assertEqual(ra, 3600.0)
         self.assertEqual(failure_wait_s(429, ra, 1, 0.0), 300.0)
-        blocked = [t0 + ra, 0.0]
+        blocked = [t0 + ra, 0.0, 0.0, 0.0, 0.0]
         self.assertEqual(choose_endpoint(
             1, blocked, t0 + 300, t0 + 900), 1)
         # 偏好被切回主站也跳過被封站
@@ -8703,9 +8706,9 @@ class OverpassNetworkGroup(unittest.TestCase):
             0, blocked, t0 + 3600, t0 + 900), 0)
         # 兩站皆封：等待，不打回任一被封站
         self.assertIsNone(choose_endpoint(
-            0, [t0 + 3600, t0 + 7200], t0 + 300, t0 + 900))
+            0, [t0 + 3600, t0 + 7200, t0 + 7200, t0 + 7200, t0 + 7200], t0 + 300, t0 + 900))
         self.assertEqual(choose_endpoint(
-            0, [t0 + 3600, t0 + 7200], t0 + 3600,
+            0, [t0 + 3600, t0 + 7200, t0 + 7200, t0 + 7200, t0 + 7200], t0 + 3600,
             t0 + 900), 0)
 
     def test_primary_probe_from_backup(self):
@@ -8827,7 +8830,7 @@ class OverpassNetworkGroup(unittest.TestCase):
 
     def test_privacy_disclosure_sync(self):
         root = pathlib.Path(__file__).resolve().parent.parent
-        hosts = ("overpass-api.de", "overpass.kumi.systems")
+        hosts = ("overpass-api.de", "ovp.dresel.systems")
         for rel in ("App/ContentView.swift",
                     "WebUI/index.html", "App/Info.plist",
                     "project.yml",
