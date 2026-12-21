@@ -33,10 +33,10 @@
   --canvas:#E8E8E6;            /* 全版淺灰底（Howard 定案），與原生 theme 同值 */
   --well:#D9D9D6;              /* 凹陷填色：分段控制軌道、選取 pill、進度軌 */
   --hairline:#C2C2BE;          /* 0.5px 列分隔線、1px 圖表基線 */
-  --glass-panel:rgba(255,255,255,.72);       /* 毛玻璃面板（配 blur） */
-  --glass-clear:rgba(255,255,255,.50);       /* 疊在景色上的清透玻璃 */
+  --glass-panel:transparent;       /* 毛玻璃面板（配 blur） */
+  --glass-clear:transparent;       /* 疊在景色上的清透玻璃 */
   --glass-opaque:rgba(255,255,255,.78);      /* 無 blur 時的替代填色 */
-  --rim:rgba(255,255,255,.8);                /* 面板邊緣（平面替代值） */
+  --rim:transparent;                /* 面板邊緣（平面替代值） */
   --rim-gradient:linear-gradient(180deg,
     rgba(255,255,255,.95), rgba(255,255,255,.25)); /* 上亮下淡的受光邊 */
 
@@ -65,8 +65,8 @@
 
   /* ---------- 玻璃材質與陰影（全系統只有一種陰影） ---------- */
   --glass-blur:24px;           /* backdrop-filter: blur(var(--glass-blur)) */
-  --shadow-panel:0 10px 30px rgba(17,17,19,.07);
-  --shadow-chip:0 1px 3px rgba(0,0,0,.08);   /* 僅選取中的分段／chip */
+  --shadow-panel:none;
+  --shadow-chip:none;   /* 僅選取中的分段／chip */
 
   /* ---------- 圓角（8 與 24 之間不准有卡片圓角） ---------- */
   --radius-progress:4px;       /* 進度軌 */

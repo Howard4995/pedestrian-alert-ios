@@ -1336,10 +1336,10 @@ struct WebUIView: UIViewRepresentable {
         /// 期間 JS stale 計時先把舊綠打回 fail-closed），
         /// 任一 ack 存活逾時 2.5 秒、eval 未回呼逾時 1.8 秒
         /// 才判凍結。inactive/背景另有豁免。
-        private static let freezeTimeoutSeconds: TimeInterval = 1.8
+        private static let freezeTimeoutSeconds: TimeInterval = 4.0
         private static let ackTimeoutSeconds: TimeInterval = 1.2
         private static let paintAckGraceSeconds: TimeInterval = 1.6
-        private static let ackLivenessTimeoutSeconds: TimeInterval = 2.5
+        private static let ackLivenessTimeoutSeconds: TimeInterval = 5.0
         /// exception/invalid ack 連續上限：10Hz 推送下約 2 秒
         /// （去重重送節奏下更久）持續畫不出來即判顯示層死亡，
         /// 不靠非 ok 存活 ack 無限拖延；單發壞包/偶發例外

@@ -1,5 +1,5 @@
 {
-  "version": "2026.12.21-52",
+  "version": "2026.12.21-54",
   "minShellVersion": "0.1.4",
   "files": [
     {
@@ -14,10 +14,10 @@
     },
     {
       "path": "style.css",
-      "sha256": "6642d0b5d56d5fbe3750cbe7d8a2c6677e604cbaaa1b723a3263b0399d3a4aac",
-      "size": 56315
+      "sha256": "d8e8bf82195ae9e486d846e3b5800824ff0cdd2bb64a41a20e564cf456787f8e",
+      "size": 54715
     }
   ],
   "parameters": {},
-  "signature": "OMAdBFmJcqLM+c9BavVNjcYCq0kot76pTvHnElvZWM7HFDz3s8lqmh26KzEXobJAi5gExX0dGynrxGeH/srPAA=="
+  "signature": "7HXIadw35wiKrmvsK4Yw1k24YoO/KEXsmXlf6ZJdU789oE8sjqMf9aj3+0C56Ioj9FG86MGac2m7RFvwgG0ABw=="
 }

@@ -23,10 +23,10 @@
   --canvas:#E8E8E6; /* 全版淺灰底，與原生 theme 同值 */
   --well:#D9D9D6;
   --hairline:#C2C2BE;
-  --glass-panel:rgba(255,255,255,.72);
-  --glass-clear:rgba(255,255,255,.50);
-  --glass-opaque:rgba(248,248,246,.94);
-  --rim:rgba(255,255,255,.8);
+  --glass-panel:transparent;
+  --glass-clear:transparent;
+  --glass-opaque:var(--canvas);
+  --rim:transparent;
   --rim-gradient:linear-gradient(180deg,
     rgba(255,255,255,.95), rgba(255,255,255,.25));
   --ink:#111113;
@@ -38,8 +38,8 @@
   --mist:#DCE5EB;
   --atmosphere-scenic:none; /* 氛圍漸層已移除，全版灰底 */
   --glass-blur:24px;
-  --shadow-panel:0 10px 30px rgba(17,17,19,.07);
-  --shadow-chip:0 1px 3px rgba(0,0,0,.08);
+  --shadow-panel:none;
+  --shadow-chip:none;
   --radius-ribbon:8px;
   --radius-tile:24px;
   --radius-panel:26px;
@@ -72,7 +72,7 @@
   --bev-bg:linear-gradient(180deg,#E8E8E6 0%,#E8E8E6 100%); /* 雷達底淺灰，與頁面底同色（Howard 定案，不要深灰） */
   --on-dark:#1D2126;
   --on-dark-2:rgba(29,33,38,.68);
-  --overlay-dark:rgba(255,255,255,.78);
+  --overlay-dark:transparent;
   --on-dark-caution:#7C5514;
   --on-dark-danger:#A83A24;
   --on-dark-ok:#2F6245;
@@ -201,9 +201,7 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
 
 /* 玻璃面板共用材質（各元件再指定圓角）：
    background:var(--glass-panel); border:1px solid var(--rim);
-   box-shadow:var(--shadow-panel);
-   backdrop-filter:blur(var(--glass-blur)) saturate(1.2);
-   -webkit-backdrop-filter:blur(var(--glass-blur)) saturate(1.2); */
+   box-shadow:var(--shadow-panel); */
 
 /* ---------- 載入 ---------- */
 /* boot 只顯示狀態、不攔觸控：未就緒時停止鈕仍須可按
@@ -214,9 +212,7 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
   gap:12px; text-align:center; color:var(--ink);
   font-size:17px; font-weight:600;
   background:var(--glass-clear); border:1px solid var(--rim);
-  border-radius:var(--radius-hero); box-shadow:var(--shadow-panel);
-  backdrop-filter:blur(var(--glass-blur));
-  -webkit-backdrop-filter:blur(var(--glass-blur)); }
+  border-radius:var(--radius-hero); box-shadow:var(--shadow-panel); }
 .boot p{ margin:0; font-size:15px; font-weight:400; color:var(--ink-2); }
 .spinner{ width:38px; height:38px; border-radius:50%;
   border:4px solid var(--well); border-top-color:var(--amber);
@@ -297,8 +293,7 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
   background:var(--danger-bg); border:1px solid var(--danger-border);
   color:var(--danger-ink); border-radius:var(--radius-tile);
   padding:12px 56px 12px 16px; font-size:14px; line-height:1.55;
-  white-space:pre-line; overflow-wrap:anywhere;
-  backdrop-filter:blur(16px); -webkit-backdrop-filter:blur(16px); }
+  white-space:pre-line; overflow-wrap:anywhere; }
 .errbox.show{ display:block; }
 .errbox .err-close{ position:absolute; top:4px; right:4px;
   width:44px; height:44px; border:0; border-radius:var(--radius-full);
@@ -334,8 +329,7 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
   padding:5px 12px; border-radius:var(--radius-full);
   background:var(--overlay-dark); border:1px solid var(--rim);
   font-size:calc(13px * var(--dt-scale,1)); font-weight:600; color:var(--on-dark);
-  pointer-events:none;
-  backdrop-filter:blur(12px); -webkit-backdrop-filter:blur(12px); }
+  pointer-events:none; }
 
 /* ---------- 鳥瞰圖主視覺（深色地圖島＋玻璃 rim） ---------- */
 /* BEV 吃掉所有剩餘高度；min-height:0 保證極小高度時
@@ -422,8 +416,7 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
   border:1px solid var(--rim); background:var(--overlay-dark);
   border-radius:var(--radius-tile); padding:9px 14px;
   font-size:13.5px; line-height:1.5; color:var(--on-dark-2);
-  max-height:110px; overflow:hidden; pointer-events:none;
-  backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px); }
+  max-height:110px; overflow:hidden; pointer-events:none; }
 .start-status.show{ display:block; }
 .start-status.warn{ border-color:var(--caution-border);
   color:var(--on-dark-caution); }
@@ -434,9 +427,7 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
 /* ---------- 最近障礙物巨字卡（玻璃面板，figure 語彙） ---------- */
 .nearest-card{ flex:none; padding:10px 18px 12px;
   background:var(--glass-panel); border:1.5px solid var(--rim);
-  border-radius:var(--radius-panel); box-shadow:var(--shadow-panel);
-  backdrop-filter:blur(var(--glass-blur)) saturate(1.2);
-  -webkit-backdrop-filter:blur(var(--glass-blur)) saturate(1.2); }
+  border-radius:var(--radius-panel); box-shadow:var(--shadow-panel); }
 .nearest-card.level-danger{ border-color:var(--danger-border);
   background:var(--danger-bg); }
 .nearest-card.level-caution{ border-color:var(--caution-border);
@@ -536,7 +527,6 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
   color:var(--ink); font-size:calc(17px * var(--dt-scale,1)); font-weight:600;
   padding:4px 6px; min-width:0; font-variant-numeric:tabular-nums; line-height:1.25;
   box-shadow:var(--shadow-panel);
-  backdrop-filter:blur(16px); -webkit-backdrop-filter:blur(16px);
   transition:transform .15s ease, opacity .15s ease; }
 .btn:active:not(:disabled){ transform:scale(var(--press-scale));
   opacity:var(--press-opacity); }
@@ -563,9 +553,7 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
   background:var(--glass-opaque); border:1px solid var(--caution-border);
   color:var(--ink); font-size:14.5px; font-weight:600; line-height:1.45;
   overflow-wrap:anywhere; pointer-events:none;
-  box-shadow:var(--shadow-panel);
-  backdrop-filter:blur(var(--glass-blur));
-  -webkit-backdrop-filter:blur(var(--glass-blur)); }
+  box-shadow:var(--shadow-panel); }
 .intent-notice.show{ display:block; }
 
 /* ---------- 設定入口（舊版面遺留） ---------- */
@@ -573,8 +561,7 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
   border:1px solid var(--rim); background:var(--glass-panel);
   color:var(--ink-2); font-size:calc(13.5px * var(--dt-scale,1)); padding:0 16px; white-space:normal; overflow-wrap:anywhere;
   display:flex; align-items:center; justify-content:space-between; gap:8px;
-  box-shadow:var(--shadow-panel);
-  backdrop-filter:blur(16px); -webkit-backdrop-filter:blur(16px); }
+  box-shadow:var(--shadow-panel); }
 .settings-btn b{ color:var(--ink); font-weight:600; }
 .settings-btn>span:first-child{ white-space:nowrap; overflow:hidden;
   text-overflow:ellipsis; }
@@ -586,9 +573,7 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
 .panel{ background:var(--glass-panel); border:1px solid var(--rim);
   border-radius:var(--radius-panel); box-shadow:var(--shadow-panel);
   padding:12px 16px; min-width:0; min-height:0;
-  display:flex; flex-direction:column; overflow:hidden;
-  backdrop-filter:blur(var(--glass-blur)) saturate(1.2);
-  -webkit-backdrop-filter:blur(var(--glass-blur)) saturate(1.2); }
+  display:flex; flex-direction:column; overflow:hidden; }
 .panel h2{ font-size:15px; margin:0 0 6px; color:var(--ink-2);
   font-weight:600; display:flex; justify-content:space-between;
   align-items:center; gap:6px; flex-wrap:wrap; }
@@ -644,8 +629,7 @@ canvas.bev{ flex:1 1 auto; min-height:0; width:100%; display:block;
 
 /* ---------- 設定 sheet：浮起玻璃，頂角 28 ---------- */
 .backdrop{ display:none; position:absolute; inset:0; z-index:39;
-  background:rgba(17,17,19,.3); border:0; padding:0;
-  backdrop-filter:blur(3px); -webkit-backdrop-filter:blur(3px); }
+  background:rgba(17,17,19,.3); border:0; padding:0; }
 .backdrop.show{ display:block; }
 .sheet{ display:none; position:absolute; z-index:40; left:0; right:0;
   bottom:calc(var(--actions-h) + 16px);
@@ -655,9 +639,7 @@ canvas.bev{ flex:1 1 auto; min-height:0; width:100%; display:block;
   overscroll-behavior:contain;
   background:var(--glass-opaque); border:1px solid var(--rim);
   border-radius:var(--radius-hero); padding:0 14px 16px;
-  box-shadow:var(--shadow-panel);
-  backdrop-filter:blur(28px) saturate(1.2);
-  -webkit-backdrop-filter:blur(28px) saturate(1.2); }
+  box-shadow:var(--shadow-panel); }
 .sheet.open{ display:block; }
 /* sheet 開啟時預留 global banner 區，停止鈕永遠不被遮 */
 .wrap.sheet-open .sheet{
@@ -666,7 +648,6 @@ canvas.bev{ flex:1 1 auto; min-height:0; width:100%; display:block;
       - var(--top-stack-h))); }
 .sheet h2{ position:sticky; top:0; z-index:2;
   background:var(--glass-opaque);
-  backdrop-filter:blur(20px); -webkit-backdrop-filter:blur(20px);
   font-size:20px; font-weight:600; color:var(--ink);
   margin:0 -14px 12px; padding:16px 18px 12px;
   border-bottom:1px solid var(--hairline);
@@ -825,17 +806,14 @@ summary{ cursor:pointer; min-height:48px; display:flex; align-items:center;
   border-radius:var(--radius-full);
   background:var(--glass-panel); border:1px solid var(--rim);
   box-shadow:var(--shadow-panel); color:var(--ink);
-  font-size:calc(16px * var(--dt-scale,1)); font-weight:600; line-height:1.25;
-  backdrop-filter:blur(var(--glass-blur)) saturate(1.2);
-  -webkit-backdrop-filter:blur(var(--glass-blur)) saturate(1.2); }
+  font-size:calc(16px * var(--dt-scale,1)); font-weight:600; line-height:1.25; }
 .context-glyph{ flex:none; color:var(--amber); font-size:calc(13px * var(--dt-scale,1));
   line-height:1; }
 .eyebrow{ display:none; margin:16px 0 2px; font-size:17px; font-weight:600;
   line-height:1.3; color:var(--ink-2); }
 .hero .nearest-card{ background:transparent; border-color:transparent;
   box-shadow:none; border-radius:var(--radius-tile);
-  padding:2px 4px; margin:0;
-  backdrop-filter:none; -webkit-backdrop-filter:none; }
+  padding:2px 4px; margin:0; }
 .hero .nearest-card.level-danger,
 .hero .nearest-card.level-caution{ background:transparent;
   border-color:transparent; }
@@ -876,9 +854,7 @@ summary{ cursor:pointer; min-height:48px; display:flex; align-items:center;
 
 /* ---------- 設定 sheet 玻璃與 grabber/head ---------- */
 .glass-sheet{ background:var(--glass-opaque); border:1px solid var(--rim);
-  border-radius:var(--radius-hero); box-shadow:var(--shadow-panel);
-  backdrop-filter:blur(28px) saturate(1.2);
-  -webkit-backdrop-filter:blur(28px) saturate(1.2); }
+  border-radius:var(--radius-hero); box-shadow:var(--shadow-panel); }
 /* grabber 36×5 ink-3（DESIGN Sheets）；sticky 讓捲動時仍可見，
    疊在 sticky sheet-head 之上（head 標題靠左、按鈕靠右，中間淨空） */
 .sheet-grabber{ position:sticky; top:8px; z-index:3;
@@ -893,9 +869,7 @@ summary{ cursor:pointer; min-height:48px; display:flex; align-items:center;
    清單面板圓角 26；面板套面板時內層卸陰影改 clear glass，
    避免雙層浮起。panel-label＝15/600 ink-2 區塊標籤。 */
 .glass-panel{ background:var(--glass-panel); border:1px solid var(--rim);
-  border-radius:var(--radius-panel); box-shadow:var(--shadow-panel);
-  backdrop-filter:blur(var(--glass-blur)) saturate(1.2);
-  -webkit-backdrop-filter:blur(var(--glass-blur)) saturate(1.2); }
+  border-radius:var(--radius-panel); box-shadow:var(--shadow-panel); }
 .glass-panel .glass-panel{ background:var(--glass-clear);
   border-color:var(--hairline); box-shadow:none; }
 .panel-label{ margin:2px 2px 10px; font-size:15px; font-weight:600;

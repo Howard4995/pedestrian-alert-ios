@@ -2334,15 +2334,9 @@ private extension View {
             .background(fill)
             .clipShape(Capsule())
             .overlay {
-                Capsule().strokeBorder(
-                    LinearGradient(
-                        colors: [.white.opacity(0.95),
-                                 .white.opacity(0.25)],
-                        startPoint: .top, endPoint: .bottom),
-                    lineWidth: 0.5)
+                Capsule().strokeBorder(Color.clear,
+                    lineWidth: 0)
             }
-            .shadow(color: PedNativeTheme.ink.opacity(0.07),
-                    radius: 30, x: 0, y: 10)
     }
 }
 
@@ -4096,11 +4090,7 @@ struct ContentView: View {
                         ? PedNativeTheme.amber
                         : PedNativeTheme.ink)
                     .pedNativeCapsule(fill:
-                        controlPillSeverity == 2
-                        ? PedNativeTheme.danger.opacity(0.16)
-                        : controlPillSeverity == 1
-                        ? PedNativeTheme.glow.opacity(0.45)
-                        : PedNativeTheme.glassOverWeb)
+                        PedNativeTheme.canvas)
                     .accessibilityLabel(
                         controlPillAccessibilityLabel)
                     .accessibilityHint(
