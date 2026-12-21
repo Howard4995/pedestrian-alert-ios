@@ -371,10 +371,12 @@ struct PDREngine {
     mutating func ghosts(t: Double,
                          visibleIDs: Set<String>)
         -> [RetainedGhost] {
+        let currentEpoch = epoch
+        let snapshot = self
         retained.removeAll {
-            ttlWeight(age: t - $0.lastSeenUptime,
-                      isDynamic: $0.isDynamic) <= 0
-                || $0.epoch != epoch
+            snapshot.ttlWeight(age: t - $0.lastSeenUptime,
+                               isDynamic: $0.isDynamic) <= 0
+                || $0.epoch != currentEpoch
         }
         var out: [RetainedGhost] = []
         for o in retained where !visibleIDs.contains(o.id) {
