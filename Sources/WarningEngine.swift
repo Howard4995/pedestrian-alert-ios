@@ -10241,18 +10241,34 @@ final class WarningEngine: ObservableObject {
         func composeSub(_ parts: [String]) -> String {
             var out = parts.filter { !$0.isEmpty }
             if !directionBlocked.isEmpty {
-                let text = directionBlocked
-                    .joined(separator: "、")
-                    + "，不給閃避方向"
+                let visibleBlocked = directionBlocked.filter {
+                    !$0.contains("障礙物過多")
+                }
+                let text = (visibleBlocked.isEmpty
+                    ? "不給閃避方向"
+                    : visibleBlocked.joined(separator: "、")
+                        + "，不給閃避方向")
                 if !out.contains(where: {
                     $0.contains("不給閃避方向")
                 }) { out.append(text) }
             }
-            for reason in degraded
-            where !out.contains(where: {
-                $0.contains(reason)
-            }) {
-                out.append(reason)
+            // Howard：廢話不要。降級理由全文不進 sub，
+            // 只給可見項數；詳情在設定 sheet。定案不顯示
+            // 項（音量0/幾何深度不一致/框底裁切/落差無法
+            // 評估/障礙物過多）不計數。
+            let hiddenNeedles = ["音量為 0", "警告聲聽不到",
+                "幾何與深度不一致", "框底裁切", "落差無法評估",
+                "障礙物過多"]
+            let visibleCount = degraded.filter { reason in
+                !hiddenNeedles.contains(where: {
+                    reason.contains($0)
+                })
+            }.count
+            if visibleCount > 0,
+               !out.contains(where: {
+                   $0.contains("未全覆蓋")
+               }) {
+                out.append("未全覆蓋（降級\(visibleCount)項）")
             }
             return out.joined(separator: " · ")
         }
@@ -10388,7 +10404,7 @@ final class WarningEngine: ObservableObject {
                     : "⚠ 偵測中，前方未全覆蓋且有障礙物，仍請自己看路")
                 : degraded.isEmpty
                 ? "✓ 偵測中，沒有立即警告，仍請自己看路"
-                : "⚠ 偵測中，但前方未全覆蓋（\(degraded.joined(separator: "、"))），仍請自己看路"
+                : "⚠ 偵測中，但前方未全覆蓋，仍請自己看路"
             arrow = Self.arrowOf(lat: near.lat, bearing: near.bearing)
             title = "\(near.label) \(Self.dirOf(lat: near.lat, bearing: near.bearing))"
             distance = near.distRangeText
@@ -10398,7 +10414,7 @@ final class WarningEngine: ObservableObject {
             level = degraded.isEmpty ? .clear : .degraded
             banner = degraded.isEmpty
                 ? "✓ 偵測中，沒有立即警告，仍請自己看路"
-                : "⚠ 偵測中，但前方未全覆蓋（\(degraded.joined(separator: "、"))），仍請自己看路"
+                : "⚠ 偵測中，但前方未全覆蓋，仍請自己看路"
             title = degraded.isEmpty
                 && depthFreshNow && depthScanned
                 && depthScanEvaluable

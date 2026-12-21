@@ -69,7 +69,7 @@
          （圖例/距離/盲區字皆淺色），CSS 底改淺色會洗掉對比，
          故 bev 視為地圖/影像內容島保留深底，外框走玻璃 rim。
          疊在其上的 idle/tilt/start-status 用 on-dark 文字。 --- */
-  --bev-bg:linear-gradient(180deg,#E2E8EE 0%,#D9DFE6 100%); /* 雷達島冷灰，與頁面暖灰底分階 */
+  --bev-bg:linear-gradient(180deg,#E8E8E6 0%,#E8E8E6 100%); /* 雷達底淺灰，與頁面底同色（Howard 定案，不要深灰） */
   --on-dark:#1D2126;
   --on-dark-2:rgba(29,33,38,.68);
   --overlay-dark:rgba(255,255,255,.78);

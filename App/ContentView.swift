@@ -3129,9 +3129,17 @@ struct ContentView: View {
         let engineReasons = engine.isRunning
             ? engine.degradedReasons
             : engine.degradedReasons.filter { !$0.contains("盲區") }
+        // Howard 定案不顯示的降級項：不列文案、不計數
+        // （pill/sheet/VO/備援同源此清單；安全判定不讀它）。
+        let hiddenNeedles = ["音量為 0", "警告聲聽不到",
+            "幾何與深度不一致", "框底裁切", "落差無法評估",
+            "障礙物過多"]
         var seen = Set<String>()
         var unique: [String] = []
-        for reason in engineReasons + instantDegradedReasons {
+        for reason in engineReasons + instantDegradedReasons
+        where !hiddenNeedles.contains(where: {
+            reason.contains($0)
+        }) {
             let normalized = reason
                 .split(whereSeparator: { $0.isWhitespace })
                 .joined(separator: " ")

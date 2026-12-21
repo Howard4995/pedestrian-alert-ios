@@ -1449,7 +1449,7 @@ class BridgeRoadSemanticBehaviorTest(unittest.TestCase):
                 "function depthBackendKind(p)",
                 "function calibrationOk(p)",
                 "function nativeVisiblePolygon(p)",
-                "function degradedReasonItems(p)",
+                "function degradedReasonItems(p, displayOnly)",
                 "function sanitizeDegradedReasons(p)",
                 "function roadAttributionText(ra)",
                 "function roadLegendRect(ctx, w, h, ra, roadDrawn)",
@@ -2191,7 +2191,8 @@ check("effectiveSubShortNoLongText",
   longSub.indexOf("幾何與深度不一致") < 0 &&
   longSub.indexOf("障礙物過多") < 0 &&
   longSub.indexOf("不給閃避方向") >= 0 &&
-  longSub.indexOf("警告聲聽不到") >= 0);
+  longSub.indexOf("警告聲聽不到") < 0 &&
+  longSub.indexOf("音量") < 0);
 check("directionBlocked",
   directionBlockedText({nearestSub:
     "前方阻擋，請停下，不給閃避方向"})

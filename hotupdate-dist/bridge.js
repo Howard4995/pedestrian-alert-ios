@@ -1519,7 +1519,11 @@
      結構化涵蓋者補成項目（計數取聯集，不少報），
      severity 高→低排序。舊殼兩欄皆缺回 []，JS 前置
      檢查照舊把關，不因缺欄假裝無降級。 */
-  function degradedReasonItems(p) {
+  /* Howard 定案不顯示的降級項：不列文案、不計數
+     （安全判定仍用未濾清單，displayOnly 才濾）。 */
+  function degradedReasonItems(p, displayOnly) {
+    var HIDDEN_DEGRADED_RE =
+      /音量為 0|警告聲聽不到|幾何與深度不一致|框底裁切|落差無法評估|障礙物過多/;
     var items = [], seenText = Object.create(null);
     var raw = p && Array.isArray(p.degradedReasons) ?
       p.degradedReasons : [];
@@ -1551,6 +1555,9 @@
     });
     items.sort(function (a, b) {
       return b.severity - a.severity; });
+    if (displayOnly) items = items.filter(function (it) {
+      return !HIDDEN_DEGRADED_RE.test(it.text) &&
+        !HIDDEN_DEGRADED_RE.test(it.short); });
     return items;
   }
   /* validate 用 sanitize：欄位缺失（舊殼）不動；帶了
@@ -1603,8 +1610,9 @@
     /* 未啟動的原生降級項（「尚未開始偵測」）不冒充
        覆蓋降級短詞；偵測中才以原生結構化短詞為準。 */
     if (!p.isRunning) return "警告未啟動";
-    var items = degradedReasonItems(p);
+    var items = degradedReasonItems(p, true);
     if (items.length) return items[0].short;
+    if (degradedReasonItems(p).length) return null;
     var s = p.settings || {};
     if (!p.gateReady) return "警告未啟動";
     if (!p.detectorReady || !p.cameraReady || !p.gyroReady)
@@ -1655,7 +1663,7 @@
      「等級·動作·降級N」防橫向溢出換行擠壓雷達。 */
   function shortBannerText(p, ds, landscape) {
     var items = degradedReasonItems(p);
-    var count = items.length;
+    var count = degradedReasonItems(p, true).length;
     var title = (p.nearestTitle || "") + " " +
       (p.nearestSub || "");
     var blocked = items.some(function (it) {
@@ -1724,14 +1732,11 @@
     if (sub.indexOf("不給閃避方向") >= 0)
       parts.push("不給閃避方向");
     if (sub.indexOf("震動不可用") >= 0) parts.push("震動不可用");
-    if (sub.indexOf("音量為 0") >= 0 ||
-        sub.indexOf("警告聲音不可用") >= 0)
-      parts.push("警告聲聽不到");
     if (ds && (ds.eff === "caution" || ds.eff === "danger" ||
         ds.eff === "degraded")) {
       var reason = degradedShortReason(p);
       if (reason) {
-        var count = degradedReasonItems(p).length;
+        var count = degradedReasonItems(p, true).length;
         parts.push("未全覆蓋（" + reason +
           (count > 1 ? " 等" + count + "項" : "") + "）");
       }
@@ -2721,7 +2726,7 @@
        超 cap 地面被誤讀已偵測。改暗灰（同 2D 暗罩色），
        只有可見環內亮、6–10m 只有淡路面疊在暗底上。 */
     g.groundQuad([-14,0,3],[14,0,3],[14,0,-rangeM-14],[-14,0,-rangeM-14],
-           rgba("#9AA3AC", 1));
+           rgba("#E8E8E6", 1));
     /* 可見地面多邊形（原生幾何）亮區：原生環在
        nativeVisiblePolygon 固定驗證至 6m，重建直接以
        detectM 封頂 */
@@ -3020,7 +3025,7 @@
       }
     });
     /* 渲染 */
-    var bg = hexRGB("#D9DFE6");
+    var bg = hexRGB("#E8E8E6");
     gl.clearColor(bg[0], bg[1], bg[2], 1);
     gl.enable(gl.DEPTH_TEST);
     gl.enable(gl.BLEND);
@@ -3358,7 +3363,7 @@
        近盲區 → 藍帶 → 距離圈 → 不確定帶/障礙 → 側牆/標籤
        → 車路膠囊 → 目標 pill。舊 2D 路面畫在藍帶之後，
        路面蓋掉藍帶與盲區，與 3D 相反。 */
-    ctx.fillStyle = "#D9DFE6"; ctx.fillRect(0, 0, w, h);
+    ctx.fillStyle = "#E8E8E6"; ctx.fillRect(0, 0, w, h);
     ctx.fillStyle = "rgba(90,100,112,.42)";
     ctx.beginPath(); ctx.rect(0, 0, w, h);
     if (visRunPolys) visRunPolys.forEach(function (poly) {
@@ -5005,8 +5010,8 @@
           (blocked && banner.indexOf("不給閃避方向") < 0 ?
             "。" + blocked : "") +
           (reason ? "。前方未全覆蓋（" + reason +
-            (degradedReasonItems(p).length > 1 ?
-              " 等" + degradedReasonItems(p).length +
+            (degradedReasonItems(p, true).length > 1 ?
+              " 等" + degradedReasonItems(p, true).length +
               "項" : "") + "）" : "") +
           (vibOff ? "。震動不可用，請靠聲音與畫面" : "");
       }
@@ -5105,7 +5110,7 @@
       var s = fitCanvas(bev);
       bctx.setTransform(s.dpr, 0, 0, s.dpr, 0, 0);
       bctx.clearRect(0, 0, s.w, s.h);
-      bctx.fillStyle = "#D9DFE6"; bctx.fillRect(0, 0, s.w, s.h);
+      bctx.fillStyle = "#E8E8E6"; bctx.fillRect(0, 0, s.w, s.h);
       bctx.fillStyle = "rgba(60,70,80,.95)";
       bctx.font = "700 13px 'PingFang TC',sans-serif";
       bctx.textAlign = "center"; bctx.textBaseline = "middle";
@@ -5119,7 +5124,7 @@
       if (!(bev.width > 0) || !(bev.height > 0)) return false;
       bctx.setTransform(1, 0, 0, 1, 0, 0);
       bctx.clearRect(0, 0, bev.width, bev.height);
-      bctx.fillStyle = "#D9DFE6";
+      bctx.fillStyle = "#E8E8E6";
       bctx.fillRect(0, 0, bev.width, bev.height);
       return true;
     } catch (e) { return false; }
@@ -5486,7 +5491,7 @@
       " · " + depthCalibText;
     /* sheet 完整理由（Q1/Q5）：結構化降級全文逐項
        列在狀態列，主畫面短版只給項數不丟資訊。 */
-    var degradedItems = degradedReasonItems(p);
+    var degradedItems = degradedReasonItems(p, true);
     var degradedFullText = degradedItems.length ?
       " 降級原因（" + degradedItems.length + "項）：" +
         degradedItems.map(function (it) {
