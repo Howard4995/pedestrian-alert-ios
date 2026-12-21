@@ -1710,23 +1710,37 @@
       return "未確認前方淨空";
     return title;
   }
-  /* caution/danger/degraded 的 sub 附降級短詞：
-     原文已含原因/降級字樣不重複。 */
+  /* 主畫面 sub 短版（Howard：廢話不要）：原生 nearestSub
+     串了全部降級理由全文，主畫面不照印。只留當下行動
+     資訊（接近時間/不給方向/聲震失效）＋降級短詞與
+     項數；完整理由在設定 sheet 逐條列、VO pill 全文。 */
   function effectiveNearestSub(p, ds) {
     var sub = p.nearestSub || "";
-    if (!ds || (ds.eff !== "caution" &&
-        ds.eff !== "danger" && ds.eff !== "degraded"))
-      return sub;
-    var reason = degradedShortReason(p);
-    if (!reason || sub.indexOf(reason) >= 0 ||
-        sub.indexOf("未全覆蓋") >= 0)
-      return sub;
-    /* pill/sub 帶降級項數（主畫面 banner 短版同數）；
-       完整理由在 globalBanner/VO/sheet 狀態列。 */
-    var count = degradedReasonItems(p).length;
-    var note = "前方未全覆蓋（" + reason +
-      (count > 1 ? " 等" + count + "項" : "") + "）";
-    return sub ? sub + " · " + note : note;
+    var parts = [];
+    var ttc = sub.match(/約\d+秒內/);
+    if (ttc) parts.push(ttc[0]);
+    else if (sub.indexOf("接近中") >= 0) parts.push("接近中");
+    if (sub.indexOf("前方阻擋") >= 0) parts.push("前方阻擋");
+    if (sub.indexOf("不給閃避方向") >= 0)
+      parts.push("不給閃避方向");
+    if (sub.indexOf("震動不可用") >= 0) parts.push("震動不可用");
+    if (sub.indexOf("音量為 0") >= 0 ||
+        sub.indexOf("警告聲音不可用") >= 0)
+      parts.push("警告聲聽不到");
+    if (ds && (ds.eff === "caution" || ds.eff === "danger" ||
+        ds.eff === "degraded")) {
+      var reason = degradedShortReason(p);
+      if (reason) {
+        var count = degradedReasonItems(p).length;
+        parts.push("未全覆蓋（" + reason +
+          (count > 1 ? " 等" + count + "項" : "") + "）");
+      }
+    }
+    if (parts.length) return parts.join(" · ");
+    /* 無行動資訊：短原文照留，長文只留第一短句。 */
+    if (sub.length <= 24) return sub;
+    var first = sub.split(/[·。；]/)[0].trim();
+    return first.length <= 24 ? first : "仍請自己看路";
   }
   /* 方向阻擋短詞（VO 附播）：Q5 結構化
      blocksDirection 為真相優先；缺欄退回原生 sub

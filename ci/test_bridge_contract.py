@@ -2181,6 +2181,17 @@ check("effectiveSubCautionAppends",
   effectiveNearestSub(payload({depthFresh:false,
     nearestSub:"接近中"}), {eff:"caution"})
     .indexOf("未全覆蓋（深度未確認）") >= 0);
+var longSub = effectiveNearestSub(payload({depthFresh:false,
+  nearestSub:"幾何與深度不一致，取較近；框底裁切，距離不超過盲區 · " +
+    "請停下，確認左右再走 · 音量為 0，警告聲聽不到 · " +
+    "障礙物過多或近距目標未確認 · 距離未校準，僅供參考 · " +
+    "前方覆蓋不足，不給閃避方向"}), {eff:"danger"});
+check("effectiveSubShortNoLongText",
+  longSub.length <= 40 &&
+  longSub.indexOf("幾何與深度不一致") < 0 &&
+  longSub.indexOf("障礙物過多") < 0 &&
+  longSub.indexOf("不給閃避方向") >= 0 &&
+  longSub.indexOf("警告聲聽不到") >= 0);
 check("directionBlocked",
   directionBlockedText({nearestSub:
     "前方阻擋，請停下，不給閃避方向"})
