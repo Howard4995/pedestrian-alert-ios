@@ -7224,6 +7224,11 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
     private let transport = OverpassTransport()
     private var pathMonitor: NWPathMonitor?
     private var lastLoc: CLLocation?
+    /// GPS Kalman 平滑：只在 applyLocation（MainActor、
+    /// watermark 後）餵入，狀態不跨執行緒；清定位
+    /// 輸入時一併 reset。平滑座標配原始 accuracy
+    /// 往下送，不造假精度（見 LocationKalmanFilter）。
+    private let locationKalman = LocationKalmanFilter()
     private var lastLocAt: TimeInterval = -1e9
     // 定位/朝向的連續時鐘時刻（與 lastLocAt/headingAt
     // 的 uptime 時刻成對）：年齡取兩鐘較大者，睡眠
@@ -7549,6 +7554,7 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
     /// 舊投影不殘留、舊輸入不借重新授權復活，
     /// 等授權後的新 fix 才重建道路層。
     private func clearLocationInputs() {
+        locationKalman.reset()
         lastLoc = nil; lastLocAt = -1e9
         lastLocContAt = -1e9
         headingDeg = nil; headingAccuracyDeg = nil
@@ -7888,6 +7894,7 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
             // 不讓恢復瞬間拿舊投影冒充即時；遲滯閂一併
             // 重置，恢復後新輸入須重進進入門檻。
             resetHysteresisState()
+            locationKalman.reset()
             lastLoc = nil; lastLocAt = -1e9; lastLocContAt = -1e9
             headingDeg = nil; headingAccuracyDeg = nil
             headingMagnetic = false
@@ -8282,12 +8289,34 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
             // （含 courseState），下一筆有效輸入須重進
             // 進入門檻，不得借退出帶復活。drain 端對
             // 無效輸入 force recompute 即時降級。
+            locationKalman.reset()
             lastLoc = nil; lastLocAt = -1e9
             lastLocContAt = -1e9
             resetHysteresisState()
             return true
         }
-        lastLoc = payload.loc
+        // GPS Kalman 平滑：前置過濾拒絕（accuracy>50m/
+        // 跳變等）保留上一筆平滑值、不更新錨點，靠
+        // 既有 5s 新鮮度過期降級，不清 lastLoc。
+        let smoothed: CLLocation
+        if let filtered = locationKalman
+            .process(payload.loc) {
+            smoothed = filtered
+        } else if payload.loc.horizontalAccuracy
+                    > locationKalman.parameters
+                        .maxAccuracyM {
+            // 粗定位被前置過濾拒絕更新濾波器，但 fix
+            // 本身照常進狀態機（poorGPS 文案/precise
+            // latch 推進與平滑前一致），不吞 fix。
+            smoothed = payload.loc
+        } else {
+            // 跳變拒絕：保留上一筆平滑值、不更新錨點，
+            // 靠既有 5s 新鮮度過期降級。
+            WebDiagnostics.shared.noteMapDrop(
+                consumer: "kalman", reason: "jumpReject")
+            return false
+        }
+        lastLoc = smoothed
         // 錨點=回呼時刻−age（fix 時刻），不用 drain
         // 執行時刻；uptime/連續時鐘成對，睡眠後年齡
         // 不被 uptime 停走低估，排隊延遲也不續命。
@@ -8372,6 +8401,7 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
         // 道路層；failure 後新輸入保留，recompute
         // 以 lastLocAt > failureAt 解閂恢復。
         if lastLocAt <= payload.callbackUptime {
+            locationKalman.reset()
             lastLoc = nil; lastLocAt = -1e9
             lastLocContAt = -1e9
         }
