@@ -4739,6 +4739,20 @@
     if ("depthFps" in p && !(p.depthFps == null ||
         (isNum(p.depthFps) && p.depthFps >= 0 &&
          p.depthFps <= 240))) return false;
+    /* 效能監測 display-only：舊殼缺欄/null 放行顯示 —；
+       gpuPercent iOS 無公開 API 恆 null，帶值須 0–100。 */
+    if ("cpuPercent" in p && !(p.cpuPercent == null ||
+        (isNum(p.cpuPercent) && p.cpuPercent >= 0 &&
+         p.cpuPercent <= 100))) return false;
+    if ("gpuPercent" in p && !(p.gpuPercent == null ||
+        (isNum(p.gpuPercent) && p.gpuPercent >= 0 &&
+         p.gpuPercent <= 100))) return false;
+    if ("memoryMB" in p && !(p.memoryMB == null ||
+        (isNum(p.memoryMB) && p.memoryMB >= 0 &&
+         p.memoryMB <= 8192))) return false;
+    if ("thermalState" in p && !(p.thermalState == null ||
+        ["nominal", "fair", "serious", "critical", "unknown"]
+          .indexOf(p.thermalState) >= 0)) return false;
     if ("depthAgeMs" in p && !(p.depthAgeMs == null ||
         (isNum(p.depthAgeMs) && Math.floor(p.depthAgeMs) === p.depthAgeMs &&
          p.depthAgeMs >= 0 && p.depthAgeMs <= 86400000))) return false;
@@ -5487,14 +5501,27 @@
       var depTxt = p.isRunning && isNum(p.depthFps) ?
         Math.round(p.depthFps) : "—";
       var depName = p.depthBackend ? esc(p.depthBackend) : "深度";
+      var cpuTxt = isNum(p.cpuPercent) ?
+        Math.round(p.cpuPercent) + "%" : "—";
+      var gpuTxt = isNum(p.gpuPercent) ?
+        Math.round(p.gpuPercent) + "%" : "—";
+      var memTxt = isNum(p.memoryMB) ?
+        Math.round(p.memoryMB) + "MB" : "—";
+      var thMap = { nominal: "正常", fair: "溫熱",
+        serious: "過熱", critical: "嚴重過熱" };
+      var thTxt = thMap[p.thermalState] || "—";
       var fpsHtml = "偵測 " + detTxt +
         ' <span class="fps-src">fps</span> · ' + depName +
-        " " + depTxt + ' <span class="fps-src">fps</span>';
+        " " + depTxt + ' <span class="fps-src">fps</span>' +
+        "<br>CPU " + cpuTxt + " · GPU " + gpuTxt +
+        " · " + memTxt + " · " + thTxt;
       if (fpsHtml !== lastModelFpsHtml) {
         lastModelFpsHtml = fpsHtml;
         fpsChip.innerHTML = fpsHtml;
         fpsChip.setAttribute("aria-label",
-          "偵測幀率 " + detTxt + "，深度幀率 " + depTxt);
+          "偵測幀率 " + detTxt + "，深度幀率 " + depTxt +
+          "，CPU " + cpuTxt + "，GPU " + gpuTxt +
+          "，記憶體 " + memTxt + "，熱狀態 " + thTxt);
       }
     }
 

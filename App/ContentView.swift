@@ -3277,7 +3277,7 @@ struct ContentView: View {
         }
         switch ProcessInfo.processInfo.thermalState {
         case .serious, .critical:
-            reasons.append("裝置過熱，辨識已降速")
+            reasons.append("裝置過熱（不降速，系統可能節流）")
         default:
             break
         }

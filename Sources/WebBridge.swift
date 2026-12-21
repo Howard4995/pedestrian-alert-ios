@@ -301,6 +301,14 @@ struct WebUIPayload: Encodable {
     /// 深度模型實時 fps（2 秒窗完成跨度；fps 欄位為偵測
     /// fps）。nil = 舊殼未回報，JS 顯示 — 不假裝。
     var depthFps: Double? = nil
+    /// 效能監測（display-only）：CPU 程序佔用正規化 0–100%、
+    /// 記憶體 MB、熱狀態字串。gpuPercent 恆 null——iOS 無
+    /// 公開 GPU/ANE 佔用 API，不假造；JS 顯示「GPU —」。
+    /// 舊殼缺欄 JS 同樣顯示 —。
+    var cpuPercent: Double? = nil
+    var gpuPercent: Double? = nil
+    var memoryMB: Double? = nil
+    var thermalState: String? = nil
     var settings: Settings
     var bev: BEV
     var obstacles: [ObstacleDTO]
@@ -342,6 +350,7 @@ extension WebUIPayload {
         case depthBackend
         case walkSpeedMps, walkSpeedSource, effectiveWalkSpeedMps
         case dangerTtcSeconds, cautionTtcSeconds, depthFps
+        case cpuPercent, gpuPercent, memoryMB, thermalState
         case settings, bev, obstacles, sideWalls, roadAhead, retainedGhosts
         case roadAheadEnabled, degradedReasons
         case degradedReasonTexts
@@ -400,6 +409,10 @@ extension WebUIPayload {
         try c.encode(cautionTtcSeconds,
                      forKey: .cautionTtcSeconds)
         try c.encode(depthFps, forKey: .depthFps)
+        try c.encode(cpuPercent, forKey: .cpuPercent)
+        try c.encode(gpuPercent, forKey: .gpuPercent)
+        try c.encode(memoryMB, forKey: .memoryMB)
+        try c.encode(thermalState, forKey: .thermalState)
         try c.encode(settings, forKey: .settings)
         try c.encode(bev, forKey: .bev)
         try c.encode(obstacles, forKey: .obstacles)
@@ -863,6 +876,12 @@ extension WarningEngine {
             cautionTtcSeconds: clampFin(
                 hotParameters.cautionTtcSeconds, 0, 10, 2),
             depthFps: clampFin(depthFpsNow(), 0, 240, 1),
+            cpuPercent: clampOpt(PerfMonitor.sample().cpuPercent,
+                                 0, 100, 0),
+            gpuPercent: nil,
+            memoryMB: clampOpt(PerfMonitor.sample().memoryMB,
+                               0, 8192, 0),
+            thermalState: PerfMonitor.sample().thermalState,
             settings: .init(phoneHeightM: clampFin(phoneHeightM, 0.8, 1.4, 3),
                             longEdgeFovDeg: clampFin(longEdgeFovDeg, 40, 85, 2),
                             depthScale: clampFin(depthScale, 0.5, 2.0, 3),

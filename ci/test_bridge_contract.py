@@ -1005,7 +1005,9 @@ class DtoFieldContractTest(unittest.TestCase):
         self.assertEqual(optionals, {
             "warnTargetId", "nearestId", "depthFresh",
             "depthAgeMs", "depthBackend", "walkSpeedMps",
-            "dangerTtcSeconds", "cautionTtcSeconds", "depthFps"})
+            "dangerTtcSeconds", "cautionTtcSeconds", "depthFps",
+            "cpuPercent", "gpuPercent", "memoryMB",
+            "thermalState"})
         for name, typ in [("settings", "Settings"),
                           ("bev", "BEV"),
                           ("obstacles", "[ObstacleDTO]"),
