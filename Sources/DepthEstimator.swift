@@ -1873,7 +1873,9 @@ final class DepthEstimator {
             (370...385).contains(f512) ? "in" : "out")
         log.info("\(line, privacy: .public)")
         // 同步進 App 診斷 log，Howard 複製 log 即可檢查。
-        WebDiagnostics.shared.log(line)
+        Task { @MainActor in
+            WebDiagnostics.shared.log(line)
+        }
     }
 
     /// 錨定診斷 log 節流（成功/失敗皆記 a/b/keep/殘差，
