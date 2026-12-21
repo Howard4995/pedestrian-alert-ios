@@ -2727,7 +2727,7 @@
        超 cap 地面被誤讀已偵測。改暗灰（同 2D 暗罩色），
        只有可見環內亮、6–10m 只有淡路面疊在暗底上。 */
     g.groundQuad([-14,0,3],[14,0,3],[14,0,-rangeM-14],[-14,0,-rangeM-14],
-           rgba("#E8E8E6", 1));
+           rgba("#F8F8F6", 1));
     /* 可見地面多邊形（原生幾何）亮區：原生環在
        nativeVisiblePolygon 固定驗證至 6m，重建直接以
        detectM 封頂 */
@@ -2747,13 +2747,13 @@
         strip.forEach(function (q) {
           g.groundQuad([q[0][0],0.012,-q[0][1]],
             [q[1][0],0.012,-q[1][1]], [q[2][0],0.012,-q[2][1]],
-            [q[3][0],0.012,-q[3][1]], rgba("#E8E8E6", 1));
+            [q[3][0],0.012,-q[3][1]], rgba("#F8F8F6", 1));
         });
       } else {
         triangulatePolygon(ring).forEach(function (tri) {
           g.groundTri([tri[0][0],0.012,-tri[0][1]],
             [tri[1][0],0.012,-tri[1][1]],
-            [tri[2][0],0.012,-tri[2][1]], rgba("#E8E8E6", 1));
+            [tri[2][0],0.012,-tri[2][1]], rgba("#F8F8F6", 1));
         });
       }
     }
