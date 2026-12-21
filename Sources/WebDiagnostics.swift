@@ -357,29 +357,38 @@ final class WebDiagnostics: ObservableObject {
     @discardableResult
     private func pruneExpiredLines(now: Date) -> Int {
         lastPruneAt = now
-        let before = lines.count
-        lines.removeAll { line in
+        // 無逾期行時絕不回寫 @Published lines/mapLines：
+        // exportText 由備援畫面 ShareLink 在 body 求值時
+        // 呼叫，removeAll 即使刪 0 行也會觸發 Published
+        // 發布，兩流各一次即形成「Publishing changes
+        // from within view updates」無限重繪迴圈，主執行緒
+        // 被 body 洗版、WebView ready/ack 與備援呈現全被
+        // 餓死（灰底+pill、WebUI 全空白根源）。先算保留
+        // 清單，真的有刪才賦值發布。
+        let keptLines = lines.filter { line in
             guard let date = Self.lineDate(
                 line, formatter: formatter)
-            else { return true }
-            return Self.isExpired(date, now: now)
+            else { return false }
+            return !Self.isExpired(date, now: now)
         }
-        var removed = before - lines.count
+        var removed = lines.count - keptLines.count
         if removed > 0 {
+            lines = keptLines
             droppedLines += removed
             exportDirty = true
         }
         // map 記憶體行同 TTL prune（長 session 不留逾 7 天
         // 軌跡序列），但不落盤、不計入回傳值。
-        let mapBefore = mapLines.count
-        mapLines.removeAll { line in
+        let keptMapLines = mapLines.filter { line in
             guard let date = Self.lineDate(
                 line, formatter: formatter)
-            else { return true }
-            return Self.isExpired(date, now: now)
+            else { return false }
+            return !Self.isExpired(date, now: now)
         }
-        if mapLines.count < mapBefore {
-            mapDroppedLines += mapBefore - mapLines.count
+        if keptMapLines.count < mapLines.count {
+            mapDroppedLines += mapLines.count
+                - keptMapLines.count
+            mapLines = keptMapLines
             exportDirty = true
         }
         // 快照整體逾期（7 天無新 log）：摘要欄位一併重置，
