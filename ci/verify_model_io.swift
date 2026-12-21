@@ -84,6 +84,15 @@ let expects: [String: Expect] = [
         singleArrayOutput: false,
         isDepth: true, exactShape: [1, 384, 512],
         inverseDepth: true),
+    // S：frame fp16 [1,3,360,640]（function
+    // res_640x360）、inverse_depth [1,360,640]、
+    // MLState w4、GPU。imageWidth/Height 僅供合成圖。
+    "DepthPro2S": Expect(
+        imageWidth: 640, imageHeight: 360,
+        namedOutputs: ["inverse_depth"],
+        singleArrayOutput: false,
+        isDepth: true, exactShape: [1, 360, 640],
+        inverseDepth: true),
 ]
 
 /// COCO 80 類順序契約，須與 Sources/Detector.swift 的
@@ -312,6 +321,41 @@ func syntheticInference(base: String, model: MLModel, expect: Expect) {
         var dictionary: [String: MLFeatureValue] = [
             "image": MLFeatureValue(pixelBuffer: buffer),
         ]
+        if base == "DepthPro2S" {
+            // BGRA 合成圖 → fp16 planar RGB [1,3,360,640]
+            guard let frame = try? MLMultiArray(
+                    shape: [1, 3, 360, 640], dataType: .float16)
+            else {
+                fail("\(base): frame allocation failed")
+                return
+            }
+            CVPixelBufferLockBaseAddress(buffer, .readOnly)
+            if let baseAddress =
+                CVPixelBufferGetBaseAddress(buffer) {
+                let rowBytes =
+                    CVPixelBufferGetBytesPerRow(buffer)
+                let src = baseAddress
+                    .assumingMemoryBound(to: UInt8.self)
+                let dst = frame.dataPointer.bindMemory(
+                    to: UInt16.self, capacity: 3 * 640 * 360)
+                let st = frame.strides.map { $0.intValue }
+                for y in 0..<360 {
+                    for x in 0..<640 {
+                        let px = src + y * rowBytes + x * 4
+                        let idx = y * st[2] + x * st[3]
+                        dst[idx] = Float16(
+                            Float(px[2]) / 255).bitPattern
+                        dst[st[1] + idx] = Float16(
+                            Float(px[1]) / 255).bitPattern
+                        dst[2 * st[1] + idx] = Float16(
+                            Float(px[0]) / 255).bitPattern
+                    }
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
+            dictionary = ["frame":
+                MLFeatureValue(multiArray: frame)]
+        }
         let declaredInputs = model.modelDescription
             .inputDescriptionsByName
         if declaredInputs["iouThreshold"] != nil {
@@ -329,7 +373,10 @@ func syntheticInference(base: String, model: MLModel, expect: Expect) {
     }
     let result: MLFeatureProvider
     do {
-        result = try model.prediction(from: provider)
+        result = base == "DepthPro2S"
+            ? try model.prediction(
+                from: provider, using: model.makeState())
+            : try model.prediction(from: provider)
     } catch {
         fail("\(base): synthetic prediction failed: \(error)")
         return
@@ -577,13 +624,13 @@ let bases = paths.map {
     URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent
 }
 if expects.count != 5 {
-    fail("expects table must define exactly 5 models, "
+    fail("expects table must define exactly 6 models, "
         + "found \(expects.count): \(expects.keys.sorted())")
 }
-if Set(bases) != Set(expects.keys) || bases.count != 5 {
-    fail("expected exactly 5 model paths (YOLO26n, YOLO26nDepth, "
+if Set(bases) != Set(expects.keys) || bases.count != 6 {
+    fail("expected exactly 6 model paths (YOLO26n, YOLO26nDepth, "
         + "DepthAnythingV2SmallF16, DepthAnythingV3Small, "
-        + "DepthPro2B), "
+        + "DepthPro2B, DepthPro2S), "
         + "got \(bases)")
 }
 
@@ -603,10 +650,13 @@ for path in paths {
         // Detector/DepthEstimator 載入路徑一致）；.mlmodelc 直接載入。
         // CPU only：合成推論求可重現，且 macOS runner 無 ANE 保證。
         let config = MLModelConfiguration()
-        // DepthPro2-B 禁 .cpuOnly（SDPA 靜默誤編、精度
-        // 崩壞）：與 App 端同走 .cpuAndNeuralEngine。
-        config.computeUnits = base == "DepthPro2B"
-            ? .cpuAndNeuralEngine : .cpuOnly
+        // 全部深度模型與 App 端同走 GPU；偵測模型
+        // 合成推論走 cpuOnly 求可重現。
+        config.computeUnits = base == "YOLO26n"
+            ? .cpuOnly : .cpuAndGPU
+        if base == "DepthPro2S" {
+            config.functionName = "res_640x360"
+        }
         let loadURL: URL
         if ["mlpackage", "mlmodel"].contains(url.pathExtension) {
             loadURL = try MLModel.compileModel(at: url)
@@ -637,14 +687,26 @@ for path in paths {
     let outputs = desc.outputDescriptionsByName
     print("[io] \(base): inputs=\(inputs.keys.sorted()) "
         + "outputs=\(outputs.keys.sorted())")
-    // 恰一路 image 輸入、無必填非 image 輸入（與 Swift 端一致）。
+    // 恰一路 image 輸入（S 為 frame multiArray）、
+    // 無必填非 image 輸入（與 Swift 端一致）。
     let imageInputs = inputs.filter { $0.value.type == .image }
-    if imageInputs.count != 1 {
+    if base == "DepthPro2S" {
+        if Set(inputs.keys) != ["frame"]
+            || inputs["frame"]?.type != .multiArray
+            || inputs["frame"]?.multiArrayConstraint?
+                .shape.map({ $0.intValue }) != [1, 3, 360, 640]
+            || inputs["frame"]?.multiArrayConstraint?
+                .dataType != .float16 {
+            fail("\(base): expected exactly frame fp16 "
+                + "[1,3,360,640], found \(inputs.keys.sorted())")
+        }
+    } else if imageInputs.count != 1 {
         fail("\(base): expected exactly 1 image input, "
             + "found \(imageInputs.keys.sorted())")
     }
     for (name, input) in inputs
-    where input.type != .image && !input.isOptional {
+    where input.type != .image && !input.isOptional
+        && !(base == "DepthPro2S" && name == "frame") {
         fail("\(base): required non-image input '\(name)' "
             + "would never be filled by the app")
     }
@@ -734,7 +796,9 @@ for path in paths {
             }
         }
     }
-    if let image = inputs["image"], image.type == .image,
+    if base == "DepthPro2S" {
+        // frame 形狀已驗，不走 image 尺寸檢查。
+    } else if let image = inputs["image"], image.type == .image,
        let constraint = image.imageConstraint {
         if constraint.pixelsWide != expect.imageWidth
             || constraint.pixelsHigh != expect.imageHeight {
@@ -864,7 +928,7 @@ if failures > 0 {
     print("::error::model I/O verification failed (\(failures) problem(s))")
     exit(1)
 }
-print("Model I/O verified (exactly 5 models; interface + "
+print("Model I/O verified (exactly 6 models; interface + "
     + "COCO-80 classLabels order + asymmetric synthetic "
     + "inference finite/shaped/positive depth with "
     + "left/right direction smoke; DA3 depth_inv exactly "

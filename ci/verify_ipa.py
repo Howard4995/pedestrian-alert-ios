@@ -56,6 +56,8 @@ MLMODELC_WEIGHT_MIN = {
     "DepthAnythingV3Small.mlmodelc": 27_000_000,
     # DepthPro2-B weight.bin 109,173,888 的約 40%。
     "DepthPro2B.mlmodelc": 43_000_000,
+    # DepthPro2-S weight.bin 51,437,056 的約 40%。
+    "DepthPro2S.mlmodelc": 20_000_000,
 }
 
 # .app 頂層 allowlist（執行檔名另以 app 名加入）。*.lproj 允許
@@ -67,6 +69,7 @@ APP_TOP_LEVEL_ALLOWED = {
     "YOLO26n.mlmodelc", "YOLO26nDepth.mlmodelc",
     "DepthAnythingV2SmallF16.mlmodelc",
     "DepthAnythingV3Small.mlmodelc", "DepthPro2B.mlmodelc",
+    "DepthPro2S.mlmodelc",
     "AppIcon60x60@2x.png", "AppIcon76x76@2x~ipad.png",
 }
 WEBUI_ALLOWED = {"index.html", "style.css", "bridge.js",
@@ -358,6 +361,7 @@ def main() -> int:
         prefix + "DepthAnythingV2SmallF16.mlmodelc/coremldata.bin",
         prefix + "DepthAnythingV3Small.mlmodelc/coremldata.bin",
         prefix + "DepthPro2B.mlmodelc/coremldata.bin",
+        prefix + "DepthPro2S.mlmodelc/coremldata.bin",
         prefix + "WebUI/index.html",
         prefix + "WebUI/style.css",
         prefix + "WebUI/bridge.js",

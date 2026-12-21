@@ -21,7 +21,7 @@ settings:
     # 勿直接升 6.0。全檔只能定義一次；CI 以 -showBuildSettings 斷言實際值 5.0，
     # ci/static_checks.py 亦斷言單一來源。
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.1.6"        # 全檔只能定義一次（CI 斷言單一來源並與 Info.plist 比對）
+    MARKETING_VERSION: "0.1.7"        # 全檔只能定義一次（CI 斷言單一來源並與 Info.plist 比對）
     # build number 遞增機制：CI 以 run_number*100+run_attempt
     # 注入覆寫本值（rerun 不撞號，static_checks 斷言公式）。
     # 本機預設 4：v1.40 交付 IPA 的 CFBundleVersion 為 1、
@@ -29,7 +29,7 @@ settings:
     # v1.46（DepthPro2-B 後端）遞增為 4 唯一區分
     # （遠端 CI 未注入 build number，實際交付 IPA 即
     # 此值）。非 CI 交付每版須再遞增，勿重用舊值。
-    CURRENT_PROJECT_VERSION: "6"
+    CURRENT_PROJECT_VERSION: "7"
     TARGETED_DEVICE_FAMILY: "1"        # iPhone only；project 層與 target 層（下方 settings.base）須各明示一處、值皆 "1"：只寫 project 層時交付 IPA 實測 UIDeviceFamily=[1,2] 被 target 預設蓋掉（A6），ci/static_checks.py 斷言恰兩處
     ENABLE_PREVIEWS: NO
     # warning 不得抑制：CI archive log 的 Swift warning 致命化
@@ -96,6 +96,16 @@ targets:
         type: file
         buildPhase: sources
         optional: true
+      # DepthPro2-S 官方 w4：frame fp16 [1,3,360,640]
+      # 輸入（function res_640x360）、inverse_depth
+      # [1,360,640] 輸出、MLState 時間窗、GPU 推論。
+      # 與 B 並存；weight 51MB 且授權非商業研究，
+      # 同 B 由 fetch 腳本釘版下載+雜湊驗證就位，
+      # repo 只放 0-byte placeholder。
+      - path: Models/DepthPro2S.mlpackage
+        type: file
+        buildPhase: sources
+        optional: true
       # AppIcon（1024 單尺寸，actool 生成各尺寸進 Assets.car）與
       # privacy manifest 放在 ci/ 下明列引用；缺 icon/privacy 會被
       # CI 產物斷言擋下（Assets.car / PrivacyInfo.xcprivacy 必須進 bundle）。
@@ -126,6 +136,9 @@ targets:
           - $(SRCROOT)/Models/DepthPro2B.mlpackage/Manifest.json
           - $(SRCROOT)/Models/DepthPro2B.mlpackage/Data/com.apple.CoreML/model.mlmodel
           - $(SRCROOT)/Models/DepthPro2B.mlpackage/Data/com.apple.CoreML/weights/weight.bin
+          - $(SRCROOT)/Models/DepthPro2S.mlpackage/Manifest.json
+          - $(SRCROOT)/Models/DepthPro2S.mlpackage/Data/com.apple.CoreML/model.mlmodel
+          - $(SRCROOT)/Models/DepthPro2S.mlpackage/Data/com.apple.CoreML/weights/weight.bin
     dependencies:
       - sdk: ARKit.framework           # ARKit 牆面實驗模式（vertical planeDetection，無 LiDAR）
       - sdk: AVFoundation.framework    # 相機擷取、警告音

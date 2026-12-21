@@ -35,6 +35,14 @@
     "sha256": "af46919c5eb3e47590fa0d83ce85d78476d813959d904d9ea853b52835919e18",
     "size": 617
   },
+  "Models/DepthPro2S.mlpackage/Data/com.apple.CoreML/model.mlmodel": {
+    "sha256": "ebd01de2bc689c93fd51c6d7f3495eb65f1d31e2de8a6c0435eedc5ceee1ea8f",
+    "size": 1515717
+  },
+  "Models/DepthPro2S.mlpackage/Data/com.apple.CoreML/weights/weight.bin": {
+    "sha256": "24b741e5608cbdd99bc2b26d4925c410b2d415637c36b1c0b51050af9c9be1db",
+    "size": 51437056
+  },
   "Models/YOLO26n.mlpackage/Data/com.apple.CoreML/model.mlmodel": {
     "sha256": "cbd9a98f582cb2d03ffbf1aa25a2568a9d2950cfcbf238fb1719d449339d1795",
     "size": 193232

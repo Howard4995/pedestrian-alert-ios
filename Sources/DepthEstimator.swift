@@ -37,6 +37,13 @@ final class DepthEstimator {
     ///   餵入圖（letterbox 後）的焦距像素。metric 語意、
     ///   不走地面錨定；焦距/尺度未捲尺校準前永遠降級。
     ///   禁 .cpuOnly（CPU 後端靜默算錯，見 loadDetailed）。
+    /// - depthPro2S：Apple 官方 DepthPro2-S w4（時間窗
+    ///   4 幀、MLState 跨幀），function res_640x360、
+    ///   輸入 frame fp16 [1,3,360,640] RGB [0,1]、輸出
+    ///   inverse_depth [1,360,640]，C = f_fed/(640·Z)。
+    ///   官方 GPU 匯出，.cpuAndGPU 釘死、不退 ANE/CPU；
+    ///   20fps 為排程目標（depthTargetFps），實際受
+    ///   推論耗時封頂。與 B 並存、非預設。
     /// 相對後端進既有公尺管線前以地面幾何做仿射錨定
     /// 1/z = a·d + b（見 anchorRelativeDepth），錨定失敗
     /// 誠實回 nil；永不宣稱捲尺校準、永遠降級。相對/metric
@@ -48,27 +55,31 @@ final class DepthEstimator {
         case depthAnythingV2
         case depthAnythingV3Small
         case depthPro2B
+        case depthPro2S
         var displayName: String {
             switch self {
             case .yolo26Depth: return "YOLO26n-depth"
             case .depthAnythingV2: return "DepthAnythingV2"
             case .depthAnythingV3Small: return "DA3-Small"
             case .depthPro2B: return "DepthPro2-B"
+            case .depthPro2S: return "DepthPro2-S"
             }
         }
         /// focal-normalized inverse depth（metric 語意、須焦距
         /// 換算才成公尺）；與相對錨定、直接公尺三者分流，
         /// 禁止以 isRelativeAnchored 二分猜測。
-        var isMetricInverseDepth: Bool { self == .depthPro2B }
+        var isMetricInverseDepth: Bool {
+            self == .depthPro2B || self == .depthPro2S
+        }
         /// .cpuOnly 是否允許作退路。DepthPro2-B 在 CPU
         /// 後端會靜默算錯（BNNSGraph 誤編譯 attention，
         /// smoke 抓不到），一律禁止；無 ANE 誠實未就緒。
-        var allowsCPUOnlyFallback: Bool { self != .depthPro2B }
+        var allowsCPUOnlyFallback: Bool { !isMetricInverseDepth }
         /// 相對 inverse depth 後端（須地面錨定、永遠降級、
         /// 不可宣稱捲尺校準）；yolo26Depth 為 metric。
         var isRelativeAnchored: Bool {
             switch self {
-            case .yolo26Depth, .depthPro2B: return false
+            case .yolo26Depth, .depthPro2B, .depthPro2S: return false
             case .depthAnythingV2, .depthAnythingV3Small:
                 return true
             }
@@ -81,7 +92,33 @@ final class DepthEstimator {
             case .depthAnythingV2: return (518, 392)
             case .depthAnythingV3Small: return (504, 504)
             case .depthPro2B: return (512, 384)
+            case .depthPro2S: return (640, 360)
             }
+        }
+        /// metric inverse 輸出尺寸（B 512×384／S 640×360）；
+        /// 換算分母用 width，沿用 B 的 512 會放大距離。
+        var metricSize: (width: Int, height: Int)? {
+            switch self {
+            case .depthPro2B: return (512, 384)
+            case .depthPro2S: return (640, 360)
+            default: return nil
+            }
+        }
+        /// S 為有狀態模型（w4 時間窗）：MLState 與模型
+        /// 成對、串流中斷須重置；其餘後端無狀態。
+        var isStateful: Bool { self == .depthPro2S }
+        /// 多函數包的 functionName（S 釘 640×360）；
+        /// nil = 單函數包不指定。
+        var functionName: String? {
+            self == .depthPro2S ? "res_640x360" : nil
+        }
+        /// 首選 computeUnits：全部深度模型走 GPU
+        /// （Howard 2026-12-21 指定；與 YOLO 偵測的
+        /// ANE 分流、不搶同一顆）。不靜默退 ANE；
+        /// cpuOnly 退路僅無舊模型且後端允許時（metric
+        /// 後端禁 cpuOnly，見 allowsCPUOnlyFallback）。
+        var preferredComputeUnits: MLComputeUnits {
+            .cpuAndGPU
         }
         /// 相對後端的永遠降級文案（帶後端名）；metric 回 nil，
         /// 其降級只看尺度是否捲尺校準。DepthEstimator 與
@@ -167,6 +204,11 @@ final class DepthEstimator {
     /// estimate 串行（physical in-flight=1）且拷出後才
     /// 回傳，不與快照共用同一緩衝。其他後端為 nil。
     private var outputBackingStorage: MLMultiArray?
+    /// DepthPro2-S MLState（w4 時間窗）與上次擷取時間：
+    /// 與 model 成對快照；estimate 串行（in-flight=1）
+    /// 才可共用同一 state，間隔 >0.5s 重置新串流。
+    private var stateStorage: MLState?
+    private var lastStateCaptureT: TimeInterval = -.infinity
     private var scaleStorage: Double = 1.0
     private var calibratedStorage: Bool = false
     // 未知障礙掃描閘門：已接受掃描的最後 captureT 與 session。
@@ -449,7 +491,7 @@ final class DepthEstimator {
         if loaded.isMetricInverseDepth {
             // DepthPro2-B 未實測偏差不可沿用 YOLO 46% 假精確。
             return isScaleCalibrated ? nil
-                : "DepthPro2-B 焦距/尺度未捲尺校準，距離僅供參考"
+                : "\(loaded.displayName) 焦距/尺度未捲尺校準，距離僅供參考"
         }
         return isScaleCalibrated ? nil
             : "深度尺度未捲尺校準，深度距離可能偏差達 \(Int(Self.uncalibratedScaleErrorUpperBound * 100))%"
@@ -473,7 +515,7 @@ final class DepthEstimator {
     /// 特性不同，舊倍率本身也不再適用，退回 1.0 未
     /// 校準）；同 version 重載保留。
     ///
-    /// computeUnits：先 .cpuAndNeuralEngine；有舊模型
+    /// computeUnits：先 .cpuAndGPU（全部深度模型）；有舊模型
     /// 時只試 ANE（以慢速 cpuOnly 新模型換掉 ANE 舊模型
     /// 是降級不是修復）；無舊模型且 smoke/載入失敗才退
     /// .cpuOnly 並記錄降級（isCPUOnlyDegraded，慢但不盲）。
@@ -553,11 +595,14 @@ final class DepthEstimator {
         let unitAttempts: [MLComputeUnits] =
             hasPrevious || !allowCPUOnlyFallback
                 || !backend.allowsCPUOnlyFallback
-            ? [.cpuAndNeuralEngine]
-            : [.cpuAndNeuralEngine, .cpuOnly]
+            ? [backend.preferredComputeUnits]
+            : [backend.preferredComputeUnits, .cpuOnly]
         for units in unitAttempts {
             let config = MLModelConfiguration()
             config.computeUnits = units
+            if let functionName = backend.functionName {
+                config.functionName = functionName
+            }
             if backend.isMetricInverseDepth {
                 config.optimizationHints.reshapeFrequency
                     = .infrequent
@@ -581,7 +626,7 @@ final class DepthEstimator {
             // （形狀/型別錯誤在此爆，不拖到第一次 estimate）；
             // smoke 用同一顆驗相容，成功後與模型成對存入。
             var newBacking: MLMultiArray?
-            if backend.isMetricInverseDepth {
+            if backend == .depthPro2B {
                 newBacking = try? MLMultiArray(
                     shape: [1, 384, 512], dataType: .float32)
                 guard newBacking != nil else {
@@ -623,6 +668,9 @@ final class DepthEstimator {
             inputName = names.input
             outputName = names.output
             outputBackingStorage = newBacking
+            stateStorage = backend.isStateful
+                ? newModel.makeState() : nil
+            lastStateCaptureT = -.infinity
             cpuOnlyDegradedStorage = units == .cpuOnly
             lastSmokeStatsStorage = smoke.stats
             lastSmokeDiagnosticsStorage = smoke.diagnostics
@@ -688,12 +736,37 @@ final class DepthEstimator {
         case .depthAnythingV3Small: size = (504, 504)
         case .depthAnythingV2: size = (518, 392)
         case .depthPro2B: size = (512, 384)
+        case .depthPro2S: size = (640, 360)
         }
         func fail(_ reason: String)
             -> (Bool, String, SmokeDiagnostics?) {
             (false, "backend=\(backend.displayName) version=\(version) units=\(units) fail=\(reason)", nil)
         }
         let desc = mlModel.modelDescription
+        if backend == .depthPro2S {
+            // S 輸入為 fp16 multiArray frame：合成 BGRA
+            // 圖轉 planar RGB [0,1]，拋棄式 state smoke，
+            // 不污染服役 state 的時間窗。
+            guard let buffer = syntheticBuffer(
+                    width: size.width, height: size.height,
+                    pixelFormat: kCVPixelFormatType_32BGRA),
+                  let frame = planarRGBFrame(from: buffer)
+            else { return fail("synthetic-buffer") }
+            do {
+                let provider = try MLDictionaryFeatureProvider(
+                    dictionary: [inputName:
+                        MLFeatureValue(multiArray: frame)])
+                let result = try mlModel.prediction(
+                    from: provider, using: mlModel.makeState())
+                return smokeSample(
+                    result, backend: backend,
+                    outputName: outputName, size: size,
+                    version: version, units: units)
+            } catch {
+                return fail(
+                    "prediction:\(error.localizedDescription)")
+            }
+        }
         guard let input = desc.inputDescriptionsByName[inputName],
               input.type == .image,
               let constraint = input.imageConstraint
@@ -724,6 +797,22 @@ final class DepthEstimator {
             }
         } catch {
             return fail("prediction:\(error.localizedDescription)")
+        }
+        return smokeSample(
+            result, backend: backend, outputName: outputName,
+            size: size, version: version, units: units)
+    }
+
+    /// smoke 輸出抽樣（image/multiArray 共用）。
+    private static func smokeSample(
+        _ result: MLFeatureProvider, backend: Backend,
+        outputName: String, size: (width: Int, height: Int),
+        version: String, units: MLComputeUnits)
+        -> (ok: Bool, stats: String,
+            diagnostics: SmokeDiagnostics?) {
+        func fail(_ reason: String)
+            -> (Bool, String, SmokeDiagnostics?) {
+            (false, "backend=\(backend.displayName) version=\(version) units=\(units) fail=\(reason)", nil)
         }
         guard let output = result.featureValue(for: outputName)
         else { return fail("output-missing") }
@@ -803,8 +892,11 @@ final class DepthEstimator {
                     return fail("output-shape:\(shape)")
                 }
             } else if backend.isMetricInverseDepth {
-                guard shape == [1, 384, 512],
-                      arr.dataType == .float32 else {
+                guard shape == [1, size.height, size.width],
+                      backend == .depthPro2S
+                        ? [.float16, .float32, .double]
+                            .contains(arr.dataType)
+                        : arr.dataType == .float32 else {
                     return fail("output-shape:\(shape)")
                 }
             } else {
@@ -847,6 +939,50 @@ final class DepthEstimator {
             return (false, stats + " fail=all-zero", diagnostics)
         }
         return (true, stats, diagnostics)
+    }
+
+    /// BGRA 640×360 → fp16 planar RGB [1,3,360,640]
+    /// 值域 [0,1]（DepthPro2-S frame 輸入契約）。
+    /// 尺寸/格式不符回 nil fail-closed，不猜通道序。
+    private static func planarRGBFrame(
+        from buffer: CVPixelBuffer) -> MLMultiArray? {
+        let w = CVPixelBufferGetWidth(buffer)
+        let h = CVPixelBufferGetHeight(buffer)
+        guard w == 640, h == 360,
+              CVPixelBufferGetPixelFormatType(buffer)
+                == kCVPixelFormatType_32BGRA,
+              CVPixelBufferLockBaseAddress(buffer, .readOnly)
+                == kCVReturnSuccess,
+              let base = CVPixelBufferGetBaseAddress(buffer)
+        else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let frame = try? MLMultiArray(
+                shape: [1, 3, 360, 640], dataType: .float16)
+        else { return nil }
+        let rowBytes = CVPixelBufferGetBytesPerRow(buffer)
+        let src = base.assumingMemoryBound(to: UInt8.self)
+        let dst = frame.dataPointer.bindMemory(
+            to: UInt16.self, capacity: 3 * w * h)
+        // MLMultiArray 新配置 strides 為連續 NCHW；
+        // 以宣告 strides 寫入，不假設（padding 亦正確）。
+        let strides = frame.strides.map { $0.intValue }
+        guard strides.count == 4 else { return nil }
+        let cStride = strides[1], yStride = strides[2]
+        let xStride = strides[3]
+        for y in 0..<h {
+            let row = src + y * rowBytes
+            for x in 0..<w {
+                let px = row + x * 4  // B,G,R,A
+                let baseIdx = y * yStride + x * xStride
+                dst[baseIdx] = Float16(
+                    Float(px[2]) / 255).bitPattern
+                dst[cStride + baseIdx] = Float16(
+                    Float(px[1]) / 255).bitPattern
+                dst[2 * cStride + baseIdx] = Float16(
+                    Float(px[0]) / 255).bitPattern
+            }
+        }
+        return frame
     }
 
     /// 非對稱合成圖案（左右/上下梯度+亮暗塊，非常數圖
@@ -1002,6 +1138,33 @@ final class DepthEstimator {
             else { return nil }
             return ("image", "depth")
         }
+        if backend == .depthPro2S {
+            // DepthPro2-S 契約（官方 w4 res_640x360）：
+            // 恰一路輸入名 frame、multiArray fp16 恰
+            // [1,3,360,640]；恰一路輸出 inverse_depth、
+            // multiArray 浮點恰 [1,360,640]。state 不在
+            // inputDescriptions（MLState 另傳）。不符
+            // fail-closed，不把別尺寸 function 當 640 讀。
+            guard desc.inputDescriptionsByName.count == 1,
+                  let input = desc.inputDescriptionsByName["frame"],
+                  input.type == .multiArray, !input.isOptional,
+                  let inC = input.multiArrayConstraint,
+                  inC.dataType == .float16,
+                  inC.shape.map({ $0.intValue })
+                    == [1, 3, 360, 640]
+            else { return nil }
+            guard desc.outputDescriptionsByName.count == 1,
+                  let output = desc.outputDescriptionsByName[
+                    "inverse_depth"],
+                  output.type == .multiArray,
+                  let outC = output.multiArrayConstraint,
+                  [.float16, .float32, .double]
+                    .contains(outC.dataType),
+                  outC.shape.map({ $0.intValue })
+                    == [1, 360, 640]
+            else { return nil }
+            return ("frame", "inverse_depth")
+        }
         if backend.isMetricInverseDepth {
             // DepthPro2-B 契約：恰一路輸入名 image、必填、
             // 恰 512×384、pixel format 0 或 32-bit 四通道；
@@ -1138,6 +1301,9 @@ final class DepthEstimator {
         case .depthPro2B:
             resource = "DepthPro2B"
             version = "bundled-depthpro2-b-lut8-g64"
+        case .depthPro2S:
+            resource = "DepthPro2S"
+            version = "bundled-depthpro2-s-w4-640x360"
         }
         // Xcode 會把 .mlpackage 編成 .mlmodelc 放進 bundle，優先找編譯版
         guard let url = Bundle.main.url(forResource: resource, withExtension: "mlmodelc")
@@ -1175,6 +1341,8 @@ final class DepthEstimator {
         inputName = nil
         outputName = nil
         outputBackingStorage = nil
+        stateStorage = nil
+        lastStateCaptureT = -.infinity
         scaleStorage = 1.0
         calibratedStorage = false
         calibratedScaleStorage = nil
@@ -1282,7 +1450,7 @@ final class DepthEstimator {
             if backend.isMetricInverseDepth {
                 return (scaleCalibrated && modelVersion != "none")
                     ? nil
-                    : "DepthPro2-B 焦距/尺度未捲尺校準，距離僅供參考"
+                    : "\(backend.displayName) 焦距/尺度未捲尺校準，距離僅供參考"
             }
             return (scaleCalibrated && modelVersion != "none") ? nil
                 : "深度尺度未捲尺校準，深度距離可能偏差達 \(Int(DepthEstimator.uncalibratedScaleErrorUpperBound * 100))%"
@@ -1377,6 +1545,8 @@ final class DepthEstimator {
         let inputName = self.inputName
         let outputName = self.outputName
         let outputBacking = outputBackingStorage
+        var stateSnapshot = stateStorage
+        let lastStateT = lastStateCaptureT
         let scaleSnapshot = scaleStorage
         let backendSnapshot = backendStorage
         // 校準快照成對核對（旗標+scale+identity），不讀半套。
@@ -1409,14 +1579,15 @@ final class DepthEstimator {
         if backendSnapshot.isMetricInverseDepth,
            !(focalPxStream?.isFinite == true
              && (focalPxStream ?? 0) > 0) {
-            Self.log.error("DepthPro2-B focal length unknown; honest no-depth (pre-inference)")
+            Self.log.error("\(backendSnapshot.displayName) focal length unknown; honest no-depth (pre-inference)")
             return nil
         }
         let desc = model.modelDescription
         // 輸出型別依格式契約：V2 灰階 image，YOLO/DA3-Small
         // multiArray（此為格式差異，非相對/metric 判斷）。
         guard let input = desc.inputDescriptionsByName[inputName],
-              input.type == .image,
+              input.type == (backendSnapshot == .depthPro2S
+                    ? .multiArray : .image),
               desc.outputDescriptionsByName[outputName]?.type
                 == (backendSnapshot == .depthAnythingV2
                     ? .image : .multiArray)
@@ -1433,11 +1604,45 @@ final class DepthEstimator {
             return nil   // letterbox 已 os_log 原因
         }
         do {
-            let provider = try MLDictionaryFeatureProvider(dictionary: [
-                inputName: MLFeatureValue(pixelBuffer: prepared.buffer)
-            ])
+            let provider: MLDictionaryFeatureProvider
+            if backendSnapshot == .depthPro2S {
+                // BGRA letterbox → fp16 planar RGB [0,1]。
+                guard let frame = Self.planarRGBFrame(
+                        from: prepared.buffer) else {
+                    Self.log.error("DepthPro2-S planar frame conversion failed")
+                    return nil
+                }
+                provider = try MLDictionaryFeatureProvider(
+                    dictionary: [inputName:
+                        MLFeatureValue(multiArray: frame)])
+            } else {
+                provider = try MLDictionaryFeatureProvider(
+                    dictionary: [inputName:
+                        MLFeatureValue(
+                            pixelBuffer: prepared.buffer)])
+            }
             let out: MLFeatureProvider
-            if backendSnapshot.isMetricInverseDepth,
+            if backendSnapshot.isStateful {
+                // w4 時間窗：間隔 >0.5s（中斷/背景/切換）
+                // 或無 state 時重置新串流，不拿舊場景幀
+                // 污染新場景；estimate 串行才可共用 state。
+                if stateSnapshot == nil
+                    || captureT - lastStateT > 0.5
+                    || captureT < lastStateT {
+                    stateSnapshot = model.makeState()
+                }
+                guard let state = stateSnapshot else {
+                    return nil
+                }
+                out = try model.prediction(
+                    from: provider, using: state)
+                stateLock.lock()
+                if generationStorage == generationSnapshot {
+                    stateStorage = state
+                    lastStateCaptureT = captureT
+                }
+                stateLock.unlock()
+            } else if backendSnapshot == .depthPro2B,
                let outputBacking {
                 let options = MLPredictionOptions()
                 options.outputBackings = [
@@ -1480,7 +1685,7 @@ final class DepthEstimator {
                     } else {
                         rel = nil
                     }
-                case .yolo26Depth, .depthPro2B:
+                case .yolo26Depth, .depthPro2B, .depthPro2S:
                     rel = nil   // isRelativeAnchored 已擋，防禦性
                 }
                 guard let groundZ, let rel,
@@ -1544,10 +1749,16 @@ final class DepthEstimator {
                 guard let focalPxStream,
                       focalPxStream.isFinite, focalPxStream > 0,
                       sw > 0, sh > 0 else {
-                    Self.log.error("DepthPro2-B focal length unknown; honest no-depth")
+                    Self.log.error("\(backendSnapshot.displayName) focal length unknown; honest no-depth")
                     return nil
                 }
-                let letterboxScale = min(512.0 / sw, 384.0 / sh)
+                guard let metricSize =
+                        backendSnapshot.metricSize else {
+                    return nil
+                }
+                let mw = Double(metricSize.width)
+                let mh = Double(metricSize.height)
+                let letterboxScale = min(mw / sw, mh / sh)
                 let fFed = focalPxStream * letterboxScale
                 // 長邊 512 座標系焦距（供檢查：主鏡頭約
                 // 370–385px）；串流長邊 = max(sw, sh)。
@@ -1555,13 +1766,17 @@ final class DepthEstimator {
                 guard let arr = out.featureValue(for: outputName)?
                         .multiArrayValue,
                       arr.shape.map({ $0.intValue })
-                        == [1, 384, 512],
-                      arr.dataType == .float32,
+                        == [1, metricSize.height, metricSize.width],
+                      backendSnapshot == .depthPro2S
+                        ? [.float16, .float32, .double]
+                            .contains(arr.dataType)
+                        : arr.dataType == .float32,
                       let inverse = Self.multiArrayValues(
-                        arr, expectedWidth: 512,
-                        expectedHeight: 384, multiplier: 1)
+                        arr, expectedWidth: metricSize.width,
+                        expectedHeight: metricSize.height,
+                        multiplier: 1)
                 else {
-                    Self.log.error("DepthPro2-B output is not a valid [1,384,512] float32 multiArray")
+                    Self.log.error("\(backendSnapshot.displayName) output shape/type invalid")
                     return nil
                 }
                 // 逐像素換算 z（光軸垂距，與既有 DepthMap
@@ -1570,7 +1785,7 @@ final class DepthEstimator {
                 // invalid 0，不 clamp 造假近物/遠物。
                 var metricValues = [Float](
                     repeating: 0, count: inverse.count)
-                let numerator = scaleSnapshot * fFed / 512.0
+                let numerator = scaleSnapshot * fFed / mw
                 for i in inverse.indices {
                     let c = Double(inverse[i])
                     guard c.isFinite, c > 1e-6 else { continue }
@@ -1580,11 +1795,13 @@ final class DepthEstimator {
                     }
                 }
                 Self.invalidatePad(
-                    &metricValues, width: 512, height: 384,
+                    &metricValues, width: metricSize.width,
+                    height: metricSize.height,
                     validRect: prepared.validRect)
                 let map = DepthMap(
                     values: metricValues,
-                    width: 512, height: 384,
+                    width: metricSize.width,
+                    height: metricSize.height,
                     captureT: captureT,
                     validRect: prepared.validRect,
                     scaleUsed: scaleSnapshot,

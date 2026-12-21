@@ -1,11 +1,11 @@
 # Third-Party Notices — 模型授權與 provenance
 
-本 App 隨 IPA 內建（bundled）五顆 CoreML 模型，逐檔 SHA-256 以
+本 App 隨 IPA 內建（bundled）六顆 CoreML 模型，逐檔 SHA-256 以
 `ci/model_hashes.json` 為準、CI 逐檔驗證。本檔記錄每顆模型的來源、
 授權與本專案所做的修改；換模型/換版須同步本檔、`ci/model_hashes.json`
 與相關文件（README.md / CI.md / PARITY.md / hotupdate/README.md），
 同一 commit 說明。模型下載通道目前契約恰雙模型（YOLO26n +
-YOLO26nDepth，見 hotupdate/README.md），DepthAnything V2/V3 與 DepthPro2-B 為
+YOLO26nDepth，見 hotupdate/README.md），DepthAnything V2/V3 與 DepthPro2-B/S 為
 bundled-only、不走下載通道，理由見下方 DA3 段與 README 架構節。
 
 | 內建檔 | 來源 | 授權 | 輸入 → 輸出 |
@@ -15,6 +15,7 @@ bundled-only、不走下載通道，理由見下方 DA3 段與 README 架構節�
 | `Models/DepthAnythingV2SmallF16.mlpackage` | Apple DepthAnythingV2SmallF16（見下方 provenance 缺口） | **未在 repo 內查證（殘留）** | image 518×392 → depth 灰階 image，相對 inverse depth（越大越近、非公尺） |
 | `Models/DepthAnythingV3Small.mlpackage` | depth-anything/DA3-SMALL 官方權重，本專案自轉（`ci/convert_da3.py`） | Apache-2.0 | image 504×504 → `depth_inv` multiArray [1,504,504]，相對 inverse depth（越大越近、非公尺） |
 | `Models/DepthPro2B.mlpackage`（build 時抓取，不隨 repo 提交） | Hugging Face `BitesBytesLab/DepthPro2-B-CoreML` 的 `depthpro2_b_v3_384x512_lut8_g64.mlpackage`（base model `apple/DepthPro2-B`） | Apple Machine Learning Research Model License（非商業研究/學術；見下方） | image 512×384 → `inverse_depth` Float32 [1,384,512]，focal-normalized inverse depth，公尺由焦距換算 |
+| `Models/DepthPro2S.mlpackage`（build 時抓取，不隨 repo 提交） | Hugging Face `apple/DepthPro2-coreml` 官方 `depthpro2-s_w4.mlpackage`（w4 時間窗） | Apple Machine Learning Research Model License（非商業研究/學術；同 B） | frame fp16 [1,3,360,640]（function `res_640x360`）→ `inverse_depth` [1,360,640]，focal-normalized inverse depth，公尺由焦距換算；MLState 跨幀、GPU 推論 |
 
 ## Depth Anything 3 Small（DA3-SMALL）— Apache-2.0
 
@@ -96,5 +97,17 @@ Apple Machine Learning Research Model is licensed under the Apple Machine Learni
   逐檔雜湊驗證後更名就位為 `Models/DepthPro2B.mlpackage`
   （weight.bin 109MB 超 GitHub 單檔上限，故不隨 repo
   提交、亦不進公開 hot-update dist）；原生端以
-  `.cpuAndNeuralEngine`（禁 `.cpuOnly`）推論並以相機
+  `.cpuAndGPU`（全部深度模型走 GPU、禁 `.cpuOnly`）推論並以相機
   焦距把 focal-normalized inverse depth 換算公尺。
+- DepthPro2-S（並存）：來源 Hugging Face
+  `apple/DepthPro2-coreml` 官方包，釘版 revision
+  `4e607a682f993bbf95035054fc78ba9ffc81faf2`，檔案
+  `depthpro2-s_w4.mlpackage`；`weight.bin` 51,437,056
+  bytes SHA-256
+  `24b741e5608cbdd99bc2b26d4925c410b2d415637c36b1c0b51050af9c9be1db`；
+  `model.mlmodel` 1,515,717 bytes SHA-256
+  `ebd01de2bc689c93fd51c6d7f3495eb65f1d31e2de8a6c0435eedc5ceee1ea8f`；
+  `Manifest.json` 617 bytes（無 LFS 雜湊，以大小
+  把關）。授權同 B（apple-amlr 非商業研究）；未改
+  權重，build 時抓取就位、不進公開 dist；原生端
+  `.cpuAndGPU` + MLState 推論。

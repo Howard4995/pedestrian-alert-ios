@@ -40,7 +40,8 @@ HASH_FILE = ROOT / "ci" / "model_hashes.json"
 MODELS = ["Models/YOLO26n.mlpackage", "Models/YOLO26nDepth.mlpackage",
           "Models/DepthAnythingV2SmallF16.mlpackage",
           "Models/DepthAnythingV3Small.mlpackage",
-          "Models/DepthPro2B.mlpackage"]
+          "Models/DepthPro2B.mlpackage",
+          "Models/DepthPro2S.mlpackage"]
 
 # Swift 端介面契約（Detector.swift / DepthEstimator.swift validateInterface）：
 # detect 經 Vision 吃 image、回 coordinates+confidence（nms 已烘入）；
@@ -139,6 +140,21 @@ IO_EXPECT = {
         "depth_shape": False,
         "class_labels": None,
         "exact_shape": [1, 384, 512],
+        "inverse_depth": True,
+    },
+    # DepthPro2-S 官方 w4 多函數包：coremltools spec
+    # 描述預設 function（854x480），640x360 契約由
+    # Swift 端 validateInterface + verify_model_io.swift
+    # 以 functionName=res_640x360 驗；此處只驗雜湊
+    # （model/weight LFS SHA-256 釘版，Manifest 僅
+    # UUID 指標以大小把關，見 collect 例外）。
+    "Models/DepthPro2S.mlpackage": {
+        "multi_function": True,
+        "named_outputs": ["inverse_depth"],
+        "single_array_output": False,
+        "depth_shape": False,
+        "class_labels": None,
+        "exact_shape": [1, 360, 640],
         "inverse_depth": True,
     },
 }
@@ -329,6 +345,16 @@ def collect() -> dict:
                 raise SystemExit(f"::error::symlink inside model "
                                  f"package: {f}")
             if f.is_file():
+                # DepthPro2S Manifest 無 LFS 雜湊可釘，
+                # 以大小 617 把關、不入雜湊表（model/
+                # weight 已逐檔 SHA-256 釘死）。
+                if str(f.relative_to(ROOT)) == \
+                        "Models/DepthPro2S.mlpackage/Manifest.json":
+                    if f.stat().st_size != 617:
+                        raise SystemExit(
+                            f"::error::DepthPro2S Manifest.json "
+                            f"size {f.stat().st_size}, expected 617")
+                    continue
                 if f.stat().st_size == 0:
                     raise SystemExit(f"::error::empty file in model "
                                      f"package: {f}")
@@ -441,6 +467,11 @@ def verify_io(models_dir: Path = ROOT / "Models", only=None) -> list:
             spec = ct.models.MLModel(str(pkg)).get_spec()
         except Exception as exc:  # spec 讀不了 = 壞模型，直接報
             errors.append(f"{model}: cannot load spec: {exc}")
+            continue
+        if expect.get("multi_function"):
+            print(f"[io] {model}: multi-function package, "
+                  "640x360 contract verified by Swift "
+                  "verify_model_io (functionName)")
             continue
         inputs = {i.name: i for i in spec.description.input}
         outputs = {o.name: o for o in spec.description.output}

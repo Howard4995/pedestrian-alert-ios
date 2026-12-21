@@ -134,8 +134,8 @@ class InverseDepthDirectionTests(unittest.TestCase):
         self.assertTrue(expect["inverse_depth"])
         self.assertIn("Models/DepthAnythingV3Small.mlpackage",
                       verify_models.MODELS)
-        self.assertEqual(len(verify_models.MODELS), 5)
-        self.assertEqual(len(verify_models.IO_EXPECT), 5)
+        self.assertEqual(len(verify_models.MODELS), 6)
+        self.assertEqual(len(verify_models.IO_EXPECT), 6)
 
     def test_depthpro2b_metric_inverse_contract(self):
         # DepthPro2-B：image 512x384 -> inverse_depth
@@ -157,6 +157,24 @@ class InverseDepthDirectionTests(unittest.TestCase):
         # C 越大越近（方向不可翻）。
         self.assertGreater(f_fed / (512 * 1.0),
                            f_fed / (512 * 5.0))
+
+    def test_depthpro2s_metric_inverse_contract(self):
+        # DepthPro2-S w4 640x360：C = f_fed/(640*Z)。
+        # 直向 720x1280 letterbox s=360/1280=0.28125，
+        # f512=378 時 f_stream=945，f_fed=265.78；
+        # 誤用 B 分母 512 會放大 640/512=1.25 倍，釘死。
+        expect = verify_models.IO_EXPECT[
+            "Models/DepthPro2S.mlpackage"]
+        self.assertEqual(expect["exact_shape"], [1, 360, 640])
+        self.assertTrue(expect["inverse_depth"])
+        self.assertIn("Models/DepthPro2S.mlpackage",
+                      verify_models.MODELS)
+        f_fed = 945 * 360 / 1280
+        for z in (0.5, 1.0, 2.0, 5.0):
+            c = f_fed / (640 * z)
+            self.assertAlmostEqual(f_fed / (640 * c), z)
+            self.assertNotAlmostEqual(f_fed / (512 * c), z,
+                                      places=3)
 
     def test_inverse_depth_larger_is_nearer_fit_a_positive(self):
         # d = 2.5 * (1/z) + 0.1：近（z 小）-> d 大。

@@ -1,11 +1,11 @@
 {
-  "version": "2026.12.21-68",
-  "minShellVersion": "0.1.6",
+  "version": "2026.12.21-69",
+  "minShellVersion": "0.1.7",
   "files": [
     {
       "path": "bridge.js",
-      "sha256": "8701fd5a0d64ee196afa8f1cf264ba06093fb99f9b69093eec8a041a22034983",
-      "size": 314105
+      "sha256": "b9766a29d5c620f5267ee320b8c6590a77d599f05cb11e288074132e54610205",
+      "size": 314137
     },
     {
       "path": "index.html",
@@ -20,7 +20,7 @@
   ],
   "parameters": {
     "depthTargetFps": 20,
-    "detectionTargetFps": 15
+    "detectionTargetFps": 20
   },
-  "signature": "kvkVM3wBWjQGPbrIaEHep9yKC7FBXbTcN/fP9QycX0tWSfrN34zHICgG5uorA6ceOZU+clap7FHtQIfeZLOlBg=="
+  "signature": "1I6v7eQR2/+NVV08H6PQqN5MAb4h3HQHzA3EMGwlWZTjkKaLgewZKBqn//LrslPggHsIqeNPJalMM6YPXHp9Dg=="
 }

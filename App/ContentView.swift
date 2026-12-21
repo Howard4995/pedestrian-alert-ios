@@ -3584,6 +3584,8 @@ struct ContentView: View {
             return "DA3-Small：相對深度（inverse depth，越大越近）經地面幾何錨定轉距離，非公尺校準、永遠降級，距離僅供參考，深度尺度倍率不適用；錨定失敗時誠實無深度。\(timing)"
         case .depthPro2B:
             return "DepthPro2-B：公制 inverse depth，以相機焦距換算公尺；焦距/尺度未捲尺校準前距離僅供參考。\(timing)"
+        case .depthPro2S:
+            return "DepthPro2-S：官方 w4 時間窗、640×360、GPU 推論，目標 20fps（實際受推論耗時封頂）；公制 inverse depth 以焦距換算公尺，未捲尺校準前距離僅供參考。\(timing)"
         }
     }
 

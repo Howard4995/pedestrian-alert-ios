@@ -1494,7 +1494,8 @@
   function depthBackendKind(p) {
     var name = depthBackendName(p);
     if (!name) return "missing";
-    if (name === "YOLO26n-depth" || name === "DepthPro2-B")
+    if (name === "YOLO26n-depth" || name === "DepthPro2-B" ||
+      name === "DepthPro2-S")
       return "metric";
     if (name === "DepthAnythingV2" || name === "DA3-Small")
       return "relative";
