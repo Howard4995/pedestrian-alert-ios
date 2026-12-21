@@ -52,6 +52,6 @@ __pycache__/
 # 注意：Models/*.mlpackage 是刻意隨 repo 提交的內建模型，不要忽略；
 # CI 完整性斷言靠它們（缺失/不完整時才在 CI 用鎖版重轉）。
 # 例外：DepthPro2B weight.bin 109MB 超 GitHub 單檔上限且
-# 授權非商業研究，不進 repo；build 時由
-# ci/fetch_depthpro2b.sh 釘版下載+雜湊驗證就位。
-Models/DepthPro2B.mlpackage/Data/com.apple.CoreML/weights/weight.bin
+# 授權非商業研究，repo 內只放 0-byte placeholder 讓
+# Xcode CoreML codegen planning 找得到檔案；build 時由
+# ci/fetch_depthpro2b.sh 釘版下載+雜湊驗證覆寫就位。
