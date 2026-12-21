@@ -824,12 +824,12 @@ final class Detector {
         var vnModel: VNCoreMLModel?
         var useDirect = forceDirect
         if forceDirect {
-            log.error("detector classLabels absent, metadata names verified; using direct CoreML decode (\(units))")
+            log.error("detector classLabels absent, metadata names verified; using direct CoreML decode (\(String(describing: units), privacy: .public))")
         } else if !interfaceOnly,
                   let visionReason = smokeVision(
                     mlModel, pixelFormat: pixelFormat) {
             useDirect = true
-            log.error("detector Vision path unavailable (\(visionReason, privacy: .public), \(units)); using direct CoreML decode")
+            log.error("detector Vision path unavailable (\(visionReason, privacy: .public), \(String(describing: units), privacy: .public)); using direct CoreML decode")
         } else {
             // interfaceOnly 跳過雙路 smoke（已確認/
             // bundled），Vision 模型建立失敗仍退直接

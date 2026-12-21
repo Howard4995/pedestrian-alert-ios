@@ -813,7 +813,7 @@ final class DepthEstimator {
                 Self.removeCompiledTemp(oldTemp)
             }
             if units == .cpuOnly {
-                Self.log.error("depth model (\(version, privacy: .public), \(backend.displayName, privacy: .public)) running CPU-only (preferred \(backend.preferredComputeUnits) smoke failed, no previous model); degraded, expect low fps")
+                Self.log.error("depth model (\(version, privacy: .public), \(backend.displayName, privacy: .public)) running CPU-only (preferred \(String(describing: backend.preferredComputeUnits), privacy: .public) smoke failed, no previous model); degraded, expect low fps")
             }
             Self.log.info("depth load ok interfaceOnly=\(interfaceOnly) \(smoke.stats, privacy: .public) backend=\(backend.rawValue, privacy: .public) semanticsUnknown=\(!backend.isRelativeAnchored)")
             return result(true, units: "\(units)",

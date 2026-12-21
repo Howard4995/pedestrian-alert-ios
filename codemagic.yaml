@@ -23,10 +23,17 @@ workflows:
           ls -lh Models
           test -f Models/YOLO26n.mlpackage/Manifest.json
           test -f Models/YOLO26nDepth.mlpackage/Manifest.json
+      # Fetch DepthPro models as its own step so a network/hash
+      # failure is distinguishable from a compile failure in the
+      # step list; the archive preBuildScript then hash-verifies
+      # and skips re-downloading.
+      - name: Fetch DepthPro models
+        script: SRCROOT="$CM_BUILD_DIR" /bin/sh ci/fetch_depthpro2b.sh
       - name: Generate project
         script: xcodegen generate
       - name: Archive unsigned
         script: |
+          set -o pipefail
           xcodebuild archive \
             -project Pedestrian.xcodeproj \
             -scheme Pedestrian \
@@ -35,7 +42,11 @@ workflows:
             -archivePath "$CM_BUILD_DIR/Pedestrian.xcarchive" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY=""
+            CODE_SIGN_IDENTITY="" 2>&1 | tee "$CM_BUILD_DIR/archive.log" || {
+            echo "===== archive error lines ====="
+            grep -E "error:|BUILD FAILED" "$CM_BUILD_DIR/archive.log" | head -50
+            exit 65
+          }
       - name: Package unsigned IPA
         script: |
           APP=$(find "$CM_BUILD_DIR/Pedestrian.xcarchive/Products/Applications" -maxdepth 1 -name '*.app' | head -1)
