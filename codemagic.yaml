@@ -1,0 +1,48 @@
+# Pedestrian unsigned IPA on Codemagic (manual trigger only, to protect free minutes)
+# Mirror of .github/workflows/ios.yml: XcodeGen -> unsigned archive -> Payload zip.
+# No ios_signing: Howard signs the IPA himself with his own p12.
+workflows:
+  ios-unsigned-ipa:
+    name: iOS Unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: latest
+    # No triggering events on purpose: start builds by hand in Codemagic UI
+    # (Start new build -> branch main -> iOS Unsigned IPA) so pushes do not
+    # burn free minutes the way GitHub Actions did.
+    scripts:
+      - name: Xcode version
+        script: xcodebuild -version
+      - name: Install XcodeGen
+        script: |
+          command -v xcodegen >/dev/null || brew install xcodegen
+          xcodegen --version
+      - name: Check bundled CoreML models
+        script: |
+          ls -lh Models
+          test -f Models/YOLO26n.mlpackage/Manifest.json
+          test -f Models/YOLO26nDepth.mlpackage/Manifest.json
+      - name: Generate project
+        script: xcodegen generate
+      - name: Archive unsigned
+        script: |
+          xcodebuild archive \
+            -project Pedestrian.xcodeproj \
+            -scheme Pedestrian \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$CM_BUILD_DIR/Pedestrian.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+      - name: Package unsigned IPA
+        script: |
+          APP=$(find "$CM_BUILD_DIR/Pedestrian.xcarchive/Products/Applications" -maxdepth 1 -name '*.app' | head -1)
+          echo "APP=$APP"; ls -lh "$APP"
+          mkdir -p "$CM_BUILD_DIR/Payload"
+          cp -R "$APP" "$CM_BUILD_DIR/Payload/"
+          cd "$CM_BUILD_DIR" && zip -qry pedestrian-alert-unsigned.ipa Payload
+          ls -lh pedestrian-alert-unsigned.ipa
+    artifacts:
+      - pedestrian-alert-unsigned.ipa
