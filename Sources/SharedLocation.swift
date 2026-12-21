@@ -373,6 +373,7 @@ final class SharedLocationAuthorization:
     /// 有變化才廣播（中心自己 manager 的回呼亦走
     /// 此路，去重防兩邊回呼重複觸發消費者）。
     func noteAuthorizationChange() {
+        ProbeLog.hit("noteAuthChange")
         let current = state
         guard current != lastBroadcastState else { return }
         lastBroadcastState = current

@@ -1327,6 +1327,7 @@ final class WarningEngine: ObservableObject {
     /// 停止後請求）。協調者 onChange、授權廣播、
     /// motion 狀態變化共用；MainActor 同步。
     private func refreshAuthorizationGuidance() {
+        ProbeLog.hit("refreshAuthGuidance")
         // 首幀前不推導：authorizationContext 會建立
         // CLLocationManager、健康 log 會觸發
         // WebDiagnostics 快照還原，皆延後到
@@ -3245,6 +3246,7 @@ final class WarningEngine: ObservableObject {
         roadAheadEnabled = d.object(forKey: "roadAheadEnabled")
             as? Bool ?? false
         roadAheadService.onState = { [weak self] s in
+            ProbeLog.hit("roadOnState", "phase=\(s.queryPhase)")
             guard let self else { return }
             let prev = self.roadAheadState
             self.roadAheadState = s

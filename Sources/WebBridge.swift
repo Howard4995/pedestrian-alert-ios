@@ -1029,6 +1029,7 @@ struct WebUIView: UIViewRepresentable {
     func sizeThatFits(_ proposal: ProposedViewSize,
                       uiView: WKWebView,
                       context: Context) -> CGSize {
+        ProbeLog.hit("sizeThatFits", "proposal=\(String(describing: proposal.width))x\(String(describing: proposal.height)) bounds=\(uiView.bounds.size)")
         let screen = UIScreen.main.bounds.size
         return CGSize(
             width: proposal.width ?? screen.width,
@@ -1036,6 +1037,7 @@ struct WebUIView: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> WKWebView {
+        ProbeLog.hit("makeUIView", "token=\(retryToken)")
         let config = WKWebViewConfiguration()
         // 訊息先經 gate（節流/世代綁定/白名單）再轉 WebMessageHandler；
         // handler 本身不直接註冊，避免繞過 gate。
@@ -1101,6 +1103,7 @@ struct WebUIView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
+        ProbeLog.hit("updateUIView", "bounds=\(uiView.bounds.size) token=\(retryToken) chrome=\(String(describing: chromeHeight))")
         // 回呼每次 update 刷新（token 不變，.id 重建才換）：
         // makeUIView 捕捉的舊回呼在 SwiftUI 重建狀態儲存後
         // 可能寫進已失效的位置，備援遮罩永遠不出現/不消失。
@@ -1133,6 +1136,7 @@ struct WebUIView: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        ProbeLog.hit("dismantleUIView")
         coordinator.detach()
         uiView.stopLoading()
         uiView.navigationDelegate = nil
@@ -1386,6 +1390,7 @@ struct WebUIView: UIViewRepresentable {
         }
 
         func attach(webView: WKWebView, onLoadFailed: @escaping (Bool) -> Void) {
+            ProbeLog.hit("attach", "bounds=\(webView.bounds.size)")
             // attach 冪等：重複 attach 不可疊第二個 timer/cancellable
             // （雙 timer 雙倍推送、凍結偵測互相干擾）。
             if self.webView === webView, timer != nil {
@@ -1902,6 +1907,7 @@ struct WebUIView: UIViewRepresentable {
         /// 兜底共用。webView 未掛載/bounds 仍零時不動，
         /// 備援維持顯示，不載入零高頁面假裝就緒。
         func loadIfBoundsReady(_ view: WKWebView? = nil) {
+            ProbeLog.hit("loadIfBoundsReady", "pending=\(loadPendingBounds) bounds=\(String(describing: (view ?? webView)?.bounds.size))")
             guard loadPendingBounds, !detached else { return }
             let target = view ?? webView
             guard let target,
@@ -1973,6 +1979,7 @@ struct WebUIView: UIViewRepresentable {
         }
 
         private func load() {
+            ProbeLog.hit("load", "bounds=\(String(describing: webView?.bounds.size)) pending=\(loadPendingBounds)")
             // 延後 load 到 bounds 非零（空白修復）：零尺寸
             // WebView 載入時 viewport/innerHeight 為零、
             // CSS 高度鏈全塌，之後尺寸補上亦可能不重排

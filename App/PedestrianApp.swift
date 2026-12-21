@@ -123,7 +123,11 @@ struct PedestrianApp: App {
     var body: some Scene {
         WindowGroup {
             Group {
-                if let engine, let hotSession {
+                if ProcessInfo.processInfo.arguments
+                    .contains("probe-plain") {
+                    Text("PROBE PLAIN")
+                        .font(.largeTitle)
+                } else if let engine, let hotSession {
                     ContentView()
                         .environmentObject(engine)
                         .environmentObject(hotSession)

@@ -2,6 +2,17 @@ import SwiftUI
 import UIKit
 import AVFoundation
 
+enum ProbeLog {
+    static var counts: [String: Int] = [:]
+    static func hit(_ key: String, _ extra: String = "") {
+        let n = (counts[key] ?? 0) + 1
+        counts[key] = n
+        if n <= 8 || n % 200 == 0 {
+            NSLog("PROBE %@ n=%d %@", key, n, extra)
+        }
+    }
+}
+
 // MARK: - 熱更新呼叫端狀態機
 
 /// 熱更新接線的單一狀態持有者（PedestrianApp 以 @StateObject
@@ -70,7 +81,7 @@ final class HotUpdateSession: ObservableObject {
     /// WebView 重建計數（.id）：只在介面版號真的要換、
     /// discard 退內建、或使用者手動重載時遞增；同版重套
     /// 不重建（不洗 Coordinator 恢復計數/JS 狀態）。
-    @Published private(set) var reloadToken = 0
+    @Published private(set) var reloadToken = 0 { didSet { ProbeLog.hit("reloadToken", "\(oldValue)->\(reloadToken)") } }
 
     @Published private(set) var effectiveVersion: String?   // nil = 內建版一對
     @Published private(set) var pendingVersion: String?
@@ -2493,10 +2504,13 @@ struct ContentView: View {
     /// 熱更新狀態全在 HotUpdateSession（PedestrianApp 持有），
     /// 本檔不另存 @State 副本，避免雙份/重建遺失。
     var body: some View {
-        ZStack {
+        ProbeLog.hit("body", "token=\(hot.reloadToken) failed=\(webUILoadFailed) chrome=\(String(describing: measuredChromeHeight))")
+        return ZStack {
             // 全版淺灰底 #E8E8E6（與 WebUI --canvas
             // 同值，載入不閃色、無氛圍漸層）
             PedNativeAtmosphere()
+            if !ProcessInfo.processInfo.arguments
+                .contains("probe-no-web") {
             WebUIView(engine: engine,
                       retryToken: hot.reloadToken,
                       // pill 列實測高注入 --chrome-h（DT/
@@ -2516,6 +2530,7 @@ struct ContentView: View {
                           MainActor.assumeIsolated {
                               guard token == hot.reloadToken
                               else { return }
+                              ProbeLog.hit("onLoadFailedChange", "failed=\(failed) token=\(token)")
                               webUILoadFailed = failed
                           }
                       },
@@ -2562,6 +2577,7 @@ struct ContentView: View {
                 // 備援/遮罩蓋住時，VoiceOver 不可再讀到下層可能過期
                 // 的網頁狀態（視覺遮住但輔助科技仍宣讀綠色同樣是假安全）。
                 .accessibilityHidden(webUILoadFailed || sceneCoverVisible)
+            }
             if showSheetStopPill {
                 sheetStopPill
             }
@@ -2600,7 +2616,9 @@ struct ContentView: View {
         // size）；提示區高度由 Web CSS 容納預覽，雷達
         // 在其下不被預覽遮標籤。
         .previewOverlay(topPadding: 8,
-                        isSuppressed: webUILoadFailed
+                        isSuppressed: ProcessInfo.processInfo
+                            .arguments.contains("probe-no-preview")
+                        || webUILoadFailed
                         || engine.webSettingsOpen
                         || activeSheet != nil
                         || sceneCoverVisible
@@ -3797,7 +3815,9 @@ struct ContentView: View {
     /// （pill → 原生控制 sheet 開關），不需停偵測。
     /// 原生控制 sheet 開啟時隱藏（模態已在上）。
     private var showControlPill: Bool {
-        scenePhase == .active && !webUILoadFailed
+        !ProcessInfo.processInfo.arguments
+            .contains("probe-no-pill")
+            && scenePhase == .active && !webUILoadFailed
             && !sceneCoverVisible && activeSheet == nil
     }
 
@@ -4116,6 +4136,7 @@ struct ContentView: View {
                                - measuredChromeHeight) < 0.5 {
                             return
                         }
+                        ProbeLog.hit("pillGeometry", "h=\(chromeHeight)")
                         measuredChromeHeight = chromeHeight
                     }
                     Spacer()

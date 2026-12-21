@@ -510,6 +510,7 @@ struct PreviewOverlayModifier: ViewModifier {
             .onGeometryChange(for: CGSize.self) { proxy in
                 proxy.size
             } action: { newSize in
+                ProbeLog.hit("previewGeometry", "size=\(newSize)")
                 if newSize != containerSize {
                     containerSize = newSize
                 }

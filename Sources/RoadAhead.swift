@@ -7530,6 +7530,7 @@ final class RoadAheadService: NSObject, CLLocationManagerDelegate {
     /// 由 Engine 推導，idle 狀態維持 off，不發
     /// error snapshot 冒充即時狀態。
     func refreshAuthorizationGuidance() {
+        ProbeLog.hit("roadRefreshAuth")
         activateIfNeeded()
         wantsAuthorizationGuidance = true
         authorizationIssue = currentAuthorizationIssue()
