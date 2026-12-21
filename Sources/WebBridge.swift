@@ -1017,6 +1017,24 @@ struct WebUIView: UIViewRepresentable {
         Coordinator(engine: engine, initialRetryToken: retryToken)
     }
 
+    /// 顯式尺寸（v1.44 空白修復）：UIViewRepresentable
+    /// 預設以 WKWebView intrinsic size 參與 SwiftUI 版面，
+    /// ZStack 內可能拿到零高 proposal——WebView 零高載入
+    /// 時 CSS 高度鏈（html/body/wrap 100%）全塌、DOM 齊全
+    /// 但像素全無（真機灰底+原生 pill、WebUI 全空白，
+    /// paint-ack 仍 ok）。sizeThatFits 直接回傳 proposal
+    /// 全尺寸；proposal 未指定（nil）時退螢幕尺寸，永不
+    /// 回零/ intrinsic 小尺寸。呼叫端另加
+    /// .frame(maxWidth:.infinity,maxHeight:.infinity)。
+    func sizeThatFits(_ proposal: ProposedViewSize,
+                      uiView: WKWebView,
+                      context: Context) -> CGSize {
+        let screen = UIScreen.main.bounds.size
+        return CGSize(
+            width: proposal.width ?? screen.width,
+            height: proposal.height ?? screen.height)
+    }
+
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         // 訊息先經 gate（節流/世代綁定/白名單）再轉 WebMessageHandler；
@@ -1032,6 +1050,10 @@ struct WebUIView: UIViewRepresentable {
         // store 讓熱更新/重載不殘留舊頁面狀態，也少一條資料外洩面。
         config.websiteDataStore = .nonPersistent()
         let webView = WKWebView(frame: .zero, configuration: config)
+        // 宿主尺寸變化（旋轉/視窗）時 WebView 跟著撐滿，
+        // 不停留在 makeUIView 當下的零 frame（空白修復）。
+        webView.autoresizingMask = [.flexibleWidth,
+                                    .flexibleHeight]
         webView.navigationDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = false
         webView.allowsLinkPreview = false
@@ -1102,6 +1124,11 @@ struct WebUIView: UIViewRepresentable {
         // 不與版面互相觸發迴圈。retry 觸發重載前先存
         // 最新值，新世代 didCommit 注入即用新值。
         context.coordinator.updateChromeHeight(chromeHeight)
+        // 延後 load 到 bounds 非零（空白修復）：SwiftUI
+        // 版面給出實際尺寸後 updateUIView 被呼叫，在此
+        // 補觸發被零 bounds 延後的載入；timer 亦有同
+        // 檢查兜底（updateUIView 未再呼叫時）。
+        context.coordinator.loadIfBoundsReady(uiView)
         context.coordinator.retryIfRequested(token: retryToken)
     }
 
@@ -1164,6 +1191,20 @@ struct WebUIView: UIViewRepresentable {
         /// 偵測中不可切新版且舊版不可凍結重載：停備援，timer 等
         /// 偵測停止（isDetectingActive 轉 false）後補載。
         private var loadDeferredForDetecting = false
+        /// WebView bounds 為零時延後載入（空白修復）：
+        /// 零高載入使 CSS 高度鏈全塌、介面全空白但
+        /// ack 仍 ok。load() 入口檢查 bounds，零尺寸
+        /// 只記此旗標+切備援，updateUIView/timer 見
+        /// bounds 非零才真正 load。
+        private var loadPendingBounds = false
+        /// 最近 ack 幾何退化中（版面塌陷）：退化期間
+        /// loadFailed 備援蓋住、不 paint-confirm、不
+        /// confirmHealthy；幾何恢復的 ok ack 才解除。
+        private var geometryDegenerate = false
+        /// 連續幾何退化 ack 筆數：達上限走死亡恢復
+        /// （重載可能修復暫時性零尺寸），不無限停在
+        /// 塌陷畫面假裝存活。ok 且幾何正常才歸零。
+        private var consecutiveDegenerateAcks = 0
         /// content-rule 編譯窗口後 resolution 過期的連續重 resolve
         /// 次數（有界，ready/實際載入/手動重試歸零）。
         private var staleResolutionReloads = 0
@@ -1384,6 +1425,8 @@ struct WebUIView: UIViewRepresentable {
                 self.evalPending = [:]
                 self.evalFailures = 0
                 self.consecutiveRenderFailureAcks = 0
+                self.consecutiveDegenerateAcks = 0
+                self.geometryDegenerate = false
                 self.lastAckSeq = self.seq
                 self.lastAckAt = self.nowUptime()
                 self.lastAnyAckAt = self.lastAckAt
@@ -1407,7 +1450,7 @@ struct WebUIView: UIViewRepresentable {
                 // 備援遮罩全程保留，不露未上屏的假介面。
                 self.pushSnapshot(force: true)
             }
-            messageHandler.onAck = { [weak self] ackSeq, render in
+            messageHandler.onAck = { [weak self] ackSeq, render, geo in
                 guard let self, !self.detached, self.jsReady,
                       ackSeq > self.lastAckSeq, ackSeq <= self.seq,
                       // ack 綁快照世代：查無待 ack 資訊（舊世代/
@@ -1456,6 +1499,63 @@ struct WebUIView: UIViewRepresentable {
                     }
                     return
                 }
+                // 版面幾何退化判定（v1.44 空白修復）：
+                // render=ok 但 geo 缺失/塌陷（innerH/wrap/
+                // bev/actions 任一近零）= DOM 在、像素無
+                // 的空白介面，不算健康——不 paint-confirm、
+                // 不續綠窗、不認指紋、不回報 loaded 版號
+                // （session 因此不 confirmHealthy），改走
+                // loadFailed 原生備援蓋住空白。連續退化
+                // 達上限走 evalFailure 死亡恢復（重載可能
+                // 修復暫時性零尺寸；有界恢復後停備援，
+                // 不無限假裝存活）。幾何恢復的 ok ack 在
+                // 下方解除退化並還原備援/版號回報。
+                guard let geo, !geo.isDegenerate else {
+                    self.pendingSnapshotInfo =
+                        self.pendingSnapshotInfo
+                        .filter { $0.key > ackSeq }
+                    self.pendingFingerprints =
+                        self.pendingFingerprints
+                        .filter { $0.key > ackSeq }
+                    self.consecutiveDegenerateAcks += 1
+                    if !self.geometryDegenerate {
+                        self.geometryDegenerate = true
+                        WebDiagnostics.shared.log(
+                            "ack 幾何退化 gen=\(self.loadGeneration) seq=\(ackSeq) geo=\(String(describing: geo))，走 loadFailed 不確認健康")
+                        self.onLoadFailed?(true)
+                        if self.paintConfirmedGeneration
+                            == self.loadGeneration {
+                            // 已確認後才塌陷：撤回 loaded
+                            // 回報，session 不得以舊 ready
+                            // 證明宣稱介面健康。
+                            self.onLoadedVersionChange?(nil, nil)
+                        }
+                    }
+                    if self.consecutiveDegenerateAcks
+                        >= Self.maxConsecutiveRenderFailureAcks {
+                        self.consecutiveDegenerateAcks = 0
+                        WebDiagnostics.shared.log(
+                            "連續幾何退化 ack 達上限，走 evalFailure 恢復 gen=\(self.loadGeneration) seq=\(ackSeq)")
+                        self.recoverFromDeadBridge(
+                            cause: .evalFailure)
+                    }
+                    return
+                }
+                if self.geometryDegenerate {
+                    // 幾何恢復：解除退化；已 paint 確認過
+                    // 的世代還原備援解除+版號回報，未確認
+                    // 者由下方首幀確認區塊處理。
+                    self.geometryDegenerate = false
+                    WebDiagnostics.shared.log(
+                        "ack 幾何恢復 gen=\(self.loadGeneration) seq=\(ackSeq) innerH=\(geo.innerH) bevH=\(geo.bevH)")
+                    if self.paintConfirmedGeneration
+                        == self.loadGeneration {
+                        self.onLoadFailed?(false)
+                        self.onLoadedVersionChange?(
+                            self.loadedVersion, self.loadedSource)
+                    }
+                }
+                self.consecutiveDegenerateAcks = 0
                 self.consecutiveRenderFailureAcks = 0
                 if info.safetyRelevant {
                     // P0 心跳不得續綠窗：錨點未前進（同擷取幀
@@ -1498,7 +1598,7 @@ struct WebUIView: UIViewRepresentable {
                 // ack 已在上方 return，不解除遮罩、不確認健康。
                 if self.paintConfirmedGeneration != self.loadGeneration {
                     WebDiagnostics.shared.setAck(
-                        "首幀 paint-ack gen=\(self.loadGeneration) seq=\(ackSeq)")
+                        "首幀 paint-ack gen=\(self.loadGeneration) seq=\(ackSeq) innerH=\(geo.innerH) wrapH=\(geo.wrapH) bevH=\(geo.bevH) actionsH=\(geo.actionsH)")
                     self.paintConfirmedGeneration = self.loadGeneration
                     self.paintConfirmedAt = now
                     self.recoveryAttempts = 0
@@ -1540,6 +1640,12 @@ struct WebUIView: UIViewRepresentable {
                 [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
+                    // bounds 延後載入兜底：updateUIView 未
+                    // 再呼叫時 timer 見尺寸非零即補載。
+                    if self.loadPendingBounds {
+                        self.loadIfBoundsReady()
+                        if self.loadPendingBounds { return }
+                    }
                     // 偵測中延後的補載：偵測停止才載新版，偵測中
                     // 絕不切換介面（見 load() 凍結邏輯）。
                     if self.loadDeferredForDetecting, !self.jsReady,
@@ -1754,6 +1860,9 @@ struct WebUIView: UIViewRepresentable {
             // 即 split-brain。待丟棄壞包留給新實例再次死亡
             // 恢復/session 結算/下次啟動試啟動機制處理。
             pendingDiscard = nil
+            loadPendingBounds = false
+            geometryDegenerate = false
+            consecutiveDegenerateAcks = 0
             onLoadedVersionChange?(nil, nil)
             detached = true
             jsReady = false
@@ -1786,6 +1895,22 @@ struct WebUIView: UIViewRepresentable {
             engineCancellable?.cancel(); engineCancellable = nil
             readyTimeout?.cancel(); readyTimeout = nil
             reloadWork?.cancel(); reloadWork = nil
+        }
+
+        /// bounds 非零才補觸發被延後的載入（空白修復）：
+        /// updateUIView（SwiftUI 版面給尺寸後）與 timer
+        /// 兜底共用。webView 未掛載/bounds 仍零時不動，
+        /// 備援維持顯示，不載入零高頁面假裝就緒。
+        func loadIfBoundsReady(_ view: WKWebView? = nil) {
+            guard loadPendingBounds, !detached else { return }
+            let target = view ?? webView
+            guard let target,
+                  target.bounds.width > 0,
+                  target.bounds.height > 0 else { return }
+            loadPendingBounds = false
+            WebDiagnostics.shared.log(
+                "bounds 非零 \(target.bounds.size) 補載入 WebUI")
+            load()
         }
 
         /// 原生備援「重新載入介面」：使用者手動重試才重置恢復計數，
@@ -1848,6 +1973,23 @@ struct WebUIView: UIViewRepresentable {
         }
 
         private func load() {
+            // 延後 load 到 bounds 非零（空白修復）：零尺寸
+            // WebView 載入時 viewport/innerHeight 為零、
+            // CSS 高度鏈全塌，之後尺寸補上亦可能不重排
+            // （真機全空白根源之一）。bounds 零時只記旗標
+            // +切備援，等 updateUIView/timer 見非零補載；
+            // ready 逾時自真正載入起算，不在此誤判死亡。
+            if let webView,
+               webView.bounds.width <= 0
+                || webView.bounds.height <= 0 {
+                loadPendingBounds = true
+                onLoadFailed?(true)
+                onLoadedVersionChange?(nil, nil)
+                WebDiagnostics.shared.log(
+                    "WebView bounds 為零，延後載入等版面尺寸")
+                return
+            }
+            loadPendingBounds = false
             // 首次（及每次）load 一開始即切原生備援：介面尚未
             // 首幀 paint 確認前不露空白/舊頁，ready 亦不解除，
             // 只由同世代首筆 render=ok paint-ack（onAck）發 false 解除。
@@ -1995,6 +2137,8 @@ struct WebUIView: UIViewRepresentable {
             evalPending = [:]
             evalFailures = 0
             consecutiveRenderFailureAcks = 0
+            consecutiveDegenerateAcks = 0
+            geometryDegenerate = false
             pendingSnapshotInfo = [:]
             lastAckSeq = seq
             lastAckAt = nowUptime()
@@ -3120,6 +3264,10 @@ struct WebUIView: UIViewRepresentable {
             let sentChromeHeight = chromeHeight
             webView.evaluateJavaScript(
                 "(function(){window.__pedestrianLoadGeneration = \(generation);"
+                // ack 幾何旗標（空白修復）：JS 見此旗標才
+                // 於 ack 帶 geo 欄；舊殼不注入、JS 不帶，
+                // 舊 gate 4 欄上限不丟 ack（見 bridge.js）。
+                + "window.__pedestrianAckGeo = 1;"
                 + Self.dynamicTypeScaleJS
                 + chromeHeightJS
                 + "return window.__pedestrianLoadGeneration;})()")
@@ -3397,7 +3545,7 @@ private final class WebMessageGate: NSObject, WKScriptMessageHandler {
                                didReceive message: WKScriptMessage) {
         guard message.name == WebMessageHandler.handlerName,
               message.frameInfo.isMainFrame,
-              let body = message.body as? [String: Any], body.count <= 4,
+              let body = message.body as? [String: Any], body.count <= 5,
               let type = body["type"] as? String, type.count <= 32
         else { return }
         // stop 優先：不節流、不等 commit，只驗來源（見類別註解）。

@@ -2457,7 +2457,7 @@ class UiLayoutContractTest(unittest.TestCase):
                          "min(var(--dt-scale,1),1.5)")
         self.assertEqual(
             light["--chrome-h"],
-            "max(52px,calc(52px+(var(--dt-hero)-1)*34px))")
+            "clamp(44px,calc(52px+(var(--dt-hero)-1)*34px),160px)")
         self.assertEqual(
             light["--actions-h"],
             "calc(66px+(var(--dt-actions)-1)*36px)")
@@ -2485,7 +2485,7 @@ class UiLayoutContractTest(unittest.TestCase):
             "env(safe-area-inset-top,0px)+52px", css_code)
         # prompt 區容納預覽公式以 var 推導
         self.assertIn(
-            "min-height:calc(var(--preview-w)*4/3+8px"
+            "min-height:calc(var(--preview-w)*1.3333+8px"
             "-var(--chrome-h))", css_code)
 
         # sheet bottom 只讀 --actions-h，寫死值全刪
@@ -2499,10 +2499,13 @@ class UiLayoutContractTest(unittest.TestCase):
             "calc(116px+(var(--dt-actions)-1)*48px)",
             css_code, "橫向 actions 兩列高公式")
 
-        # BEV 相對下限、radar flex 吸收、按鈕高地板
-        self.assertIn(
-            "min-height:calc(clamp(150px,38dvh,300px)"
-            "/var(--dt-hero))", css_code)
+        # BEV flex 1 1 0 + 固定地板、radar 吸收、按鈕高地板
+        # （v1.44 空白修復：去 dvh/container-type/calc 除法）
+        self.assertIn(".bev-wrap{flex:110;position:relative;", css_code)
+        self.assertIn("min-height:120px", css_code)
+        self.assertNotIn("dvh", css_code)
+        self.assertNotIn("container-type", css_code)
+        self.assertNotIn("@container", css_code)
         self.assertNotIn("min-height:260px", css_code)
         self.assertIn(
             ".actions.floating-actions.btn{min-height:54px",
@@ -2521,8 +2524,9 @@ class UiLayoutContractTest(unittest.TestCase):
         self.assertIn(".top-stack{position:absolute",
                       css_code)
         self.assertIn("bev-low-note", html)
-        self.assertIn("@container(max-height:230px)",
-                      css_code)
+        self.assertIn(
+            '.bev-wrap[data-bev-low="1"].bev-low-note',
+            css_code)
 
         # 幾何預算驗算（手算五組，公式同上）：
         # preview_w(W,landscape)、chrome(dt)、

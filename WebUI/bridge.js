@@ -7,13 +7,17 @@
    碰不到 safetyGate（見 HotUpdate.swift 邊界）。
    協定：
      JS -> 原生：window.webkit.messageHandlers.native.postMessage({type, ...})
-       type: ready {gen} | ack {seq, gen, render} | start | stop | toggleMute |
+       type: ready {gen} | ack {seq, gen, render, geo?} | start | stop | toggleMute |
              settingsOpen | settingsClose | settings {values:{...}} |
              clearSettings | openNativeControl（單一定版，無別名；
              openNativeControl 只開原生控制 sheet，JS 不持有開關真相）
      原生 -> JS：window.PedestrianUI.render(payload)   // 10Hz 快照，見 WebBridge.swift
        render 經 latest-only coalescing 只畫最新 pending；處理完
-       經雙 requestAnimationFrame 回 ack{seq,gen,render} 並推進
+       經雙 requestAnimationFrame 回 ack{seq,gen,render,geo} 並推進
+       （geo=版面幾何 innerH/wrap/bev/actions rect，只在原生注入
+       __pedestrianAckGeo 旗標的新殼送出——舊殼 gate 只收 4 欄，
+       多帶一欄會把 ack 整筆丟棄；新殼以 geo 判定版面塌陷，
+       退化走 loadFailed、不 confirmHealthy）
        lastSeq（綁快照世代）。render 為該包實際結果：
        ok（renderBody 完整成功）| stale（已過期，畫 stale 畫面）|
        invalid（驗證失敗）| exception（renderBody throw）|
@@ -5694,6 +5698,31 @@
     ackEpoch++;
     paintAckChains.slice().forEach(finishPaintAckChain);
   }
+  /* ack 版面幾何（v1.44 空白修復）：render=ok 只證明 JS
+     畫完，不證明版面沒塌（WebView 零高/CSS 高度鏈塌陷時
+     DOM 全在、像素全無，舊 ack 照樣 ok、原生照樣
+     confirmHealthy）。ack 帶 innerH 與 wrap/bev/actions
+     rect，原生退化判定（任一關鍵高度近零）走 loadFailed
+     備援、不確認健康。只在原生注入 __pedestrianAckGeo
+     時送 geo 欄：舊殼 gate body 上限 4 欄，多一欄整筆
+     ack 被丟、凍結恢復迴圈，故舊殼維持 4 欄 ack（CSS
+     修復本身對舊殼亦生效）。rect 取整、缺元素回 null
+     讓原生 fail-closed，不猜測幾何。 */
+  function ackRect(el) {
+    if (!el) return null;
+    var r = el.getBoundingClientRect();
+    return [Math.round(r.x), Math.round(r.y),
+            Math.round(r.width), Math.round(r.height)];
+  }
+  function ackGeometry() {
+    var startBtn = $("btnStart");
+    return {
+      innerH: Math.round(window.innerHeight || 0),
+      wrap: ackRect($("wrap")),
+      bev: ackRect($("bevWrap")),
+      actions: ackRect(startBtn && startBtn.parentElement)
+    };
+  }
   function validAckRender(r) {
     return r === "ok" || r === "stale" || r === "invalid" ||
       r === "exception" || r === "hidden";
@@ -5774,6 +5803,9 @@
                       render: validAckRender(ackRender) ?
                         ackRender : "invalid" };
           if (ackGen != null) msg.gen = ackGen;
+          if ((window.__pedestrianAckGeo || 0) === 1) {
+            try { msg.geo = ackGeometry(); } catch (e) { /* 幾何量測失敗不擋 ack 存活；新殼缺 geo 會 fail-closed 退化判定 */ }
+          }
           if (send(msg)) lastAckSentSeq = ackSeq;
           else ackSendFailed = true;
         }
@@ -6006,10 +6038,21 @@
      尺寸真變才清 cache 重畫（同 resize 路徑判年齡，
      不閃舊綠）。 */
   var bevResizeRaf = 0, bevLastW = 0, bevLastH = 0;
+  /* bev-low-note 顯示改 JS dataset（原 @container +
+     container-type:size 已移除：size containment 讓
+     bev 高度不依剩餘高、塌陷時歸零，是空白根源之一）。
+     門檻同舊 container query：bev 高 <=230px 顯示。 */
+  function updateBevLowNote() {
+    var wrapEl = $("bevWrap");
+    if (!wrapEl) return;
+    var h = wrapEl.getBoundingClientRect().height;
+    wrapEl.dataset.bevLow = h <= 230 ? "1" : "0";
+  }
   function onBevResize() {
     bevResizeRaf = 0;
     var wrapEl = $("bevWrap");
     if (!wrapEl) return;
+    updateBevLowNote();
     var r = wrapEl.getBoundingClientRect();
     var w = Math.round(r.width), h = Math.round(r.height);
     if (w === bevLastW && h === bevLastH) return;
@@ -6058,7 +6101,9 @@
     }).observe($("btnStart").parentElement);
   }
   measureActionsHeight();
+  updateBevLowNote();
   window.addEventListener("resize", function () {
+    updateBevLowNote();
     clearMeasureCaches();
     dtScaleCache = null;
     measureActionsHeight();

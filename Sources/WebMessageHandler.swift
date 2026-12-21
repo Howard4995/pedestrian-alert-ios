@@ -20,6 +20,69 @@ enum AckRenderResult: String {
     }
 }
 
+/// ack 版面幾何（v1.44 空白修復）：render=ok 只證明 JS
+/// 畫完，不證明版面沒塌（WebView 零高/CSS 高度鏈塌陷時
+/// DOM 全在、像素全無）。JS 在原生注入 __pedestrianAckGeo
+/// 旗標時於 ack 帶 geo{innerH,wrap,bev,actions rect}，
+/// WebBridge 以 isDegenerate 判定塌陷：退化走 loadFailed
+/// 備援、不 paint-confirm、不 confirmHealthy。缺 geo
+/// （舊包/量測失敗/格式錯）解析為 nil，呼叫端 fail-closed
+/// 同退化處理——新殼的 bundled/熱更新 UI 皆應帶 geo，
+/// 缺席即不可證明版面成立。門檻取保守下限（遠低於任何
+/// iPhone 直/橫向正常值：innerH 直向 >=568、橫向 >=320，
+/// bev 直向吃剩餘高通常 >200、橫向全高 >250，actions
+/// 直向 66 起、橫向兩列 116 起），只擋近零塌陷，不誤殺
+/// 小高度/大字級/鍵盤縮高時的正常版面。
+struct AckGeometry {
+    var innerH: Double
+    var wrapW: Double
+    var wrapH: Double
+    var bevW: Double
+    var bevH: Double
+    var actionsH: Double
+
+    var isDegenerate: Bool {
+        innerH < 180 || wrapW < 180 || wrapH < 140
+            || bevW < 120 || bevH < 60 || actionsH < 36
+    }
+
+    /// 防禦解析：geo 須為 dict、innerH 為有限數、三 rect
+    /// 恰 [x,y,w,h] 有限數；任一不符回 nil（fail-closed，
+    /// 不以部分幾何猜測版面成立）。數值夾 0...100000，
+    /// 負值/天文數字不進判定。
+    static func parse(_ raw: Any?) -> AckGeometry? {
+        guard let dict = raw as? [String: Any],
+              let innerH = number(dict["innerH"]),
+              let wrap = rect(dict["wrap"]),
+              let bev = rect(dict["bev"]),
+              let actions = rect(dict["actions"])
+        else { return nil }
+        return AckGeometry(innerH: innerH,
+                           wrapW: wrap.w, wrapH: wrap.h,
+                           bevW: bev.w, bevH: bev.h,
+                           actionsH: actions.h)
+    }
+
+    private static func number(_ raw: Any?) -> Double? {
+        guard let raw,
+              CFGetTypeID(raw as CFTypeRef)
+                != CFBooleanGetTypeID(),
+              let n = raw as? NSNumber else { return nil }
+        let v = n.doubleValue
+        guard v.isFinite else { return nil }
+        return min(max(v, 0), 100_000)
+    }
+
+    private static func rect(
+        _ raw: Any?) -> (w: Double, h: Double)? {
+        guard let arr = raw as? [Any], arr.count == 4,
+              number(arr[0]) != nil, number(arr[1]) != nil,
+              let w = number(arr[2]), let h = number(arr[3])
+        else { return nil }
+        return (w, h)
+    }
+}
+
 /// 網頁按鈕事件 -> 原生（JS -> Swift 單向）。
 ///
 /// JS 端呼叫格式（唯一入口，type 必填）：
@@ -40,7 +103,7 @@ enum AckRenderResult: String {
 /// ```
 ///
 /// 定版單套：handler 名只有 `native`，bridge.js 同步使用此名。
-/// 事件：ready/ack{seq,gen,render}/start/stop/toggleMute/settingsOpen/
+/// 事件：ready/ack{seq,gen,render,geo?}/start/stop/toggleMute/settingsOpen/
 /// settingsClose/settings{values}/clearSettings/openNativeControl。舊別名（mute30/
 /// preview*/settingsToggle 等）一律不受理，避免雙套協定漂移。
 /// 來源檢查（P0-3）：只收主 frame、且 frame URL 恰為目前載入根目錄
@@ -49,8 +112,8 @@ enum AckRenderResult: String {
 ///
 /// 事件 -> 原生對應：
 /// - ready            -> 重置 sheet 同步狀態、engine.prepare()、呼叫 onReady
-/// - ack {seq,gen,render}
-///                    -> onAck(seq, render)（gen 由 gate 驗證等於目前
+/// - ack {seq,gen,render,geo?}
+///                    -> onAck(seq, render, geo)（gen 由 gate 驗證等於目前
 ///                       載入世代；render 白名單解析，缺失/型別錯/
 ///                       白名單外一律 .unknown，見 AckRenderResult。
 ///                       只有 .ok 是 paint 健康證明，非 ok 只作
@@ -96,8 +159,10 @@ final class WebMessageHandler: NSObject, WKScriptMessageHandler {
     /// 網頁載入完成（ready）：持有者可在此推送第一份狀態快照回 JS。
     var onReady: (@MainActor () -> Void)?
     /// JS 處理快照後的 ack（seq 為該快照序號，render 為
-    /// 該包實際結果；只有 .ok 是健康證明，見 AckRenderResult）。
-    var onAck: (@MainActor (Int, AckRenderResult) -> Void)?
+    /// 該包實際結果、geo 為版面幾何；只有 .ok 且幾何
+    /// 非退化是健康證明，見 AckRenderResult/AckGeometry）。
+    var onAck: (@MainActor (Int, AckRenderResult,
+                            AckGeometry?) -> Void)?
     /// 設定頁開/關請求。未設定時 settingsOpen/Close/Toggle 為 no-op
     /// （網頁 sheet 自己開關，不依賴原生）。
     var onSettingsVisibilityChange: (@MainActor (Bool) -> Void)?
@@ -170,7 +235,7 @@ final class WebMessageHandler: NSObject, WKScriptMessageHandler {
               frameURL.standardizedFileURL.resolvingSymlinksInPath().path
                 == root.standardizedFileURL.appending(path: "index.html")
                     .resolvingSymlinksInPath().path,
-              let body = message.body as? [String: Any], body.count <= 4,
+              let body = message.body as? [String: Any], body.count <= 5,
               let type = body["type"] as? String, type.count <= 32
         else { return }
         // WebKit 保證在主執行緒回呼；engine 為 @MainActor，assumeIsolated 安全。
@@ -195,7 +260,8 @@ final class WebMessageHandler: NSObject, WKScriptMessageHandler {
             // render 缺失/白名單外解析為 .unknown（舊包不冒充
             // 健康）；ack 本體仍轉交作存活證明，不在此丟棄。
             if let seq = Self.intValue(body["seq"]), seq > 0 {
-                onAck?(seq, AckRenderResult.parse(body["render"]))
+                onAck?(seq, AckRenderResult.parse(body["render"]),
+                       AckGeometry.parse(body["geo"]))
             }
         case "start":
             // 背景/inactive 拒絕（不排隊、不自動執行）；

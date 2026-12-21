@@ -2544,6 +2544,13 @@ struct ContentView: View {
                 // 介面版號真的要換/discard/手動重載時遞增，
                 // 同版重套不重建洗 JS 狀態；dismantle detach
                 // 舊 coordinator）。
+                // 顯式全尺寸（v1.44 空白修復）：不靠
+                // UIViewRepresentable intrinsic size 參與
+                // ZStack 版面（零高 proposal 使 WebView
+                // 零高載入、CSS 高度鏈全塌、介面全空白）；
+                // WebUIView.sizeThatFits 亦回傳 proposal。
+                .frame(maxWidth: .infinity,
+                       maxHeight: .infinity)
                 .id(hot.reloadToken)
                 // 頂部 safe area 由 WebUI CSS env(safe-area-inset-top)
                 // 處理（viewport-fit=cover），CSS 頂部預留 =
@@ -2579,6 +2586,10 @@ struct ContentView: View {
                 pipAnchorChip
             }
         }
+        // 根容器顯式全尺寸（空白修復）：ZStack 不以
+        // 子 view intrinsic size 收縮，WebUIView 與
+        // 備援/遮罩皆拿到全螢幕 proposal。
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         // 原生預覽只有一套；WebUI 載入失敗、設定 sheet 開啟、切出
         // 前景遮罩期間一律壓掉，不浮在 sheet/遮罩之上、不與網頁
         // pip 雙預覽（網頁 pip 已移除），也不在背景露出凍結幀。

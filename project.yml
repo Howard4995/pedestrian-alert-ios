@@ -24,10 +24,11 @@ settings:
     MARKETING_VERSION: "0.1.4"        # 全檔只能定義一次（CI 斷言單一來源並與 Info.plist 比對）
     # build number 遞增機制：CI 以 run_number*100+run_attempt
     # 注入覆寫本值（rerun 不撞號，static_checks 斷言公式）。
-    # 本機預設 2：v1.40 交付 IPA 的 CFBundleVersion 為 1，
-    # 本版（0.1.4）本機/未注入 build 至少以 2 與其區分；
-    # 非 CI 交付每版須再遞增本預設，勿重用舊值冒充新版。
-    CURRENT_PROJECT_VERSION: "2"
+    # 本機預設 3：v1.40 交付 IPA 的 CFBundleVersion 為 1、
+    # v1.41-v1.43 為 2；v1.44（WebUI 空白修復）遞增為 3
+    # 唯一區分（遠端 CI 未注入 build number，實際交付
+    # IPA 即此值）。非 CI 交付每版須再遞增，勿重用舊值。
+    CURRENT_PROJECT_VERSION: "3"
     TARGETED_DEVICE_FAMILY: "1"        # iPhone only；project 層與 target 層（下方 settings.base）須各明示一處、值皆 "1"：只寫 project 層時交付 IPA 實測 UIDeviceFamily=[1,2] 被 target 預設蓋掉（A6），ci/static_checks.py 斷言恰兩處
     ENABLE_PREVIEWS: NO
     # warning 不得抑制：CI archive log 的 Swift warning 致命化
@@ -50,7 +51,7 @@ targets:
       - path: WebUI                    # 顯示層（index.html/style.css/bridge.js）
         type: folder                   # folder reference 保留 WebUI/ 結構進 bundle，
                                        # 含 version.json bundle 版號標記（現行
-                                       # 2026.12.21-48，與包版號同格式 seq>=1；
+                                       # 2026.12.21-49，與包版號同格式 seq>=1；
                                        # 標記與 dist 同步相等，未來新包版號
                                        # 嚴格大於標記才勝出舊殼，
                                        # CI allowlist 恰四檔斷言）
@@ -121,7 +122,7 @@ targets:
         CFBundleDisplayName: 行人障礙警告
         CFBundleIdentifier: $(PRODUCT_BUNDLE_IDENTIFIER)
         CFBundleShortVersionString: $(MARKETING_VERSION)
-        CFBundleVersion: $(CURRENT_PROJECT_VERSION)   # CI 注入 build number（run_number*100+run_attempt）；本機預設 2（v1.40 為 1，見上方 CURRENT_PROJECT_VERSION 註解）
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)   # CI 注入 build number（run_number*100+run_attempt）；本機預設 3（v1.44 空白修復，見上方 CURRENT_PROJECT_VERSION 註解）
         LSRequiresIPhoneOS: true   # 安裝鍵明示（CI bundle/IPA 斷言恰 true；須與 App/Info.plist 片段一致）
         # iPhone only 明示（A6）：與 TARGETED_DEVICE_FAMILY "1"
         # （project/target 兩層）及 App/Info.plist 片段逐值一致，
