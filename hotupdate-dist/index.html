@@ -155,6 +155,7 @@
       <label class="toggle list-row" id="vibToggleLabel">震動 <input type="checkbox" id="vibToggle" checked></label>
       <label class="toggle list-row">深度輔助（第二意見） <input type="checkbox" id="depthToggle" checked></label>
       <label class="toggle list-row">預覽小窗 <input type="checkbox" id="previewToggle" checked></label>
+      <label class="toggle list-row">效能監測（CPU／記憶體，顯示於雷達 fps 旁） <input type="checkbox" id="perfToggle" checked></label>
     </div>
     <div class="hint hint-block" id="depthHint">
       深度輔助：實際後端顯示於上方模型狀態（原生設定切換，預設 YOLO26n-depth；閒置切換立即重載，偵測中切換待停止後生效）。DepthPro2-B 為公制 inverse depth、以相機焦距換算公尺，未捲尺校準前距離僅供參考；相對深度後端（DepthAnythingV2／DA3-Small）永遠降級、距離僅供參考。深度圖同時補「未知障礙層」（例如柱子）：1.2 公尺內危險、2.5 公尺內注意、更遠只顯示不警告，細桿在遠處可能漏檢；深度關閉、尚未就緒或資料過期時此層停用並誠實標示，距離降級為純幾何。模型差異、融合與門檻詳見下方「說明與版本」。影像不上傳；若前方車路開啟，偵測中查詢座標會送至 Overpass（見設定說明）。

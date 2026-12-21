@@ -1233,6 +1233,11 @@ final class WarningEngine: ObservableObject {
     @Published var previewOn: Bool = true {
         didSet { saveSettings(changed: previewOn != oldValue) }
     }
+    /// 效能監測顯示開關（設定內，預設開）：關閉時不取樣、
+    /// payload 效能欄 null、fps 膠囊只顯示幀率一行。
+    @Published var perfOn: Bool = true {
+        didSet { saveSettings(changed: perfOn != oldValue) }
+    }
     @Published var soundOn: Bool = true {
         didSet {
             saveSettings(changed: soundOn != oldValue)
@@ -3433,6 +3438,7 @@ final class WarningEngine: ObservableObject {
         geometryCalibrationRecord = savedGeometryRecord
         geometryCalibrated = savedGeometryRecord != nil
         previewOn = d.object(forKey: "previewOn") as? Bool ?? true
+        perfOn = d.object(forKey: "perfOn") as? Bool ?? true
         soundOn = d.object(forKey: "soundOn") as? Bool ?? true
         vibrationOn = d.object(forKey: "vibrationOn") as? Bool ?? true
         depthOn = d.object(forKey: "depthOn") as? Bool ?? true
@@ -3664,6 +3670,7 @@ final class WarningEngine: ObservableObject {
         }
         d.set(walkSpeed, forKey: "walkSpeed")
         d.set(previewOn, forKey: "previewOn")
+        d.set(perfOn, forKey: "perfOn")
         d.set(soundOn, forKey: "soundOn")
         d.set(vibrationOn, forKey: "vibrationOn")
         d.set(depthOn, forKey: "depthOn")
@@ -3698,7 +3705,7 @@ final class WarningEngine: ObservableObject {
         phoneHeightM = 1.10; longEdgeFovDeg = 60; tiltBiasDeg = 0
         depthScale = 1.0
         walkSpeed = 1.4; previewOn = true; soundOn = true
-        vibrationOn = true; depthOn = true
+        vibrationOn = true; depthOn = true; perfOn = true
         refreshSettingsSnapshot()
         // pipEnabled 已於函式開頭先設並清理殘留 phase。
     }

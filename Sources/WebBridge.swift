@@ -183,6 +183,7 @@ struct WebUIPayload: Encodable {
         var depthScale: Double
         var walkSpeed: Double
         var previewOn: Bool
+        var perfOn: Bool = true
         var soundOn: Bool
         var vibrationOn: Bool
         var depthOn: Bool
@@ -876,17 +877,19 @@ extension WarningEngine {
             cautionTtcSeconds: clampFin(
                 hotParameters.cautionTtcSeconds, 0, 10, 2),
             depthFps: clampFin(depthFpsNow(), 0, 240, 1),
-            cpuPercent: clampOpt(PerfMonitor.sample().cpuPercent,
-                                 0, 100, 0),
+            cpuPercent: perfOn ? clampOpt(
+                PerfMonitor.sample().cpuPercent, 0, 100, 0) : nil,
             gpuPercent: nil,
-            memoryMB: clampOpt(PerfMonitor.sample().memoryMB,
-                               0, 8192, 0),
-            thermalState: PerfMonitor.sample().thermalState,
+            memoryMB: perfOn ? clampOpt(
+                PerfMonitor.sample().memoryMB, 0, 8192, 0) : nil,
+            thermalState: perfOn
+                ? PerfMonitor.sample().thermalState : nil,
             settings: .init(phoneHeightM: clampFin(phoneHeightM, 0.8, 1.4, 3),
                             longEdgeFovDeg: clampFin(longEdgeFovDeg, 40, 85, 2),
                             depthScale: clampFin(depthScale, 0.5, 2.0, 3),
                             walkSpeed: clampFin(walkSpeed, 0.6, 2.2, 2),
-                            previewOn: previewOn, soundOn: soundOn,
+                            previewOn: previewOn, perfOn: perfOn,
+                            soundOn: soundOn,
                             vibrationOn: vibrationOn, depthOn: depthOn),
             bev: .init(rangeM: roadFresh
                            ? roadAheadState.displayRangeM : 6.0,

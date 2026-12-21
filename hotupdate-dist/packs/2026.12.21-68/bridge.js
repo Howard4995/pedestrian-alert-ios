@@ -4019,7 +4019,8 @@
     ["fovSlider", "longEdgeFovDeg", "num"], ["depthScaleNum", "depthScale", "num"],
     ["walkSlider", "walkSpeed", "num"],
     ["soundToggle", "soundOn", "bool"], ["vibToggle", "vibrationOn", "bool"],
-    ["depthToggle", "depthOn", "bool"], ["previewToggle", "previewOn", "bool"]
+    ["depthToggle", "depthOn", "bool"], ["previewToggle", "previewOn", "bool"],
+    ["perfToggle", "perfOn", "bool"]
   ];
   function settingsNotice(msg) {
     var el = $("settingsNotice");
@@ -4095,7 +4096,8 @@
     return [settings.phoneHeightM, settings.longEdgeFovDeg,
       settings.depthScale, settings.walkSpeed,
       settings.previewOn, settings.soundOn,
-      settings.vibrationOn, settings.depthOn].join("|");
+      settings.vibrationOn, settings.depthOn,
+      settings.perfOn].join("|");
   }
   /* 清除後實際重置值的指紋（與 CLEAR_SETTINGS_HINT
      同一真相）：1.15s resend 前若快照已是此值 =
@@ -4105,7 +4107,7 @@
     settingsFingerprint({ phoneHeightM: 1.1,
       longEdgeFovDeg: 60, depthScale: 1, walkSpeed: 1.4,
       previewOn: true, soundOn: true, vibrationOn: true,
-      depthOn: true });
+      depthOn: true, perfOn: true });
   function renderSettings(p) {
     if (isNum(p.seq)) {
       if (p.seq < lastSettingsSeq) return;
@@ -4115,7 +4117,12 @@
     settingEls.forEach(function (row) {
       var el = $(row[0]); if (!el || document.activeElement === el) return;
       var v = p.settings[row[1]];
-      if (row[2] === "bool") { if (el.checked !== !!v) el.checked = !!v; }
+      if (row[2] === "bool") {
+        /* perfOn 舊殼缺欄預設開，不被 !!undefined 關掉 */
+        var want = v === undefined && row[1] === "perfOn"
+          ? true : !!v;
+        if (el.checked !== want) el.checked = want;
+      }
       else if (parseFloat(el.value) !== v) el.value = v;
     });
     /* 使用者正操作該欄位時，標籤顯示操作值而非在途舊快照，避免跳動 */
@@ -4833,6 +4840,7 @@
         !isNum(s.walkSpeed) || s.walkSpeed < 0.6 || s.walkSpeed > 2.2) return false;
     if (!isBool(s.soundOn) || !isBool(s.vibrationOn) || !isBool(s.depthOn) ||
         !isBool(s.previewOn)) return false;
+    if ("perfOn" in s && !isBool(s.perfOn)) return false;
     if (!Array.isArray(p.obstacles) || p.obstacles.length > 64) return false;
     /* Set 而非 {}：id="__proto__"/"constructor"/"toString" 不可
        prototype pollution 或被繼承屬性誤判重複而整包 stale */
@@ -5513,8 +5521,9 @@
       var fpsHtml = "偵測 " + detTxt +
         ' <span class="fps-src">fps</span> · ' + depName +
         " " + depTxt + ' <span class="fps-src">fps</span>' +
-        "<br>CPU " + cpuTxt + " · GPU " + gpuTxt +
-        " · " + memTxt + " · " + thTxt;
+        ((p.settings && p.settings.perfOn === false) ? "" :
+          "<br>CPU " + cpuTxt + " · GPU " + gpuTxt +
+          " · " + memTxt + " · " + thTxt);
       if (fpsHtml !== lastModelFpsHtml) {
         lastModelFpsHtml = fpsHtml;
         fpsChip.innerHTML = fpsHtml;

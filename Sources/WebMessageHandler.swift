@@ -184,7 +184,7 @@ final class WebMessageHandler: NSObject, WKScriptMessageHandler {
     private var readyArmed = true
     static let knownSettingKeys: Set<String> = [
         "phoneHeightM", "longEdgeFovDeg", "depthScale", "walkSpeed",
-        "previewOn", "soundOn", "vibrationOn", "depthOn",
+        "previewOn", "soundOn", "vibrationOn", "depthOn", "perfOn",
     ]
     /// 控制事件最小間隔（JS 端已有 pending 鎖，這是原生第二道防連按/灌爆）。
     private var lastControlAt: [String: Date] = [:]
@@ -442,6 +442,8 @@ final class WebMessageHandler: NSObject, WKScriptMessageHandler {
         }
         if let v = Self.boolValue(values["previewOn"]),
            v != engine.previewOn { engine.previewOn = v }
+        if let v = Self.boolValue(values["perfOn"]),
+           v != engine.perfOn { engine.perfOn = v }
         // JS 控制邊界（A8b）：聲音與震動不可同時關閉，不限
         // 偵測中——未啟動時雙關、啟動即零警告通道；靜音中關
         // 震動同屬零有效通道，一併擋下。同包同時送兩者也擋。
