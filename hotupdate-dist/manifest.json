@@ -1,23 +1,26 @@
 {
-  "version": "2026.12.21-63",
-  "minShellVersion": "0.1.4",
+  "version": "2026.12.21-65",
+  "minShellVersion": "0.1.5",
   "files": [
     {
       "path": "bridge.js",
-      "sha256": "232e49522a4d376ac6b7881fcc8f67e19b36913decc67b272ed3de11115487b6",
-      "size": 310683
+      "sha256": "36f07f7c6a4280179ca8c9f39e7f37bf8da7a380192c298b2ca64b75c41c8128",
+      "size": 312330
     },
     {
       "path": "index.html",
-      "sha256": "dc884fe93330390093abfb840d2ff4b1cb39644f10e00896c758c0fa6744cc87",
-      "size": 25959
+      "sha256": "32a14974c9f55b3db4550e6b4ccaeb5001cc423c35605db90e119885922633ed",
+      "size": 26071
     },
     {
       "path": "style.css",
-      "sha256": "1e3e234877eadd5c793045fb1843cb4d43a035c845b37992f3cc150cec23b169",
-      "size": 54704
+      "sha256": "424a8ff38875c1e9cbe29d8bf6be03aecffb8fdeacac19bd699529adbfda9e9f",
+      "size": 55363
     }
   ],
-  "parameters": {},
-  "signature": "Dd/IimbNiB3Sa9oaaMGhcOFwYyk768KwLQ4ZjcLjz6oRIXqHQoMLzPR3D0AsSVRp2uVNRkTwsRQfWBV2uqAmBQ=="
+  "parameters": {
+    "depthTargetFps": 20,
+    "detectionTargetFps": 15
+  },
+  "signature": "LwdpdAaz+/NcKHEigjCWbJnoXEykpKWEjpZeahOU9C4ahvfsu43VTow8bJ92pKns+f1b40s6o5t8x6dUzE0vBg=="
 }

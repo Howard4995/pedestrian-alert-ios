@@ -166,6 +166,7 @@
   var bootAt = monoNow();
   var lastNearestHtml = "", lastListKey = "", lastBannerKey = "";
   var lastSpeedChipHtml = "";
+  var lastModelFpsHtml = "";
 
   /* ---------- BEV 鳥瞰圖（移植網頁版 drawBev，資料來自原生） ---------- */
   var BEV_RANGE = 6;
@@ -1083,6 +1084,9 @@
   function speedChipRect(w, h) {
     return domChipRect("speedChip", w);
   }
+  function modelFpsChipRect(w, h) {
+    return domChipRect("modelFpsChip", w);
+  }
   /* DOM 傾角膠囊實測 rect（Q2 共識第11項）：傾角只
      畫 DOM 版（tiltOverlay），canvas 不再雙繪角度
      膠囊；標籤避讓登記 DOM 實測 rect，比照步速。
@@ -1302,9 +1306,9 @@
     var dt = dtScale();
     var fit = fitRoadCapsuleText(ctx, w, ra, dt);
     if (!fit) return null;
-    /* y 以步速 DOM 膠囊實測底邊+4 為準（快取 rect）；
-       量不到退回舊值。 */
-    var chip = speedChipRect(w, 0);
+    /* y 以模型 fps DOM 膠囊（左上堆疊最下）實測底邊+4
+       為準（快取 rect）；量不到退步速膠囊/舊值。 */
+    var chip = modelFpsChipRect(w, 0) || speedChipRect(w, 0);
     var y = chip ? chip.y + chip.h + 4 : ROAD_CAPSULE_Y;
     return { x: 8, y: y, w: fit.w, h: fit.h, text: fit.text,
              lines: fit.lines, dt: dt,
@@ -3144,6 +3148,9 @@
     var chipRect3 = speedChipRect(w, h);
     if (chipRect3) reserveLabelRect(placedLabels,
       chipRect3.x, chipRect3.y, chipRect3.w, chipRect3.h);
+    var fpsRect3 = modelFpsChipRect(w, h);
+    if (fpsRect3) reserveLabelRect(placedLabels,
+      fpsRect3.x, fpsRect3.y, fpsRect3.w, fpsRect3.h);
     if (capsuleRect) reserveLabelRect(placedLabels,
       capsuleRect.x, capsuleRect.y, capsuleRect.w, capsuleRect.h);
     var roadLegendRect3 = (p.isRunning && road &&
@@ -3887,6 +3894,9 @@
     var chipRect2 = speedChipRect(w, h);
     if (chipRect2) reserveLabelRect(placedLabels2,
       chipRect2.x, chipRect2.y, chipRect2.w, chipRect2.h);
+    var fpsRect2 = modelFpsChipRect(w, h);
+    if (fpsRect2) reserveLabelRect(placedLabels2,
+      fpsRect2.x, fpsRect2.y, fpsRect2.w, fpsRect2.h);
     if (p.isRunning && typeof lw === "number")
       reserveLabelRect(placedLabels2, w - lw - 6, 6, lw, 20, 9);
     if (blindLabelPt && isNum(p.blindZoneM) && blindTw2 > 0)
@@ -4724,6 +4734,11 @@
          p.nearestId.length <= 128))) return false;
     if ("depthFresh" in p && !(p.depthFresh == null ||
         isBool(p.depthFresh))) return false;
+    /* 深度實時 fps：舊殼缺欄/null 放行（顯示 —）；
+       帶了須 0–240 有限值，畸形整包無效。 */
+    if ("depthFps" in p && !(p.depthFps == null ||
+        (isNum(p.depthFps) && p.depthFps >= 0 &&
+         p.depthFps <= 240))) return false;
     if ("depthAgeMs" in p && !(p.depthAgeMs == null ||
         (isNum(p.depthAgeMs) && Math.floor(p.depthAgeMs) === p.depthAgeMs &&
          p.depthAgeMs >= 0 && p.depthAgeMs <= 86400000))) return false;
@@ -5459,6 +5474,27 @@
         speedChip.setAttribute("aria-label", shownSpeed != null ?
           "走路速度 " + shownSpeed.toFixed(1) + " 公尺每秒，" + shownSrc :
           "走路速度未知");
+      }
+    }
+
+    /* 模型實時幀率膠囊（雷達左上，步速下方）：偵測
+       p.fps＋深度 p.depthFps（舊殼缺欄顯示 —，不假裝
+       目標值）；深度帶實際後端名。 */
+    var fpsChip = $("modelFpsChip");
+    if (fpsChip) {
+      var detTxt = p.isRunning && isNum(p.fps) ?
+        Math.round(p.fps) : "—";
+      var depTxt = p.isRunning && isNum(p.depthFps) ?
+        Math.round(p.depthFps) : "—";
+      var depName = p.depthBackend ? esc(p.depthBackend) : "深度";
+      var fpsHtml = "偵測 " + detTxt +
+        ' <span class="fps-src">fps</span> · ' + depName +
+        " " + depTxt + ' <span class="fps-src">fps</span>';
+      if (fpsHtml !== lastModelFpsHtml) {
+        lastModelFpsHtml = fpsHtml;
+        fpsChip.innerHTML = fpsHtml;
+        fpsChip.setAttribute("aria-label",
+          "偵測幀率 " + detTxt + "，深度幀率 " + depTxt);
       }
     }
 

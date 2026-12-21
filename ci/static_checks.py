@@ -3683,7 +3683,8 @@ def dist_webui_sync_errors(dist: Path, webui: Path) -> list:
 
 
 
-def marker_dist_sync_errors(bundled_version, dist_version):
+def marker_dist_sync_errors(bundled_version, dist_version,
+                            dist_has_parameters=False):
     """bundle 標記與 dist 版號同步（v1.42 防落後）：
     bundled WebUI 三檔與 dist 三檔逐檔相等
     （dist_webui_sync_errors 把關），標記就必須等於
@@ -3702,6 +3703,11 @@ def marker_dist_sync_errors(bundled_version, dist_version):
                 f"version {dist_version!r} missing or "
                 "malformed; marker-dist sync unverifiable "
                 "(fail-closed)"]
+    # 參數包例外：parameters 非空的包必須 > 標記才勝出
+    # （等於標記且帶參數 = 同版不同內容，verify-dist 拒絕），
+    # 新殼冷啟動走試啟動接管參數是設計意圖，非落後。
+    if bkey < dkey and dist_has_parameters:
+        return []
     if bkey != dkey:
         return [f"bundled marker {bundled_version} != dist "
                 f"version {dist_version} (marker must stay "
@@ -3906,8 +3912,15 @@ def check_hotupdate():
         for e in dist_readme_version_errors(
                 read("hotupdate/README.md"), dist_version):
             err(e)
+        try:
+            _dist_params = json.loads(
+                (dist / "manifest.json").read_bytes()
+            ).get("parameters") or {}
+        except (OSError, ValueError, AttributeError):
+            _dist_params = {}
         for e in marker_dist_sync_errors(
-                bundled_version, dist_version):
+                bundled_version, dist_version,
+                dist_has_parameters=bool(_dist_params)):
             err(e)
         for e in release_record_errors(
                 ROOT / "hotupdate" / "last-published.json",

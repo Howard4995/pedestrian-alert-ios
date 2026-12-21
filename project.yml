@@ -21,7 +21,7 @@ settings:
     # 勿直接升 6.0。全檔只能定義一次；CI 以 -showBuildSettings 斷言實際值 5.0，
     # ci/static_checks.py 亦斷言單一來源。
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.1.4"        # 全檔只能定義一次（CI 斷言單一來源並與 Info.plist 比對）
+    MARKETING_VERSION: "0.1.5"        # 全檔只能定義一次（CI 斷言單一來源並與 Info.plist 比對）
     # build number 遞增機制：CI 以 run_number*100+run_attempt
     # 注入覆寫本值（rerun 不撞號，static_checks 斷言公式）。
     # 本機預設 4：v1.40 交付 IPA 的 CFBundleVersion 為 1、

@@ -272,6 +272,14 @@ struct HotUpdateParameters: Equatable {
     var roadExitM: Double
     var roadHoldS: Double
     var roadQueryMinIntervalS: Double
+    /// 深度模型目標幀率（整數 fps）：Howard 2026-12-21
+    /// 訂 20。實際幀率受單張在飛上限與推論耗時封頂；
+    /// 過熱不降速（Howard 確認）。熱更新可下調，不可
+    /// 超過 bounds 上限 20。
+    var depthTargetFps: Double
+    /// 偵測（YOLO）目標幀率（整數 fps）：Howard
+    /// 2026-12-21 訂 15。過熱不降速（Howard 確認）。
+    var detectionTargetFps: Double
     var sourceVersion: String
 
     func value(forKey key: String) -> Double? {
@@ -288,6 +296,8 @@ struct HotUpdateParameters: Equatable {
         case "roadExitM": return roadExitM
         case "roadHoldS": return roadHoldS
         case "roadQueryMinIntervalS": return roadQueryMinIntervalS
+        case "depthTargetFps": return depthTargetFps
+        case "detectionTargetFps": return detectionTargetFps
         default: return nil
         }
     }
@@ -308,7 +318,9 @@ struct HotUpdateParameters: Equatable {
          "roadEnterM": roadEnterM,
          "roadExitM": roadExitM,
          "roadHoldS": roadHoldS,
-         "roadQueryMinIntervalS": roadQueryMinIntervalS]
+         "roadQueryMinIntervalS": roadQueryMinIntervalS,
+         "depthTargetFps": depthTargetFps,
+         "detectionTargetFps": detectionTargetFps]
     }
 }
 
@@ -738,6 +750,11 @@ final class HotUpdater {
         "roadExitM": 9...11.5,
         "roadHoldS": 0...5,
         "roadQueryMinIntervalS": 8...30,
+        // 深度目標 fps：下限 1 保底新鮮度窗內有圖、
+        // 上限 20 為 Howard 訂定值（相機 30fps 供幀、
+        // 單張在飛，推論 >50ms 時實際自動低於目標）。
+        "depthTargetFps": 1...20,
+        "detectionTargetFps": 1...20,
     ]
     static let minimumRoadExitEnterGapM = 0.5
     static let minimumCautionDangerGapSeconds = 0.8
@@ -761,6 +778,8 @@ final class HotUpdater {
         "roadExitM": 10.5,
         "roadHoldS": 3,
         "roadQueryMinIntervalS": 12,
+        "depthTargetFps": 20,
+        "detectionTargetFps": 15,
     ]
 
     /// 全預設參數（bundled / 任何驗證失敗時的消費值）。
@@ -807,6 +826,11 @@ final class HotUpdater {
             roadHoldS: bound("roadHoldS", upper: true),
             roadQueryMinIntervalS: bound(
                 "roadQueryMinIntervalS", upper: true),
+            // 預設表損壞時深度 fps 取下限降熱（fail-safe）。
+            depthTargetFps: bound(
+                "depthTargetFps", upper: false),
+            detectionTargetFps: bound(
+                "detectionTargetFps", upper: false),
             sourceVersion: "bundled")
     }
 
@@ -841,7 +865,9 @@ final class HotUpdater {
                   value.isFinite, bounds.contains(value),
                   abs(value * 10000
                       - (value * 10000).rounded()) < 0.001,
-                  !key.hasSuffix("Frames")
+                  !(key.hasSuffix("Frames")
+                      || key == "depthTargetFps"
+                      || key == "detectionTargetFps")
                       || value == value.rounded()
             else {
                 rejected.insert(key)
@@ -897,7 +923,10 @@ final class HotUpdater {
               let roadExit = effective("roadExitM"),
               let roadHold = effective("roadHoldS"),
               let roadInterval =
-                  effective("roadQueryMinIntervalS")
+                  effective("roadQueryMinIntervalS"),
+              let depthFps = effective("depthTargetFps"),
+              let detectionFps =
+                  effective("detectionTargetFps")
         else { return nil }
         return HotUpdateParameters(
             vehicleNightThreshold: vehicle,
@@ -911,6 +940,8 @@ final class HotUpdater {
             roadEnterM: roadEnter, roadExitM: roadExit,
             roadHoldS: roadHold,
             roadQueryMinIntervalS: roadInterval,
+            depthTargetFps: depthFps,
+            detectionTargetFps: detectionFps,
             sourceVersion: sourceVersion)
     }
 

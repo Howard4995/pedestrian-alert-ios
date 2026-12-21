@@ -2226,6 +2226,10 @@ final class WarningEngine: ObservableObject {
         var roadExitM: Double
         var roadHoldS: Double
         var roadQueryMinIntervalS: Double
+        /// 深度模型目標 fps（熱更新可調，預設 20）。
+        var depthTargetFps: Double
+        /// 偵測目標 fps（熱更新可調，預設 15）。
+        var detectionTargetFps: Double
 
         init(_ params: HotUpdateParameters) {
             vehicleNightThreshold = params.vehicleNightThreshold
@@ -2241,6 +2245,8 @@ final class WarningEngine: ObservableObject {
             roadExitM = params.roadExitM
             roadHoldS = params.roadHoldS
             roadQueryMinIntervalS = params.roadQueryMinIntervalS
+            depthTargetFps = params.depthTargetFps
+            detectionTargetFps = params.detectionTargetFps
         }
 
         init() {
@@ -3235,6 +3241,28 @@ final class WarningEngine: ObservableObject {
     /// 取消，逾時只能作廢結果；新嘗試須等舊的物理返回後
     /// 才可派工，永不返回時深度維持誠實降級、偵測照常。
     nonisolated(unsafe) private var depthPhysicalInFlight = 0
+    /// 深度實際 fps/耗時聚合（depthLock 保護，5 秒窗）：
+    /// 真機驗 depthTargetFps 是否達成與 thermal 介入點。
+    nonisolated(unsafe) private var depthCompletionCount = 0
+    nonisolated(unsafe) private var depthDurationSum: TimeInterval = 0
+    nonisolated(unsafe) private var depthStatsWindowStart: TimeInterval = 0
+    /// 深度完成時刻環（depthLock，2 秒窗）：雷達左上
+    /// 實時深度 fps 顯示，與偵測 fps 同跨度法。
+    nonisolated(unsafe) private var depthCompletionTimes: [TimeInterval] = []
+    /// 深度實時 fps（2 秒窗跨度法；最後完成 >2 秒前回 0，
+    /// 不沿用舊值冒充實時）。
+    nonisolated func depthFpsNow() -> Double {
+        let now = Date().timeIntervalSince1970
+        depthLock.lock(); defer { depthLock.unlock() }
+        depthCompletionTimes.removeAll { now - $0 > 2 }
+        guard depthCompletionTimes.count >= 2,
+              let first = depthCompletionTimes.first,
+              let last = depthCompletionTimes.last,
+              last > first else { return 0 }
+        let fps = Double(depthCompletionTimes.count - 1)
+            / (last - first)
+        return fps.isFinite && fps >= 0 ? fps : 0
+    }
     // 以下只在 inferenceQueue 上存取
     nonisolated(unsafe) private var tracks: [ObstacleTrack] = []
     nonisolated(unsafe) private var nextTrackID = 1
@@ -6428,6 +6456,72 @@ final class WarningEngine: ObservableObject {
 
     // MARK: - 幀處理（camera queue 呼叫，轉推論 queue，忙碌丟幀）
 
+    /// 深度到期廉價檢查（depthLock）：供 handleFrame 分接
+    /// 前判斷，避免每幀做 IMU 配對。scheduleDepthIfDue
+    /// 內仍完整把關，此處只是省工。
+    private nonisolated func depthOfferDue(now: TimeInterval) -> Bool {
+        depthLock.lock(); defer { depthLock.unlock() }
+        return !depthInFlight && depthPhysicalInFlight == 0
+            && now >= nextDepthAttemptAt
+    }
+
+    /// handleFrame 分接深度排程（20fps 目標，見 handleFrame
+    /// 註解）。姿態/設定取法與 processFrame 同源：IMU 以
+    /// PTS 配對、設定走 lock 快照；任一不成立不排深度，
+    /// 偵測路徑不受影響。buffer 由 depthQueue 持有至推論
+    /// 完成，物理在飛上限 1（scheduleDepthIfDue 把關），
+    /// 不餓死相機 buffer pool。
+    private nonisolated func offerDepthFrame(
+        _ buffer: CVPixelBuffer, info: CameraSession.FrameInfo,
+        stamp: FrameStamp) {
+        let settings = currentSettingsSnapshot()
+        guard settings.running, !settings.interrupted,
+              settings.depthOn, depth.isReady else { return }
+        let captureNow = Date().timeIntervalSince1970
+            - max(0, ProcessInfo.processInfo.systemUptime
+                  - info.receivedUptime)
+            - stamp.ptsDelay
+        guard depthOfferDue(now: captureNow) else { return }
+        let motionRefT = info.ptsSeconds.isFinite
+            && info.ptsSeconds > 0
+            ? info.ptsSeconds : info.receivedUptime
+        motionLock.lock()
+        let paired = AttitudeCorrection.pair(
+            samples: motionSamples, atPTS: motionRefT,
+            params: SideWallDetector.parameters
+                .imuPairingParameters)
+        motionLock.unlock()
+        guard let paired,
+              paired.correction.pairingDeltaSec <= 0.3,
+              paired.correction.tiltDeg.isFinite,
+              paired.correction.rollDeg.isFinite,
+              settings.height.isFinite, settings.fov.isFinite,
+              settings.scale.isFinite,
+              settings.tiltBias.isFinite else { return }
+        scheduleDepthIfDue(
+            buffer: buffer, now: captureNow,
+            scale: settings.scale,
+            scaleCalibrated: settings.scaleCalibrated,
+            scaleCalibratedModelVersion:
+                settings.scaleCalibratedModelVersion,
+            targetFps: settings.hot.depthTargetFps,
+            pose: DepthCapturePose(
+                tiltDeg: paired.correction.tiltDeg,
+                rollDeg: paired.correction.rollDeg,
+                phoneHeightM: settings.height,
+                longEdgeFovDeg: settings.fov,
+                streamWidth: Double(CVPixelBufferGetWidth(buffer)),
+                streamHeight: Double(CVPixelBufferGetHeight(buffer)),
+                yawDeg: paired.yawDeg,
+                correction: paired.correction,
+                tiltBiasDeg: settings.tiltBias,
+                fovKnowledge: settings.fovKnowledge,
+                calibration: settings.calibration,
+                geometryCalibrated: settings.geometryCalibrated,
+                hardwareFovDeg: settings.hardwareFov),
+            generation: stamp.generation)
+    }
+
     private nonisolated func handleFrame(
         _ buffer: CVPixelBuffer, info: CameraSession.FrameInfo) {
         // P0 #7＋第5輪整合：PTS/generation/launchEpoch/
@@ -6467,18 +6561,26 @@ final class WarningEngine: ObservableObject {
                 WebDiagnostics.shared.log(line)
             }
         }
+        // 深度 20fps 解耦（Howard 2026-12-21）：偵測節流
+        // 上限 15fps，深度若只掛 processFrame 永遠到不了
+        // 目標 fps。故在推論節流前以相機幀率（30fps）分接
+        // 深度排程；scheduleDepthIfDue 內有 inFlight/到期
+        // 把關，多數幀在此廉價返回。只在到期時才做 IMU
+        // 配對，配對失敗不排（processFrame 會 fail-closed）。
+        offerDepthFrame(buffer, info: info, stamp: stamp)
         busyLock.lock()
         if inferenceBusy { busyLock.unlock(); return }
-        // fps 上限：推論再快也不超過 12fps（步行警告不需要更高，
-        // 省電降熱）；裝置過熱時主動降載，publish 以 thermal 降級
-        // 明示，不默默變慢還給綠。丟的是新幀不是舊幀，幀齡不受影響。
-        let minInterval: TimeInterval
-        switch ProcessInfo.processInfo.thermalState {
-        case .critical: minInterval = 1.0 / 4
-        case .serious: minInterval = 1.0 / 6
-        case .fair: minInterval = 1.0 / 10
-        default: minInterval = 1.0 / 12
-        }
+        // fps 上限：偵測目標 detectionTargetFps（熱更新
+        // 可調，預設 15，Howard 2026-12-21 訂定）；
+        // 過熱不降速（Howard 同日確認）：thermalState
+        // 不封頂，系統硬體節流造成的實際 fps 下跌由
+        // fps<3 降級與雷達實時 fps 顯示誠實呈現。
+        // 丟新幀不是舊幀，幀齡不受影響。
+        let detectionTarget = currentSettingsSnapshot()
+            .hot.detectionTargetFps
+        let detectionFps = detectionTarget.isFinite
+            ? min(max(detectionTarget, 1), 20) : 15
+        let minInterval: TimeInterval = 1.0 / detectionFps
         let uptime = ProcessInfo.processInfo.systemUptime
         if uptime - lastAcceptedFrameUptime < minInterval {
             busyLock.unlock(); return
@@ -6787,8 +6889,10 @@ final class WarningEngine: ObservableObject {
         }
         // 深度快照（上一張成功圖，1.2 秒內才算新鮮；退避期間圖過期
         // → depthFresh=false → publish 降級，不假裝深度還在）＋
-        // 到期就非同步排下一張（768 成功 nominal 約 1.4Hz、過熱降載，
-        // 失敗指數退避；見 scheduleDepthIfDue）。
+        // 到期就非同步排下一張（目標 depthTargetFps 預設
+        // 20、過熱不降速，失敗指數退避；見 scheduleDepthIfDue）。
+        // 主排程在 handleFrame 分接（偵測 15fps 節流前），
+        // 此處為配對失敗時的後備 offer。
         // 深度圖與擷取姿態成對取（第3輪整合）：本幀融合/未知
         // 掃描用擷取姿態換算舊圖，不用當下 snap.tilt/roll。
         let depthSnapshot = snap.depthOn ? freshDepthSnapshot(now: now) : nil
@@ -6825,6 +6929,7 @@ final class WarningEngine: ObservableObject {
                 scale: snap.scale,
                 scaleCalibrated: snap.scaleCalibrated,
                 scaleCalibratedModelVersion: snap.scaleCalibratedModelVersion,
+                targetFps: snap.hot.depthTargetFps,
                 pose: DepthCapturePose(
                     tiltDeg: snap.tilt, rollDeg: snap.roll,
                     phoneHeightM: snap.height,
@@ -9445,25 +9550,20 @@ final class WarningEngine: ObservableObject {
     }
 
     /// P0 #4：深度到期才在 depthQueue 非同步跑一張，永遠不擋偵測。
-    /// 成功：768 像素量為 640 的約 1.44 倍，不可維持 416 的
-    /// 2.5Hz 背靠背節奏（推論佔空比/發熱不可持續）。下次擷取
-    /// 間隔依 thermalState 自適應——nominal 0.7s（約 1.4Hz，
-    /// 新鮮度窗 1.2s 內接上新圖）、fair 0.85s、serious 1.3s、
-    /// critical 2.0s（過熱降載保留，空窗誠實降級不放寬圖齡）；
-    /// 且以推論完成時間保底間隔（nominal 0.35s、fair 0.45s、
-    /// serious 0.7s、critical 1.0s）——推論本身變慢時實際
-    /// 週期自動拉長為「推論耗時＋保底」（自適應降頻），不可
-    /// 背靠背連跑把裝置燒得更熱；失敗計數歸零。
+    /// 成功：下次擷取間隔 = 1/depthTargetFps（熱更新可調，
+    /// 預設 20fps，Howard 2026-12-21 訂定），過熱不降速
+    /// （同日確認）。實際 fps 受單張在飛
+    /// 與推論耗時封頂（推論 100ms 實際約 10fps），相位鎖定
+    /// 到期時刻避免 30fps 供幀格點量化掉目標；慢成功
+    /// （>0.5s/相對後端 >0.9s）仍指數退避保護偵測 ANE
+    /// 預算；失敗計數歸零。
     /// 失敗：指數退避 1.2→2.4→4.8→9.6→19.2→30 秒（上限），
     /// 以推論完成時間起算；退避期間深度圖過期，publish 誠實降級。
     /// 相對後端（V2/DA3-Small）專屬：504 推論＋地面錨定
     /// 常態耗時高於 metric，慢成功門檻放寬（0.5→0.9 秒，
     /// 仍須到達未過期）且退避上限縮短（30→4 秒、起跳
     /// 0.6 秒），避免常態慢成功被當失敗指數退避餓死、
-    /// 相對深度永遠無新圖；thermal critical 時相對深度
-    /// 直接暫停排程（錨定 CPU 成本＋推論熱預算，偵測
-    /// 優先），publish 以過熱＋深度未更新誠實降級，
-    /// 溫度降回 serious 以下下一幀自動恢復排程。
+    /// 相對深度永遠無新圖。過熱不暫停（Howard 確認）。
     /// 同時只允許一張實際在飛（depthPhysicalInFlight 硬上限
     /// 1）；stop/restart（generation 變更）後在途結果丟棄，
     /// 不把舊 session 的深度圖帶進新 session。
@@ -9471,19 +9571,14 @@ final class WarningEngine: ObservableObject {
         buffer: CVPixelBuffer, now: TimeInterval,
         scale: Double, scaleCalibrated: Bool,
         scaleCalibratedModelVersion: String?,
+        targetFps: Double,
         pose: DepthCapturePose, generation: Int) {
         // 成對換版中不排深度：舊版在途結果會被作廢，
         // 排了也只是浪費推論與混搭風險。
         guard !currentModelSwapState().swapping else { return }
-        // thermal critical 暫停相對深度（DA3/V2 錨定
-        // 額外 CPU 成本）：不派工、不推 nextDepthAttemptAt，
-        // 溫度降回後下一幀立即恢復；期間深度圖過期由
-        // publish 誠實降級（帶後端名），偵測照常。
-        if ProcessInfo.processInfo.thermalState == .critical,
-           depth.loadedBackend?.isRelativeAnchored == true
-            || depth.loadedBackend?.isMetricInverseDepth == true {
-            return
-        }
+        // 過熱不降速/不暫停（Howard 2026-12-21 確認）：
+        // thermal critical 亦照常排深度（含相對/DepthPro
+        // 後端）；系統硬體節流的實際下跌由實時 fps 顯示。
         depthLock.lock()
         // 在途逾時作廢（第4輪A P1-12 修訂）：推論卡死超過
         // 10 秒，序號遞增作廢其結果（晚完成不覆寫快照/退避、
@@ -9503,6 +9598,11 @@ final class WarningEngine: ObservableObject {
               now >= nextDepthAttemptAt else {
             depthLock.unlock(); return
         }
+        // 相位鎖定基準：本次到期時刻（nextDepthAttemptAt
+        // 原值）。完成後下次到期 = dueAt + interval 而非
+        // captureNow + interval，否則 30fps 供幀格點下
+        // 20fps 目標會被量化成 15fps（0/66/133ms…）。
+        let dueAt = nextDepthAttemptAt
         depthInFlight = true
         depthInFlightSince = wallNow
         depthPhysicalInFlight += 1
@@ -9563,6 +9663,12 @@ final class WarningEngine: ObservableObject {
                 self.depthLock.unlock(); return
             }
             if let map {
+                // 實時深度 fps 記錄（模型完成即計，含慢成功；
+                // 失敗不計，fps 掉落誠實反映）。
+                self.depthCompletionTimes.append(finishedAt)
+                self.depthCompletionTimes.removeAll {
+                    finishedAt - $0 > 2
+                }
                 // 慢成功退避（偵測優先）：推論耗時超門檻
                 // 或到達即過期（圖齡 >1.2 秒新鮮窗）視同
                 // 失敗退避——慢深度背靠背連跑會與偵測搶
@@ -9598,16 +9704,42 @@ final class WarningEngine: ObservableObject {
                     self.lastDepthSnapshot = DepthMapSnapshot(
                         map: map, pose: pose)
                     self.depthFailures = 0
-                    let captureInterval: TimeInterval
-                    let finishGap: TimeInterval
-                    switch ProcessInfo.processInfo.thermalState {
-                    case .critical: captureInterval = 2.0; finishGap = 1.0
-                    case .serious: captureInterval = 1.3; finishGap = 0.7
-                    case .fair: captureInterval = 0.85; finishGap = 0.45
-                    default: captureInterval = 0.7; finishGap = 0.35
-                    }
+                    // 目標 fps（熱更新 depthTargetFps，預設
+                    // 20）；過熱不降速（Howard 2026-12-21
+                    // 確認），thermalState 不封頂。實際 fps
+                    // 受單張在飛與推論耗時封頂：推論 100ms
+                    // 實際約 10fps，不假裝達到目標。
+                    let target = targetFps.isFinite
+                        ? min(max(targetFps, 1), 20) : 20
+                    let captureInterval: TimeInterval = 1.0 / target
+                    let finishGap: TimeInterval = 0
                     self.nextDepthAttemptAt = max(
-                        now + captureInterval, finishedAt + finishGap)
+                        dueAt + captureInterval,
+                        finishedAt + finishGap)
+                    // 實際 fps/耗時聚合 log（每 5 秒一筆）：
+                    // 真機驗 20fps 是否達成、熱降載何時介入。
+                    self.depthCompletionCount += 1
+                    self.depthDurationSum += duration
+                    if finishedAt - self.depthStatsWindowStart >= 5 {
+                        let n = self.depthCompletionCount
+                        let window = finishedAt
+                            - self.depthStatsWindowStart
+                        let line = "depth fps stats"
+                            + " actualFps="
+                            + String(format: "%.1f",
+                                     Double(n) / max(window, 0.001))
+                            + " avgMs="
+                            + String(format: "%.0f",
+                                     self.depthDurationSum
+                                         / Double(max(n, 1)) * 1000)
+                            + " targetFps=\(Int(target))"
+                            + " thermal="
+                            + "\(ProcessInfo.processInfo.thermalState.rawValue)"
+                        Self.log.info("\(line, privacy: .public)")
+                        self.depthCompletionCount = 0
+                        self.depthDurationSum = 0
+                        self.depthStatsWindowStart = finishedAt
+                    }
                     self.depthLock.unlock()
                 }
             } else {
@@ -10449,19 +10581,11 @@ final class WarningEngine: ObservableObject {
             degraded.append(qualityIssue)
             directionBlocked.append(qualityIssue)
         }
-        // 過熱降載（handleFrame 已降 fps 上限）：明示降級，
-        // 不默默變慢還給綠；fair 不降級、只降載。
+        // 過熱明示降級（不降速，Howard 2026-12-21 確認）：
+        // 系統可能硬體節流，實際 fps 以實測為準，不給綠。
         switch ProcessInfo.processInfo.thermalState {
-        case .critical:
-            degraded.append("裝置過熱，辨識已降速")
-            if depthOn,
-               let loaded = depth.loadedBackend,
-               loaded.isRelativeAnchored {
-                degraded.append(
-                    "裝置過熱，\(loaded.displayName) 相對深度已暫停")
-            }
-        case .serious:
-            degraded.append("裝置過熱，辨識已降速")
+        case .critical, .serious:
+            degraded.append("裝置過熱")
         default: break
         }
         // 未校準（幾何/深度任一）擋左右閃避方向（fail-closed）：

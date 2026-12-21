@@ -98,6 +98,9 @@ PARAMETER_BOUNDS = {
     "roadExitM": (9, 11.5),
     "roadHoldS": (0, 5),
     "roadQueryMinIntervalS": (8, 30),
+    # Depth target fps (integer), sync HotUpdate.swift.
+    "depthTargetFps": (1, 20),
+    "detectionTargetFps": (1, 20),
 }
 MIN_ROAD_EXIT_ENTER_GAP_M = 0.5
 MIN_TTC_GAP_SECONDS = 0.8
@@ -121,6 +124,8 @@ PARAMETER_DEFAULTS = {
     "roadExitM": 10.5,
     "roadHoldS": 3,
     "roadQueryMinIntervalS": 12,
+    "depthTargetFps": 20,
+    "detectionTargetFps": 15,
 }
 
 # Resource/data extensions (sync: HotUpdater.allowedExtensions).
@@ -177,7 +182,7 @@ MAX_COMPONENT_CHARS = 128
 # pack refuses it instead of failing silently on device. Update
 # this constant with every shell release; pack/verify cross-check
 # it against ../project.yml so drift fails loudly.
-CURRENT_SHELL_VERSION = "0.1.4"
+CURRENT_SHELL_VERSION = "0.1.5"
 # Tool location anchors: the shell source / project file /
 # bundled marker are resolved relative to THIS script
 # (../Sources/HotUpdate.swift, ../project.yml,
@@ -869,7 +874,7 @@ def validate_parameters(params: dict) -> None:
         lo, hi = PARAMETER_BOUNDS[key]
         if not (lo <= float(value) <= hi):
             die(f"parameter {key}={value} outside [{lo}, {hi}]")
-        if key.endswith("Frames") and float(value) != int(float(value)):
+        if (key.endswith("Frames") or key in ("depthTargetFps", "detectionTargetFps")) and float(value) != int(float(value)):
             die(f"parameter {key}={value}: frame counts must be integers")
         if round(float(value), 4) != float(value):
             die(f"parameter {key}={value}: max 4 decimal places "

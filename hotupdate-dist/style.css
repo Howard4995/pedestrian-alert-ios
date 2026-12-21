@@ -397,6 +397,18 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
   color:var(--ink); font-size:calc(15px * var(--dt-actions)); font-weight:600; line-height:1.3;
   font-variant-numeric:tabular-nums;
   box-shadow:none; pointer-events:none; }
+/* 模型實時幀率膠囊：雷達左上，步速膠囊下方；
+   偵測 fps（p.fps）＋深度 fps（p.depthFps，後端名）。 */
+.fps-chip{ position:absolute; z-index:8; left:8px;
+  top:calc(44px + 39px * var(--dt-actions));
+  width:max-content; max-width:calc(100% - 16px);
+  padding:2px 8px; border-radius:999px; white-space:nowrap;
+  background:transparent; border:0;
+  color:var(--ink); font-size:calc(15px * var(--dt-actions)); font-weight:600; line-height:1.3;
+  font-variant-numeric:tabular-nums;
+  box-shadow:none; pointer-events:none; }
+.fps-chip .fps-src{ font-size:calc(11px * var(--dt-actions)); font-weight:600;
+  color:var(--ink-2); }
 .speed-chip .speed-src{ font-size:calc(11px * var(--dt-actions)); font-weight:600;
   color:var(--ink-2); }
 /* BEV 低於門檻明示降級：遠環標籤由 bridge canvas

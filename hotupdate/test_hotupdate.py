@@ -269,7 +269,7 @@ assert hotupdate.PARAMETER_DEFAULTS == {
     "warningCancelFrames": 5,
     "roadQueryRadiusM": 30, "roadEnterM": 9.5,
     "roadExitM": 10.5, "roadHoldS": 3,
-    "roadQueryMinIntervalS": 12}
+    "roadQueryMinIntervalS": 12, "depthTargetFps": 20, "detectionTargetFps": 15}
 assert hotupdate.PARAMETER_BOUNDS == {
     "vehicleNightThreshold": (0.45, 0.70),
     "personThreshold": (0.35, 0.60),
@@ -282,7 +282,9 @@ assert hotupdate.PARAMETER_BOUNDS == {
     "roadEnterM": (8, 10),
     "roadExitM": (9, 11.5),
     "roadHoldS": (0, 5),
-    "roadQueryMinIntervalS": (8, 30)}
+    "roadQueryMinIntervalS": (8, 30),
+    "depthTargetFps": (1, 20),
+    "detectionTargetFps": (1, 20)}
 assert hotupdate.MIN_TTC_GAP_SECONDS == 0.8
 assert hotupdate.MIN_CAUTION_DANGER_RATIO == 1.4
 

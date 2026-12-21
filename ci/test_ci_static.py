@@ -2774,6 +2774,11 @@ class VerifyFalseGreenTests(unittest.TestCase):
         self.assertTrue(
             static_checks.marker_dist_sync_errors(
                 "2026.12.21-47", "2026.12.21-48"))
+        # 參數包必須 > 標記：帶 parameters 時落後一版通過
+        self.assertEqual(
+            static_checks.marker_dist_sync_errors(
+                "2026.12.21-47", "2026.12.21-48",
+                dist_has_parameters=True), [])
         self.assertTrue(
             static_checks.marker_dist_sync_errors(
                 "2026.12.21-49", "2026.12.21-48"))

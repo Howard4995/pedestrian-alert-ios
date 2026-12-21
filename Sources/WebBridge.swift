@@ -298,6 +298,9 @@ struct WebUIPayload: Encodable {
     /// （舊殼），JS 文案標門檻待確認、不假裝預設值。
     var dangerTtcSeconds: Double? = nil
     var cautionTtcSeconds: Double? = nil
+    /// 深度模型實時 fps（2 秒窗完成跨度；fps 欄位為偵測
+    /// fps）。nil = 舊殼未回報，JS 顯示 — 不假裝。
+    var depthFps: Double? = nil
     var settings: Settings
     var bev: BEV
     var obstacles: [ObstacleDTO]
@@ -338,7 +341,7 @@ extension WebUIPayload {
         case wakeLockHeld, geometryCalibrated, depthScaleCalibrated
         case depthBackend
         case walkSpeedMps, walkSpeedSource, effectiveWalkSpeedMps
-        case dangerTtcSeconds, cautionTtcSeconds
+        case dangerTtcSeconds, cautionTtcSeconds, depthFps
         case settings, bev, obstacles, sideWalls, roadAhead, retainedGhosts
         case roadAheadEnabled, degradedReasons
         case degradedReasonTexts
@@ -396,6 +399,7 @@ extension WebUIPayload {
         try c.encode(dangerTtcSeconds, forKey: .dangerTtcSeconds)
         try c.encode(cautionTtcSeconds,
                      forKey: .cautionTtcSeconds)
+        try c.encode(depthFps, forKey: .depthFps)
         try c.encode(settings, forKey: .settings)
         try c.encode(bev, forKey: .bev)
         try c.encode(obstacles, forKey: .obstacles)
@@ -858,6 +862,7 @@ extension WarningEngine {
                 hotParameters.dangerTtcSeconds, 0, 10, 2),
             cautionTtcSeconds: clampFin(
                 hotParameters.cautionTtcSeconds, 0, 10, 2),
+            depthFps: clampFin(depthFpsNow(), 0, 240, 1),
             settings: .init(phoneHeightM: clampFin(phoneHeightM, 0.8, 1.4, 3),
                             longEdgeFovDeg: clampFin(longEdgeFovDeg, 40, 85, 2),
                             depthScale: clampFin(depthScale, 0.5, 2.0, 3),
