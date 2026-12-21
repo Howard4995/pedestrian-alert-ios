@@ -2333,6 +2333,7 @@ private extension View {
     /// 舊系統降級同色填底、無框無影。
     @ViewBuilder
     func pedNativeCapsule(fill: Color) -> some View {
+        #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
             self.glassEffect(
                 .regular.tint(PedNativeTheme.canvas),
@@ -2342,6 +2343,13 @@ private extension View {
                 .background(fill)
                 .clipShape(Capsule())
         }
+        #else
+        if true {
+            self
+                .background(fill)
+                .clipShape(Capsule())
+        }
+        #endif
     }
 }
 
