@@ -65,6 +65,17 @@ final class DepthEstimator {
             case .depthPro2S: return "DepthPro2-S"
             }
         }
+        /// 分段 Picker 短標籤：5 個全名在 iPhone 寬度會
+        /// 截斷、B/S 難分辨；全名仍用於狀態/橋接字串。
+        var pickerShortName: String {
+            switch self {
+            case .yolo26Depth: return "YOLO深度"
+            case .depthAnythingV2: return "DA2"
+            case .depthAnythingV3Small: return "DA3"
+            case .depthPro2B: return "DP2-B"
+            case .depthPro2S: return "DP2-S"
+            }
+        }
         /// focal-normalized inverse depth（metric 語意、須焦距
         /// 換算才成公尺）；與相對錨定、直接公尺三者分流，
         /// 禁止以 isRelativeAnchored 二分猜測。
@@ -570,7 +581,9 @@ final class DepthEstimator {
         let imgsz = backend.letterboxTargetSize.map {
             "\($0.width)x\($0.height)"
         } ?? "\(Self.inputSide)x\(Self.inputSide)"
-        let identity = "\(version)#sha256:\(contentHash)"
+        // computeUnits 亦綁 identity：ANE→GPU 數值路徑
+        // 不同，舊校準宣稱不得無條件繼承（見迴圈內）。
+        let identityBase = "\(version)#sha256:\(contentHash)"
             + "#backend=\(backend.rawValue);imgsz=\(imgsz)"
         var compiledTemp: URL?
         let compiledURL: URL
@@ -598,6 +611,8 @@ final class DepthEstimator {
             ? [backend.preferredComputeUnits]
             : [backend.preferredComputeUnits, .cpuOnly]
         for units in unitAttempts {
+            let identity = identityBase
+                + ";units=\(units.rawValue)"
             let config = MLModelConfiguration()
             config.computeUnits = units
             if let functionName = backend.functionName {
@@ -694,7 +709,7 @@ final class DepthEstimator {
                 Self.removeCompiledTemp(oldTemp)
             }
             if units == .cpuOnly {
-                Self.log.error("depth model (\(version, privacy: .public), \(backend.displayName, privacy: .public)) running CPU-only (ANE smoke failed, no previous model); degraded, expect low fps")
+                Self.log.error("depth model (\(version, privacy: .public), \(backend.displayName, privacy: .public)) running CPU-only (GPU smoke failed, no previous model); degraded, expect low fps")
             }
             Self.log.info("depth load ok interfaceOnly=\(interfaceOnly) \(smoke.stats, privacy: .public) backend=\(backend.rawValue, privacy: .public) semanticsUnknown=\(!backend.isRelativeAnchored)")
             return result(true, units: "\(units)",
@@ -950,16 +965,19 @@ final class DepthEstimator {
         let h = CVPixelBufferGetHeight(buffer)
         guard w == 640, h == 360,
               CVPixelBufferGetPixelFormatType(buffer)
-                == kCVPixelFormatType_32BGRA,
-              CVPixelBufferLockBaseAddress(buffer, .readOnly)
-                == kCVReturnSuccess,
-              let base = CVPixelBufferGetBaseAddress(buffer)
+                == kCVPixelFormatType_32BGRA
+        else { return nil }
+        guard CVPixelBufferLockBaseAddress(buffer, .readOnly)
+                == kCVReturnSuccess
         else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer)
+        else { return nil }
+        let rowBytes = CVPixelBufferGetBytesPerRow(buffer)
+        guard rowBytes >= w * 4 else { return nil }
         guard let frame = try? MLMultiArray(
                 shape: [1, 3, 360, 640], dataType: .float16)
         else { return nil }
-        let rowBytes = CVPixelBufferGetBytesPerRow(buffer)
         let src = base.assumingMemoryBound(to: UInt8.self)
         let dst = frame.dataPointer.bindMemory(
             to: UInt16.self, capacity: 3 * w * h)
@@ -969,6 +987,10 @@ final class DepthEstimator {
         guard strides.count == 4 else { return nil }
         let cStride = strides[1], yStride = strides[2]
         let xStride = strides[3]
+        guard cStride > 0, yStride > 0, xStride > 0,
+              2 * cStride + (h - 1) * yStride
+                + (w - 1) * xStride < 3 * w * h
+        else { return nil }
         for y in 0..<h {
             let row = src + y * rowBytes
             for x in 0..<w {
@@ -1152,6 +1174,8 @@ final class DepthEstimator {
                   inC.dataType == .float16,
                   inC.shape.map({ $0.intValue })
                     == [1, 3, 360, 640]
+            else { return nil }
+            guard !desc.stateDescriptionsByName.isEmpty
             else { return nil }
             guard desc.outputDescriptionsByName.count == 1,
                   let output = desc.outputDescriptionsByName[
@@ -1534,6 +1558,19 @@ final class DepthEstimator {
     /// 由呼叫端以擷取姿態快照的硬體 FOV 換算；未知傳
     /// nil）。DepthPro2-B 無焦距誠實回 nil，不寫死焦距
     /// 冒充量測；其他後端不使用。
+    /// w4 state 作廢：prediction throw／輸出不健全／
+    /// 凍結拒絕的幀已就地改過 MLState，下一幀不得
+    /// 沿用狀態不明的時間窗；換新 state 重新暖機。
+    private func invalidateState(generation: Int) {
+        stateLock.lock()
+        if generationStorage == generation,
+           backendStorage.isStateful {
+            stateStorage = model?.makeState()
+            lastStateCaptureT = -.infinity
+        }
+        stateLock.unlock()
+    }
+
     func estimate(pixelBuffer: CVPixelBuffer, captureT: TimeInterval,
                   poseTiltDeg: Double? = nil,
                   poseRollDeg: Double? = nil,
@@ -1628,7 +1665,7 @@ final class DepthEstimator {
                 // 污染新場景；estimate 串行才可共用 state。
                 if stateSnapshot == nil
                     || captureT - lastStateT > 0.5
-                    || captureT < lastStateT {
+                    || captureT <= lastStateT {
                     stateSnapshot = model.makeState()
                 }
                 guard let state = stateSnapshot else {
@@ -1637,7 +1674,8 @@ final class DepthEstimator {
                 out = try model.prediction(
                     from: provider, using: state)
                 stateLock.lock()
-                if generationStorage == generationSnapshot {
+                if generationStorage == generationSnapshot,
+                   self.model === model {
                     stateStorage = state
                     lastStateCaptureT = captureT
                 }
@@ -1777,6 +1815,10 @@ final class DepthEstimator {
                         multiplier: 1)
                 else {
                     Self.log.error("\(backendSnapshot.displayName) output shape/type invalid")
+                    if backendSnapshot.isStateful {
+                        invalidateState(
+                            generation: generationSnapshot)
+                    }
                     return nil
                 }
                 // 逐像素換算 z（光軸垂距，與既有 DepthMap
@@ -1821,8 +1863,20 @@ final class DepthEstimator {
                 }
                 Self.logFocalPx512(f512, fFed: fFed,
                                    scale: letterboxScale)
-                guard Self.isDepthMapSane(map) else { return nil }
-                guard acceptIfNotFrozen(map) else { return nil }
+                guard Self.isDepthMapSane(map) else {
+                    if backendSnapshot.isStateful {
+                        invalidateState(
+                            generation: generationSnapshot)
+                    }
+                    return nil
+                }
+                guard acceptIfNotFrozen(map) else {
+                    if backendSnapshot.isStateful {
+                        invalidateState(
+                            generation: generationSnapshot)
+                    }
+                    return nil
+                }
                 return map
             }
             // metric 公尺 multiArray（768×768）：走共用
@@ -1865,6 +1919,9 @@ final class DepthEstimator {
             return map
         } catch {
             Self.log.error("depth prediction failed: \(error.localizedDescription, privacy: .public)")
+            if backendSnapshot.isStateful {
+                invalidateState(generation: generationSnapshot)
+            }
             return nil
         }
     }

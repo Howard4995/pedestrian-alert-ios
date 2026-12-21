@@ -623,7 +623,7 @@ let paths = Array(CommandLine.arguments.dropFirst())
 let bases = paths.map {
     URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent
 }
-if expects.count != 5 {
+if expects.count != 6 {
     fail("expects table must define exactly 6 models, "
         + "found \(expects.count): \(expects.keys.sorted())")
 }

@@ -3547,7 +3547,7 @@ struct ContentView: View {
                 set: { engine.depthBackend = $0 })) {
                 ForEach(DepthEstimator.Backend.allCases,
                         id: \.self) { backend in
-                    Text(backend.displayName).tag(backend)
+                    Text(backend.pickerShortName).tag(backend)
                 }
             }
             .pickerStyle(.segmented)

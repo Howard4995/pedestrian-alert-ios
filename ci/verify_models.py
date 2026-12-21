@@ -463,15 +463,18 @@ def verify_io(models_dir: Path = ROOT / "Models", only=None) -> list:
         if not pkg.is_dir():
             errors.append(f"{model}: package not found at {pkg}")
             continue
+        if expect.get("multi_function"):
+            # 多函數/MLState 包 coremltools 可能載不了 spec；
+            # 契約改由 Swift verify_model_io 以 functionName
+            # 驗，此處只驗雜湊（collect），不賭版本能載。
+            print(f"[io] {model}: multi-function package, "
+                  "640x360 contract verified by Swift "
+                  "verify_model_io (functionName)")
+            continue
         try:
             spec = ct.models.MLModel(str(pkg)).get_spec()
         except Exception as exc:  # spec 讀不了 = 壞模型，直接報
             errors.append(f"{model}: cannot load spec: {exc}")
-            continue
-        if expect.get("multi_function"):
-            print(f"[io] {model}: multi-function package, "
-                  "640x360 contract verified by Swift "
-                  "verify_model_io (functionName)")
             continue
         inputs = {i.name: i for i in spec.description.input}
         outputs = {o.name: o for o in spec.description.output}

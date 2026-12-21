@@ -37,18 +37,18 @@ MANIFEST_SHA="af46919c5eb3e47590fa0d83ce85d78476d813959d904d9ea853b52835919e18"
 fetch_s() {
   # DepthPro2-S 官方 w4（apple/DepthPro2-coreml 釘版）：
   # model/weight 以 HF LFS SHA-256 把關；Manifest.json
-  # 無 LFS 雜湊，以大小 617 把關（內容僅 UUID 指標，
-  # 權重/規格雜湊已釘死）。
+  # 雜湊為釘版 revision 實抓檔的 SHA-256（2026-12-21
+  # 實抓驗證），與 B 同級把關。
   S_REV="4e607a682f993bbf95035054fc78ba9ffc81faf2"
   S_BASE="https://huggingface.co/apple/DepthPro2-coreml/resolve/${S_REV}/depthpro2-s_w4.mlpackage"
   S_DEST="${SRCROOT}/Models/DepthPro2S.mlpackage"
   S_CORE="${S_DEST}/Data/com.apple.CoreML"
   S_MODEL_SHA="ebd01de2bc689c93fd51c6d7f3495eb65f1d31e2de8a6c0435eedc5ceee1ea8f"
   S_WEIGHT_SHA="24b741e5608cbdd99bc2b26d4925c410b2d415637c36b1c0b51050af9c9be1db"
+  S_MANIFEST_SHA="13f6b10d8e6888a82c235fbe74e02f4c514c63d91c509da0777e2fc310aa69c1"
   if check "${S_CORE}/model.mlmodel" "${S_MODEL_SHA}" \
      && check "${S_CORE}/weights/weight.bin" "${S_WEIGHT_SHA}" \
-     && [ -f "${S_DEST}/Manifest.json" ] \
-     && [ "$(wc -c < "${S_DEST}/Manifest.json" | tr -d ' ')" = "617" ]; then
+     && check "${S_DEST}/Manifest.json" "${S_MANIFEST_SHA}"; then
     echo "DepthPro2S model present and hash-verified, skipping download"
     return 0
   fi
@@ -64,8 +64,8 @@ fetch_s() {
     echo "error: DepthPro2S model.mlmodel sha256 mismatch" >&2; rm -rf "${S_TMP}"; exit 1; }
   check "${S_TMP}/weight.bin" "${S_WEIGHT_SHA}" || {
     echo "error: DepthPro2S weight.bin sha256 mismatch" >&2; rm -rf "${S_TMP}"; exit 1; }
-  [ "$(wc -c < "${S_TMP}/Manifest.json" | tr -d ' ')" = "617" ] || {
-    echo "error: DepthPro2S Manifest.json size mismatch" >&2; rm -rf "${S_TMP}"; exit 1; }
+  check "${S_TMP}/Manifest.json" "${S_MANIFEST_SHA}" || {
+    echo "error: DepthPro2S Manifest.json sha256 mismatch" >&2; rm -rf "${S_TMP}"; exit 1; }
   cp "${S_TMP}/Manifest.json" "${S_DEST}/Manifest.json"
   cp "${S_TMP}/model.mlmodel" "${S_CORE}/model.mlmodel"
   cp "${S_TMP}/weight.bin" "${S_CORE}/weights/weight.bin"

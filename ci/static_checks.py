@@ -1816,7 +1816,7 @@ def check_sources_readonly():
 EXPECTED_MODELS = [
     "YOLO26n", "YOLO26nDepth",
     "DepthAnythingV2SmallF16", "DepthAnythingV3Small",
-    "DepthPro2B",
+    "DepthPro2B", "DepthPro2S",
 ]
 
 
@@ -1887,17 +1887,17 @@ def da3_model_contract_errors(texts: dict) -> list:
             f"verify_model_io.swift expects={expect_keys}, "
             f"expected exactly {EXPECTED_MODELS}")
     for needle, label in [
-            ("expects.count != 5",
-             "exactly-5-models assertion"),
-            ("bases.count != 5",
-             "exactly-5-paths assertion"),
+            ("expects.count != 6",
+             "exactly-6-models assertion"),
+            ("bases.count != 6",
+             "exactly-6-paths assertion"),
             ("exactShape: [1, 384, 512]",
              "DepthPro2-B exactShape [1,384,512]"),
             ('namedOutputs: ["inverse_depth"]',
              "DepthPro2-B inverse_depth named output"),
             ("imageWidth: 512, imageHeight: 384",
              "DepthPro2-B 512x384 image input"),
-            ("? .cpuAndNeuralEngine : .cpuOnly",
+            ("? .cpuOnly : .cpuAndGPU",
              "DepthPro2-B never cpuOnly in verify script"),
             ("exactShape: [1, 504, 504]",
              "DA3 exactShape [1,504,504]"),

@@ -1483,7 +1483,7 @@
      或 null = 未回報（kind "missing"），顯示/校準文案誠實
      標未確認、不宣稱校準、不給綠；未知名稱（新殼新後端、
      本包未認識）kind "unknown"，同樣不宣稱校準/不給綠，
-     depthScale 輸入停用。YOLO26n-depth 與 DepthPro2-B 是 metric
+     depthScale 輸入停用。YOLO26n-depth 與 DepthPro2-B／DepthPro2-S 是 metric
      公尺深度、depthScale 倍率與捲尺校準才適用；
      DepthAnythingV2／DA3-Small 是相對深度經地面幾何
      錨定，非公尺校準、永遠降級。 */
@@ -4047,7 +4047,7 @@
   /* depthScale 輸入依實際後端停用/標示：相對後端
      （DepthAnythingV2／DA3-Small）與未知後端不套用此
      倍率、不可宣稱捲尺校準，輸入停用並明示，欄位保留
-     值只是 YOLO 設定、不清除；metric（YOLO26n-depth／DepthPro2-B）
+     值只是 YOLO 設定、不清除；metric（YOLO26n-depth／DepthPro2-B／DepthPro2-S）
      才可填。舊殼缺欄（missing）為相容舊包維持可填，
      但標示後端未回報、只適用 YOLO，請先看原生狀態。
      待送的 depthScale 在變成不適用時一併取消，不讓
