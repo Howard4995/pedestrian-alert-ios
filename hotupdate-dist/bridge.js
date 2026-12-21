@@ -1524,7 +1524,7 @@
      （安全判定仍用未濾清單，displayOnly 才濾）。 */
   function degradedReasonItems(p, displayOnly) {
     var HIDDEN_DEGRADED_RE =
-      /音量為 0|警告聲聽不到|幾何與深度不一致|框底裁切|落差無法評估|障礙物過多/;
+      /音量為 0|警告聲聽不到|幾何與深度不一致|框底裁切|落差|障礙物過多/;
     var items = [], seenText = Object.create(null);
     var raw = p && Array.isArray(p.degradedReasons) ?
       p.degradedReasons : [];

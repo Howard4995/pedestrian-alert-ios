@@ -3139,7 +3139,7 @@ struct ContentView: View {
         // Howard 定案不顯示的降級項：不列文案、不計數
         // （pill/sheet/VO/備援同源此清單；安全判定不讀它）。
         let hiddenNeedles = ["音量為 0", "警告聲聽不到",
-            "幾何與深度不一致", "框底裁切", "落差無法評估",
+            "幾何與深度不一致", "框底裁切", "落差",
             "障礙物過多"]
         var seen = Set<String>()
         var unique: [String] = []

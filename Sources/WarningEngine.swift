@@ -10270,7 +10270,7 @@ final class WarningEngine: ObservableObject {
             // 項（音量0/幾何深度不一致/框底裁切/落差無法
             // 評估/障礙物過多）不計數。
             let hiddenNeedles = ["音量為 0", "警告聲聽不到",
-                "幾何與深度不一致", "框底裁切", "落差無法評估",
+                "幾何與深度不一致", "框底裁切", "落差",
                 "障礙物過多"]
             let visibleCount = degraded.filter { reason in
                 !hiddenNeedles.contains(where: {

@@ -3390,7 +3390,7 @@ private final class PiPRadarView: UIView {
                 ink = UIColor(red: 0.42, green: 0.29,
                               blue: 0.03, alpha: 1)
             case .info:
-                fill = UIColor(white: 1, alpha: 0.88)
+                fill = UIColor(red: 0.91, green: 0.91, blue: 0.90, alpha: 0.88)
                 ink = UIColor(red: 0.20, green: 0.23,
                               blue: 0.27, alpha: 1)
             }
@@ -3408,7 +3408,7 @@ private final class PiPRadarView: UIView {
         // 自己：下方平面原點（與主雷達一致，白外圈＋
         // 深色內點；半徑隨窗等比，第 6 項）
         let egoR = 10 * uiScale, egoInnerR = 6 * uiScale
-        ctx.setFillColor(UIColor.white.cgColor)
+        ctx.setFillColor(UIColor(red: 0.91, green: 0.91, blue: 0.90, alpha: 1).cgColor)
         ctx.fillEllipse(in: CGRect(x: egoX - egoR, y: egoY - egoR,
                                    width: egoR * 2, height: egoR * 2))
         ctx.setStrokeColor(UIColor(red: 0.45, green: 0.48, blue: 0.52, alpha: 1).cgColor)
@@ -3424,7 +3424,7 @@ private final class PiPRadarView: UIView {
         if let legendText, let legendFit,
            let legendRect = layout.legendRect {
             ctx.setFillColor(UIColor(
-                red: 1, green: 1, blue: 1, alpha: 0.82).cgColor)
+                red: 0.91, green: 0.91, blue: 0.90, alpha: 0.82).cgColor)
             ctx.fill(legendRect)
             drawTextInRect(
                 legendText,
@@ -3492,8 +3492,7 @@ private final class PiPRadarView: UIView {
         placed.append(rect)
         let path = UIBezierPath(roundedRect: rect,
                                 cornerRadius: ph / 2)
-        ctx.setFillColor(UIColor.white
-            .withAlphaComponent(0.88).cgColor)
+        ctx.setFillColor(UIColor(red: 0.91, green: 0.91, blue: 0.90, alpha: 0.88).cgColor)
         ctx.addPath(path.cgPath)
         ctx.fillPath()
         ctx.setStrokeColor(accent.withAlphaComponent(0.7)
