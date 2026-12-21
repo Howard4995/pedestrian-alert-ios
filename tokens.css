@@ -35,10 +35,10 @@
   --hairline:#C2C2BE;          /* 0.5px 列分隔線、1px 圖表基線 */
   --glass-panel:transparent;       /* 毛玻璃面板（配 blur） */
   --glass-clear:transparent;       /* 疊在景色上的清透玻璃 */
-  --glass-opaque:rgba(255,255,255,.78);      /* 無 blur 時的替代填色 */
+  --glass-opaque:#E8E8E6;      /* 無 blur 時的替代填色 */
   --rim:transparent;                /* 面板邊緣（平面替代值） */
   --rim-gradient:linear-gradient(180deg,
-    rgba(255,255,255,.95), rgba(255,255,255,.25)); /* 上亮下淡的受光邊 */
+    transparent, transparent); /* 上亮下淡的受光邊 */
 
   /* ---------- 顏色：文字 ---------- */
   --ink:#111113;               /* 數字、標題、列標題 */
@@ -145,9 +145,9 @@
     --glass-panel:rgba(44,44,48,.60);
     --glass-clear:rgba(44,44,48,.40);
     --glass-opaque:rgba(44,44,48,.78);
-    --rim:rgba(255,255,255,.18);
+    --rim:transparent;
     --rim-gradient:linear-gradient(180deg,
-      rgba(255,255,255,.18), rgba(255,255,255,.04));
+      transparent, transparent);
 
     --ink:#F5F5F7;
     --ink-2:#98989F;

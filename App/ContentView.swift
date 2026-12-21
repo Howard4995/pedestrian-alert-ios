@@ -2280,9 +2280,9 @@ private enum PedNativeTheme {
     static let danger = Color(red: 0.659, green: 0.227, blue: 0.141) // #A83A24 對比灰底 5.19:1
     static let ok = Color(red: 0.184, green: 0.384, blue: 0.271) // #2F6245 對比灰底 5.79:1
     /// 疊在 WebUI 上的近不透明填色（不透出下層警告色假裝狀態）。
-    static let glassOverWeb = Color.white.opacity(0.94)
+    static let glassOverWeb = canvas
     /// 疊在灰底上的面板填色。
-    static let glassPanel = Color.white.opacity(0.72)
+    static let glassPanel = canvas
 }
 
 /// 全版淺灰底（不透明、無漸層）：備援/遮罩/主畫面
@@ -2319,8 +2319,8 @@ private extension View {
                                  style: .continuous)
                     .strokeBorder(
                         LinearGradient(
-                            colors: [.white.opacity(0.95),
-                                     .white.opacity(0.25)],
+                            colors: [PedNativeTheme.canvas.opacity(0),
+                                     PedNativeTheme.canvas.opacity(0)],
                             startPoint: .top, endPoint: .bottom),
                         lineWidth: 0.5)
             }
@@ -4200,7 +4200,7 @@ struct ContentView: View {
                             .frame(maxWidth: .infinity,
                                    minHeight: 54)
                     }
-                    .foregroundStyle(.white)
+                    .foregroundStyle(PedNativeTheme.canvas)
                     .pedNativeCapsule(
                         fill: PedNativeTheme.danger)
                     .accessibilityLabel("緊急停止偵測")
@@ -4596,7 +4596,7 @@ struct ContentView: View {
                         .padding(.horizontal, 18)
                         .frame(minHeight: 50)
                 }
-                .foregroundStyle(.white)
+                .foregroundStyle(PedNativeTheme.canvas)
                 .pedNativeCapsule(fill: PedNativeTheme.danger)
                 .accessibilityLabel("緊急停止偵測")
                 .accessibilityHint("偵測進行中；設定開啟中也可立即停止偵測")
@@ -4738,7 +4738,7 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, minHeight: 56)
         }
         .foregroundStyle(engine.isRunning
-            ? Color.white : PedNativeTheme.ink)
+            ? PedNativeTheme.canvas : PedNativeTheme.ink)
         .pedNativeCapsule(fill: engine.isRunning
             ? PedNativeTheme.danger : PedNativeTheme.glow)
         .accessibilityLabel(engine.isRunning ? "停止偵測" : "啟動鏡頭開始偵測")

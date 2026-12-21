@@ -955,7 +955,7 @@
     });
     var lw = tw + 12, lh = kept.length * 15 + 5;
     var x = Math.max(w / 2 + 16, w - lw - 6);
-    ctx.fillStyle = "rgba(255,255,255,.78)";
+    ctx.fillStyle = "rgba(232,232,230,.78)";
     ctx.fillRect(x, y, lw, lh);
     ctx.fillStyle = "rgba(60,70,80,.95)";
     ctx.textAlign = "left"; ctx.textBaseline = "middle";
@@ -967,7 +967,7 @@
   function drawRoadLegend(ctx, w, h, ra, roadDrawn, rect) {
     var r = rect || roadLegendRect(ctx, w, h, ra, roadDrawn);
     ctx.font = r.size + "px 'PingFang TC',sans-serif";
-    ctx.fillStyle = "rgba(255,255,255,.82)";
+    ctx.fillStyle = "rgba(232,232,230,.82)";
     ctx.fillRect(r.x, r.y, r.w, r.h);
     ctx.fillStyle = "rgba(60,70,80,.95)";
     ctx.textAlign = "left"; ctx.textBaseline = "middle";
@@ -1317,7 +1317,7 @@
     ctx.font = "700 " + (12 * dt) + "px 'PingFang TC',sans-serif";
     ctx.textAlign = "left";
     ctx.fillStyle = r.degraded ? "rgba(255,243,214,.92)" :
-      "rgba(255,255,255,.88)";
+      "rgba(232,232,230,.88)";
     ctx.fillRect(r.x, r.y, r.w, r.h);
     ctx.fillStyle = r.degraded ? "#6B4A08" : "#333A44";
     ctx.textBaseline = "middle";
@@ -3016,7 +3016,7 @@
                       rawLat: rawLat });
     });
     /* 自己：平面原點標記（貼地面圓點，無 3D 行人） */
-    [[0.22, "#FFFFFF", 0.04], [0.15, "#2B2F36", 0.05]].forEach(function (disc) {
+    [[0.22, "#E8E8E6", 0.04], [0.15, "#2B2F36", 0.05]].forEach(function (disc) {
       var r = disc[0], col = rgba(disc[1], 1), y = disc[2];
       for (var k = 0; k < 24; k++) {
         var a0 = k / 24 * 2 * Math.PI, a1 = (k + 1) / 24 * 2 * Math.PI;
@@ -3382,7 +3382,7 @@
         ctx.lineTo(pt[0], pt[1]);
       });
       ctx.closePath();
-      ctx.fillStyle = "rgba(255,255,255,.55)"; ctx.fill();
+      ctx.fillStyle = "rgba(232,232,230,.55)"; ctx.fill();
       ctx.strokeStyle = "rgba(90,105,120,.85)"; ctx.lineWidth = 2;
       ctx.stroke();
     });
@@ -3812,7 +3812,7 @@
     }
     /* 自己：平面原點標記（圓點，無行人圖示） */
     ctx.beginPath(); ctx.arc(egoX, egoY, 9, 0, 2 * Math.PI);
-    ctx.fillStyle = "#FFFFFF"; ctx.fill();
+    ctx.fillStyle = "#E8E8E6"; ctx.fill();
     ctx.beginPath(); ctx.arc(egoX, egoY, 6, 0, 2 * Math.PI);
     ctx.fillStyle = "#2B2F36"; ctx.fill();
     /* 標籤避讓放置（第26項後半，同 3D placedLabels） */

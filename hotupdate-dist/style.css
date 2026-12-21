@@ -28,7 +28,7 @@
   --glass-opaque:var(--canvas);
   --rim:transparent;
   --rim-gradient:linear-gradient(180deg,
-    rgba(255,255,255,.95), rgba(255,255,255,.25));
+    transparent, transparent);
   --ink:#111113;
   --ink-2:#4A4A4F; /* 對比灰底 #E8E8E6 7.18:1 */
   --ink-3:#B4B4B9;
@@ -129,7 +129,7 @@
     --glass-panel:rgba(44,44,48,.60);
     --glass-clear:rgba(44,44,48,.40);
     --glass-opaque:rgba(44,44,48,.78);
-    --rim:rgba(255,255,255,.18);
+    --rim:transparent;
     --ink:#F5F5F7;
     --ink-2:#98989F;
     --ink-3:#4A4A50;
@@ -138,7 +138,7 @@
     --mist:#141A20;
     --atmosphere-scenic:none;
     --rim-gradient:linear-gradient(180deg,
-      rgba(255,255,255,.18), rgba(255,255,255,.04));
+      transparent, transparent);
     --ink-on-glow:#111113;
     --shadow-panel:none;
     --shadow-chip:0 1px 3px rgba(0,0,0,.35);
@@ -612,7 +612,7 @@ canvas.bev{ flex:1 1 auto; min-height:0; width:100%; display:block;
 .anglebar .needle{ position:absolute; top:2px; bottom:2px; width:5px;
   margin-left:-2.5px; left:var(--needle-left,65%);
   background:var(--amber); border-radius:var(--radius-full);
-  box-shadow:0 0 0 2px #fff, 0 0 10px var(--caution-border); }
+  box-shadow:0 0 0 2px #E8E8E6, 0 0 10px var(--caution-border); }
 .anglebar .needle.bad{ background:var(--danger); }
 .anglebar .needle.needle-off{ opacity:0; }
 .angle-scale{ flex:none; position:relative; height:17px; font-size:13px;
@@ -738,7 +738,7 @@ canvas.bev{ flex:1 1 auto; min-height:0; width:100%; display:block;
   transition:background .18s ease; margin:0; }
 .toggle input[type=checkbox]::after{ content:""; position:absolute;
   top:2px; left:2px; width:25px; height:25px; border-radius:50%;
-  background:#fff; box-shadow:var(--shadow-chip);
+  background:#E8E8E6; box-shadow:var(--shadow-chip);
   transition:left .18s ease; }
 .toggle input[type=checkbox]:checked{ background:var(--ok);
   border-color:var(--ok-border); }
