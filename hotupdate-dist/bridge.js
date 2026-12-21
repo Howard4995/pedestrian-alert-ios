@@ -3053,6 +3053,32 @@
                       size: height, offSide: offSide,
                       rawLat: rawLat });
     });
+    /* PDR 幽靈（display-only）：半透明灰藍盒，alpha
+       上限 0.45×weight，恆非 target、恆不用等級色；
+       身後只在原點後方畫 chevron 標記。 */
+    var ghosts = p.isRunning ? (p.retainedGhosts || []) : [];
+    ghosts.forEach(function (gh) {
+      var alpha = 0.45 * clamp(gh.weight || 0, 0, 1);
+      if (alpha <= 0.01) return;
+      if (gh.behind) {
+        var bx = clamp(gh.latM || 0, -2, 2);
+        groundFx.groundQuad([bx-0.18,0.06,0.55],[bx+0.18,0.06,0.55],
+          [bx,0.06,0.95],[bx,0.06,0.95],
+          rgba("#5A6B7A", alpha));
+        return;
+      }
+      var gd = clamp(gh.distM, 0.3, detectM);
+      var gl2 = clamp(gh.latM || 0, -3.4, 3.4);
+      var gw = clamp(gh.widthM || 0.5, 0.2, 2);
+      groundFx.box(gl2, 0, -gd, gw, 1.0, 0.25,
+        rgba("#5A6B7A", alpha));
+      labelPts.push({ o: { label: "記憶",
+          dist: gd, distText: "記憶 " +
+          Math.round(gh.ageSeconds || 0) + "s",
+          _ghost: true },
+        lat: gl2, dist: gd, size: 1.0,
+        offSide: false, rawLat: gl2 });
+    });
     /* 自己：平面原點標記（貼地面圓點，無 3D 行人） */
     [[0.22, "#C8CCCF", 0.04], [0.15, "#2B2F36", 0.05]].forEach(function (disc) {
       var r = disc[0], col = rgba(disc[1], 1), y = disc[2];
@@ -3234,7 +3260,8 @@
       var o = lp.o, pt = project(lp.lat, lp.size, -lp.dist);
       if (!pt) return;
       var primary = null, secondary = null;
-      if (o.dist == null) primary = "距離未知";
+      if (o._ghost) primary = o.distText;
+      else if (o.dist == null) primary = "距離未知";
       else if (o.dist > detectM)
         /* rangeM=10 時標籤仍是 >6m（封頂邊緣標記） */
         primary = ">" + detectM + "m ↑";
@@ -4826,6 +4853,20 @@
       if (o.levelRaw !== rawByLevel[o.level]) return false;
       if (!isBool(o.inCorridor) || !isBool(o.tooClose) || !isBool(o.depthUnknown))
         return false;
+    }
+    /* retainedGhosts（PDR display-only 幽靈）：舊殼缺欄
+       放行=空；present 逐筆驗，畸形筆丟棄不整包打回
+       （幽靈是顯示層，不可拖垮警告快照）。 */
+    if ("retainedGhosts" in p && p.retainedGhosts != null) {
+      if (!Array.isArray(p.retainedGhosts)) p.retainedGhosts = [];
+      else p.retainedGhosts = p.retainedGhosts.filter(function (g) {
+        return g && typeof g === "object" &&
+          isNum(g.distM) && g.distM >= -20 && g.distM <= 20 &&
+          isNum(g.latM) && g.latM >= -20 && g.latM <= 20 &&
+          isNum(g.weight) && g.weight >= 0 && g.weight <= 1 &&
+          isNum(g.ageSeconds) && g.ageSeconds >= 0 &&
+          g.ageSeconds <= 60;
+      }).slice(0, 16);
     }
     /* sideWalls（深度點雲 RANSAC 左右側牆）：舊殼缺欄放行
        （不畫線）；帶了須合規，hasWall 時距離必填。 */

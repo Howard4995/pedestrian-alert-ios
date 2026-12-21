@@ -760,6 +760,13 @@ final class WarningEngine: ObservableObject {
     /// 只供顯示細線＋參考距離，不進等級/方向判定，
     /// 無牆不支撐綠燈（見 SideWallDetector）。
     @Published private(set) var sideWalls = SideWallDetector.Pair()
+    /// PDR 階梯一幽靈（display-only）：離開視野障礙的
+    /// 偽世界座標保留，雷達半透明顯示。永不進警告
+    /// 決策/clear/閃避（見 PDR.swift 安全語意）。
+    @Published private(set) var retainedGhosts: [RetainedGhost] = []
+    /// PDR 引擎（motionLock 保護，motion queue 餵樣本、
+    /// publish 記錄觀測）。
+    nonisolated(unsafe) private var pdr = PDREngine()
     @Published private(set) var isRunning = false
     @Published private(set) var tiltDeg: Double = 0   // 無資料前不假設 90°（P0-12）
     @Published private(set) var motionReady = false
@@ -4088,7 +4095,9 @@ final class WarningEngine: ObservableObject {
         lastYawSampleDeg = nil
         lastGyroPublishUptime = -.infinity
         lastGyroPublishTilt = .nan
+        pdr.resetEpoch()
         motionLock.unlock()
+        retainedGhosts = []
         tiltDeg = 0
         rollDeg = 0
         yawDeg = nil
@@ -6354,6 +6363,29 @@ final class WarningEngine: ObservableObject {
                 self.motionSamples.removeFirst(
                     self.motionSamples.count - 90)
             }
+            // PDR 分接（display-only）：userAcceleration
+            // 模長步偵測/Weinberg、rotationRate 繞重力軸
+            // 分量 gyro 航向、attitude yaw 磁力計量測
+            // Kalman 融合。符號：yaw 增減與重力軸角速度
+            // 關係以 -（rotationRate·ĝ）近似（attitude
+            // yaw 繞 +z、重力朝 -z 世界），真機驗證符號；
+            // 符號錯只影響幽靈位置不影響警告。
+            let ua = data.userAcceleration
+            let accelMag = hypot(hypot(ua.x, ua.y), ua.z)
+            let rr = data.rotationRate
+            let gMag = max(hypot(hypot(gravity.x, gravity.y),
+                                 gravity.z), 0.001)
+            let gyroYawRate = -(rr.x * gravity.x
+                + rr.y * gravity.y + rr.z * gravity.z) / gMag
+            let magAcc: Double? = data.magneticField.accuracy
+                .rawValue >= 0
+                ? Double(data.magneticField.accuracy.rawValue)
+                    * 10 + 5 : nil
+            self.pdr.ingest(
+                t: uptime, accelMagG: accelMag,
+                gyroYawRateRadS: gyroYawRate,
+                magYawDeg: yaw.isFinite ? yaw : nil,
+                magAccuracyDeg: magAcc)
             // Published 節流判定在 lock 內：10Hz 上限，
             // 傾角快速變化（≥2°）立即發布，首筆必發布。
             let shouldPublish =
@@ -10002,6 +10034,23 @@ final class WarningEngine: ObservableObject {
         // 又讀到 NaN 原清單）。
         let newObstacles = sanitizedObstacles
         obstacles = newObstacles
+        // PDR 記錄本幀實測（只讀，不回寫決策）並刷新
+        // 幽靈清單（display-only）。
+        motionLock.lock()
+        for o in newObstacles where !o.coastUncertain && !o.provisional {
+            if let d = o.dist, let l = o.lat {
+                pdr.observe(
+                    id: o.id, label: o.label,
+                    superClassRaw: o.superClass.rawValue,
+                    lat: l, dist: d, widthM: o.widthM,
+                    confidence: o.level >= .danger ? 0.9 : 0.7,
+                    t: captureUptime)
+            }
+        }
+        retainedGhosts = pdr.ghosts(
+            t: captureUptime,
+            visibleIDs: Set(newObstacles.map { $0.id }))
+        motionLock.unlock()
         // 側牆顯示與本幀同源；nil（非 processFrame 路徑）
         // 清空，不殘留舊牆線。
         sideWalls = newSideWalls ?? SideWallDetector.Pair()

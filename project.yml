@@ -29,7 +29,7 @@ settings:
     # v1.46（DepthPro2-B 後端）遞增為 4 唯一區分
     # （遠端 CI 未注入 build number，實際交付 IPA 即
     # 此值）。非 CI 交付每版須再遞增，勿重用舊值。
-    CURRENT_PROJECT_VERSION: "4"
+    CURRENT_PROJECT_VERSION: "5"
     TARGETED_DEVICE_FAMILY: "1"        # iPhone only；project 層與 target 層（下方 settings.base）須各明示一處、值皆 "1"：只寫 project 層時交付 IPA 實測 UIDeviceFamily=[1,2] 被 target 預設蓋掉（A6），ci/static_checks.py 斷言恰兩處
     ENABLE_PREVIEWS: NO
     # warning 不得抑制：CI archive log 的 Swift warning 致命化

@@ -5203,6 +5203,7 @@ TEST_MANIFEST = [
     "test_ci_static.py",
     "test_depth_direction.py",
     "test_hidden_degraded_display.py",
+    "test_pdr.py",
     "test_road_ahead.py",
     "test_shared_location.py",
     "test_sidewall_imu.py",

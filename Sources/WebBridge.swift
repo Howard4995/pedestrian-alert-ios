@@ -315,6 +315,15 @@ struct WebUIPayload: Encodable {
     var sideWalls: SideWallsDTO = .init(
         left: .init(hasWall: false, distanceM: nil, confidence: 0),
         right: .init(hasWall: false, distanceM: nil, confidence: 0))
+    /// PDR 幽靈（display-only，舊殼/舊包缺欄=空）。
+    var retainedGhosts: [GhostDTO] = []
+    struct GhostDTO: Encodable {
+        var id: String; var label: String
+        var superClass: String
+        var distM: Double; var latM: Double
+        var widthM: Double?; var weight: Double
+        var ageSeconds: Double; var behind: Bool
+    }
 }
 
 extension WebUIPayload {
@@ -330,7 +339,7 @@ extension WebUIPayload {
         case depthBackend
         case walkSpeedMps, walkSpeedSource, effectiveWalkSpeedMps
         case dangerTtcSeconds, cautionTtcSeconds
-        case settings, bev, obstacles, sideWalls, roadAhead
+        case settings, bev, obstacles, sideWalls, roadAhead, retainedGhosts
         case roadAheadEnabled, degradedReasons
         case degradedReasonTexts
     }
@@ -391,6 +400,7 @@ extension WebUIPayload {
         try c.encode(bev, forKey: .bev)
         try c.encode(obstacles, forKey: .obstacles)
         try c.encode(sideWalls, forKey: .sideWalls)
+        try c.encode(retainedGhosts, forKey: .retainedGhosts)
         try c.encode(roadAhead, forKey: .roadAhead)
         try c.encode(roadAheadEnabled, forKey: .roadAheadEnabled)
         try c.encode(degradedReasons, forKey: .degradedReasons)
@@ -971,7 +981,18 @@ extension WarningEngine {
                     confidence: clampFin(
                         sideWalls.right.confidence, 0, 1, 3)),
                 attitudeStatus: sideWalls.attitudeStatus.rawValue,
-                imuDelayMs: sideWalls.imuDelayMs))
+                imuDelayMs: sideWalls.imuDelayMs),
+            retainedGhosts: isRunning ? retainedGhosts.map {
+                .init(id: trunc($0.id, 100),
+                      label: trunc($0.label, 100),
+                      superClass: $0.superClassRaw,
+                      distM: clampFin($0.distM, -20, 20, 3),
+                      latM: clampFin($0.latM, -20, 20, 3),
+                      widthM: clampOpt($0.widthM, 0.05, 12, 3),
+                      weight: clampFin($0.weight, 0, 1, 3),
+                      ageSeconds: clampFin($0.ageSeconds, 0, 60, 1),
+                      behind: $0.behind)
+            } : [])
     }
 
 }
