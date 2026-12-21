@@ -4752,8 +4752,12 @@ struct ContentView: View {
         }
         .foregroundStyle(engine.isRunning
             ? PedNativeTheme.canvas : PedNativeTheme.ink)
-        .pedNativeCapsule(fill: engine.isRunning
+        // 緊急停止鈕不要任何玻璃效果（Howard 定案）：
+        // 實色填底（停止=紅、啟動=黃），不用
+        // .glassEffect/.buttonStyle(.glass)/.glassProminent。
+        .background(engine.isRunning
             ? PedNativeTheme.danger : PedNativeTheme.glow)
+        .clipShape(Capsule())
         .accessibilityLabel(engine.isRunning ? "停止偵測" : "啟動鏡頭開始偵測")
         .accessibilityHint(engine.isRunning
             ? "立即停止相機與警告"
