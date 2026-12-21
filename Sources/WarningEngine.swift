@@ -850,8 +850,11 @@ final class WarningEngine: ObservableObject {
     nonisolated(unsafe) private var detectionRunningMirror = false
     private func noteModelServingState() {
         let backend = depth.loadedBackend ?? depthBackend
+        // bundled-only 深度（相對/DepthPro2-B）服役時
+        // 下載版 depth 元件不在服役，不可消耗其 attempt。
         ModelStore.noteServingComponents(
             backend.isRelativeAnchored
+                || backend.isMetricInverseDepth
                 ? [.detector] : [.detector, .depth])
     }
     private func noteDetectionRunningState(_ running: Bool) {
@@ -2618,12 +2621,15 @@ final class WarningEngine: ObservableObject {
                     deferredSmokeConfirm:
                         deferredSmokeConfirm))
         }
-        // 相對深度模式（DepthAnythingV2/DA3-Small）：偵測
-        // 模型照舊（下載版優先）+ bundled 相對深度成對
-        // 載入（下載版深度是 YOLO metric 深度，不混搭）；
+        // bundled-only 深度模式（相對 DepthAnythingV2/
+        // DA3-Small、metric-inverse DepthPro2-B）：偵測
+        // 模型照舊（下載版優先）+ bundled 深度成對載入
+        // （下載版深度是 YOLO metric 深度，不混搭）；
         // 任一失敗卸雙顆誠實未就緒，不自動切回 YOLO 深度
-        // 冒充使用者選擇（失敗不冒充）。
-        if chosenBackend.isRelativeAnchored {
+        // 冒充使用者選擇（失敗不冒充）。新後端若漏進
+        // 下方下載分支會被靜默載成 YOLO，禁止二分猜測。
+        if chosenBackend.isRelativeAnchored
+            || chosenBackend.isMetricInverseDepth {
             // 偵測模型仍用下載版（若有），只換深度後端；
             // 只消耗 detector 元件 attempt，depth 保持
             // untested 可無限期 pending、不 quarantine。
@@ -9261,7 +9267,8 @@ final class WarningEngine: ObservableObject {
         // 溫度降回後下一幀立即恢復；期間深度圖過期由
         // publish 誠實降級（帶後端名），偵測照常。
         if ProcessInfo.processInfo.thermalState == .critical,
-           depth.loadedBackend?.isRelativeAnchored == true {
+           depth.loadedBackend?.isRelativeAnchored == true
+            || depth.loadedBackend?.isMetricInverseDepth == true {
             return
         }
         depthLock.lock()
@@ -9312,6 +9319,7 @@ final class WarningEngine: ObservableObject {
                 pixelBuffer: buffer, captureT: now,
                 poseTiltDeg: pose.tiltDeg,
                 poseRollDeg: pose.rollDeg,
+                focalPxStream: geo.focalPxStreamIfEvaluable,
                 groundZ: { u, v in
                     geo.expectedGroundZ(
                         vBottom: v, tiltDeg: pose.tiltDeg,
@@ -9351,7 +9359,10 @@ final class WarningEngine: ObservableObject {
                 // 0.9 秒、退避上限 4 秒（見函式註解），
                 // 常態 0.5–0.9 秒的 DA3 成功走正常間隔，
                 // 不被指數退避餓死。
+                // 重後端（相對錨定/DepthPro2-B）慢成功
+                // 門檻放寬，避免常態推論被退避餓死。
                 let isRelative = map.backend.isRelativeAnchored
+                    || map.backend.isMetricInverseDepth
                 let slowThreshold = isRelative ? 0.9 : 0.5
                 let duration = finishedAt - now
                 let expiredOnArrival = !map.isFresh(now: finishedAt)
@@ -9393,6 +9404,8 @@ final class WarningEngine: ObservableObject {
                 // 不被 30 秒退避餓死。
                 let isRelative = self.depth.loadedBackend?
                     .isRelativeAnchored == true
+                    || self.depth.loadedBackend?
+                        .isMetricInverseDepth == true
                 let delay = isRelative
                     ? min(4.0, 0.6 * pow(2.0,
                         Double(min(self.depthFailures - 1, 3))))

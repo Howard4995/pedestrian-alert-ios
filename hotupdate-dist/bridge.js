@@ -1479,7 +1479,7 @@
      或 null = 未回報（kind "missing"），顯示/校準文案誠實
      標未確認、不宣稱校準、不給綠；未知名稱（新殼新後端、
      本包未認識）kind "unknown"，同樣不宣稱校準/不給綠，
-     depthScale 輸入停用。只有 YOLO26n-depth 是 metric
+     depthScale 輸入停用。YOLO26n-depth 與 DepthPro2-B 是 metric
      公尺深度、depthScale 倍率與捲尺校準才適用；
      DepthAnythingV2／DA3-Small 是相對深度經地面幾何
      錨定，非公尺校準、永遠降級。 */
@@ -1490,7 +1490,8 @@
   function depthBackendKind(p) {
     var name = depthBackendName(p);
     if (!name) return "missing";
-    if (name === "YOLO26n-depth") return "metric";
+    if (name === "YOLO26n-depth" || name === "DepthPro2-B")
+      return "metric";
     if (name === "DepthAnythingV2" || name === "DA3-Small")
       return "relative";
     return "unknown";
@@ -2746,13 +2747,13 @@
         strip.forEach(function (q) {
           g.groundQuad([q[0][0],0.012,-q[0][1]],
             [q[1][0],0.012,-q[1][1]], [q[2][0],0.012,-q[2][1]],
-            [q[3][0],0.012,-q[3][1]], rgba("#F4F6F8", 1));
+            [q[3][0],0.012,-q[3][1]], rgba("#E8E8E6", 1));
         });
       } else {
         triangulatePolygon(ring).forEach(function (tri) {
           g.groundTri([tri[0][0],0.012,-tri[0][1]],
             [tri[1][0],0.012,-tri[1][1]],
-            [tri[2][0],0.012,-tri[2][1]], rgba("#F4F6F8", 1));
+            [tri[2][0],0.012,-tri[2][1]], rgba("#E8E8E6", 1));
         });
       }
     }
@@ -3969,7 +3970,7 @@
   /* depthScale 輸入依實際後端停用/標示：相對後端
      （DepthAnythingV2／DA3-Small）與未知後端不套用此
      倍率、不可宣稱捲尺校準，輸入停用並明示，欄位保留
-     值只是 YOLO 設定、不清除；metric（YOLO26n-depth）
+     值只是 YOLO 設定、不清除；metric（YOLO26n-depth／DepthPro2-B）
      才可填。舊殼缺欄（missing）為相容舊包維持可填，
      但標示後端未回報、只適用 YOLO，請先看原生狀態。
      待送的 depthScale 在變成不適用時一併取消，不讓

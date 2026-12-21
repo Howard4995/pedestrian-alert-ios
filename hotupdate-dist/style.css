@@ -355,17 +355,14 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
      不用 size containment——它會讓 bev 高度不依
      剩餘高、塌陷時歸零）。 */
   min-height:120px;
-  border-radius:20px; border:1.5px solid #8A939E;
-  overflow:hidden; background:var(--bev-bg); }
+  border-radius:0; border:0; box-shadow:none;
+  overflow:hidden; background:var(--canvas); }
 .bev-wrap canvas.bev{ position:absolute; inset:0; width:100%; height:100%;
   border:0; border-radius:0; }
 .bev-wrap canvas.bev3d{ z-index:0; }
 .bev-wrap canvas#bev{ z-index:1; pointer-events:none; background:transparent; }
-.bev-wrap.danger{ border-color:var(--danger-border);
-  box-shadow:0 0 0 3px var(--danger-bg), var(--shadow-panel); }
-.bev-wrap.caution{ border-color:var(--caution-border);
-  box-shadow:0 0 0 3px var(--caution-bg), var(--shadow-panel); }
-.bev-wrap.paused{ border-color:var(--ink-3); }
+.bev-wrap.danger,.bev-wrap.caution,.bev-wrap.paused{
+  border:0; box-shadow:none; }
 
 /* 未啟動說明：疊在深色島上，淺字；小螢幕可捲、安全置中 */
 .idle-msg{ position:absolute; inset:0; z-index:5; display:flex;
@@ -386,11 +383,9 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
   left:8px; top:8px; width:max-content;
   padding:2px 8px;
   border-radius:999px; text-align:center; white-space:nowrap;
-  background:var(--glass-opaque); border:1.5px solid var(--rim);
+  background:transparent; border:0;
   color:var(--ink); font-size:calc(15px * var(--dt-actions)); font-weight:600; line-height:1.3;
-  box-shadow:var(--shadow-panel); pointer-events:none;
-  backdrop-filter:blur(var(--glass-blur));
-  -webkit-backdrop-filter:blur(var(--glass-blur)); }
+  box-shadow:none; pointer-events:none; }
 .tilt-overlay.show{ display:block; }
 .tilt-overlay .tilt-num{ display:inline; font-size:calc(15px * var(--dt-actions)); font-weight:600;
   letter-spacing:0; line-height:1.3;
@@ -404,12 +399,10 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
   top:calc(22.5px + 19.5px * var(--dt-actions));
   width:max-content; max-width:calc(100% - 16px);
   padding:2px 8px; border-radius:999px; white-space:nowrap;
-  background:var(--glass-opaque); border:1.5px solid var(--rim);
+  background:transparent; border:0;
   color:var(--ink); font-size:calc(15px * var(--dt-actions)); font-weight:600; line-height:1.3;
   font-variant-numeric:tabular-nums;
-  box-shadow:var(--shadow-panel); pointer-events:none;
-  backdrop-filter:blur(var(--glass-blur));
-  -webkit-backdrop-filter:blur(var(--glass-blur)); }
+  box-shadow:none; pointer-events:none; }
 .speed-chip .speed-src{ font-size:calc(11px * var(--dt-actions)); font-weight:600;
   color:var(--ink-2); }
 /* BEV 低於門檻明示降級：遠環標籤由 bridge canvas
@@ -877,11 +870,8 @@ summary{ cursor:pointer; min-height:48px; display:flex; align-items:center;
    停止鈕位置不變）；容器高 --actions-h（直向 66 起），
    sheet bottom 與原生 sheetStop pill 同以此推導。 */
 .actions.floating-actions{ gap:8px; padding:6px;
-  border-radius:var(--radius-full);
-  background:var(--glass-panel); border:1px solid var(--rim);
-  box-shadow:var(--shadow-panel);
-  backdrop-filter:blur(var(--glass-blur)) saturate(1.2);
-  -webkit-backdrop-filter:blur(var(--glass-blur)) saturate(1.2); }
+  border-radius:0; background:transparent; border:0;
+  box-shadow:none; }
 .actions.floating-actions .btn{ min-height:54px; box-shadow:none; }
 
 /* ---------- 設定 sheet 玻璃與 grabber/head ---------- */
