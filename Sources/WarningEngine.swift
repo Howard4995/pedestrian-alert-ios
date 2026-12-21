@@ -1031,6 +1031,8 @@ final class WarningEngine: ObservableObject {
             as? String, !shell.isEmpty else { return }
         ModelStore.configureDeferredRetry(
             shellVersion: shell,
+            initialForeground: UIApplication.shared
+                .applicationState == .active,
             isDetectionRunning: { [weak self] in
                 self?.detectionRunningMirror ?? false
             },
@@ -1805,7 +1807,11 @@ final class WarningEngine: ObservableObject {
             for: pip.previewLayer)
     }
     private var pipBackgroundContinuationEligible: Bool {
+        // GPU-only 偵測（無 ANE/cpu 背景槽）不得宣稱
+        // PiP 背景續跑資格：切背景 detectBatch 誠實
+        // 回 nil，資格成立會無偵測續跑冒充安全。
         guard pipEnabled, isRunning,
+              detector.isBackgroundDetectionAvailable,
               pipMultitaskingCameraActive,
               pipMultitaskingCameraSupported == true,
               !pipMultitaskingEnablePending,
@@ -3228,8 +3234,11 @@ final class WarningEngine: ObservableObject {
             fovKnowledge: currentFovKnowledge,
             calibration: geometryCalibrationRecord,
             hardwareFov: hardwareFovDeg,
+            // inactive（來電橫幅/控制中心/截圖 UI）同樣
+            // 不可提交 GPU：非 .active 一律蓋背景章，
+            // 不只 .background。
             appInBackground: UIApplication.shared
-                .applicationState == .background)
+                .applicationState != .active)
         settingsLock.lock()
         settingsSnapshotValue = snap
         settingsLock.unlock()

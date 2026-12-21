@@ -458,6 +458,25 @@ final class ModelStore {
     /// ModelWork 開啟後才排 retained staging 重試；
     /// 未開啟期間 staging 原地保留不丟棄。
     private static var deferredModelWorkAllowedStorage = false
+    /// 前景快照（storeLock 保護）：staging smoke 在
+    /// detached/nonisolated 執行，不可直讀
+    /// UIApplication.shared.applicationState（UIKit
+    /// 狀態限主執行緒，編譯器亦擋）。由
+    /// configureDeferredRetry 初始值（MainActor 呼叫端
+    /// 傳入）＋ didBecomeActive/willResignActive/
+    /// didEnterBackground 通知更新；預設 false =
+    /// backgroundSafe，寧可只證明 ANE 槽、不在背景
+    /// 誤碰 GPU。
+    private static var appForegroundStorage = false
+    static var isAppForegroundSnapshot: Bool {
+        storeLock.lock(); defer { storeLock.unlock() }
+        return appForegroundStorage
+    }
+    private static func setAppForegroundSnapshot(_ fg: Bool) {
+        storeLock.lock()
+        appForegroundStorage = fg
+        storeLock.unlock()
+    }
     /// deferred 安裝成功回呼（MainActor）：安裝只換
     /// 指標不換服役模型，呼叫端（WarningEngine）據此
     /// 閒置 reload 成對載入確認，不留已裝未載。
@@ -1774,9 +1793,11 @@ final class ModelStore {
     /// 皆掃 retained staging 重試；偵測中/退避未到不搶。
     static func configureDeferredRetry(
         shellVersion: String,
+        initialForeground: Bool = false,
         isDetectionRunning provider: (() -> Bool)? = nil,
         healthCheck: ((DownloadedModels) async -> Bool)? = nil,
         onInstalled: (@MainActor () -> Void)? = nil) {
+        setAppForegroundSnapshot(initialForeground)
         storeLock.lock()
         deferredRetryShellVersion = shellVersion
         detectionRunningProvider = provider
@@ -1792,7 +1813,17 @@ final class ModelStore {
                 forName: Notification.Name(
                     "UIApplicationDidBecomeActiveNotification"),
                 object: nil, queue: nil) { _ in
+                setAppForegroundSnapshot(true)
                 scheduleDeferredRetry(reason: "foreground")
+            }
+            for name in [
+                "UIApplicationWillResignActiveNotification",
+                "UIApplicationDidEnterBackgroundNotification"] {
+                NotificationCenter.default.addObserver(
+                    forName: Notification.Name(name),
+                    object: nil, queue: nil) { _ in
+                    setAppForegroundSnapshot(false)
+                }
             }
         }
         scheduleDeferredRetry(reason: "startup")
@@ -2681,11 +2712,13 @@ final class ModelStore {
             defaults: defaults)
         let allowCPU = !incumbent
         let detector = Detector()
-        // v1.54 雙槽 staging：僅前景 active 才宣告前景，
-        // 使 GPU 槽一併 smoke；背景 staging 維持
+        // v1.54 雙槽 staging：僅前景快照為真才宣告
+        // 前景，使 GPU 槽一併 smoke；背景 staging 維持
         // backgroundSafe，不在背景碰 GPU（GPU 槽延後
-        // 回前景補建，staging 只證明 ANE 槽）。
-        if UIApplication.shared.applicationState == .active {
+        // 回前景補建，staging 只證明 ANE 槽）。快照由
+        // configureDeferredRetry/生命週期通知維護，
+        // 此處 nonisolated 不直讀 UIKit。
+        if isAppForegroundSnapshot {
             detector.setExecutionState(.foreground)
         }
         let depth = DepthEstimator()
@@ -2707,6 +2740,27 @@ final class ModelStore {
                 hash: models.canonicalHash, component: .detector,
                 phase: "smokeFailed", defaults: defaults)
             log.error("staging detector smoke failed \(models.version, privacy: .public) units=\(detectorResult.computeUnits, privacy: .public) latencyMs=\(detectorResult.smokeLatencyMs)")
+            return .failed
+        }
+        // GPU-only staging 把關：有 incumbent/bundled
+        // 舊模型時，新版缺背景槽（ANE/cpu 皆無）不得
+        // confirm 換掉舊模型——PiP 背景偵測是硬要求，
+        // 不以前景 GPU 幀率換背景失明。staging 用
+        // 全新 Detector 實例，Detector.load 的
+        // incumbentHasBackground 守衛看不到舊模型，
+        // 故在此層擋（回 .failed 隔離此版、舊模型
+        // 不動）。無 incumbent 時放行並由下方降級
+        // 揭露記錄，不讓唯一模型自殺。
+        if incumbent,
+           !detectorResult.backgroundDetectionAvailable {
+            _ = writeSmokeWAL(
+                version: models.version,
+                hash: models.canonicalHash,
+                component: .detector,
+                phase: "smokeFailed", defaults: defaults)
+            recordSmokeDegradation(
+                "detector GPU-only staging blocked (incumbent kept, PiP background slot missing) version=\(models.version)")
+            log.error("staging detector GPU-only blocked \(models.version, privacy: .public); incumbent kept")
             return .failed
         }
         _ = writeSmokeWAL(
