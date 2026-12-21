@@ -34,7 +34,7 @@ push main / 手動觸發（PR 只檢查、不 upload artifact）
        │   ci/model_hashes.json，兩條路徑都驗 CoreML I/O 契約
        │   （YOLO 深度輸出名稱不限、恰一路 multiArray，實檔 var_1249；
        │   DA2 518×392 image 輸出、DA3 504×504→depth_inv [1,504,504]
-       │   inverse 方向契約，四顆皆驗）
+       │   inverse 方向契約，五顆皆驗）
        ├─ xcodegen generate → xcodebuild archive（CODE_SIGNING_ALLOWED=NO，
        │   build number = run_number*100 + run_attempt；
        │   'nearly matches' 警告出現即 fail）
@@ -133,7 +133,7 @@ push main / 手動觸發（PR 只檢查、不 upload artifact）
   把關清單本身）。PiP 浮起三情境/預覽與警告橫幅呈現/還原/
   收起即暫停/鎖屏/耗電保活尚未真機驗證（清單見 README），
   驗證前不可宣稱背景偵測可靠持續。
-- 模型：四顆 bundled CoreML（**非 OpenCore**）——YOLO26n（imgsz 640、
+- 模型：五顆 bundled CoreML（**非 OpenCore**）——YOLO26n（imgsz 640、
   nms 烘入）+ YOLO26n-depth（imgsz 768 metric，舊 640 深度模型
   CI/Swift 契約 fail-closed 拒載）+ DepthAnythingV2SmallF16
   （518×392 相對 inverse depth）+ DepthAnythingV3Small（DA3-Small，

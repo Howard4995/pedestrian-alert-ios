@@ -24,11 +24,12 @@ settings:
     MARKETING_VERSION: "0.1.4"        # 全檔只能定義一次（CI 斷言單一來源並與 Info.plist 比對）
     # build number 遞增機制：CI 以 run_number*100+run_attempt
     # 注入覆寫本值（rerun 不撞號，static_checks 斷言公式）。
-    # 本機預設 3：v1.40 交付 IPA 的 CFBundleVersion 為 1、
-    # v1.41-v1.43 為 2；v1.44（WebUI 空白修復）遞增為 3
-    # 唯一區分（遠端 CI 未注入 build number，實際交付
-    # IPA 即此值）。非 CI 交付每版須再遞增，勿重用舊值。
-    CURRENT_PROJECT_VERSION: "3"
+    # 本機預設 4：v1.40 交付 IPA 的 CFBundleVersion 為 1、
+    # v1.41-v1.43 為 2；v1.44（WebUI 空白修復）/v1.45 為 3；
+    # v1.46（DepthPro2-B 後端）遞增為 4 唯一區分
+    # （遠端 CI 未注入 build number，實際交付 IPA 即
+    # 此值）。非 CI 交付每版須再遞增，勿重用舊值。
+    CURRENT_PROJECT_VERSION: "4"
     TARGETED_DEVICE_FAMILY: "1"        # iPhone only；project 層與 target 層（下方 settings.base）須各明示一處、值皆 "1"：只寫 project 層時交付 IPA 實測 UIDeviceFamily=[1,2] 被 target 預設蓋掉（A6），ci/static_checks.py 斷言恰兩處
     ENABLE_PREVIEWS: NO
     # warning 不得抑制：CI archive log 的 Swift warning 致命化
@@ -83,6 +84,18 @@ targets:
         type: file
         buildPhase: sources
         optional: true
+      # DepthPro2-B：image 512x384 輸入、inverse_depth
+      # Float32 [1,384,512] 輸出（focal-normalized inverse
+      # depth，公尺由原生端焦距換算）。weight.bin
+      # 109MB 超 GitHub 單檔上限且授權為非商業研究，
+      # 不隨 repo 提交：preBuildScripts 唯一核准腳本
+      # ci/fetch_depthpro2b.sh 於 build 時自 HF 釘版
+      # revision 下載並逐檔 SHA-256 驗證後就位，
+      # 雜湊鎖在 ci/model_hashes.json。
+      - path: Models/DepthPro2B.mlpackage
+        type: file
+        buildPhase: sources
+        optional: true
       # AppIcon（1024 單尺寸，actool 生成各尺寸進 Assets.car）與
       # privacy manifest 放在 ci/ 下明列引用；缺 icon/privacy 會被
       # CI 產物斷言擋下（Assets.car / PrivacyInfo.xcprivacy 必須進 bundle）。
@@ -91,10 +104,28 @@ targets:
       - path: ci/PrivacyInfo.xcprivacy
         type: file
         buildPhase: resources
+      # 第三方授權 notice 隨 IPA 散布（DepthPro2-B
+      # Apple ML Research License attribution 要求）。
+      - path: THIRD_PARTY_NOTICES.md
+        type: file
+        buildPhase: resources
     # 系統 framework 明列（與 App/Sources 的 import 一一對應）：
     # 不靠 autolinking 猜，新增 import 必須同步加在這裡；
     # CI 產物斷言檢查執行檔實際連結的關鍵 framework 與無外來 dylib
     # （未用到的 framework 可能被 linker dead-strip，不逐一要求出現）。
+    # 唯一核准 script phase（static_checks 明列）：抓
+    # DepthPro2-B 模型（釘版+雜湊驗證，見腳本註解）。
+    # 輸出宣告三檔供 script sandbox 與相依圖使用。
+    preBuildScripts:
+      - name: Fetch DepthPro2B model
+        basedOnDependencyAnalysis: false
+        script: /bin/sh "${SRCROOT}/ci/fetch_depthpro2b.sh"
+        inputFiles:
+          - $(SRCROOT)/ci/fetch_depthpro2b.sh
+        outputFiles:
+          - $(SRCROOT)/Models/DepthPro2B.mlpackage/Manifest.json
+          - $(SRCROOT)/Models/DepthPro2B.mlpackage/Data/com.apple.CoreML/model.mlmodel
+          - $(SRCROOT)/Models/DepthPro2B.mlpackage/Data/com.apple.CoreML/weights/weight.bin
     dependencies:
       - sdk: ARKit.framework           # ARKit 牆面實驗模式（vertical planeDetection，無 LiDAR）
       - sdk: AVFoundation.framework    # 相機擷取、警告音
@@ -122,7 +153,7 @@ targets:
         CFBundleDisplayName: 行人障礙警告
         CFBundleIdentifier: $(PRODUCT_BUNDLE_IDENTIFIER)
         CFBundleShortVersionString: $(MARKETING_VERSION)
-        CFBundleVersion: $(CURRENT_PROJECT_VERSION)   # CI 注入 build number（run_number*100+run_attempt）；本機預設 3（v1.44 空白修復，見上方 CURRENT_PROJECT_VERSION 註解）
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)   # CI 注入 build number（run_number*100+run_attempt）；本機預設 4（v1.46 DepthPro2-B，見上方 CURRENT_PROJECT_VERSION 註解）
         LSRequiresIPhoneOS: true   # 安裝鍵明示（CI bundle/IPA 斷言恰 true；須與 App/Info.plist 片段一致）
         # iPhone only 明示（A6）：與 TARGETED_DEVICE_FAMILY "1"
         # （project/target 兩層）及 App/Info.plist 片段逐值一致，
@@ -177,6 +208,10 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.howard.pedestrian   # 與 ci/ExportOptions-*.plist 一致，勿單邊改
+        # 唯一核准 fetch script 需網路下載+暫存檔，script
+        # sandbox 會擋未宣告路徑；target 層關閉（project
+        # 層維持 YES），腳本內容由 static gate 形狀+review 把關。
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
         TARGETED_DEVICE_FAMILY: "1"   # iPhone only，target 層明示（A6 根因修復）：只在 project 層定義時交付 IPA 的 UIDeviceFamily 實測為 [1,2]，與 workflow/verify_ipa 的 [1] 斷言不一致；勿刪、勿改 "1,2"
         DEVELOPMENT_TEAM: ""                                # TODO: 簽名 job 由 workflow 注入
         CODE_SIGN_STYLE: Manual

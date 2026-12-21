@@ -122,6 +122,8 @@ def build_ipa(path, exec_data=None, exec_mode=0o100755, plist=None,
         "DepthAnythingV2SmallF16.mlmodelc"]
     da3_wmin = verify_ipa.MLMODELC_WEIGHT_MIN[
         "DepthAnythingV3Small.mlmodelc"]
+    dp_wmin = verify_ipa.MLMODELC_WEIGHT_MIN[
+        "DepthPro2B.mlmodelc"]
     for rel, data in [
             ("YOLO26n.mlmodelc/coremldata.bin", b"x" * 100),
             ("YOLO26n.mlmodelc/analytics/coremldata.bin", b"x" * 50),
@@ -151,7 +153,13 @@ def build_ipa(path, exec_data=None, exec_mode=0o100755, plist=None,
              b"x" * 50),
             ("DepthAnythingV3Small.mlmodelc/model.mil", b"mil"),
             ("DepthAnythingV3Small.mlmodelc/weights/weight.bin",
-             b"\x00" * (da3_wmin + 10))]:
+             b"\x00" * (da3_wmin + 10)),
+            ("DepthPro2B.mlmodelc/coremldata.bin", b"x" * 100),
+            ("DepthPro2B.mlmodelc/analytics/coremldata.bin",
+             b"x" * 50),
+            ("DepthPro2B.mlmodelc/model.mil", b"mil"),
+            ("DepthPro2B.mlmodelc/weights/weight.bin",
+             b"\x00" * (dp_wmin + 10))]:
         entries[prefix + rel] = (data, 0o100644)
     entries.update(extra or {})
     # ZIP_STORED：合成權重是零 bytes，壓縮後 IPA 會小於
@@ -359,7 +367,7 @@ class ModelShapeTests(unittest.TestCase):
         self.assertEqual(da3["exact_shape"], [1, 504, 504])
         self.assertTrue(da3["inverse_depth"])
         self.assertFalse(da3.get("image_output"))
-        self.assertEqual(len(verify_models.MODELS), 4)
+        self.assertEqual(len(verify_models.MODELS), 5)
         self.assertEqual(
             set(verify_models.MODELS),
             set(verify_models.IO_EXPECT))
@@ -367,11 +375,13 @@ class ModelShapeTests(unittest.TestCase):
             set(verify_ipa.MLMODELC_WEIGHT_MIN),
             {"YOLO26n.mlmodelc", "YOLO26nDepth.mlmodelc",
              "DepthAnythingV2SmallF16.mlmodelc",
-             "DepthAnythingV3Small.mlmodelc"})
+             "DepthAnythingV3Small.mlmodelc",
+             "DepthPro2B.mlmodelc"})
         self.assertTrue({
             "YOLO26n.mlmodelc", "YOLO26nDepth.mlmodelc",
             "DepthAnythingV2SmallF16.mlmodelc",
-            "DepthAnythingV3Small.mlmodelc"}
+            "DepthAnythingV3Small.mlmodelc",
+            "DepthPro2B.mlmodelc"}
             <= verify_ipa.APP_TOP_LEVEL_ALLOWED)
 
     def test_da3_exact_shape(self):
@@ -439,7 +449,7 @@ class VerifyModelsWriteTests(unittest.TestCase):
 
 
 class Da3ModelContractTests(unittest.TestCase):
-    """四顆模型跨檔契約：任一面漏接 DA3 必須紅。"""
+    """五顆模型跨檔契約：任一面漏接 DA3/DepthPro2-B 必須紅。"""
 
     @classmethod
     def setUpClass(cls):
@@ -476,7 +486,7 @@ class Da3ModelContractTests(unittest.TestCase):
                 '"exact_shape": [1, 504, 504]',
                 '"exact_shape": [504, 504]'),
             "verify_model_io": self.texts["verify_model_io"]
-                .replace("bases.count != 4", "bases.count != 3"),
+                .replace("bases.count != 5", "bases.count != 4"),
             "verify_ipa": self.texts["verify_ipa"].replace(
                 '"DepthAnythingV3Small.mlmodelc": 27_000_000',
                 '"DepthAnythingV3Small.mlmodelc": 1'),

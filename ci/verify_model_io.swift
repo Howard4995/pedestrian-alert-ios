@@ -3,7 +3,7 @@
 //         Models/YOLO26nDepth.mlpackage \
 //         Models/DepthAnythingV2SmallF16.mlpackage \
 //         Models/DepthAnythingV3Small.mlpackage
-//       （.mlmodelc 路徑亦可，依檔名分派預期介面；恰四顆都必須給、不得重複）
+//       （.mlmodelc 路徑亦可，依檔名分派預期介面；恰五顆都必須給、不得重複）
 // 斷言與 ci/verify_models.py 的 IO_EXPECT 一致、與 Swift 端
 // validateInterface 契約一致：
 //   YOLO26n      image 輸入 640x640（舊 416 拒載），輸出恰為 coordinates + confidence
@@ -77,6 +77,12 @@ let expects: [String: Expect] = [
         imageWidth: 504, imageHeight: 504,
         namedOutputs: ["depth_inv"], singleArrayOutput: false,
         isDepth: true, exactShape: [1, 504, 504],
+        inverseDepth: true),
+    "DepthPro2B": Expect(
+        imageWidth: 512, imageHeight: 384,
+        namedOutputs: ["inverse_depth"],
+        singleArrayOutput: false,
+        isDepth: true, exactShape: [1, 384, 512],
         inverseDepth: true),
 ]
 
@@ -565,18 +571,19 @@ func syntheticInference(base: String, model: MLModel, expect: Expect) {
 }
 
 let paths = Array(CommandLine.arguments.dropFirst())
-// 恰四顆都必須驗、不得重複或缺席：少給一顆就放行等於
+// 恰五顆都必須驗、不得重複或缺席：少給一顆就放行等於
 // 那顆沒驗（DA3 漏給時 inverse-depth 契約完全沒把關）。
 let bases = paths.map {
     URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent
 }
-if expects.count != 4 {
-    fail("expects table must define exactly 4 models, "
+if expects.count != 5 {
+    fail("expects table must define exactly 5 models, "
         + "found \(expects.count): \(expects.keys.sorted())")
 }
-if Set(bases) != Set(expects.keys) || bases.count != 4 {
-    fail("expected exactly 4 model paths (YOLO26n, YOLO26nDepth, "
-        + "DepthAnythingV2SmallF16, DepthAnythingV3Small), "
+if Set(bases) != Set(expects.keys) || bases.count != 5 {
+    fail("expected exactly 5 model paths (YOLO26n, YOLO26nDepth, "
+        + "DepthAnythingV2SmallF16, DepthAnythingV3Small, "
+        + "DepthPro2B), "
         + "got \(bases)")
 }
 
@@ -596,7 +603,10 @@ for path in paths {
         // Detector/DepthEstimator 載入路徑一致）；.mlmodelc 直接載入。
         // CPU only：合成推論求可重現，且 macOS runner 無 ANE 保證。
         let config = MLModelConfiguration()
-        config.computeUnits = .cpuOnly
+        // DepthPro2-B 禁 .cpuOnly（SDPA 靜默誤編、精度
+        // 崩壞）：與 App 端同走 .cpuAndNeuralEngine。
+        config.computeUnits = base == "DepthPro2B"
+            ? .cpuAndNeuralEngine : .cpuOnly
         let loadURL: URL
         if ["mlpackage", "mlmodel"].contains(url.pathExtension) {
             loadURL = try MLModel.compileModel(at: url)
@@ -854,7 +864,7 @@ if failures > 0 {
     print("::error::model I/O verification failed (\(failures) problem(s))")
     exit(1)
 }
-print("Model I/O verified (exactly 4 models; interface + "
+print("Model I/O verified (exactly 5 models; interface + "
     + "COCO-80 classLabels order + asymmetric synthetic "
     + "inference finite/shaped/positive depth with "
     + "left/right direction smoke; DA3 depth_inv exactly "

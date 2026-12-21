@@ -39,7 +39,8 @@ ROOT = Path(__file__).resolve().parent.parent
 HASH_FILE = ROOT / "ci" / "model_hashes.json"
 MODELS = ["Models/YOLO26n.mlpackage", "Models/YOLO26nDepth.mlpackage",
           "Models/DepthAnythingV2SmallF16.mlpackage",
-          "Models/DepthAnythingV3Small.mlpackage"]
+          "Models/DepthAnythingV3Small.mlpackage",
+          "Models/DepthPro2B.mlpackage"]
 
 # Swift 端介面契約（Detector.swift / DepthEstimator.swift validateInterface）：
 # detect 經 Vision 吃 image、回 coordinates+confidence（nms 已烘入）；
@@ -123,6 +124,21 @@ IO_EXPECT = {
         "depth_shape": False,
         "class_labels": None,
         "exact_shape": [1, 504, 504],
+        "inverse_depth": True,
+    },
+    # DepthPro2-B 契約：image 512x384 -> inverse_depth
+    # multiArray 恰 [1,384,512] Float32，focal-normalized
+    # inverse depth C=f_fed/(512*Z)（越大越近，公尺由
+    # 原生端焦距換算）。模型不隨 repo 提交（109MB 超
+    # GitHub 上限），build 時 ci/fetch_depthpro2b.sh
+    # 釘版下載+逐檔雜湊驗證就位後本驗證才有檔可驗。
+    "Models/DepthPro2B.mlpackage": {
+        "image_input": ("image", 512, 384),
+        "named_outputs": ["inverse_depth"],
+        "single_array_output": False,
+        "depth_shape": False,
+        "class_labels": None,
+        "exact_shape": [1, 384, 512],
         "inverse_depth": True,
     },
 }

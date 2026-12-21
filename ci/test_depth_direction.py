@@ -24,7 +24,7 @@ Sources/DepthEstimator.swift anchorRelativeDepth 同語意，
 
 本檔驗的是方向契約與擬合鏡像，不驗模型權重本身；模型
 介面/合成推論有限值+正值由 ci/verify_model_io.swift 在
-macOS runner 上驗（恰四顆）。
+macOS runner 上驗（恰五顆）。
 """
 import math
 import sys
@@ -134,8 +134,29 @@ class InverseDepthDirectionTests(unittest.TestCase):
         self.assertTrue(expect["inverse_depth"])
         self.assertIn("Models/DepthAnythingV3Small.mlpackage",
                       verify_models.MODELS)
-        self.assertEqual(len(verify_models.MODELS), 4)
-        self.assertEqual(len(verify_models.IO_EXPECT), 4)
+        self.assertEqual(len(verify_models.MODELS), 5)
+        self.assertEqual(len(verify_models.IO_EXPECT), 5)
+
+    def test_depthpro2b_metric_inverse_contract(self):
+        # DepthPro2-B：image 512x384 -> inverse_depth
+        # [1,384,512]，C = f_fed/(512*Z)，Z = f_fed/(512*C)。
+        # 直向 720x1280 letterbox s=0.3，f512=378 時
+        # f_stream=378*1280/512=945，f_fed=283.5；
+        # Z=2m 的 C 還原須回 2m（誤用 f512 會放大 1.33 倍、
+        # 誤用全幅 512 焦距放大 2.37 倍，皆在此釘死）。
+        expect = verify_models.IO_EXPECT[
+            "Models/DepthPro2B.mlpackage"]
+        self.assertEqual(expect["image_input"], ("image", 512, 384))
+        self.assertEqual(expect["named_outputs"], ["inverse_depth"])
+        self.assertEqual(expect["exact_shape"], [1, 384, 512])
+        self.assertTrue(expect["inverse_depth"])
+        f_fed = 378 * 1280 / 512 * 0.3
+        for z in (0.5, 1.0, 2.0, 5.0):
+            c = f_fed / (512 * z)
+            self.assertAlmostEqual(f_fed / (512 * c), z)
+        # C 越大越近（方向不可翻）。
+        self.assertGreater(f_fed / (512 * 1.0),
+                           f_fed / (512 * 5.0))
 
     def test_inverse_depth_larger_is_nearer_fit_a_positive(self):
         # d = 2.5 * (1/z) + 0.1：近（z 小）-> d 大。

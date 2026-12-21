@@ -396,6 +396,27 @@ struct GroundGeometry {
     var hfovDeg: Double { 2 * atan((safeStreamWidth / 2) / focalPx) * 180 / .pi }
     var vfovDegIfEvaluable: Double? { isEvaluable ? vfovDeg : nil }
     var hfovDegIfEvaluable: Double? { isEvaluable ? hfovDeg : nil }
+    /// 串流焦距（像素，長邊基準）：DepthPro2-B 公制換算
+    /// 唯一來源（硬體 FOV 優先，見 effectiveLongEdgeFovDeg）。
+    /// FOV unknown/設定無效回 nil，呼叫端誠實無深度，
+    /// 不以夾值/假設 60° 冒充量測焦距。
+    var focalPxStreamIfEvaluable: Double? {
+        // 只認硬體 FOV 或已驗證校準 FOV：.assumed 設定值
+        // （預設 60°）算出的焦距會系統性偏約 17%，
+        // 首幀快照未刷新時寧可誠實無深度。
+        guard isEvaluable,
+              config.hasHardwareFov
+                || config.usableCalibration != nil,
+              focalPx.isFinite, focalPx > 0
+        else { return nil }
+        return focalPx
+    }
+    /// 長邊 512 座標系焦距（主鏡頭預期約 370–385px，
+    /// 供 log 檢查）；不可評估回 nil。
+    var focalPx512IfEvaluable: Double? {
+        guard let f = focalPxStreamIfEvaluable else { return nil }
+        return f * 512 / max(safeStreamWidth, safeStreamHeight)
+    }
 
     // MARK: - 傾角閘門（單一真相）
 

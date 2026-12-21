@@ -1479,8 +1479,10 @@ def project_suppression_errors(project_text: str) -> list:
     warnings/-w flag）讓 warning 根本不進 log，掃描假通過。
     故：抑制開關恰一處且必須 NO；未核准的 script phase
     （pre/postBuildScripts 等）與 configFiles（xcconfig 可
-    藏抑制設定）一律禁——目前無核准清單，新增須先改這裡
-    明列核准。註解行不算定義。"""
+    藏抑制設定）一律禁——唯一核准：preBuildScripts 恰一支
+    ci/fetch_depthpro2b.sh（DepthPro2-B 模型釘版下載+
+    雜湊驗證，109MB 超 GitHub 上限不隨 repo 提交）；
+    第二支/改名/其他 script key 一律紅。註解行不算定義。"""
     errs = []
     lines = [line for line in project_text.splitlines()
              if not line.strip().startswith("#")]
@@ -1494,14 +1496,23 @@ def project_suppression_errors(project_text: str) -> list:
             f"{suppress}, expected exactly "
             "[('SWIFT_SUPPRESS_WARNINGS', 'NO')] (suppressing "
             "warnings would blind the archive warning gate)")
-    for key in ("preBuildScripts", "postBuildScripts",
+    for key in ("postBuildScripts",
                 "postCompileScripts", "buildScripts",
                 "configFiles"):
         if re.search(r"^\s*" + key + r"\s*:", text, re.M):
             errs.append(
                 f"project.yml declares unapproved {key}; script "
                 "phases/xcconfig can suppress warnings or alter "
-                "the build outside CI review (no approved list)")
+                "the build outside CI review (only approved: "
+                "one preBuildScripts fetch_depthpro2b.sh)")
+    pre = re.findall(r"^\s*preBuildScripts\s*:", text, re.M)
+    scripts = re.findall(r"^\s*script:\s*(.+)$", text, re.M)
+    if (pre or scripts) and (len(pre) != 1 or scripts != [
+            '/bin/sh "${SRCROOT}/ci/fetch_depthpro2b.sh"']):
+        errs.append(
+            f"project.yml preBuildScripts={len(pre)} "
+            f"scripts={scripts}, expected exactly one approved "
+            "fetch_depthpro2b.sh script phase")
     for m in re.finditer(
             r"^\s*(OTHER_SWIFT_FLAGS|WARNING_CFLAGS|"
             r"OTHER_CFLAGS)\s*:\s*(.+)$", text, re.M):
@@ -1800,20 +1811,21 @@ def check_sources_readonly():
 
 
 
-# 四顆 bundled 模型（DA3-Small 加入後）：任一面漏接都會
+# 五顆 bundled 模型（DA3-Small/DepthPro2-B 加入後）：任一面漏接都會
 # 造成「打包有模型但沒驗」或「驗了但沒打包」的假綠。
 EXPECTED_MODELS = [
     "YOLO26n", "YOLO26nDepth",
     "DepthAnythingV2SmallF16", "DepthAnythingV3Small",
+    "DepthPro2B",
 ]
 
 
 def da3_model_contract_errors(texts: dict) -> list:
-    """DA3/四顆模型跨檔契約（mutation 可測）。
+    """DA3/DepthPro2-B/五顆模型跨檔契約（mutation 可測）。
 
     texts keys: project / verify_models / verify_model_io /
     verify_ipa / workflow / direction_test / depth_estimator。
-    檢查每一面都恰接四顆且 DA3 契約（504x504 -> depth_inv
+    檢查每一面都恰接五顆且 DA3/DepthPro2-B 契約（504x504 -> depth_inv
     [1,504,504] inverse depth、weight-min 兩處一致）完整，
     含 DepthEstimator.swift 的 504/相對錨點/校準擋關鍵字
     （code 形狀 needle，註解提及不算數）；workflow run 行
@@ -1828,7 +1840,7 @@ def da3_model_contract_errors(texts: dict) -> list:
     workflow = texts.get("workflow", "")
     direction = texts.get("direction_test", "")
     depth_est = texts.get("depth_estimator", "")
-    # project.yml：四顆逐檔 sources 條目（type file +
+    # project.yml：五顆逐檔 sources 條目（type file +
     # buildPhase sources），不多不少。
     pkg_paths = re.findall(
         r"- path: Models/([A-Za-z0-9]+)\.mlpackage", project)
@@ -1836,7 +1848,13 @@ def da3_model_contract_errors(texts: dict) -> list:
         errs.append(
             f"project.yml model sources={pkg_paths}, expected "
             f"exactly {EXPECTED_MODELS} (DA3 must be packaged)")
-    # verify_models.py：MODELS + IO_EXPECT 恰四顆、DA3 契約。
+    if 'script: /bin/sh "${SRCROOT}/ci/fetch_depthpro2b.sh"' \
+            not in project:
+        errs.append(
+            "project.yml missing approved DepthPro2-B fetch "
+            "preBuildScript (model not in repo; build must "
+            "fetch pinned+hash-verified)")
+    # verify_models.py：MODELS + IO_EXPECT 恰五顆、DA3/DepthPro2-B 契約。
     for name in EXPECTED_MODELS:
         if models_py.count(f"Models/{name}.mlpackage") < 2:
             errs.append(
@@ -1850,11 +1868,17 @@ def da3_model_contract_errors(texts: dict) -> list:
             ('"exact_shape": [1, 504, 504]',
              "DA3 depth_inv exact shape [1,504,504]"),
             ('"inverse_depth": True',
-             "DA3 inverse-depth direction flag")]:
+             "DA3/DepthPro2-B inverse-depth direction flag"),
+            ('"image_input": ("image", 512, 384)',
+             "DepthPro2-B 512x384 image input"),
+            ('"named_outputs": ["inverse_depth"]',
+             "DepthPro2-B inverse_depth named output"),
+            ('"exact_shape": [1, 384, 512]',
+             "DepthPro2-B exact shape [1,384,512]")]:
         if needle not in models_py:
             errs.append(f"verify_models.py missing {label} "
                         f"({needle!r})")
-    # verify_model_io.swift：expects 恰四顆 + 恰四顆斷言 +
+    # verify_model_io.swift：expects 恰五顆 + 恰五顆斷言 +
     # DA3 exactShape/inverseDepth。
     expect_keys = re.findall(
         r'^    "([A-Za-z0-9]+)": Expect\(', io_swift, re.M)
@@ -1863,10 +1887,18 @@ def da3_model_contract_errors(texts: dict) -> list:
             f"verify_model_io.swift expects={expect_keys}, "
             f"expected exactly {EXPECTED_MODELS}")
     for needle, label in [
-            ("expects.count != 4",
-             "exactly-4-models assertion"),
-            ("bases.count != 4",
-             "exactly-4-paths assertion"),
+            ("expects.count != 5",
+             "exactly-5-models assertion"),
+            ("bases.count != 5",
+             "exactly-5-paths assertion"),
+            ("exactShape: [1, 384, 512]",
+             "DepthPro2-B exactShape [1,384,512]"),
+            ('namedOutputs: ["inverse_depth"]',
+             "DepthPro2-B inverse_depth named output"),
+            ("imageWidth: 512, imageHeight: 384",
+             "DepthPro2-B 512x384 image input"),
+            ("? .cpuAndNeuralEngine : .cpuOnly",
+             "DepthPro2-B never cpuOnly in verify script"),
             ("exactShape: [1, 504, 504]",
              "DA3 exactShape [1,504,504]"),
             ('namedOutputs: ["depth_inv"]',
@@ -1886,7 +1918,7 @@ def da3_model_contract_errors(texts: dict) -> list:
         if needle not in io_swift:
             errs.append(f"verify_model_io.swift missing {label} "
                         f"({needle!r})")
-    # verify_ipa.py：weight-min / allowlist / required 恰四顆。
+    # verify_ipa.py：weight-min / allowlist / required 恰五顆。
     for name in EXPECTED_MODELS:
         if ipa_py.count(f'"{name}.mlmodelc"') < 2:
             errs.append(
@@ -1925,18 +1957,31 @@ def da3_model_contract_errors(texts: dict) -> list:
             ("Models/DepthAnythingV3Small.mlpackage",
              "workflow verify_model_io DA3 mlpackage param"),
             ('"$APP/DepthAnythingV3Small.mlmodelc"',
-             "workflow verify_model_io DA3 mlmodelc param")]:
+             "workflow verify_model_io DA3 mlmodelc param"),
+            ("model_ok Models/DepthPro2B.mlpackage",
+             "workflow DepthPro2-B presence check"),
+            ("ci/fetch_depthpro2b.sh",
+             "workflow DepthPro2-B pinned fetch"),
+            ('mlmodelc_ok "$APP/DepthPro2B.mlmodelc"',
+             "workflow DepthPro2-B bundle mlmodelc check"),
+            ("DepthPro2B.mlmodelc|",
+             "workflow .app allowlist DepthPro2-B entry"),
+            ("Models/DepthPro2B.mlpackage",
+             "workflow verify_model_io DepthPro2-B param"),
+            ('"$APP/DepthPro2B.mlmodelc"',
+             "workflow verify_model_io DepthPro2-B mlmodelc")]:
         if needle not in run_text:
             errs.append(f"workflow run lines missing {label} "
                         f"({needle!r})")
     io_runs = [line for line in run_lines
                if "ci/verify_model_io.swift" in line
-               and "DepthAnythingV3Small" in line]
+               and "DepthAnythingV3Small" in line
+               and "DepthPro2B" in line]
     if len(io_runs) < 2:
         errs.append(
-            "workflow verify_model_io.swift must pass DA3 in "
-            f"both invocations (pre-archive + compiled), "
-            f"found {len(io_runs)}")
+            "workflow verify_model_io.swift must pass DA3 and "
+            "DepthPro2-B in both invocations (pre-archive + "
+            f"compiled), found {len(io_runs)}")
     # DepthEstimator.swift（唯讀契約面，不改 Sources）：
     # DA3 後端 504 契約 + 相對錨點 + 校準擋。needle 皆
     # code 形狀，註解提及 DA3/504 不算數；任一被刪改

@@ -36,10 +36,10 @@
 > CI build number = `run_number*100 + run_attempt`）、Bundle ID
 > `com.howard.pedestrian`、Deployment Target / MinimumOSVersion iOS 18.0、
 > iPhone only、Swift 5.0 語言模式、Xcode 16.4、XcodeGen 2.49.1。
-> 模型為四顆 bundled CoreML（**非 OpenCore**）：YOLO26n（640 偵測）+
+> 模型為五顆 bundled CoreML（**非 OpenCore**）：YOLO26n（640 偵測）+
 > YOLO26n-depth（768 metric 深度）+ DepthAnythingV2SmallF16（518×392
 > 相對 inverse depth）+ DA3-Small（`DepthAnythingV3Small`，官方 `depth-anything/DA3-SMALL` revision `e08cab65ca0ec38e7826075418411ab90cab4da3`、`model.safetensors` 137248940 bytes、SHA-256 `364492e38a3a06d221ac75da7f6621ada3f2361cd24fde11ba79091e9f40efcf`、Apache-2.0，`ci/convert_da3.py` 自轉 504×504 FP16，輸出 `depth_inv` [1,504,504] 相對 inverse depth、越大越近、非公尺）。
-> 深度後端三選一並存切換（預設 YOLO26n-depth；V2/DA3 相對深度經地面
+> DepthPro2-B（512×384 公制 inverse depth，焦距換算公尺；weight 109MB build 時釘版抓取、Apple ML Research License 非商業研究，見 THIRD_PARTY_NOTICES.md）。深度後端四選一並存切換（預設 YOLO26n-depth；V2/DA3 相對深度經地面
 > 錨定、永遠降級、不可宣稱捲尺校準）。授權/provenance 見
 > `THIRD_PARTY_NOTICES.md`（YOLO AGPL 自用、DA3 Apache-2.0、DA2
 > 來源/授權未查證為殘留）；轉換釘選組合見施工步驟 4。DA2/DA3 為
@@ -185,7 +185,7 @@ pedestrian-native/
      偵測、不支援多工相機降級暫停。非通話宣告 voip 上架審核
      高風險，自用側載前提，上架版須移除 voip 並停用浮窗；
      不要在本機專案單邊增刪背景模式，CI 會斷言恰 [audio, voip]）。
-4. **模型檔（四顆 bundled）**：`ci/convert_models.py` 把 YOLO26n（imgsz 640、nms 烘入）與
+4. **模型檔（五顆 bundled）**：`ci/convert_models.py` 把 YOLO26n（imgsz 640、nms 烘入）與
    YOLO26n-depth（imgsz 768 官方建議）轉 CoreML（偵測 640／深度 768，
    舊 416 模型被 Swift/CI 契約 fail-closed 拒載；720×1280
    深度 letterbox 內容 432×768、左右各 pad 168） 放進 `Models/`（自用 AGPL；上架須換模型；
@@ -405,7 +405,7 @@ CoreHaptics、語音、熱更新器。網頁原型已驗證的規則（寬幅焦
   `unsigned-ipa`（macOS，另跑 Swift canonical 向量實跑）：
   push 到 `main`、手動觸發（PR 只做檢查、不 upload artifact）→
   模型分流斷言（兩顆 YOLO 完全缺席才鎖版重轉、DA2/DA3 缺席直接 fail；
-  四顆 bundled 逐檔雜湊 + I/O 契約，
+  五顆 bundled 逐檔雜湊 + I/O 契約，
   編譯後 `.mlmodelc` 再驗一次）→ `CODE_SIGNING_ALLOWED=NO` archive
   （`nearly matches` 警告致命化）→ 產物斷言（執行檔 arm64/minOS/連結
   framework、`.mlmodelc` 必要檔與權重大小、WebUI 四檔（含
