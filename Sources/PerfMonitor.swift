@@ -70,7 +70,7 @@ enum PerfMonitor {
                 }
             }
             if kr == KERN_SUCCESS,
-               info.flags & 0x1 == 0 // TH_FLAGS_IDLE {
+               (info.flags & 0x1) == 0 { // TH_FLAGS_IDLE 除外
                 total += Double(info.cpu_usage)
             }
             mach_port_deallocate(mach_task_self_, threads[i])
