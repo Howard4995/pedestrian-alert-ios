@@ -119,7 +119,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                               ageMs: Int?) {
         guard enabled else { return (false, false, nil) }
         lock.lock(); defer { lock.unlock() }
-        guard snap.connected, warnGrid != nil else {
+        guard snap.connected, warnGrid != nil, !snap.synthetic else {
             return (true, false, nil)
         }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
@@ -172,7 +172,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                 }
             }
         }
-        let minCells = max(3, Int((0.02 / (cell * cell)).rounded()))
+        let minCells = max(3, Int((0.015 / (cell * cell)).rounded()))
         var visited = [Bool](repeating: false, count: gw * gh)
         var out: [CloudObstacle] = []
         for start in 0..<(gw * gh) where occupied[start]
@@ -191,7 +191,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                 let x = xOf(c)
                 sumX += x
                 loX = min(loX, x); hiX = max(hiX, x)
-                for (dr, dc) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                for (dr, dc) in [(-1,-1),(-1,0),(-1,1),(0,-1),(0,1),(1,-1),(1,0),(1,1)] {
                     let nr = r + dr, nc = c + dc
                     guard nr >= 0, nr < gh, nc >= 0, nc < gw
                     else { continue }
@@ -205,11 +205,18 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             guard count >= minCells else { continue }
             out.append(CloudObstacle(
                 dist: minY,
-                lat: sumX / Double(count),
+                lat: (loX + hiX) / 2,  // bbox 中點，區間=真實佔據
                 halfWidth: (hiX - loX) / 2 + cell / 2,
                 cellCount: count))
         }
-        return Array(out.sorted { $0.dist < $1.dist }.prefix(8))
+        // 走廊內優先再比距離，真行人不被走廊外近塊擠掉
+        return Array(out.sorted { a, b in
+            let ca = a.lat - a.halfWidth <= 0.35
+                && a.lat + a.halfWidth >= -0.35
+            let cb = b.lat - b.halfWidth <= 0.35
+                && b.lat + b.halfWidth >= -0.35
+            return ca != cb ? ca : a.dist < b.dist
+        }.prefix(8))
     }
 
     func snapshot() -> Snapshot {

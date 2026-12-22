@@ -4739,7 +4739,7 @@ final class WarningEngine: ObservableObject {
         // 無新資料逾 500ms 下一幀自動恢復排程。雲端
         // 距離場聚類進警告（幀齡 ≤350ms），publish 誠實標示。
         if snap.depthOn, depth.isReady,
-           !CloudGaussianClient.shared.isHealthy {
+           !CloudGaussianClient.shared.warningStatus().active {
             scheduleDepthIfDue(
                 buffer: buffer, now: captureNow,
                 scale: snap.scale,
@@ -7157,9 +7157,9 @@ final class WarningEngine: ObservableObject {
             for (i, co) in CloudGaussianClient.shared
                 .warningObstacles().enumerated() {
                 let inCorridor = co.lat - co.halfWidth
-                        <= GroundGeometry.corridorHalfWidthM
+                        <= GroundGeometry.corridorHalfWidthM + 0.05
                     && co.lat + co.halfWidth
-                        >= -GroundGeometry.corridorHalfWidthM
+                        >= -GroundGeometry.corridorHalfWidthM - 0.05
                 let bearing = atan2(co.lat, co.dist)
                     * 180 / .pi
                 let level = Self.coldLevel(
