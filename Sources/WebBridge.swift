@@ -77,7 +77,7 @@ import Foundation
 struct WebUIPayload: Encodable {
     /// BEV 鳥瞰圖參數（rangeM/corridorHalfM 對齊 bridge.js 與 ContentView）。
     struct BEV: Encodable {
-        var rangeM: Double = 6.0
+        var rangeM: Double = 5.0
         var corridorHalfM: Double = GroundGeometry.corridorHalfWidthM
         var hfovDeg: Double
         var blindZoneM: Double
@@ -484,8 +484,8 @@ extension WarningEngine {
             var left: [[Double]] = []
             var right: [[Double]] = []
             var d = 0.2
-            while d <= 6.0 + 0.001 {
-                let dist = min(d, 6.0)
+            while d <= 5.0 + 0.001 {
+                let dist = min(d, 5.0)
                 guard let range = geo.visibleLatRangeM(
                     atForwardM: dist, tiltDeg: tiltDeg,
                     rollDeg: rollDeg) else {

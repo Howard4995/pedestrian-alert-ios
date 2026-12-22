@@ -1523,7 +1523,7 @@ private final class PiPVideoCallViewController:
 }
 
 /// PiP 雷達圖（BEV）：淺色底、自己在下方、障礙物 3D 正方體
-/// （邊長 = 實測 widthM）、角度左上角數字、距離圈 3/6m。
+/// （邊長 = 實測 widthM）、角度左上角數字、距離圈 1–5m。
 /// stale/未運行時灰化並明示，不假綠、不畫殘留障礙冒充即時。
 private final class PiPRadarView: UIView {
     var state = PiPRadarState() { didSet { setNeedsDisplay() } }
@@ -1540,11 +1540,11 @@ private final class PiPRadarView: UIView {
         guard let ctx = UIGraphicsGetCurrentContext() else { return }
         let w = bounds.width, h = bounds.height
         guard w > 40, h > 40 else { return }
-        let rangeM = 6.0
+        let rangeM = 5.0
         let egoX = w / 2, egoY = h - 28
         // 橫式窗：上方小字橫幅約 40pt，遠端正方體需
         // 向上留頭部空間，比例以高度為準不溢出橫幅。
-        let scale = min(w / 10.5, max(0, h - 150) / rangeM)
+        let scale = min(w / 8.75, max(0, h - 150) / rangeM)
         guard scale > 0 else { return }
         // 淺色底
         ctx.setFillColor(UIColor(red: 0.914, green: 0.922, blue: 0.933, alpha: 1).cgColor)
@@ -1559,7 +1559,7 @@ private final class PiPRadarView: UIView {
         // 距離圈
         ctx.setStrokeColor(UIColor(red: 0.31, green: 0.37, blue: 0.43, alpha: 0.7).cgColor)
         ctx.setLineWidth(1.4)
-        for d in [3.0, 6.0] {
+        for d in [1.0, 2.0, 3.0, 4.0, 5.0] {
             ctx.addArc(center: CGPoint(x: egoX, y: egoY), radius: d * scale,
                        startAngle: .pi, endAngle: 2 * .pi, clockwise: false)
             ctx.strokePath()

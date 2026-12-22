@@ -86,7 +86,15 @@
   var lastFpsChipHtml = "";
 
   /* ---------- BEV 鳥瞰圖（移植網頁版 drawBev，資料來自原生） ---------- */
-  var BEV_RANGE = 6;
+  var BEV_RANGE = 5;
+  /* 雷達顯示範圍 5m（Howard 2026-12-23，不要 10m 視角）：
+     原生 payload rangeM 與此對齊；舊殼仍送 6 時熱更新 JS
+     封頂 5，5m 外（含雲端柵格 5–10m）一律裁切不顯示，
+     近距比例放大。警告/綠燈判定距離不隨顯示範圍縮小。 */
+  function bevRangeOf(p) {
+    var raw = (p.bev && isNum(p.bev.rangeM)) ? p.bev.rangeM : BEV_RANGE;
+    return Math.min(raw, BEV_RANGE);
+  }
   /* 走廊總寬 60cm（Howard 2026-12-20）：半寬 0.3m。舊殼
      payload 仍送 ±0.6，熱更新先把藍帶封頂 60cm；原生提示
      判定同步改 ±0.3 須簽 v1.28，舊殼期間提示仍較早觸發，
@@ -161,7 +169,7 @@
       p.gyroReady === true &&
       isNum(p.fps) && p.fps >= 3 &&
       isNum(p.blindZoneM) && p.blindZoneM > 0 && p.blindZoneM <= 1.2 &&
-      isNum(p.tiltDeg) && p.tiltDeg >= 50 && p.tiltDeg <= 90 && p.tiltValid === true && isNum(p.rollDeg) && Math.abs(p.rollDeg) <= 25 && !!nativeVisiblePolygon(p,(p.bev&&isNum(p.bev.rangeM))?p.bev.rangeM:BEV_RANGE) && !nativeVisiblePolygon(p,(p.bev&&isNum(p.bev.rangeM))?p.bev.rangeM:BEV_RANGE).invalid &&
+      isNum(p.tiltDeg) && p.tiltDeg >= 50 && p.tiltDeg <= 90 && p.tiltValid === true && isNum(p.rollDeg) && Math.abs(p.rollDeg) <= 25 && !!nativeVisiblePolygon(p,bevRangeOf(p)) && !nativeVisiblePolygon(p,bevRangeOf(p)).invalid &&
       s.depthOn === true && p.depthReady === true &&
       depthFreshEffective(p) && calibrationOk(p) &&
       s.soundOn === true && p.soundReady === true &&
@@ -355,6 +363,10 @@
     var sinRoll = Math.sin(p.rollDeg * Math.PI / 180);
     var coef = Math.sqrt(aMax * aMax + bMax * bMax * sinRoll * sinRoll);
     var rows = poly.length / 2, prevDist = null;
+    /* 顯示範圍 5m：舊殼多邊形掃到 6m 時驗證照舊全列，
+       回傳環裁切到 rangeM 內（子集宣稱，不擴大覆蓋）；
+       超出舊上限 6m 仍整區不宣稱。 */
+    var clipLeft = [], clipRight = [];
     var nearD = null, nearLeft = null, nearRight = null;
     for (var i = 0; i < rows; i++) {
       var lp = poly[i], rp = poly[poly.length - 1 - i];
@@ -368,7 +380,7 @@
          重複列＝退化環，皆不宣稱。dist 不出雷達範圍、前緣
          不近於首列 0.2m（容差至 0.19）。 */
       if (Math.abs(rp[1] - dist) > 0.01 ||
-          dist < 0.19 || dist > rangeM + 0.01 ||
+          dist < 0.19 || dist > Math.max(rangeM, 6) + 0.01 ||
           (prevDist != null &&
            (dist - prevDist < 0.1 || dist - prevDist > 0.3)) ||
           !(lp[0] < rp[0])) return invalid;
@@ -377,14 +389,19 @@
           Math.abs(rp[0]) > 1.45 * coef * reach + 0.05 ||
           rp[0] - lp[0] > 2.3 * coef * reach + 0.05) return invalid;
       if (i === 0) { nearD = dist; nearLeft = lp[0]; nearRight = rp[0]; }
+      if (dist <= rangeM + 0.01) {
+        clipLeft.push(lp); clipRight.push(rp);
+      }
       prevDist = dist;
     }
     /* 面積與繞向：左近→遠＋右遠→近的鞋帶和恆負；面積近零
        （全程髮絲寬）是退化宣稱。合法掃描最小面積約 0.73m²，
        門檻 0.05m² 只擋退化，不誤殺窄視野。 */
+    if (clipLeft.length < 2) return invalid;
+    var ring = clipLeft.concat(clipRight.slice().reverse());
     var area2 = 0;
-    for (var j = 0; j < poly.length; j++) {
-      var cur = poly[j], nxt = poly[(j + 1) % poly.length];
+    for (var j = 0; j < ring.length; j++) {
+      var cur = ring[j], nxt = ring[(j + 1) % ring.length];
       area2 += cur[0] * nxt[1] - nxt[0] * cur[1];
     }
     if (!(area2 < -0.1)) return invalid;
@@ -398,7 +415,7 @@
     if (nearD < p.blindZoneM - 0.35 || nearD > p.blindZoneM + 0.45 ||
         nearRight < -corridorHalf || nearLeft > corridorHalf)
       return invalid;
-    return { ring: poly, nearD: nearD,
+    return { ring: ring, nearD: nearD,
              left: [{ lat: nearLeft, dist: nearD }],
              right: [{ lat: nearRight, dist: nearD }] };
   }
@@ -677,11 +694,12 @@
     var cv = $("bev3d");
     var s = fitCanvas(cv), w = s.w, h = s.h;
     gl.viewport(0, 0, cv.width, cv.height);
-    var rangeM = (p.bev && isNum(p.bev.rangeM)) ? p.bev.rangeM : BEV_RANGE;
+    var rangeM = bevRangeOf(p);
     var corridorHalf = corridorHalfOf(p);  // 總寬 60cm 藍帶
     var ds = displayState(p);
-    /* 相機：自己後上方 10m，俯視前方 3D 空間 */
-    var eye = [0, 10.0, 2.8], center = [0, 0.2, -2.0];
+    /* 相機：自己後上方 5m，俯視前方 5m 3D 空間
+       （Howard 2026-12-23：視角 5M 不要 10M，近距放大） */
+    var eye = [0, 5.0, 2.8], center = [0, 0.2, -2.0];
     var mvp = matMul(
       matPerspective(55 * Math.PI / 180, w / Math.max(1, h), 0.1, 60),
       matLookAt(eye, center, [0, 1, 0]));
@@ -721,8 +739,8 @@
     if (ring) g.quad([-corridorHalf,0.025,0],[corridorHalf,0.025,0],
       [corridorHalf,0.025,-rangeM],[-corridorHalf,0.025,-rangeM],
       rgba("#9CC4E8", 0.55));
-    /* 距離圈 3/6m：3D 地面圓弧線 */
-    [3, 6].forEach(function (d) {
+    /* 距離圈 1–5m：3D 地面圓弧線（5m 範圍逐米精細） */
+    [1, 2, 3, 4, 5].forEach(function (d) {
       if (d > rangeM || !ring) return;
       var prev = null;
       for (var a = -70; a <= 70; a += 5) {
@@ -770,9 +788,15 @@
           var cells = gw * gh;
           if (bin.length === cells) {
             if (hbin && hbin.length !== cells) hbin = null;
+            /* 只計顯示範圍（<=rangeM=5m）內佔據格：柵格
+               5–10m 已裁切不顯示，不佔抽稀預算，近距更密。 */
             var occupied = 0;
-            for (var i0 = 0; i0 < cells; i0++)
-              if (bin.charCodeAt(i0)) occupied++;
+            for (var r0 = 0; r0 < gh; r0++) {
+              var d0 = gh * cell - (r0 + 0.5) * cell;
+              if (d0 > rangeM || d0 < 0.15) continue;
+              for (var c0 = 0; c0 < gw; c0++)
+                if (bin.charCodeAt(r0 * gw + c0)) occupied++;
+            }
             var keepMod = Math.max(1,
               Math.ceil(occupied / 2400));
             /* 高度色階（公尺 -> RGB） */
@@ -1013,7 +1037,7 @@
       ctx.fillRect(w - lw - 6, 8, lw, 20);
       ctx.fillStyle = "rgba(60,70,80,.95)";
       ctx.fillText(legend, w - lw, 18.5);
-      if (ring) [3, 6].forEach(function (d) {
+      if (ring) [1, 2, 3, 4, 5].forEach(function (d) {
         if (d > rangeM) return;
         var pt = project(0.15, 0, -d);
         if (pt) { ctx.font = "12px 'PingFang TC',sans-serif";
@@ -1126,7 +1150,7 @@
     var s = fitCanvas(bev), ctx = bctx, w = s.w, h = s.h;
     ctx.setTransform(s.dpr, 0, 0, s.dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
-    var rangeM = (p.bev && isNum(p.bev.rangeM)) ? p.bev.rangeM : BEV_RANGE;
+    var rangeM = bevRangeOf(p);
     var corridorHalf = corridorHalfOf(p);  // 總寬 60cm 藍帶
     var egoX = w / 2, egoY = h - 30;
     var scale = Math.min(w / 7.6, Math.max(0, h - 56) / (rangeM + 0.6));
@@ -1206,7 +1230,7 @@
       ctx.lineTo(egoX + lat * scale, egoY - R); ctx.stroke();
     });
     ctx.setLineDash([]);
-    [3, 6].forEach(function (d) {
+    [1, 2, 3, 4, 5].forEach(function (d) {
       if (d > rangeM) return;
       ctx.strokeStyle = "rgba(80,95,110,.70)"; ctx.lineWidth = 1.4;
       ctx.beginPath(); ctx.arc(egoX, egoY, d * scale, Math.PI, 2 * Math.PI);
@@ -1217,7 +1241,7 @@
       ctx.fillStyle = "rgba(50,62,74,.95)";
       ctx.font = "12px 'PingFang TC',sans-serif";
       ctx.textAlign = "left"; ctx.textBaseline = "middle";
-      if (visPoly) [3, 6].forEach(function (d) {
+      if (visPoly) [1, 2, 3, 4, 5].forEach(function (d) {
         if (d <= rangeM) ctx.fillText(d + "m", egoX + 6, egoY - d * scale);
       });
       /* 圖例：亮/黃/暗語意誠實標示，保守估計不冒充精確覆蓋 */
