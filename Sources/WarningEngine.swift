@@ -1467,6 +1467,15 @@ final class WarningEngine: ObservableObject {
     nonisolated(unsafe) private var lastYawSampleDeg: Double?
     nonisolated(unsafe) private var lastGyroPublishUptime: TimeInterval = -.infinity
     nonisolated(unsafe) private var lastGyroPublishTilt: Double = .nan
+    /// 雲端送幀用最新姿態/步速鏡像（motionLock 保護）：
+    /// lastGyroPublishTilt 是 10Hz 發布節流值，最舊 100ms，
+    /// 雲端投影用它牆面位置會抖；motionTiltDeg 每樣本更新。
+    /// cloudSpeedMps 由 speedFusion onEstimate（MainActor）
+    /// 寫入，handleFrame 以新鮮度（4s，同 displayWalkSpeed
+    /// 窗）判定，過期不送不假造。
+    nonisolated(unsafe) private var motionTiltDeg: Double = .nan
+    nonisolated(unsafe) private var cloudSpeedMps: Double?
+    nonisolated(unsafe) private var cloudSpeedUptime: TimeInterval = -.infinity
     /// 陀螺儀專屬佇列（serial）：handler 只寫樣本環/lock
     /// 狀態，Published 更新節流後派回主執行緒。
     private let motionQueue: OperationQueue = {
@@ -1856,6 +1865,11 @@ final class WarningEngine: ObservableObject {
             self.speedWarningMps = estimate?.warningSpeedMps
             self.speedEstimateUptime =
                 estimate?.updatedUptime ?? -1e9
+            self.motionLock.lock()
+            self.cloudSpeedMps = estimate?.speedMps
+            self.cloudSpeedUptime =
+                estimate?.updatedUptime ?? -.infinity
+            self.motionLock.unlock()
             // 輕量刷新快照 walk，不走 saveSettings
             // （不可 bump generation/清 tracking）。
             self.refreshSettingsSnapshot()
@@ -2414,6 +2428,9 @@ final class WarningEngine: ObservableObject {
         lastYawSampleDeg = nil
         lastGyroPublishUptime = -.infinity
         lastGyroPublishTilt = .nan
+        motionTiltDeg = .nan
+        cloudSpeedMps = nil
+        cloudSpeedUptime = -.infinity
         motionLock.unlock()
         tiltDeg = 0
         rollDeg = 0
@@ -4243,6 +4260,7 @@ final class WarningEngine: ObservableObject {
             guard motionGeneration == self.motionSessionGeneration
             else { self.motionLock.unlock(); return }
             self.lastMotionAtUptime = uptime
+            self.motionTiltDeg = tilt
             if yaw.isFinite {
                 if let lastYaw = self.lastYawSampleDeg {
                     var dy = yaw - lastYaw
@@ -4330,7 +4348,12 @@ final class WarningEngine: ObservableObject {
         // mailbox=1 丟新幀；警告決策仍全本地。
         if CloudGaussianClient.shared.enabled {
             motionLock.lock()
-            let cloudTilt = lastGyroPublishTilt
+            let cloudTilt = motionTiltDeg
+            let cloudYaw = motionYawDeg
+            let cloudSpeed = (cloudSpeedMps != nil
+                && ProcessInfo.processInfo.systemUptime
+                    - cloudSpeedUptime <= 4.0)
+                ? cloudSpeedMps : nil
             motionLock.unlock()
             let bh = Double(CVPixelBufferGetHeight(buffer))
             let fov = UserDefaults.standard.double(
@@ -4339,10 +4362,12 @@ final class WarningEngine: ObservableObject {
                 (fov > 10 ? fov : 60) * Double.pi / 360)
             CloudGaussianClient.shared.submit(
                 buffer: buffer,
-                tiltDeg: cloudTilt.isFinite ? cloudTilt : 60,
+                appTiltDeg: cloudTilt.isFinite ? cloudTilt : 60,
                 phoneHeightM: UserDefaults.standard.object(
                     forKey: "phoneHeightM") as? Double ?? 1.10,
-                focalPx: focal)
+                focalPx: focal,
+                headingDeg: cloudYaw,
+                speedMps: cloudSpeed)
         }
         let stamp = FrameStamp(
             ptsSeconds: ptsSec,

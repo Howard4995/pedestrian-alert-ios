@@ -2106,6 +2106,18 @@ final class CameraSession: NSObject {
             if device.activeFormat.isVideoHDRSupported {
                 device.isVideoHDREnabled = false
             }
+            // 鎖 30fps：未鎖時低光自動降幀率（曝光拉長），
+            // 偵測/雲端 slot 排程被拖低且抖動；Howard 目標
+            // 固定 30 不降速。format 不支援 30 時不硬設。
+            let supports30 = device.activeFormat
+                .videoSupportedFrameRateRanges.contains {
+                    $0.minFrameRate <= 30 && $0.maxFrameRate >= 30
+                }
+            if supports30 {
+                let fd = CMTime(value: 1, timescale: 30)
+                device.activeVideoMinFrameDuration = fd
+                device.activeVideoMaxFrameDuration = fd
+            }
             device.unlockForConfiguration()
         } catch {
             return rollbackAndFail(

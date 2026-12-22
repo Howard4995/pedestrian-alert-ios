@@ -39,6 +39,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     private var lastGridUptime: TimeInterval = 0
     private var reconnectAt: TimeInterval = 0
     private let ci = CIContext(options: [.useSoftwareRenderer: false])
+    private let rgbSpace = CGColorSpaceCreateDeviceRGB()
     private let queue = DispatchQueue(label: "cloud-gaussian",
                                       qos: .userInitiated)
 
@@ -271,8 +272,18 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     ///    flush 完成，吞吐被上行頻寬/RTT 鎖死），編碼完成
     ///    交給 WS 即釋放 mailbox，不等傳送完成。在途上限
     ///    2 幀封頂幀齡，滿了丟新幀不排隊。
-    func submit(buffer: CVPixelBuffer, tiltDeg: Double,
-                phoneHeightM: Double, focalPx: Double) {
+    /// appTiltDeg 為 App 定義（90=手機直立、光軸水平）；
+    /// 伺服器 tilt_deg 定義相反（光軸俯角：0=平視、
+    /// 90=朝正下方），送出時轉 90-appTilt。舊版直接送
+    /// App tilt，伺服器把直立當朝下投影，牆面被地面
+    /// 過濾吃掉（P0）。headingDeg 為 attitude yaw（原點
+    /// 任意、右轉為正，伺服器融合只用差值）；speedMps
+    /// 為融合量測步速，未量測/過期傳 nil 不送（伺服器
+    /// 無 speed 不做前進補償，不假造）。
+    func submit(buffer: CVPixelBuffer, appTiltDeg: Double,
+                phoneHeightM: Double, focalPx: Double,
+                headingDeg: Double? = nil,
+                speedMps: Double? = nil) {
         guard enabled else { return }
         let captureMs = Int64(Date().timeIntervalSince1970 * 1000)
         // 入口同步擋：編碼忙碌直接丟新幀，不進佇列排隊。
@@ -302,7 +313,12 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                 + 1.0 / 30.0
             self.seq += 1
             let seq = self.seq
-            let scale: CGFloat = 0.75
+            // 450x800：深度模型 squash 768x768，上行解析度
+            // 超過此對距離場形體收益小；位元組較 540x960
+            // 再降約 35%，30fps 上行約 7Mbps 內，伺服器
+            // JPEG 解碼亦同步變輕（實收 19 的主因是上行
+            // 位元組+序列化，非相機）。
+            let scale: CGFloat = 0.625
             let w = Int((CGFloat(CVPixelBufferGetWidth(buffer))
                 * scale).rounded())
             let h = Int((CGFloat(CVPixelBufferGetHeight(buffer))
@@ -312,19 +328,34 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                     scaleX: scale, y: scale))
             guard let jpeg = self.ci.jpegRepresentation(
                     of: img,
-                    colorSpace: CGColorSpaceCreateDeviceRGB(),
+                    colorSpace: self.rgbSpace,
                     options: [kCGImageDestinationLossyCompressionQuality
-                              as CIImageRepresentationOption: 0.42])
+                              as CIImageRepresentationOption: 0.40])
             else { release(); return }
-            let meta: [String: Any] = [
+            var meta: [String: Any] = [
                 "proto": 2,
                 "seq": seq,
                 "capture_pts_ms": captureMs,
-                "tilt_deg": min(90, max(0, tiltDeg)),
+                // 統一 tilt=光軸俯角（伺服器定義）
+                "tilt_deg": min(90, max(0, 90 - appTiltDeg)),
                 "phone_height_m": phoneHeightM,
+                // 方形像素+等比縮放，fx=fy；分開送讓伺服器
+                // 對 squash 後深度圖以 fx*(dw/w)、fy*(dh/h)
+                // 分別換算（舊版單一 f 套兩軸，fy 差 1.78x）
                 "focal_px": focalPx * Double(scale),
+                "focal_px_x": focalPx * Double(scale),
+                "focal_px_y": focalPx * Double(scale),
                 "width": w, "height": h,
             ]
+            if let headingDeg, headingDeg.isFinite {
+                var hd = headingDeg.truncatingRemainder(
+                    dividingBy: 360)
+                if hd < 0 { hd += 360 }
+                meta["heading_deg"] = hd
+            }
+            if let speedMps, speedMps.isFinite {
+                meta["speed_mps"] = min(max(speedMps, 0), 6)
+            }
             guard let metaData = try? JSONSerialization.data(
                     withJSONObject: meta) else {
                 release(); return
