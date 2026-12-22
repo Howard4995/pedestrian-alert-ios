@@ -697,11 +697,14 @@
     var rangeM = bevRangeOf(p);
     var corridorHalf = corridorHalfOf(p);  // 總寬 60cm 藍帶
     var ds = displayState(p);
-    /* 相機：自己後上方 5m，俯視前方 5m 3D 空間
-       （Howard 2026-12-23：視角 5M 不要 10M，近距放大） */
-    var eye = [0, 5.0, 2.8], center = [0, 0.2, -2.0];
+    /* 相機：自己後上方，俯視前方 5m 3D 空間（Howard：
+       視角 5M 不要 10M）。v1.60 空間比例校正：眼高
+       5.0->4.2、後退 2.8->3.2、fov 55->52，地面距離
+       在畫面展開更均勻（0m 約 71% 高、5m 約 24%），
+       近大遠小由真透視投影決定，障礙/點雲/網格同源。 */
+    var eye = [0, 4.2, 3.2], center = [0, 0, -1.6];
     var mvp = matMul(
-      matPerspective(55 * Math.PI / 180, w / Math.max(1, h), 0.1, 60),
+      matPerspective(52 * Math.PI / 180, w / Math.max(1, h), 0.1, 60),
       matLookAt(eye, center, [0, 1, 0]));
     function project(x, y, z) {
       var cx = mvp[0]*x + mvp[4]*y + mvp[8]*z + mvp[12];
@@ -739,6 +742,35 @@
     if (ring) g.quad([-corridorHalf,0.025,0],[corridorHalf,0.025,0],
       [corridorHalf,0.025,-rangeM],[-corridorHalf,0.025,-rangeM],
       rgba("#9CC4E8", 0.55));
+    /* 地面比例網格（v1.60）：0.5m 交替色帶 + 縱線每
+       0.5m（x -2..2）+ 橫線每 0.5m，1m 主線加深。
+       距離一眼可讀：數格子即公尺，不靠猜透視。 */
+    if (ring) {
+      for (var bd = 0; bd < rangeM; bd += 0.5) {
+        if (Math.round(bd * 2) % 2 === 0) continue;
+        g.quad([-2.5, 0.028, -bd], [2.5, 0.028, -bd],
+               [2.5, 0.028, -Math.min(rangeM, bd + 0.5)],
+               [-2.5, 0.028, -Math.min(rangeM, bd + 0.5)],
+               rgba("#C9D4DE", 0.35));
+      }
+      for (var gx = -2; gx <= 2.001; gx += 0.5) {
+        var majorX = Math.abs(gx % 1) < 0.01;
+        lines.quad([gx - 0.008, 0.032, 0], [gx + 0.008, 0.032, 0],
+                   [gx + 0.008, 0.032, -rangeM],
+                   [gx - 0.008, 0.032, -rangeM],
+                   rgba(majorX ? "#7E8FA0" : "#A9B8C6",
+                        majorX ? 0.75 : 0.45));
+      }
+      for (var gd = 0.5; gd <= rangeM + 0.001; gd += 0.5) {
+        var majorD = Math.abs(gd % 1) < 0.01;
+        lines.quad([-2.5, 0.032, -gd - 0.008],
+                   [2.5, 0.032, -gd - 0.008],
+                   [2.5, 0.032, -gd + 0.008],
+                   [-2.5, 0.032, -gd + 0.008],
+                   rgba(majorD ? "#64798C" : "#A9B8C6",
+                        majorD ? 0.9 : 0.45));
+      }
+    }
     /* 距離圈 1–5m：3D 地面圓弧線（5m 範圍逐米精細） */
     [1, 2, 3, 4, 5].forEach(function (d) {
       if (d > rangeM || !ring) return;
@@ -1049,10 +1081,20 @@
       ctx.fillText(legend, w - lw, 18.5);
       if (ring) [1, 2, 3, 4, 5].forEach(function (d) {
         if (d > rangeM) return;
-        var pt = project(0.15, 0, -d);
-        if (pt) { ctx.font = "12px 'PingFang TC',sans-serif";
-          ctx.fillStyle = "rgba(50,62,74,.95)";
-          ctx.fillText(d + "m", pt[0], pt[1]); }
+        /* 距離標示左右兩側 + 白描邊，任何位置一眼對照
+           網格/距離圈讀出公尺（v1.60 空間比例） */
+        [-1.15, 1.15].forEach(function (lx) {
+          var pt = project(lx, 0, -d);
+          if (!pt) return;
+          ctx.font = "700 13px 'PingFang TC',sans-serif";
+          ctx.textAlign = "center";
+          ctx.lineWidth = 3;
+          ctx.strokeStyle = "rgba(255,255,255,.9)";
+          ctx.strokeText(d + "m", pt[0], pt[1]);
+          ctx.fillStyle = "rgba(35,48,62,.98)";
+          ctx.fillText(d + "m", pt[0], pt[1]);
+          ctx.textAlign = "left";
+        });
       });
       if (ring && vis.nearD > 0.3 && isNum(p.blindZoneM)) {
         var bp = project(0.55, 0, -Math.max(0.4, vis.nearD));
