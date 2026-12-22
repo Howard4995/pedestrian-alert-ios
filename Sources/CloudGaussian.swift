@@ -26,6 +26,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     private var session: URLSession?
     private var seq: UInt64 = 0
     private var sending = false
+    private var submitBusy = false   // lock 保護，入口同步擋
     private var lastSendUptime: TimeInterval = 0
     private var recvTimes: [TimeInterval] = []
     private var lastGridUptime: TimeInterval = 0
@@ -53,6 +54,18 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                 forKey: "cloudGaussianToken") ?? "" }
         set { UserDefaults.standard.set(
                 newValue, forKey: "cloudGaussianToken") }
+    }
+
+    /// 雲端健康：已開啟、已連線、且最近一張距離場
+    /// 在 500ms 內到達。本地深度停跑只認這個狀態；
+    /// 斷線/無新資料超過 500ms 即不健康，本地深度
+    /// 下一幀自動恢復（不補幀、不假裝雲端還在）。
+    var isHealthy: Bool {
+        guard enabled else { return false }
+        lock.lock(); defer { lock.unlock() }
+        return snap.connected
+            && ProcessInfo.processInfo.systemUptime
+                - lastGridUptime <= 0.5
     }
 
     func snapshot() -> Snapshot {
@@ -211,8 +224,20 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     func submit(buffer: CVPixelBuffer, tiltDeg: Double,
                 phoneHeightM: Double, focalPx: Double) {
         guard enabled else { return }
+        // 入口同步擋：編碼/傳送忙碌直接丟新幀，不進
+        // 佇列排隊（舊版 queue.async 無條件排入，60fps
+        // 下佇列會累積舊幀、幀齡越送越舊）。
+        lock.lock()
+        if submitBusy { lock.unlock(); return }
+        submitBusy = true
+        lock.unlock()
         queue.async { [weak self] in
             guard let self else { return }
+            defer {
+                self.lock.lock()
+                self.submitBusy = false
+                self.lock.unlock()
+            }
             self.ensureConnected()
             guard let t = self.task, !self.sending else { return }
             let now = ProcessInfo.processInfo.systemUptime
@@ -228,7 +253,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                     of: img,
                     colorSpace: CGColorSpaceCreateDeviceRGB(),
                     options: [kCGImageDestinationLossyCompressionQuality
-                              as CIImageRepresentationOption: 0.6])
+                              as CIImageRepresentationOption: 0.5])
             else { self.sending = false; return }
             let meta: [String: Any] = [
                 "seq": seq,

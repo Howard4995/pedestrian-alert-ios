@@ -4704,7 +4704,12 @@ final class WarningEngine: ObservableObject {
                 || abs(snap.tilt - depthPose.tiltDeg) > 6
                 || abs(snap.roll - depthPose.rollDeg) > 6
         }()
-        if snap.depthOn, depth.isReady {
+        // 雲端輔助健康（連線＋距離場 500ms 內）時本地
+        // 深度停跑（Howard 指令）：模型保留載入，斷線/
+        // 無新資料逾 500ms 下一幀自動恢復排程。雲端
+        // 距離場仍只顯示、未進警告，publish 誠實降級。
+        if snap.depthOn, depth.isReady,
+           !CloudGaussianClient.shared.isHealthy {
             scheduleDepthIfDue(
                 buffer: buffer, now: captureNow,
                 scale: snap.scale,
@@ -7831,8 +7836,13 @@ final class WarningEngine: ObservableObject {
             degraded.append("深度模型未載入，未知障礙層停用")
             directionBlocked.append("深度模型未載入")
         } else if depthOn, !depthFreshNow {
-            degraded.append("深度資料更新中，未知障礙層未確認")
-            directionBlocked.append("深度資料未更新")
+            if CloudGaussianClient.shared.isHealthy {
+                degraded.append("本地深度停跑（雲端接管，距離場僅顯示未進警告）")
+                directionBlocked.append("本地深度停跑（雲端接管）")
+            } else {
+                degraded.append("深度資料更新中，未知障礙層未確認")
+                directionBlocked.append("深度資料未更新")
+            }
         } else if depthOn, !depthScanEvaluable || !depthScanned {
             // 有新鮮圖但未掃描/unevaluable（P0-3/4）：
             // 未知層等於沒看過，不可綠、不可給方向。

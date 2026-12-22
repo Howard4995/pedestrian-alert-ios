@@ -2181,6 +2181,26 @@ final class CameraSession: NSObject {
         }
         session.commitConfiguration()
 
+        // 雲端輔助開啟時相機鎖 60fps（真 60 送幀，Howard
+        // 指令不補幀）：commit 後 activeFormat 已定版，
+        // 格式支援 ≥60 才套；不支援就維持系統幀率，
+        // 雲端實收 fps 誠實顯示。本地偵測閘門仍 30fps，
+        // 多出的幀只供雲端送幀與預覽。
+        if UserDefaults.standard.bool(
+                forKey: "cloudGaussianEnabled"),
+           device.activeFormat.videoSupportedFrameRateRanges
+                .contains(where: { $0.maxFrameRate >= 59.5 }) {
+            do {
+                try device.lockForConfiguration()
+                let d = CMTime(value: 1, timescale: 60)
+                device.activeVideoMinFrameDuration = d
+                device.activeVideoMaxFrameDuration = d
+                device.unlockForConfiguration()
+            } catch {
+                // 鎖定失敗不擋組裝：幀率誠實顯示即可。
+            }
+        }
+
         guard session.inputs.count == 1,
               (session.inputs.first as? AVCaptureDeviceInput)?.device.uniqueID
                 == device.uniqueID,
@@ -2234,7 +2254,21 @@ final class CameraSession: NSObject {
         else { return false }
         let appliedFormat = (output.videoSettings[
             kCVPixelBufferPixelFormatTypeKey as String] as? NSNumber)?.uint32Value
-        return appliedFormat == kCVPixelFormatType_32BGRA
+        guard appliedFormat == kCVPixelFormatType_32BGRA
+        else { return false }
+        // 雲端開啟且格式支援 60 時，幀率被系統重置回
+        // 30 視為組裝失效、拆組重套（否則雲端永遠 29）。
+        if UserDefaults.standard.bool(
+                forKey: "cloudGaussianEnabled"),
+           input.device.activeFormat
+                .videoSupportedFrameRateRanges
+                .contains(where: { $0.maxFrameRate >= 59.5 }),
+           abs(CMTimeGetSeconds(
+                input.device.activeVideoMinFrameDuration)
+                - 1.0 / 60) > 0.001 {
+            return false
+        }
+        return true
     }
 
     /// FOV 驗證（queue）：裝置身分、變焦 1.0、防手震
