@@ -41,7 +41,6 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     private var lastGridUptime: TimeInterval = 0
     // 警告用原始距離柵格（lock 保護）：與顯示 base64 同源
     // 同幀，不另解碼。captureMs 為手機時鐘幀齡基準。
-    private var lastDisplaySeq: Int64 = -1
     private var warnGrid: Data? = nil
     private var warnCaptureMs: Int64 = 0
     private var reconnectAt: TimeInterval = 0
@@ -214,27 +213,6 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             if s.connected { s.status = "雲端無新資料（本地）" }
         }
         snap = s
-        return s
-    }
-
-    /// 顯示快照（效能）：柵格 base64 約 107KB，同 seq
-    /// 不重送（30Hz payload 只帶 seq，JS 沿用快取點雲），
-    /// 新幀才送。柵格 stale 移除時 gridCleared=true 明示
-    /// JS 清除，不靠缺欄猜。主執行緒 JSON/JS parse 大幅降載。
-    func displaySnapshot() -> Snapshot {
-        var s = snapshot()
-        lock.lock(); defer { lock.unlock() }
-        if s.gridB64 != nil {
-            if s.gridSeq == lastDisplaySeq {
-                s.gridB64 = nil
-                s.heightB64 = nil
-            } else {
-                lastDisplaySeq = s.gridSeq
-            }
-        } else {
-            lastDisplaySeq = -1
-            s.gridCleared = true
-        }
         return s
     }
 

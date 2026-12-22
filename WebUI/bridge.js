@@ -801,11 +801,9 @@
     var cloudPts = null, cloudKey = null;
     if (p.cloudGridCleared) {
       cloudPtCache = { key: null, data: null, uploaded: null };
-    } else if (!p.cloudGridB64 && cloudPtCache.data &&
-               isNum(p.cloudGridSeq) &&
-               cloudPtCache.key &&
-               cloudPtCache.key.indexOf("s" + p.cloudGridSeq + "|") === 0) {
-      /* 原生只送變化幀柵格（效能），同 seq 沿用快取點雲 */
+    } else if (!p.cloudGridB64 && cloudPtCache.data) {
+      /* 原生顯示柵格 15Hz delta（效能），無新柵格沿用
+         快取點雲；cleared 才清（上方），不閃爍不卡。 */
       cloudPts = cloudPtCache.data;
       cloudKey = cloudPtCache.key;
     }

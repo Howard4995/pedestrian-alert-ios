@@ -515,7 +515,7 @@ extension WarningEngine {
             }) else { return nil }
             return ring
         }()
-        let cloudSnap = CloudGaussianClient.shared.displaySnapshot()
+        let cloudSnap = CloudGaussianClient.shared.snapshot()
         return WebUIPayload(
             // JS schema 上限 86400000：超齡狀態夾上限仍是 stale，
             // 不可因年齡欄位本身超限整包被打回、ack 停擺。
@@ -570,7 +570,7 @@ extension WarningEngine {
             cloudFps: clampFin(cloudSnap.recvFps, 0, 240, 1),
             cloudAgeMs: cloudSnap.ageMs,
             cloudStatus: cloudSnap.status,
-            cloudGridCleared: cloudSnap.gridCleared,
+            cloudGridCleared: cloudSnap.gridB64 == nil,
             wakeLockHeld: wakeLockHeld,
             geometryCalibrated: geometryCalibrated,
             // 深度校準送有效值（綁模型版本），非原始宣稱旗標：
@@ -733,6 +733,8 @@ struct WebUIView: UIViewRepresentable {
         /// 以下時刻全為單調時鐘 systemUptime（秒）：牆鐘跳變
         /// （NTP/手動改時間）不影響凍結/ready/節流判定。
         private var lastSentAt: TimeInterval = -.infinity
+        private var lastSentCloudGridSeq: Int64?
+        private var lastSentCloudGridAt: TimeInterval = -.infinity
         private var seq = 0
         private var engineCancellable: AnyCancellable?
         private var jsReady = false
@@ -2306,6 +2308,11 @@ struct WebUIView: UIViewRepresentable {
             // 去重失效、靜止畫面也 10Hz 重送；depthFresh 翻轉
             // 仍改指紋即時推送，圖齡顯示靠 0.25 秒心跳更新。
             fingerprintPayload.depthAgeMs = nil
+            // 雲端柵格 base64 約 107KB 不入指紋（只留
+            // cloudGridSeq 判變化），否則每包主執行緒
+            // JSON 編碼兩次大字串，手機卡頓主因之一。
+            fingerprintPayload.cloudGridB64 = nil
+            fingerprintPayload.cloudHeightB64 = nil
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
             guard let fpData = try? encoder.encode(fingerprintPayload),
@@ -2330,6 +2337,19 @@ struct WebUIView: UIViewRepresentable {
             // eval 未回呼上限：JS 卡住時不無界累積推送，凍結偵測
             // 以最舊未回呼為準照常觸發；danger 仍可送。
             if evalPending.count >= 90, !danger { return }
+            // 柵格 delta：同 cloudGridSeq 已送過且非 force
+            // （JS 重載 force 必帶全柵格）就 strip，JS 沿用
+            // 快取點雲；實際送出才更新 lastSentCloudGridSeq，
+            // 節流/去重 early-return 不消耗新幀。
+            // 顯示柵格 15Hz 足夠（警告走原生全速柵格）：
+            // 距上次送柵格 <66ms 直接 strip，JS 沿用快取
+            // 點雲，payload 從 ~107KB 降到小包，手機不卡。
+            if !force, payload.cloudGridB64 != nil,
+               payload.cloudGridSeq == lastSentCloudGridSeq
+                || now - lastSentCloudGridAt < 0.066 {
+                payload.cloudGridB64 = nil
+                payload.cloudHeightB64 = nil
+            }
             seq += 1
             payload.seq = seq
             payload.gen = loadGeneration
@@ -2341,6 +2361,13 @@ struct WebUIView: UIViewRepresentable {
             lastSentSettingsOpen = payload.settingsOpen
             lastSentIsRunning = payload.isRunning
             lastSentAt = now
+            if payload.cloudGridB64 != nil {
+                lastSentCloudGridSeq = payload.cloudGridSeq
+                lastSentCloudGridAt = now
+            } else if payload.cloudGridCleared == true {
+                lastSentCloudGridSeq = nil
+                lastSentCloudGridAt = -.infinity
+            }
             pendingFingerprints[seq] = fingerprint
             if pendingFingerprints.count > 60 {
                 pendingFingerprints = pendingFingerprints
