@@ -493,7 +493,7 @@
      WebGL 不可用時退回 drawBev2D（舊 2D 路徑），不假裝 3D。 */
   var gl3d = null, gl3dFailed = false, glProg = null, glBuf = null;
   var glPtProg = null, glPtBuf = null;
-  var cloudPtCache = { key: null, data: null };
+  var cloudPtCache = { key: null, data: null, uploaded: null };
   function hexRGB(h) {
     return [parseInt(h.slice(1, 3), 16) / 255,
             parseInt(h.slice(3, 5), 16) / 255,
@@ -578,7 +578,7 @@
       var pfs = sh(gl.FRAGMENT_SHADER,
         "precision mediump float; varying vec4 vCol;" +
         "void main(){ float d=length(gl_PointCoord-vec2(0.5));" +
-        " float a=vCol.a*smoothstep(0.5,0.1,d);" +
+        " float a=vCol.a*smoothstep(0.5,0.22,d);" +
         " if(a<0.01) discard;" +
         " gl_FragColor=vec4(vCol.rgb,a); }");
       var pprog = gl.createProgram();
@@ -735,20 +735,31 @@
         prev = pt;
       }
     });
-    /* 雲端高斯真 3D 點雲層（距離柵格 100x100，0.1m/格，
-       x[-5,5) y[0,10) row0=遠）：每佔據格沿真高度
-       （proto2 高度柵格 code*0.02m，255>=5.1m）疊一柱
-       軟圓 splat 點，點大小依透視距離，顏色依距離
-       （近橘/中紫/遠藍）+ 高度提亮，半透明疊加。
-       高度未知（舊 server 無高度通道、或 code=0）用
-       示意高度且 alpha 減半，不冒充量測值。點數上限
-       抽稀（佔據格多時棋盤式跳格）不卡；同幀柵格
-       快取點陣列，雷達重繪不重算。僅顯示不進警告，
-       本地行人深度測試在其上；stale 原生移除。 */
-    var cloudPts = null;
+    /* 雲端高斯真 3D 點雲層：柵格尺寸/cell 以 header
+       為準（cloudGridW/H/cellM，舊殼缺欄退 100x100/0.1），
+       x[-gw*cell/2, +gw*cell/2)、y[0, gh*cell)、row0=遠，
+       伺服器柵格變細（例 200x200/0.05）自動適應。
+       每佔據格沿真高度（proto2 code*0.02m，255>=5.1m）
+       以 0.18m 步距疊密柱軟圓 splat，點大小依透視距離
+       且隨 cell 縮小，顏色高度色階分明（低青綠->綠->
+       黃->橘->高紫紅）再依距離淡化，半透明疊加。
+       高度未知（舊 server/code=0）示意高度 + alpha
+       減半 + 灰化，不冒充量測。點數上限 22000 抽稀，
+       同幀（cloudGridSeq）快取點陣列且 GPU buffer 只
+       在新幀上傳，雷達重繪不重算不重傳、不卡幀。
+       僅顯示不進警告；stale 原生移除。 */
+    var cloudPts = null, cloudKey = null;
     if (p.cloudGridB64) {
-      var cloudKey = p.cloudGridB64 + "|" +
-        (p.cloudHeightB64 || "") + "|" + rangeM;
+      var gw = isNum(p.cloudGridW) && p.cloudGridW > 0 ?
+        Math.floor(p.cloudGridW) : 100;
+      var gh = isNum(p.cloudGridH) && p.cloudGridH > 0 ?
+        Math.floor(p.cloudGridH) : 100;
+      var cell = isNum(p.cloudCellM) && p.cloudCellM >= 0.01 &&
+        p.cloudCellM <= 1 ? p.cloudCellM : 0.1;
+      cloudKey = (isNum(p.cloudGridSeq) ? "s" + p.cloudGridSeq :
+        "b" + p.cloudGridB64.length + "_" +
+        p.cloudGridB64.slice(0, 48)) +
+        "|" + gw + "x" + gh + "@" + cell + "|" + rangeM;
       if (cloudPtCache.key === cloudKey) {
         cloudPts = cloudPtCache.data;
       } else {
@@ -756,55 +767,83 @@
           var bin = atob(p.cloudGridB64);
           var hbin = p.cloudHeightB64 ?
             atob(p.cloudHeightB64) : null;
-          if (bin.length === 10000) {
-            if (hbin && hbin.length !== 10000) hbin = null;
+          var cells = gw * gh;
+          if (bin.length === cells) {
+            if (hbin && hbin.length !== cells) hbin = null;
             var occupied = 0;
-            for (var i0 = 0; i0 < 10000; i0++)
+            for (var i0 = 0; i0 < cells; i0++)
               if (bin.charCodeAt(i0)) occupied++;
             var keepMod = Math.max(1,
-              Math.ceil(occupied / 1300));
+              Math.ceil(occupied / 2400));
+            /* 高度色階（公尺 -> RGB） */
+            var ramp = [[0, 0.18, 0.62, 0.56],
+                        [0.5, 0.34, 0.72, 0.29],
+                        [1.0, 0.89, 0.79, 0.23],
+                        [1.7, 0.88, 0.47, 0.25],
+                        [2.5, 0.78, 0.29, 0.78]];
+            function heightColor(hgt) {
+              for (var k = 1; k < ramp.length; k++) {
+                if (hgt <= ramp[k][0] || k === ramp.length - 1) {
+                  var a = ramp[k - 1], b = ramp[k];
+                  var t = Math.max(0, Math.min(1,
+                    (hgt - a[0]) / (b[0] - a[0])));
+                  return [a[1] + (b[1] - a[1]) * t,
+                          a[2] + (b[2] - a[2]) * t,
+                          a[3] + (b[3] - a[3]) * t];
+                }
+              }
+              return [0.78, 0.29, 0.78];
+            }
             var pts = [];
-            for (var r = 99; r >= 0; r--) {  // 近到遠，截斷先丟遠處
-              var distC = 10 - (r + 0.5) * 0.1;
-              if (distC > rangeM || distC < 0.2) continue;
-              for (var c = 0; c < 100; c++) {
-                var code = bin.charCodeAt(r * 100 + c);
-                if (!code) continue;
+            var xMin = -gw * cell / 2, yMax = gh * cell;
+            for (var r = gh - 1; r >= 0; r--) {
+              var distC = yMax - (r + 0.5) * cell;
+              if (distC > rangeM || distC < 0.15) continue;
+              for (var c = 0; c < gw; c++) {
+                var idx = r * gw + c;
+                if (!bin.charCodeAt(idx)) continue;
                 if (keepMod > 1 && ((r * 3 + c) % keepMod)) continue;
-                var latC = -5 + (c + 0.5) * 0.1;
-                var hCode = hbin ?
-                  hbin.charCodeAt(r * 100 + c) : 0;
+                var latC = xMin + (c + 0.5) * cell;
+                var hCode = hbin ? hbin.charCodeAt(idx) : 0;
                 var known = hCode > 0;
                 var hgt = known ?
-                  Math.min(5.1, hCode >= 255 ? 5.1 : hCode * 0.02) :
+                  (hCode >= 255 ? 5.1 : hCode * 0.02) :
                   Math.max(0.5, Math.min(1.5, 1.65 - distC * 0.13));
-                /* 顏色：距離分段 + 高度提亮 */
-                var base = distC < 1.5 ? [0.88, 0.47, 0.25] :
-                  distC < 3 ? [0.48, 0.35, 0.78] : [0.29, 0.42, 0.78];
-                var lift = Math.min(0.38, hgt / 3 * 0.38);
-                var cr = base[0] + (1 - base[0]) * lift;
-                var cg = base[1] + (1 - base[1]) * lift;
-                var cb = base[2] + (1 - base[2]) * lift;
-                var alpha = (known ? 0.62 : 0.30) *
-                  Math.max(0.45, Math.min(1, 1.15 - distC / 12));
-                var size = 0.11 + 0.06 * Math.exp(-distC / 1.5);
-                /* 確定性抖動打破柵格規律（高斯點雲感） */
+                var col3 = heightColor(hgt);
+                /* 距離淡化：遠處降亮度/alpha，近處鮮明 */
+                var fade = Math.max(0.5,
+                  Math.min(1, 1.18 - distC / 11));
+                var cr = col3[0] * fade, cg = col3[1] * fade,
+                    cb = col3[2] * fade;
+                if (!known) {  // 未知高度灰化
+                  var grey = (cr + cg + cb) / 3;
+                  cr = cr * 0.45 + grey * 0.55;
+                  cg = cg * 0.45 + grey * 0.55;
+                  cb = cb * 0.45 + grey * 0.55;
+                }
+                var alpha = (known ? 0.78 : 0.34) *
+                  Math.max(0.5, Math.min(1, 1.15 - distC / 12));
+                var size = Math.max(0.065, cell * 1.15) +
+                  0.035 * Math.exp(-distC / 1.5);
                 var seed = Math.sin(r * 127.1 + c * 311.7) * 43758.5;
-                var jx = (seed - Math.floor(seed) - 0.5) * 0.06;
+                var jx = (seed - Math.floor(seed) - 0.5) * cell * 0.5;
                 var seed2 = Math.sin(r * 269.5 + c * 183.3) * 28001.8;
-                var jz = (seed2 - Math.floor(seed2) - 0.5) * 0.06;
-                var step = Math.max(0.26, hgt / 13);
-                for (var y = 0.13; y <= hgt + 0.01; y += step) {
-                  if (pts.length >= 8000 * 8) break;
+                var jz = (seed2 - Math.floor(seed2) - 0.5) * cell * 0.5;
+                var step = Math.max(0.18, hgt / 16);
+                for (var y = 0.09; y <= hgt + 0.01; y += step) {
+                  if (pts.length >= 22000 * 8) break;
+                  /* 柱內由下往上微提亮，形體層次分明 */
+                  var yl = 0.82 + 0.18 * Math.min(1, y / hgt);
                   pts.push(latC + jx, y, -distC + jz,
-                           cr, cg, cb, alpha, size);
+                           cr * yl, cg * yl, cb * yl, alpha, size);
                 }
               }
             }
             cloudPts = new Float32Array(pts);
           }
         } catch (e) { cloudPts = null; }
-        cloudPtCache = { key: cloudKey, data: cloudPts };
+        cloudPtCache = { key: cloudKey, data: cloudPts,
+                         uploaded: cloudPtCache.uploaded };
       }
     }
     /* 障礙物：路人用 3D 路人模型，其他用三軸薄盒
@@ -922,7 +961,10 @@
       gl.uniformMatrix4fv(glPtProg.uMVP, false, mvp);
       gl.uniform1f(glPtProg.uScale, cv.height * 0.96);
       gl.bindBuffer(gl.ARRAY_BUFFER, glPtBuf);
-      gl.bufferData(gl.ARRAY_BUFFER, cloudPts, gl.DYNAMIC_DRAW);
+      if (cloudPtCache.uploaded !== cloudKey) {
+        gl.bufferData(gl.ARRAY_BUFFER, cloudPts, gl.DYNAMIC_DRAW);
+        cloudPtCache.uploaded = cloudKey;
+      }
       var pstride = 8 * 4;
       gl.enableVertexAttribArray(glPtProg.aPos);
       gl.vertexAttribPointer(glPtProg.aPos, 3, gl.FLOAT,

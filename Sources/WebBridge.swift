@@ -194,6 +194,10 @@ struct WebUIPayload: Encodable {
     var depthFps: Double? = nil
     var cloudGridB64: String? = nil
     var cloudHeightB64: String? = nil
+    var cloudGridW: Int? = nil
+    var cloudGridH: Int? = nil
+    var cloudCellM: Double? = nil
+    var cloudGridSeq: Int64? = nil
     var cloudFps: Double? = nil
     var cloudAgeMs: Int? = nil
     var cloudStatus: String? = nil
@@ -231,7 +235,8 @@ extension WebUIPayload {
         case detectorReady, depthReady, gyroReady, soundReady
         case vibrationReady, muted, muteRemaining, settingsOpen
         case warnTargetId, nearestId, depthFresh, depthAgeMs, depthFps
-        case cloudGridB64, cloudHeightB64, cloudFps, cloudAgeMs, cloudStatus
+        case cloudGridB64, cloudHeightB64, cloudGridW, cloudGridH
+        case cloudCellM, cloudGridSeq, cloudFps, cloudAgeMs, cloudStatus
         case wakeLockHeld, geometryCalibrated, depthScaleCalibrated
         case walkSpeedMps, walkSpeedSource, effectiveWalkSpeedMps
         case settings, bev, obstacles, sideWalls
@@ -279,6 +284,10 @@ extension WebUIPayload {
         try c.encode(depthFps, forKey: .depthFps)
         try c.encode(cloudGridB64, forKey: .cloudGridB64)
         try c.encode(cloudHeightB64, forKey: .cloudHeightB64)
+        try c.encode(cloudGridW, forKey: .cloudGridW)
+        try c.encode(cloudGridH, forKey: .cloudGridH)
+        try c.encode(cloudCellM, forKey: .cloudCellM)
+        try c.encode(cloudGridSeq, forKey: .cloudGridSeq)
         try c.encode(cloudFps, forKey: .cloudFps)
         try c.encode(cloudAgeMs, forKey: .cloudAgeMs)
         try c.encode(cloudStatus, forKey: .cloudStatus)
@@ -503,6 +512,7 @@ extension WarningEngine {
             }) else { return nil }
             return ring
         }()
+        let cloudSnap = CloudGaussianClient.shared.snapshot()
         return WebUIPayload(
             // JS schema 上限 86400000：超齡狀態夾上限仍是 stale，
             // 不可因年齡欄位本身超限整包被打回、ack 停擺。
@@ -548,12 +558,15 @@ extension WarningEngine {
             depthFresh: depthFresh,
             depthAgeMs: depthAgeMs.map { min(max($0, 0), 86_400_000) },
             depthFps: clampFin(depthFpsNow(), 0, 240, 1),
-            cloudGridB64: CloudGaussianClient.shared.snapshot().gridB64,
-            cloudHeightB64: CloudGaussianClient.shared.snapshot().heightB64,
-            cloudFps: clampFin(
-                CloudGaussianClient.shared.snapshot().recvFps, 0, 240, 1),
-            cloudAgeMs: CloudGaussianClient.shared.snapshot().ageMs,
-            cloudStatus: CloudGaussianClient.shared.snapshot().status,
+            cloudGridB64: cloudSnap.gridB64,
+            cloudHeightB64: cloudSnap.heightB64,
+            cloudGridW: cloudSnap.gridB64 == nil ? nil : cloudSnap.gridW,
+            cloudGridH: cloudSnap.gridB64 == nil ? nil : cloudSnap.gridH,
+            cloudCellM: cloudSnap.gridB64 == nil ? nil : cloudSnap.cellM,
+            cloudGridSeq: cloudSnap.gridB64 == nil ? nil : cloudSnap.gridSeq,
+            cloudFps: clampFin(cloudSnap.recvFps, 0, 240, 1),
+            cloudAgeMs: cloudSnap.ageMs,
+            cloudStatus: cloudSnap.status,
             wakeLockHeld: wakeLockHeld,
             geometryCalibrated: geometryCalibrated,
             // 深度校準送有效值（綁模型版本），非原始宣稱旗標：

@@ -19,7 +19,11 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         var recvFps: Double = 0
         var ageMs: Int? = nil
         var gridB64: String? = nil   // 100x100 bytes base64
-        var heightB64: String? = nil // proto2 高度柵格 100x100
+        var heightB64: String? = nil // proto2 高度柵格
+        var gridW = 100              // header grid_w，不寫死
+        var gridH = 100              // header grid_h
+        var cellM: Double = 0.1      // header cell_m
+        var gridSeq: Int64 = 0       // JS 點雲快取鍵
         var synthetic = false
     }
 
@@ -184,9 +188,14 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         }
         let version = data[4]
         let gw = u16(6), gh = u16(8)
+        // cell_m f32 LE @10（伺服器柵格變細時以 header 為準）
+        let cellBits = UInt32(u32(10))
+        let cellM = Double(Float(bitPattern: cellBits))
         let captureMs = i64(22)
         let plen = u32(46)
-        guard gw > 0, gh > 0, data.count >= 50 + plen else { return }
+        guard gw > 0, gh > 0, gw <= 512, gh <= 512,
+              gw * gh <= 262_144,
+              data.count >= 50 + plen else { return }
         let payload = data.subdata(in: 50..<(50 + plen))
         // proto2：flags bit4(0x10)=高度通道，payload =
         // 距離柵格 gw*gh + 高度柵格 gw*gh（高度 0=未知，
@@ -218,6 +227,11 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         lock.lock()
         snap.gridB64 = Data(grid).base64EncodedString()
         snap.heightB64 = height.map { Data($0).base64EncodedString() }
+        snap.gridW = gw
+        snap.gridH = gh
+        snap.cellM = (cellM.isFinite && cellM >= 0.01 && cellM <= 1.0)
+            ? cellM : 0.1
+        snap.gridSeq += 1
         snap.ageMs = Int(max(0, nowMs - captureMs))
         snap.synthetic = flags & 0x01 != 0
         snap.connected = true
