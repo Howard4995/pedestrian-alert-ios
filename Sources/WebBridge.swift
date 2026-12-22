@@ -201,6 +201,7 @@ struct WebUIPayload: Encodable {
     var cloudFps: Double? = nil
     var cloudAgeMs: Int? = nil
     var cloudStatus: String? = nil
+    var cloudGridCleared: Bool? = nil
     /// 螢幕喚醒鎖實測（引擎 wakeLockHeld：isRunning 且系統
     /// isIdleTimerDisabled），不以意圖推測。
     var wakeLockHeld: Bool = false
@@ -237,6 +238,7 @@ extension WebUIPayload {
         case warnTargetId, nearestId, depthFresh, depthAgeMs, depthFps
         case cloudGridB64, cloudHeightB64, cloudGridW, cloudGridH
         case cloudCellM, cloudGridSeq, cloudFps, cloudAgeMs, cloudStatus
+        case cloudGridCleared
         case wakeLockHeld, geometryCalibrated, depthScaleCalibrated
         case walkSpeedMps, walkSpeedSource, effectiveWalkSpeedMps
         case settings, bev, obstacles, sideWalls
@@ -291,6 +293,7 @@ extension WebUIPayload {
         try c.encode(cloudFps, forKey: .cloudFps)
         try c.encode(cloudAgeMs, forKey: .cloudAgeMs)
         try c.encode(cloudStatus, forKey: .cloudStatus)
+        try c.encode(cloudGridCleared, forKey: .cloudGridCleared)
         try c.encode(wakeLockHeld, forKey: .wakeLockHeld)
         try c.encode(geometryCalibrated, forKey: .geometryCalibrated)
         try c.encode(depthScaleCalibrated, forKey: .depthScaleCalibrated)
@@ -512,7 +515,7 @@ extension WarningEngine {
             }) else { return nil }
             return ring
         }()
-        let cloudSnap = CloudGaussianClient.shared.snapshot()
+        let cloudSnap = CloudGaussianClient.shared.displaySnapshot()
         return WebUIPayload(
             // JS schema 上限 86400000：超齡狀態夾上限仍是 stale，
             // 不可因年齡欄位本身超限整包被打回、ack 停擺。
@@ -567,6 +570,7 @@ extension WarningEngine {
             cloudFps: clampFin(cloudSnap.recvFps, 0, 240, 1),
             cloudAgeMs: cloudSnap.ageMs,
             cloudStatus: cloudSnap.status,
+            cloudGridCleared: cloudSnap.gridCleared,
             wakeLockHeld: wakeLockHeld,
             geometryCalibrated: geometryCalibrated,
             // 深度校準送有效值（綁模型版本），非原始宣稱旗標：

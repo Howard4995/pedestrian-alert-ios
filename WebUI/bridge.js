@@ -767,6 +767,16 @@
        在新幀上傳，雷達重繪不重算不重傳、不卡幀。
        僅顯示不進警告；stale 原生移除。 */
     var cloudPts = null, cloudKey = null;
+    if (p.cloudGridCleared) {
+      cloudPtCache = { key: null, data: null, uploaded: null };
+    } else if (!p.cloudGridB64 && cloudPtCache.data &&
+               isNum(p.cloudGridSeq) &&
+               cloudPtCache.key &&
+               cloudPtCache.key.indexOf("s" + p.cloudGridSeq + "|") === 0) {
+      /* 原生只送變化幀柵格（效能），同 seq 沿用快取點雲 */
+      cloudPts = cloudPtCache.data;
+      cloudKey = cloudPtCache.key;
+    }
     if (p.cloudGridB64) {
       var gw = isNum(p.cloudGridW) && p.cloudGridW > 0 ?
         Math.floor(p.cloudGridW) : 100;
@@ -798,7 +808,7 @@
                 if (bin.charCodeAt(r0 * gw + c0)) occupied++;
             }
             var keepMod = Math.max(1,
-              Math.ceil(occupied / 2400));
+              Math.ceil(occupied / 1400));
             /* 高度色階（公尺 -> RGB） */
             var ramp = [[0, 0.18, 0.62, 0.56],
                         [0.5, 0.34, 0.72, 0.29],
@@ -853,9 +863,9 @@
                 var jx = (seed - Math.floor(seed) - 0.5) * cell * 0.5;
                 var seed2 = Math.sin(r * 269.5 + c * 183.3) * 28001.8;
                 var jz = (seed2 - Math.floor(seed2) - 0.5) * cell * 0.5;
-                var step = Math.max(0.18, hgt / 16);
+                var step = Math.max(0.26, hgt / 9);
                 for (var y = 0.09; y <= hgt + 0.01; y += step) {
-                  if (pts.length >= 22000 * 8) break;
+                  if (pts.length >= 9000 * 8) break;
                   /* 柱內由下往上微提亮，形體層次分明 */
                   var yl = 0.82 + 0.18 * Math.min(1, y / hgt);
                   pts.push(latC + jx, y, -distC + jz,

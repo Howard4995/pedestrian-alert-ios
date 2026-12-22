@@ -26,6 +26,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         var cellM: Double = 0.1      // header cell_m
         var gridSeq: Int64 = 0       // JS 點雲快取鍵
         var synthetic = false
+        var gridCleared = false      // 柵格已移除，JS 清快取
     }
 
     private let lock = NSLock()
@@ -40,6 +41,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     private var lastGridUptime: TimeInterval = 0
     // 警告用原始距離柵格（lock 保護）：與顯示 base64 同源
     // 同幀，不另解碼。captureMs 為手機時鐘幀齡基準。
+    private var lastDisplaySeq: Int64 = -1
     private var warnGrid: Data? = nil
     private var warnCaptureMs: Int64 = 0
     private var reconnectAt: TimeInterval = 0
@@ -135,14 +137,23 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         func yOf(_ r: Int) -> Double {
             yMax - (Double(r) + 0.5) * cell
         }
+        // 只掃警告範圍（前向 ≤5m、橫向 ±1.2m，約 1/8 格），
+        // 不全柵格逐格算座標，30fps 聚類不吃 CPU。
         var occupied = [Bool](repeating: false, count: gw * gh)
-        for r in 0..<gh {
-            let y = yOf(r)
-            if y < 0.15 || y > 5.0 { continue }
-            for c in 0..<gw {
-                if abs(xOf(c)) > 1.2 { continue }
-                if grid[r * gw + c] != 0 {
-                    occupied[r * gw + c] = true
+        let rLo = max(0, Int(((yMax - 5.0) / cell).rounded(.down)))
+        let rHi = min(gh - 1,
+                      Int(((yMax - 0.15) / cell).rounded(.up)))
+        let cLo = max(0, Int(((-1.2 - xMin) / cell).rounded(.down)))
+        let cHi = min(gw - 1,
+                      Int(((1.2 - xMin) / cell).rounded(.up)))
+        if rLo <= rHi, cLo <= cHi {
+            for r in rLo...rHi {
+                let y = yOf(r)
+                if y < 0.15 || y > 5.0 { continue }
+                for c in cLo...cHi where abs(xOf(c)) <= 1.2 {
+                    if grid[r * gw + c] != 0 {
+                        occupied[r * gw + c] = true
+                    }
                 }
             }
         }
@@ -203,6 +214,27 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             if s.connected { s.status = "雲端無新資料（本地）" }
         }
         snap = s
+        return s
+    }
+
+    /// 顯示快照（效能）：柵格 base64 約 107KB，同 seq
+    /// 不重送（30Hz payload 只帶 seq，JS 沿用快取點雲），
+    /// 新幀才送。柵格 stale 移除時 gridCleared=true 明示
+    /// JS 清除，不靠缺欄猜。主執行緒 JSON/JS parse 大幅降載。
+    func displaySnapshot() -> Snapshot {
+        var s = snapshot()
+        lock.lock(); defer { lock.unlock() }
+        if s.gridB64 != nil {
+            if s.gridSeq == lastDisplaySeq {
+                s.gridB64 = nil
+                s.heightB64 = nil
+            } else {
+                lastDisplaySeq = s.gridSeq
+            }
+        } else {
+            lastDisplaySeq = -1
+            s.gridCleared = true
+        }
         return s
     }
 
@@ -430,7 +462,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             // 再降約 35%，30fps 上行約 7Mbps 內，伺服器
             // JPEG 解碼亦同步變輕（實收 19 的主因是上行
             // 位元組+序列化，非相機）。
-            let scale: CGFloat = 0.625
+            let scale: CGFloat = 0.533
             let w = Int((CGFloat(CVPixelBufferGetWidth(buffer))
                 * scale).rounded())
             let h = Int((CGFloat(CVPixelBufferGetHeight(buffer))
@@ -442,7 +474,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                     of: img,
                     colorSpace: self.rgbSpace,
                     options: [kCGImageDestinationLossyCompressionQuality
-                              as CIImageRepresentationOption: 0.40])
+                              as CIImageRepresentationOption: 0.38])
             else { release(); return }
             var meta: [String: Any] = [
                 "proto": 2,

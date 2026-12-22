@@ -252,13 +252,17 @@ final class Detector {
             stateLock.lock()
             let hasPrevious = model != nil || mlModelStorage != nil
             stateLock.unlock()
-            // 前景 GPU 30fps；無舊模型時 GPU 失敗退 ANE→CPU 不失明。
+            // v1.60（Howard 指令）：本地 YOLO 行人偵測跑 ANE
+            // （cpuAndNeuralEngine），釋放 GPU 給雷達 WebGL
+            // 渲染，手機不卡。ANE smoke 失敗且無舊模型時
+            // 才退 GPU→CPU 不失明；有舊模型只試 ANE，失敗
+            // 保留舊模型不降級取代。背景同 ANE（Metal 禁用
+            // 本來就不可碰 GPU）。
             stateLock.lock(); let fgActive = foregroundActiveStorage; stateLock.unlock()
-            // 背景載入絕不碰 GPU（Metal 禁用）：只載 ANE 槽。
             let unitAttempts: [MLComputeUnits] = !fgActive
                 ? [.cpuAndNeuralEngine, .cpuOnly]
-                : (hasPrevious ? [.cpuAndGPU]
-                   : [.cpuAndGPU, .cpuAndNeuralEngine, .cpuOnly])
+                : (hasPrevious ? [.cpuAndNeuralEngine]
+                   : [.cpuAndNeuralEngine, .cpuAndGPU, .cpuOnly])
             for units in unitAttempts {
                 let config = MLModelConfiguration()
                 config.computeUnits = units
@@ -300,7 +304,14 @@ final class Detector {
                     // 背景 ANE 槽預載（best-effort）：失敗不擋前景，
                     // PiP 資格閘門會因無背景槽誠實暫停。
                     var bgModel: MLModel?
+                    if units == .cpuAndNeuralEngine {
+                        // 前景已 ANE：背景槽直接共用同一實例，
+                        // 不重複載入/占記憶體，PiP 背景照跑。
+                        bgModel = mlModel
+                    }
                     do {
+                        if bgModel != nil { throw NSError(
+                            domain: "detector", code: 0) }
                         let bgConfig = MLModelConfiguration()
                         bgConfig.computeUnits = .cpuAndNeuralEngine
                         let candidate = try MLModel(
@@ -309,7 +320,7 @@ final class Detector {
                                             pixelFormat: pixelFormat) == nil {
                             bgModel = candidate
                         }
-                    } catch { bgModel = nil; Self.log.error("detector background ANE slot load failed; PiP will pause honestly") }
+                    } catch { if bgModel == nil { Self.log.error("detector background ANE slot load failed; PiP will pause honestly") } }
                     stateLock.lock()
                     let oldTemp = compiledTempStorage
                     model = vnModel
