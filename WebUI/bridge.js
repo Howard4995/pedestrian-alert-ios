@@ -83,6 +83,7 @@
   var bootAt = monoNow();
   var lastNearestHtml = "", lastListKey = "", lastBannerKey = "";
   var lastSpeedChipHtml = "";
+  var lastFpsChipHtml = "";
 
   /* ---------- BEV 鳥瞰圖（移植網頁版 drawBev，資料來自原生） ---------- */
   var BEV_RANGE = 6;
@@ -1735,6 +1736,9 @@ drawObstacle2D(x, y, o, isTarget);
     if ("depthAgeMs" in p && !(p.depthAgeMs == null ||
         (isNum(p.depthAgeMs) && Math.floor(p.depthAgeMs) === p.depthAgeMs &&
          p.depthAgeMs >= 0 && p.depthAgeMs <= 86400000))) return false;
+    if ("depthFps" in p && !(p.depthFps == null ||
+        (isNum(p.depthFps) && p.depthFps >= 0 &&
+         p.depthFps <= 240))) return false;
     if (!isNum(p.tiltDeg) || p.tiltDeg < -180 || p.tiltDeg > 180 ||
         !isNum(p.rollDeg) || p.rollDeg < -180 || p.rollDeg > 180 ||
         !isNum(p.blindZoneM) || p.blindZoneM < 0 || p.blindZoneM > 99 ||
@@ -2052,6 +2056,12 @@ drawObstacle2D(x, y, o, isTarget);
       $("tiltOverlay").innerHTML = "";
       var staleSpeed = $("speedChip");
       lastSpeedChipHtml = "";
+      lastFpsChipHtml = "";
+      var staleFps = $("fpsChip");
+      if (staleFps) {
+        staleFps.textContent = "偵測 — · 深度 — fps";
+        staleFps.setAttribute("aria-label", "模型實時幀率未知");
+      }
       if (staleSpeed) {
         staleSpeed.textContent = "步速 —";
         staleSpeed.setAttribute("aria-label", "走路速度未知");
@@ -2183,6 +2193,24 @@ drawObstacle2D(x, y, o, isTarget);
       }
     }
 
+    /* 模型實時 fps 膠囊（雷達左上，步速下方）：偵測 fps 為
+       原生實測、深度 fps 為模型完成率實測（舊殼缺欄顯示 —）；
+       display-only，不進綠燈/降級判定。 */
+    var fpsChip = $("fpsChip");
+    if (fpsChip) {
+      var detTxt = p.isRunning && isNum(p.fps) ?
+        Math.round(p.fps) : "—";
+      var depTxt = p.isRunning && isNum(p.depthFps) ?
+        Math.round(p.depthFps) : "—";
+      var fpsHtml = "偵測 " + detTxt + " · 深度 " + depTxt + " fps";
+      if (fpsHtml !== lastFpsChipHtml) {
+        lastFpsChipHtml = fpsHtml;
+        fpsChip.textContent = fpsHtml;
+        fpsChip.setAttribute("aria-label",
+          "偵測 " + detTxt + " fps，深度 " + depTxt + " fps");
+      }
+    }
+
     drawBev(p);
 
     /* 巨字卡（原生已組好文案，顯示層只排版） */
@@ -2267,7 +2295,9 @@ drawObstacle2D(x, y, o, isTarget);
     /* FPS pill 手機也顯示（文案說在設定狀態列）；未啟動誠實標示 */
     $("fpsPill").classList.toggle("fps-warn", p.isRunning && p.fps < 3);
     $("fpsVal").textContent = p.isRunning ?
-      Math.round(p.fps) + " FPS" + (p.fps < 3 ? "（過慢，降級）" : "") : "未啟動";
+      "偵測 " + Math.round(p.fps) + " · 深度 " +
+      (isNum(p.depthFps) ? Math.round(p.depthFps) : "—") + " FPS" +
+      (p.fps < 3 ? "（過慢，降級）" : "") : "未啟動";
     /* 深度 dot 綠只給「開啟＋已載入＋資料新鮮（獨立複驗）」；
        已載入但未更新/新鮮度未知一律 warn，不假裝未知層在看。 */
     $("dotDepth").className = "dot " +

@@ -190,6 +190,8 @@ struct WebUIPayload: Encodable {
     var nearestId: String? = nil
     var depthFresh: Bool? = nil
     var depthAgeMs: Int? = nil
+    /// 深度模型實時完成 fps（display-only，舊殼缺欄=null）。
+    var depthFps: Double? = nil
     /// 螢幕喚醒鎖實測（引擎 wakeLockHeld：isRunning 且系統
     /// isIdleTimerDisabled），不以意圖推測。
     var wakeLockHeld: Bool = false
@@ -223,7 +225,7 @@ extension WebUIPayload {
         case tiltDeg, rollDeg, tiltValid, blindZoneM, hfovDeg, fps
         case detectorReady, depthReady, gyroReady, soundReady
         case vibrationReady, muted, muteRemaining, settingsOpen
-        case warnTargetId, nearestId, depthFresh, depthAgeMs
+        case warnTargetId, nearestId, depthFresh, depthAgeMs, depthFps
         case wakeLockHeld, geometryCalibrated, depthScaleCalibrated
         case walkSpeedMps, walkSpeedSource, effectiveWalkSpeedMps
         case settings, bev, obstacles, sideWalls
@@ -268,6 +270,7 @@ extension WebUIPayload {
         try c.encode(nearestId, forKey: .nearestId)
         try c.encode(depthFresh, forKey: .depthFresh)
         try c.encode(depthAgeMs, forKey: .depthAgeMs)
+        try c.encode(depthFps, forKey: .depthFps)
         try c.encode(wakeLockHeld, forKey: .wakeLockHeld)
         try c.encode(geometryCalibrated, forKey: .geometryCalibrated)
         try c.encode(depthScaleCalibrated, forKey: .depthScaleCalibrated)
@@ -533,6 +536,7 @@ extension WarningEngine {
             },
             depthFresh: depthFresh,
             depthAgeMs: depthAgeMs.map { min(max($0, 0), 86_400_000) },
+            depthFps: clampFin(depthFpsNow(), 0, 240, 1),
             wakeLockHeld: wakeLockHeld,
             geometryCalibrated: geometryCalibrated,
             // 深度校準送有效值（綁模型版本），非原始宣稱旗標：

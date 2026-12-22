@@ -10,7 +10,7 @@ import CoreGraphics
 ///    （DistanceMovingAverage，接近方向走既有快速通道繞過 MA 防遲到）。
 /// 三數字為熱更新可調參數（predictMissFrames / warningTriggerFrames /
 /// warningCancelFrames，預設 5/3/5），不動模型本身。
-/// 幀數之外另有時間上限（coastSeconds）：過熱降載 fps 變低時
+/// 幀數之外另有時間上限（coastSeconds）：fps 變低時
 /// 不讓「5 幀」變成更久的鬼影；取消只能靠連續淨空幀證據，
 /// 停滯不自動取消（watchdog 降級處理）。
 

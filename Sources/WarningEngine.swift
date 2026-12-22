@@ -1206,6 +1206,7 @@ final class WarningEngine: ObservableObject {
         modelSwapLock.unlock()
         depthLock.lock()
         lastDepthSnapshot = nil
+        depthCompletionTimes = []
         depthAttemptID += 1
         depthInFlight = false
         depthLock.unlock()
@@ -1249,6 +1250,7 @@ final class WarningEngine: ObservableObject {
     nonisolated private func endModelSwap() {
         depthLock.lock()
         lastDepthSnapshot = nil
+        depthCompletionTimes = []
         depthAttemptID += 1
         depthInFlight = false
         depthLock.unlock()
@@ -1668,6 +1670,9 @@ final class WarningEngine: ObservableObject {
     nonisolated(unsafe) private var lastDepthSnapshot: DepthMapSnapshot?
     nonisolated(unsafe) private var nextDepthAttemptAt: TimeInterval = 0
     nonisolated(unsafe) private var depthFailures = 0
+    /// 深度模型完成時刻窗（depthLock 保護，實時 fps 顯示用，
+    /// display-only，不進警告決策）。
+    nonisolated(unsafe) private var depthCompletionTimes: [TimeInterval] = []
     nonisolated(unsafe) private var depthInFlight = false
     /// 在途深度推論起始時刻與序號（第4輪A P1-12）：推論卡死
     /// 超過 10 秒視為失效、結果作廢；舊嘗試晚完成時以序號
@@ -1742,8 +1747,8 @@ final class WarningEngine: ObservableObject {
         [(superClass: SuperClass, bbox: CGRect, count: Int,
           t: TimeInterval, firstT: TimeInterval,
           firstArea: Double)] = []
-    /// fps 上限節流（busyLock 保護）：推論再快也不超過上限，
-    /// 省電/降熱；過熱時上限再降（見 handleFrame）。
+    /// fps 上限節流（busyLock 保護）：固定 30fps 上限，
+    /// 過熱不降速（見 handleFrame）。
     nonisolated(unsafe) private var lastAcceptedFrameUptime: TimeInterval = 0
     /// 相位鎖定 deadline（PTS 域，busyLock 保護）：避免 30fps
     /// 目標被相機網格量化成 15fps。
@@ -2939,6 +2944,7 @@ final class WarningEngine: ObservableObject {
     private func clearTrackingState(resetTrackIDs: Bool) {
         depthLock.lock()
         lastDepthSnapshot = nil
+        depthCompletionTimes = []
         depthFailures = 0; nextDepthAttemptAt = 0
         // 在途嘗試作廢（P1-12）：序號遞增使其晚完成被擋，
         // inFlight 清除；但 depthPhysicalInFlight 不清——舊
@@ -4330,17 +4336,11 @@ final class WarningEngine: ObservableObject {
             launchEpoch: info.launchEpoch)
         busyLock.lock()
         if inferenceBusy { busyLock.unlock(); return }
-        // fps 上限：推論再快也不超過 12fps（步行警告不需要更高，
-        // 省電降熱）；裝置過熱時主動降載，publish 以 thermal 降級
-        // 明示，不默默變慢還給綠。丟的是新幀不是舊幀，幀齡不受影響。
-        // 偵測目標 30fps（過熱階梯保留並誠實降級顯示）。
-        let minInterval: TimeInterval
-        switch ProcessInfo.processInfo.thermalState {
-        case .critical: minInterval = 1.0 / 4
-        case .serious: minInterval = 1.0 / 6
-        case .fair: minInterval = 1.0 / 10
-        default: minInterval = 1.0 / 30
-        }
+        // 偵測目標固定 30fps，不因過熱降速（Howard 指令）；
+        // 過熱 serious/critical 仍在 publish 明示降級、不給綠，
+        // 系統自身降頻造成的實際 fps 下降以實時 fps 誠實顯示。
+        // 丟的是新幀不是舊幀，幀齡不受影響。
+        let minInterval: TimeInterval = 1.0 / 30
         let uptime = ProcessInfo.processInfo.systemUptime
         if minInterval != lastDetectionInterval,
            var due = nextDetectionDuePTS {
@@ -4654,7 +4654,7 @@ final class WarningEngine: ObservableObject {
         }
         // 深度快照（上一張成功圖，1.2 秒內才算新鮮；退避期間圖過期
         // → depthFresh=false → publish 降級，不假裝深度還在）＋
-        // 到期就非同步排下一張（640 成功 nominal 約 1.4Hz、過熱降載，
+        // 到期就非同步排下一張（目標 30fps、過熱不降速，
         // 失敗指數退避；見 scheduleDepthIfDue）。
         // 深度圖與擷取姿態成對取（第3輪整合）：本幀融合/未知
         // 掃描用擷取姿態換算舊圖，不用當下 snap.tilt/roll。
@@ -5657,8 +5657,8 @@ final class WarningEngine: ObservableObject {
             }
 
             // per-track 平滑：EMA＋跳變限幅，只跟自己的歷史比。
-            // dt 正規化：alpha 與限幅都隨幀間隔縮放，fps 變化（過熱
-            // 降載/推論變慢）不改變平滑的時間常數；舊版固定 alpha＋
+            // dt 正規化：alpha 與限幅都隨幀間隔縮放，fps 變化（系統
+            // 降頻/推論變慢）不改變平滑的時間常數；舊版固定 alpha＋
             // 固定 0.5m 限幅，fps 越低平滑越鈍、限幅相對越嚴。
             // 不對稱限幅（fail-closed）：接近方向放寬（步行＋對向
             // 行人，漏掉接近比誤報危險），遠離方向收緊（距離突然
@@ -6206,7 +6206,7 @@ final class WarningEngine: ObservableObject {
         // 預測框撐著沿用上一幀障礙（其他物體還在時漏偵測的
         // 那個也不消失）；上限 whichever-first：消失
         // predictMissFrames 幀（預設 5）或 coastSeconds 0.9s，
-        // 過熱降載時時間先到、不讓鬼影變久。警告取消層：
+        // fps 變低時時間先到、不讓鬼影變久。警告取消層：
         // 連續消失超過 warningCancelFrames 幀（預設 5）後
         // hysteresis 取消、不再發出。保留窗 2.5s 只供重現
         // 關聯繼承歷史，不發出舊障礙。
@@ -7150,16 +7150,25 @@ final class WarningEngine: ObservableObject {
         return snapshot
     }
 
+    /// 深度模型實時完成 fps（2 秒窗，display-only）。
+    /// 停滯時以 now-first 自然衰減，不凍結舊值冒充即時。
+    nonisolated func depthFpsNow() -> Double {
+        let now = Date().timeIntervalSince1970
+        depthLock.lock(); defer { depthLock.unlock() }
+        depthCompletionTimes.removeAll { now - $0 > 2 }
+        guard depthCompletionTimes.count >= 2,
+              let first = depthCompletionTimes.first,
+              now > first else { return 0 }
+        let fps = Double(depthCompletionTimes.count - 1)
+            / (now - first)
+        return fps.isFinite && fps >= 0 ? fps : 0
+    }
+
     /// P0 #4：深度到期才在 depthQueue 非同步跑一張，永遠不擋偵測。
-    /// 成功：640 像素量為 416 的約 2.37 倍，不可維持 416 的
-    /// 2.5Hz 背靠背節奏（推論佔空比/發熱不可持續）。下次擷取
-    /// 間隔依 thermalState 自適應——nominal 0.7s（約 1.4Hz，
-    /// 新鮮度窗 1.2s 內接上新圖）、fair 0.85s、serious 1.3s、
-    /// critical 2.0s（過熱降載保留，空窗誠實降級不放寬圖齡）；
-    /// 且以推論完成時間保底間隔（nominal 0.35s、fair 0.45s、
-    /// serious 0.7s、critical 1.0s）——推論本身變慢時實際
-    /// 週期自動拉長為「推論耗時＋保底」（自適應降頻），不可
-    /// 背靠背連跑把裝置燒得更熱；失敗計數歸零。
+    /// 成功：目標固定 30fps、不因過熱降速（Howard 指令），
+    /// 下一張 max(擷取+1/30, 完成時刻)；CPU 實際耗時決定
+    /// 真實 fps，雷達左上實時顯示。圖齡 >1.2s 新鮮窗的
+    /// 過期圖不存不融合、不退避，立即允許下一張。
     /// 失敗：指數退避 1.2→2.4→4.8→9.6→19.2→30 秒（上限），
     /// 以推論完成時間起算；退避期間深度圖過期，publish 誠實降級。
     /// 同時只允許一張實際在飛（depthPhysicalInFlight 硬上限
@@ -7251,41 +7260,26 @@ final class WarningEngine: ObservableObject {
                 self.depthLock.unlock(); return
             }
             if let map {
-                // 慢成功退避（偵測優先）：推論耗時 D>0.5 秒
-                // 或到達即過期（圖齡 >1.2 秒新鮮窗）視同
-                // 失敗退避——慢深度背靠背連跑會與偵測搶
-                // ANE/熱預算，偵測 1.2 秒未更新。仍新鮮的
-                // 慢圖照存供融合（不浪費），過期圖不存、
-                // 不重置失敗計數。
-                let duration = finishedAt - now
+                // 深度完成率量測（display-only）：成功完成即記，
+                // 含到達即過期（模型確實跑完，實時 fps 誠實）。
+                self.depthCompletionTimes.append(finishedAt)
+                self.depthCompletionTimes.removeAll {
+                    finishedAt - $0 > 2 }
                 let expiredOnArrival = !map.isFresh(now: finishedAt)
-                if expiredOnArrival { // CPU 深度慢不退避，誠實以圖齡降級
-                    if !expiredOnArrival {
-                        self.lastDepthSnapshot = DepthMapSnapshot(
-                            map: map, pose: pose)
-                    }
-                    self.depthFailures += 1
-                    let delay = min(30.0, 1.2 * pow(2.0,
-                        Double(min(self.depthFailures - 1, 5))))
-                    self.nextDepthAttemptAt = finishedAt + delay
-                    let failures = self.depthFailures
+                if expiredOnArrival {
+                    // 過期圖不存、不融合；不因慢/過熱退避降速
+                    // （Howard 指令），立即允許下一張，串行上限
+                    // 1 張仍在。圖齡降級由 publish 誠實明示。
+                    self.nextDepthAttemptAt = finishedAt
                     self.depthLock.unlock()
-                    Self.log.error("depth estimate slow success (\(duration) s, expired=\(expiredOnArrival), \(failures) consecutive slow/failed), backing off \(delay) s; detection priority")
                 } else {
                     self.lastDepthSnapshot = DepthMapSnapshot(
                         map: map, pose: pose)
                     self.depthFailures = 0
-                    let captureInterval: TimeInterval
-                    let finishGap: TimeInterval
-                    // 深度目標 30fps；CPU 實際耗時決定真實 fps。
-                    switch ProcessInfo.processInfo.thermalState {
-                    case .critical: captureInterval = 2.0; finishGap = 1.0
-                    case .serious: captureInterval = 1.3; finishGap = 0.7
-                    case .fair: captureInterval = 0.85; finishGap = 0.45
-                    default: captureInterval = 1.0 / 30; finishGap = 0
-                    }
+                    // 深度目標固定 30fps，不因過熱降速；
+                    // CPU 實際耗時決定真實 fps。
                     self.nextDepthAttemptAt = max(
-                        now + captureInterval, finishedAt + finishGap)
+                        now + 1.0 / 30, finishedAt)
                     self.depthLock.unlock()
                 }
             } else {
@@ -7992,11 +7986,11 @@ final class WarningEngine: ObservableObject {
             degraded.append(qualityIssue)
             directionBlocked.append(qualityIssue)
         }
-        // 過熱降載（handleFrame 已降 fps 上限）：明示降級，
-        // 不默默變慢還給綠；fair 不降級、只降載。
+        // 過熱不降速（Howard 指令），但 serious/critical
+        // 明示降級、不給綠：系統可能降頻，不假裝安全。
         switch ProcessInfo.processInfo.thermalState {
         case .serious, .critical:
-            degraded.append("裝置過熱，辨識已降速")
+            degraded.append("裝置過熱，系統可能降頻")
         default: break
         }
         // 未校準（幾何/深度任一）擋左右閃避方向（fail-closed）：
