@@ -253,9 +253,12 @@ final class Detector {
             let hasPrevious = model != nil || mlModelStorage != nil
             stateLock.unlock()
             // 前景 GPU 30fps；無舊模型時 GPU 失敗退 ANE→CPU 不失明。
-            let unitAttempts: [MLComputeUnits] = hasPrevious
-                ? [.cpuAndGPU]
-                : [.cpuAndGPU, .cpuAndNeuralEngine, .cpuOnly]
+            stateLock.lock(); let fgActive = foregroundActiveStorage; stateLock.unlock()
+            // 背景載入絕不碰 GPU（Metal 禁用）：只載 ANE 槽。
+            let unitAttempts: [MLComputeUnits] = !fgActive
+                ? [.cpuAndNeuralEngine, .cpuOnly]
+                : (hasPrevious ? [.cpuAndGPU]
+                   : [.cpuAndGPU, .cpuAndNeuralEngine, .cpuOnly])
             for units in unitAttempts {
                 let config = MLModelConfiguration()
                 config.computeUnits = units
@@ -306,7 +309,7 @@ final class Detector {
                                             pixelFormat: pixelFormat) == nil {
                             bgModel = candidate
                         }
-                    } catch { bgModel = nil }
+                    } catch { bgModel = nil; Self.log.error("detector background ANE slot load failed; PiP will pause honestly") }
                     stateLock.lock()
                     let oldTemp = compiledTempStorage
                     model = vnModel
