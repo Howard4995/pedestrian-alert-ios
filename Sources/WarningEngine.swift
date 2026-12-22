@@ -4326,6 +4326,24 @@ final class WarningEngine: ObservableObject {
         let hostNow = CMTimeGetSeconds(
             CMClockGetTime(CMClockGetHostTimeClock()))
         let rawDelay = hostNow - ptsSec
+        // 雲端高斯輔助（預設關）：送幀不阻塞本地偵測，
+        // mailbox=1 丟新幀；警告決策仍全本地。
+        if CloudGaussianClient.shared.enabled {
+            motionLock.lock()
+            let cloudTilt = lastGyroPublishTilt
+            motionLock.unlock()
+            let bh = Double(CVPixelBufferGetHeight(buffer))
+            let fov = UserDefaults.standard.double(
+                forKey: "longEdgeFovDeg")
+            let focal = (bh / 2) / tan(
+                (fov > 10 ? fov : 60) * Double.pi / 360)
+            CloudGaussianClient.shared.submit(
+                buffer: buffer,
+                tiltDeg: cloudTilt.isFinite ? cloudTilt : 60,
+                phoneHeightM: UserDefaults.standard.object(
+                    forKey: "phoneHeightM") as? Double ?? 1.10,
+                focalPx: focal)
+        }
         let stamp = FrameStamp(
             ptsSeconds: ptsSec,
             receivedUptime: info.receivedUptime,

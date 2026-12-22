@@ -704,6 +704,32 @@
         prev = pt;
       }
     });
+    /* 雲端高斯形體層（距離場柵格 100x100，0.1m/格，
+       x[-5,5) y[0,10) row0=遠）：半透明地面形體，
+       本地行人畫在其上；stale 由原生移除不送。 */
+    if (p.cloudGridB64) {
+      try {
+        var bin = atob(p.cloudGridB64);
+        if (bin.length === 10000) {
+          for (var r = 0; r < 100; r++) {
+            var distC = 10 - (r + 0.5) * 0.1;
+            if (distC > rangeM) continue;
+            for (var c = 0; c < 100; c++) {
+              var code = bin.charCodeAt(r * 100 + c);
+              if (!code) continue;
+              var latC = -5 + (c + 0.5) * 0.1;
+              var near = code === 255 || code * 0.05 < 1.5;
+              g.quad([latC - 0.05, 0.04, -distC + 0.05],
+                     [latC + 0.05, 0.04, -distC + 0.05],
+                     [latC + 0.05, 0.04, -distC - 0.05],
+                     [latC - 0.05, 0.04, -distC - 0.05],
+                     near ? rgba("#E07840", 0.75)
+                          : rgba("#7A5AC8", 0.55));
+            }
+          }
+        }
+      } catch (e) {}
+    }
     /* 障礙物：路人用 3D 路人模型，其他用三軸薄盒
        （thinBoxDims：實測寬×封頂高×薄深，近面錨定
        dist，地面半透明帶 = 安全半寬不確定性） */
@@ -2202,7 +2228,11 @@ drawObstacle2D(x, y, o, isTarget);
         Math.round(p.fps) : "—";
       var depTxt = p.isRunning && isNum(p.depthFps) ?
         Math.round(p.depthFps) : "—";
-      var fpsHtml = "偵測 " + detTxt + " · 深度 " + depTxt + " fps";
+      var fpsHtml = "偵測 " + detTxt + " · 深度 " + depTxt + " fps" +
+        (p.cloudStatus && p.cloudStatus !== "雲端關閉"
+          ? " · 雲端 " + (isNum(p.cloudFps) ? Math.round(p.cloudFps) : "—") +
+            (isNum(p.cloudAgeMs) ? " (" + p.cloudAgeMs + "ms)" : "")
+          : "");
       if (fpsHtml !== lastFpsChipHtml) {
         lastFpsChipHtml = fpsHtml;
         fpsChip.textContent = fpsHtml;

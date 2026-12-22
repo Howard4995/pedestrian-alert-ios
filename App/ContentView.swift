@@ -3150,6 +3150,7 @@ struct ContentView: View {
                 depthBackendRow
                 arWallToggleRow
                 autoSpeedToggleRow
+                cloudGaussianRow
             }
         }
         .padding(.horizontal, 18)
@@ -3295,6 +3296,44 @@ struct ContentView: View {
             Text(engine.speedStatusText)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(PedNativeTheme.amber)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// 雲端高斯輔助（預設關）：開啟後相機幀上傳雲端伺服器
+    /// 算距離場，雷達顯示障礙形體；行人追蹤與警告仍本地，
+    /// 斷線自動回本地。隱私：畫面離開手機，僅在開啟時。
+    @State private var cloudURLText: String =
+        CloudGaussianClient.shared.serverURL
+    @State private var cloudTokenText: String =
+        CloudGaussianClient.shared.token
+    private var cloudGaussianRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle(isOn: Binding(
+                get: { CloudGaussianClient.shared.enabled },
+                set: { CloudGaussianClient.shared.enabled = $0 })) {
+                Text("雲端高斯輔助（上傳畫面）")
+                    .font(.headline)
+                    .foregroundStyle(PedNativeTheme.ink)
+            }
+            .tint(PedNativeTheme.amber)
+            .frame(minHeight: 44)
+            TextField("wss://伺服器/ws", text: $cloudURLText)
+                .textFieldStyle(.roundedBorder)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .onChange(of: cloudURLText) { _, v in
+                    CloudGaussianClient.shared.serverURL = v
+                }
+            SecureField("token（可空）", text: $cloudTokenText)
+                .textFieldStyle(.roundedBorder)
+                .onChange(of: cloudTokenText) { _, v in
+                    CloudGaussianClient.shared.token = v
+                }
+            Text("開啟後偵測期間相機畫面以 JPEG 上傳到你填的伺服器，雲端回距離場畫在雷達上；行人追蹤與警告仍在本地，斷線自動回本地、不影響警告。實收 fps 顯示於雷達左上。")
+                .font(.footnote)
+                .foregroundStyle(PedNativeTheme.ink2)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
