@@ -1079,7 +1079,7 @@ struct WebUIView: UIViewRepresentable {
             // timer 掛 .common mode：scheduledTimer 預設 .default，
             // UI tracking（捲動/手勢）期間停滯，快照中斷被 JS 誤判
             // stale、凍結偵測也跟著停擺。
-            let snapshotTimer = Timer(timeInterval: 1.0 / 30, repeats: true) // 雷達 30fps {
+            let snapshotTimer = Timer(timeInterval: 1.0 / 30, repeats: true) {
                 [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
