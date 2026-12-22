@@ -1079,7 +1079,7 @@ struct WebUIView: UIViewRepresentable {
             // timer 掛 .common mode：scheduledTimer 預設 .default，
             // UI tracking（捲動/手勢）期間停滯，快照中斷被 JS 誤判
             // stale、凍結偵測也跟著停擺。
-            let snapshotTimer = Timer(timeInterval: 0.1, repeats: true) {
+            let snapshotTimer = Timer(timeInterval: 1.0 / 30, repeats: true) // 雷達 30fps {
                 [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
@@ -1137,7 +1137,7 @@ struct WebUIView: UIViewRepresentable {
                     self.pushSnapshot()
                 }
             }
-            snapshotTimer.tolerance = 0.01
+            snapshotTimer.tolerance = 0.003
             RunLoop.main.add(snapshotTimer, forMode: .common)
             timer = snapshotTimer
             // danger 立即推送：objectWillChange 在變更前觸發，async 到下一
@@ -1150,7 +1150,7 @@ struct WebUIView: UIViewRepresentable {
                         guard let self, self.engine.state.level == .danger
                         else { return }
                         if self.lastSentLevel == "danger",
-                           self.nowUptime() - self.lastSentAt < 0.05 {
+                           self.nowUptime() - self.lastSentAt < 0.033 {
                             return
                         }
                         self.pushSnapshot()
@@ -2256,7 +2256,7 @@ struct WebUIView: UIViewRepresentable {
             // inactive（來電/控制中心）期間只送 danger/force，
             // 一般快照等回 active 的 force 同步，不餵 eval 佇列。
             if suspendedAt != nil, !immediate { return }
-            if !immediate, now - lastSentAt < 0.08 { return }
+            if !immediate, now - lastSentAt < 0.028 { return }
             // 指紋不含 seq/tsMs/stateAgeMs，否則每包都不同、去重失效。
             // 心跳重送時帶的是當下重算的 stateAgeMs，JS 靠它判 stale。
             var fingerprintPayload = payload
@@ -2291,7 +2291,7 @@ struct WebUIView: UIViewRepresentable {
             }
             // eval 未回呼上限：JS 卡住時不無界累積推送，凍結偵測
             // 以最舊未回呼為準照常觸發；danger 仍可送。
-            if evalPending.count >= 30, !danger { return }
+            if evalPending.count >= 90, !danger { return }
             seq += 1
             payload.seq = seq
             payload.gen = loadGeneration
@@ -2806,7 +2806,7 @@ private final class WebMessageGate: NSObject, WKScriptMessageHandler {
                   CFGetTypeID(genNumber) != CFBooleanGetTypeID(),
                   genNumber.doubleValue == Double(generation),
                   generation >= 0,
-                  consumeBucket("ack", capacity: 40, refillPerSecond: 40)
+                  consumeBucket("ack", capacity: 90, refillPerSecond: 90)
             else {
                 MainActor.assumeIsolated {
                     WebDiagnostics.shared.log(

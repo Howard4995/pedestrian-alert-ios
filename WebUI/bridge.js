@@ -2606,7 +2606,7 @@ drawObstacle2D(x, y, o, isTarget);
     if (pendingRenderRaf == null)
       pendingRenderRaf = requestAnimationFrame(drainPendingRender);
     if (!pendingRenderTimer)
-      pendingRenderTimer = setTimeout(drainPendingRender, 50);
+      pendingRenderTimer = setTimeout(drainPendingRender, 33);
   }
   /* 失敗共用落點：畫面打回 stale、推進 lastSeq、stale
      畫面雙 rAF 後 ack，renderResult 由呼叫點標實際結果

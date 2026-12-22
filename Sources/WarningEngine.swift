@@ -805,7 +805,7 @@ final class WarningEngine: ObservableObject {
             for: pip.previewLayer)
     }
     private var pipBackgroundContinuationEligible: Bool {
-        guard pipEnabled, isRunning,
+        guard pipEnabled, isRunning, detector.isBackgroundDetectionAvailable,
               pipMultitaskingCameraActive,
               pipMultitaskingCameraSupported == true,
               !pipMultitaskingEnablePending,
@@ -1572,7 +1572,7 @@ final class WarningEngine: ObservableObject {
     // 實際在飛的深度 prediction 由 depthPhysicalInFlight 硬上限
     // 1 張把關（見 scheduleDepthIfDue），逾時只作廢結果、不疊加。
     nonisolated private let depthQueue = DispatchQueue(
-        label: "pedestrian.depth", qos: .utility,
+        label: "pedestrian.depth", qos: .userInitiated,
         attributes: .concurrent)
     nonisolated private let busyLock = NSLock()
     nonisolated(unsafe) private var inferenceBusy = false
@@ -1745,6 +1745,10 @@ final class WarningEngine: ObservableObject {
     /// fps 上限節流（busyLock 保護）：推論再快也不超過上限，
     /// 省電/降熱；過熱時上限再降（見 handleFrame）。
     nonisolated(unsafe) private var lastAcceptedFrameUptime: TimeInterval = 0
+    /// 相位鎖定 deadline（PTS 域，busyLock 保護）：避免 30fps
+    /// 目標被相機網格量化成 15fps。
+    nonisolated(unsafe) private var nextDetectionDuePTS: TimeInterval?
+    nonisolated(unsafe) private var lastDetectionInterval: TimeInterval = 0
 
     init() {
         let d = UserDefaults.standard
@@ -1871,7 +1875,7 @@ final class WarningEngine: ObservableObject {
         _ = center.addObserver(
             forName: UIApplication.willResignActiveNotification,
             object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.suspendForInactive() }
+            MainActor.assumeIsolated { self?.detector.setForegroundActive(false); self?.suspendForInactive() }
         }
         _ = center.addObserver(
             forName: UIApplication.didEnterBackgroundNotification,
@@ -1886,7 +1890,7 @@ final class WarningEngine: ObservableObject {
         _ = center.addObserver(
             forName: UIApplication.didBecomeActiveNotification,
             object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.handleReturnToForeground() }
+            MainActor.assumeIsolated { self?.detector.setForegroundActive(true); self?.handleReturnToForeground() }
         }
         // 截圖：系統截圖 UI 會使 App inactive，延長寬限，
         // 不因截圖停偵測（真背景仍立即 suspend）。
@@ -4329,16 +4333,30 @@ final class WarningEngine: ObservableObject {
         // fps 上限：推論再快也不超過 12fps（步行警告不需要更高，
         // 省電降熱）；裝置過熱時主動降載，publish 以 thermal 降級
         // 明示，不默默變慢還給綠。丟的是新幀不是舊幀，幀齡不受影響。
+        // 偵測目標 30fps（過熱階梯保留並誠實降級顯示）。
         let minInterval: TimeInterval
         switch ProcessInfo.processInfo.thermalState {
         case .critical: minInterval = 1.0 / 4
         case .serious: minInterval = 1.0 / 6
         case .fair: minInterval = 1.0 / 10
-        default: minInterval = 1.0 / 12
+        default: minInterval = 1.0 / 30
         }
         let uptime = ProcessInfo.processInfo.systemUptime
-        if uptime - lastAcceptedFrameUptime < minInterval {
-            busyLock.unlock(); return
+        if minInterval != lastDetectionInterval,
+           var due = nextDetectionDuePTS {
+            due += minInterval - lastDetectionInterval
+            nextDetectionDuePTS = due
+        }
+        lastDetectionInterval = minInterval
+        if let due = nextDetectionDuePTS, ptsSec >= due - 1.0 {
+            guard ptsSec >= due - 0.004 else {
+                busyLock.unlock(); return
+            }
+            var next = due + minInterval
+            if next <= ptsSec { next = ptsSec + minInterval }
+            nextDetectionDuePTS = next
+        } else {
+            nextDetectionDuePTS = ptsSec + minInterval
         }
         lastAcceptedFrameUptime = uptime
         inferenceBusy = true
@@ -4424,6 +4442,7 @@ final class WarningEngine: ObservableObject {
         inferenceBusy = false
         inferenceBusySince = 0
         lastAcceptedFrameUptime = 0   // 下一幀立即進新管線
+        nextDetectionDuePTS = nil; lastDetectionInterval = 0
         inferenceQueue = DispatchQueue(
             label: "pedestrian.inference", qos: .userInitiated)
         consecutiveInferenceHeals += 1
@@ -7240,7 +7259,7 @@ final class WarningEngine: ObservableObject {
                 // 不重置失敗計數。
                 let duration = finishedAt - now
                 let expiredOnArrival = !map.isFresh(now: finishedAt)
-                if duration > 0.5 || expiredOnArrival {
+                if expiredOnArrival { // CPU 深度慢不退避，誠實以圖齡降級
                     if !expiredOnArrival {
                         self.lastDepthSnapshot = DepthMapSnapshot(
                             map: map, pose: pose)
@@ -7258,11 +7277,12 @@ final class WarningEngine: ObservableObject {
                     self.depthFailures = 0
                     let captureInterval: TimeInterval
                     let finishGap: TimeInterval
+                    // 深度目標 30fps；CPU 實際耗時決定真實 fps。
                     switch ProcessInfo.processInfo.thermalState {
                     case .critical: captureInterval = 2.0; finishGap = 1.0
                     case .serious: captureInterval = 1.3; finishGap = 0.7
                     case .fair: captureInterval = 0.85; finishGap = 0.45
-                    default: captureInterval = 0.7; finishGap = 0.35
+                    default: captureInterval = 1.0 / 30; finishGap = 0
                     }
                     self.nextDepthAttemptAt = max(
                         now + captureInterval, finishedAt + finishGap)

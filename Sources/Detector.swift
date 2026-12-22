@@ -137,6 +137,17 @@ final class Detector {
     /// iOS 版本 Vision 可能拒載/回空標籤，直接路徑不依賴
     /// Vision 的標籤管線，不可因 Vision 不相容就整顆失明。
     private var useDirectStorage = false
+    /// 背景槽（ANE）：前景 GPU 槽在背景不可用（Metal 禁用），
+    /// PiP 續跑改用此槽直接解碼；載入失敗為 nil，背景誠實暫停。
+    private var bgMlModelStorage: MLModel?
+    private var foregroundActiveStorage = true
+    var isBackgroundDetectionAvailable: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return bgMlModelStorage != nil
+    }
+    func setForegroundActive(_ active: Bool) {
+        stateLock.lock(); foregroundActiveStorage = active; stateLock.unlock()
+    }
     /// 最近一次載入失敗原因（短字串，供 UI 明示診斷；
     /// 成功載入後清除）。真機「模型未載入」不可只有結論
     /// 沒有原因，否則無法分辨契約拒載與檔案缺失。
@@ -184,6 +195,7 @@ final class Detector {
         model = nil
         mlModelStorage = nil
         useDirectStorage = false
+        bgMlModelStorage = nil
         versionStorage = "none"
         pixelFormatStorage = kCVPixelFormatType_32BGRA
         compiledTempStorage = nil
@@ -240,9 +252,10 @@ final class Detector {
             stateLock.lock()
             let hasPrevious = model != nil || mlModelStorage != nil
             stateLock.unlock()
+            // 前景 GPU 30fps；無舊模型時 GPU 失敗退 ANE→CPU 不失明。
             let unitAttempts: [MLComputeUnits] = hasPrevious
-                ? [.cpuAndNeuralEngine]
-                : [.cpuAndNeuralEngine, .cpuOnly]
+                ? [.cpuAndGPU]
+                : [.cpuAndGPU, .cpuAndNeuralEngine, .cpuOnly]
             for units in unitAttempts {
                 let config = MLModelConfiguration()
                 config.computeUnits = units
@@ -281,11 +294,25 @@ final class Detector {
                         vnModel = try? VNCoreMLModel(for: mlModel)
                         if vnModel == nil { useDirect = true }
                     }
+                    // 背景 ANE 槽預載（best-effort）：失敗不擋前景，
+                    // PiP 資格閘門會因無背景槽誠實暫停。
+                    var bgModel: MLModel?
+                    do {
+                        let bgConfig = MLModelConfiguration()
+                        bgConfig.computeUnits = .cpuAndNeuralEngine
+                        let candidate = try MLModel(
+                            contentsOf: compiledURL, configuration: bgConfig)
+                        if Self.smokeDirect(candidate,
+                                            pixelFormat: pixelFormat) == nil {
+                            bgModel = candidate
+                        }
+                    } catch { bgModel = nil }
                     stateLock.lock()
                     let oldTemp = compiledTempStorage
                     model = vnModel
                     mlModelStorage = mlModel
                     useDirectStorage = useDirect
+                    bgMlModelStorage = bgModel
                     lastLoadFailureStorage = nil
                     versionStorage = version
                     pixelFormatStorage = pixelFormat
@@ -755,11 +782,14 @@ final class Detector {
             stateLock.unlock()
         }
         stateLock.lock()
-        let model = self.model
-        let mlModel = mlModelStorage
-        let useDirect = useDirectStorage
+        let foreground = foregroundActiveStorage
+        let model = foreground ? self.model : nil
+        let mlModel = foreground ? mlModelStorage : bgMlModelStorage
+        let useDirect = foreground ? useDirectStorage : true
         let pixelFormat = pixelFormatStorage
         stateLock.unlock()
+        // 背景無 ANE 槽：回 nil fail-closed，不碰 GPU 槽假裝運作。
+        if !foreground, mlModel == nil { return nil }
         guard model != nil || mlModel != nil else { return nil }
         guard let prepared = letterbox(pixelBuffer,
                                        destFormat: pixelFormat) else {

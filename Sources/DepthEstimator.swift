@@ -311,7 +311,7 @@ final class DepthEstimator {
         let identity = "\(version)#sha256:\(contentHash)"
         do {
             let config = MLModelConfiguration()
-            config.computeUnits = .cpuAndNeuralEngine
+            config.computeUnits = .cpuOnly // Howard 指令：深度 CPU 目標 30fps，實測顯示不假裝
             // 熱更新下載的 .mlpackage/.mlmodel 需先 compileModel 才能載入
             let compiledURL = ["mlpackage", "mlmodel"].contains(modelURL.pathExtension)
                 ? try MLModel.compileModel(at: modelURL) : modelURL
