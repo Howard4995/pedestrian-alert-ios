@@ -704,27 +704,37 @@
         prev = pt;
       }
     });
-    /* 雲端高斯形體層（距離場柵格 100x100，0.1m/格，
-       x[-5,5) y[0,10) row0=遠）：半透明地面形體，
-       本地行人畫在其上；stale 由原生移除不送。 */
+    /* 雲端高斯 3D 形體層（距離場柵格 100x100，0.1m/格，
+       x[-5,5) y[0,10) row0=遠）：同列連續佔據格合併
+       成有高度的 3D 塊（高斯點雲形體示意；柵格無
+       高度通道，高度依距離近高遠低、僅顯示不進
+       警告），顏色依最近距離：<1.5m 橘、<3m 紫、
+       其餘藍紫。本地行人畫在其上；stale 原生移除。 */
     if (p.cloudGridB64) {
       try {
         var bin = atob(p.cloudGridB64);
         if (bin.length === 10000) {
           for (var r = 0; r < 100; r++) {
             var distC = 10 - (r + 0.5) * 0.1;
-            if (distC > rangeM) continue;
-            for (var c = 0; c < 100; c++) {
-              var code = bin.charCodeAt(r * 100 + c);
-              if (!code) continue;
-              var latC = -5 + (c + 0.5) * 0.1;
-              var near = code === 255 || code * 0.05 < 1.5;
-              g.quad([latC - 0.05, 0.04, -distC + 0.05],
-                     [latC + 0.05, 0.04, -distC + 0.05],
-                     [latC + 0.05, 0.04, -distC - 0.05],
-                     [latC - 0.05, 0.04, -distC - 0.05],
-                     near ? rgba("#E07840", 0.75)
-                          : rgba("#7A5AC8", 0.55));
+            if (distC > rangeM || distC < 0.2) continue;
+            var c = 0;
+            while (c < 100) {
+              if (!bin.charCodeAt(r * 100 + c)) { c++; continue; }
+              var c0 = c, minCode = 255;
+              while (c < 100 && bin.charCodeAt(r * 100 + c)) {
+                var cd = bin.charCodeAt(r * 100 + c);
+                if (cd < minCode) minCode = cd;
+                c++;
+              }
+              var runW = (c - c0) * 0.1;
+              var latC = -5 + (c0 + (c - c0) / 2) * 0.1;
+              var nearM = minCode === 255 ? 0.2 : minCode * 0.05;
+              var hgt = Math.max(0.5,
+                Math.min(1.5, 1.65 - distC * 0.13));
+              var hexC = nearM < 1.5 ? "#E07840" :
+                nearM < 3 ? "#7A5AC8" : "#4A6AC8";
+              g.box(latC, 0, -distC, runW, hgt, 0.12,
+                    rgba(hexC, 0.88));
             }
           }
         }

@@ -219,13 +219,13 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         return n == expected ? dst : nil
     }
 
-    /// 相機幀入口（任意佇列）：目標 60fps、mailbox=1，
+    /// 相機幀入口（任意佇列）：目標 30fps、mailbox=1，
     /// 編碼/傳送忙碌即丟新幀，絕不排隊舊幀。
     func submit(buffer: CVPixelBuffer, tiltDeg: Double,
                 phoneHeightM: Double, focalPx: Double) {
         guard enabled else { return }
         // 入口同步擋：編碼/傳送忙碌直接丟新幀，不進
-        // 佇列排隊（舊版 queue.async 無條件排入，60fps
+        // 佇列排隊（舊版 queue.async 無條件排入，相機幀下
         // 下佇列會累積舊幀、幀齡越送越舊）。
         lock.lock()
         if submitBusy { lock.unlock(); return }
@@ -241,7 +241,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             self.ensureConnected()
             guard let t = self.task, !self.sending else { return }
             let now = ProcessInfo.processInfo.systemUptime
-            guard now - self.lastSendUptime >= 1.0 / 60.0 else { return }
+            guard now - self.lastSendUptime >= 1.0 / 30.0 else { return }
             self.lastSendUptime = now
             self.sending = true
             self.seq += 1
