@@ -4345,7 +4345,7 @@ final class WarningEngine: ObservableObject {
             CMClockGetTime(CMClockGetHostTimeClock()))
         let rawDelay = hostNow - ptsSec
         // 雲端高斯輔助（預設關）：送幀不阻塞本地偵測，
-        // mailbox=1 丟新幀；警告決策仍全本地。
+        // mailbox=1 丟新幀；本地只行人，障礙交雲端。
         if CloudGaussianClient.shared.enabled {
             motionLock.lock()
             let cloudTilt = motionTiltDeg
@@ -4732,7 +4732,7 @@ final class WarningEngine: ObservableObject {
         // 雲端輔助健康（連線＋距離場 500ms 內）時本地
         // 深度停跑（Howard 指令）：模型保留載入，斷線/
         // 無新資料逾 500ms 下一幀自動恢復排程。雲端
-        // 距離場仍只顯示、未進警告，publish 誠實降級。
+        // 距離場聚類進警告（幀齡 ≤350ms），publish 誠實標示。
         if snap.depthOn, depth.isReady,
            !CloudGaussianClient.shared.isHealthy {
             scheduleDepthIfDue(
@@ -7138,7 +7138,50 @@ final class WarningEngine: ObservableObject {
         if snap.depthOn, let reason = depthMap?.degradedReason {
             calibrationReasons.append(reason)
         }
-        let final = result
+        // v1.60 分工（Howard 確認）：本地只行人識別，雲端
+        // 高斯距離場聚類進警告決策。幀齡 ≤350ms 才注入
+        // （warningObstacles 內把關）；斷線/幀齡過高回空，
+        // publish 誠實標示僅本地行人警告。等級沿用
+        // coldLevel（走廊 ≤1.2m danger、≤4.5m caution，
+        // 走廊外壓級），不另造門檻。與本地行人重疊時
+        // 兩者並存取聯集警告，不互相取消。
+        var final = result
+        let cloudStatus = CloudGaussianClient.shared
+            .warningStatus()
+        if cloudStatus.active {
+            for (i, co) in CloudGaussianClient.shared
+                .warningObstacles().enumerated() {
+                let inCorridor = co.lat - co.halfWidth
+                        <= GroundGeometry.corridorHalfWidthM
+                    && co.lat + co.halfWidth
+                        >= -GroundGeometry.corridorHalfWidthM
+                let bearing = atan2(co.lat, co.dist)
+                    * 180 / .pi
+                let level = Self.coldLevel(
+                    dist: co.dist, inCorridor: inCorridor,
+                    bearing: bearing, superClass: .unknown,
+                    areaGrowth: 0, growing: false)
+                final.append(Obstacle(
+                    id: "cloud-\(i)", label: "雲端障礙",
+                    superClass: .unknown,
+                    dist: co.dist, lat: co.lat,
+                    bearing: bearing, level: level,
+                    inCorridor: inCorridor,
+                    tooClose: co.dist < 0.8,
+                    depthUnknown: false,
+                    distText: Self.fmtDist(
+                        co.dist, tooClose: co.dist < 0.8),
+                    distRangeText: Self.fmtRange(
+                        co.dist, tooClose: co.dist < 0.8,
+                        geo: geo, calibrated: false),
+                    ttcText: "",
+                    srcText: "雲端高斯距離場（幀齡 "
+                        + "\(cloudStatus.ageMs ?? 0)ms）",
+                    halfWidth: min(max(co.halfWidth, 0.1), 2.0),
+                    widthM: min(max(co.halfWidth * 2, 0.05), 12.0),
+                    latUncertainty: 0.2))
+            }
+        }
         let sideWallsNow = depthFresh ? sideWallSmoothed
             : SideWallDetector.Pair()
         Task { @MainActor in
@@ -7861,9 +7904,10 @@ final class WarningEngine: ObservableObject {
             degraded.append("深度模型未載入，未知障礙層停用")
             directionBlocked.append("深度模型未載入")
         } else if depthOn, !depthFreshNow {
-            if CloudGaussianClient.shared.isHealthy {
-                degraded.append("本地深度停跑（雲端接管，距離場僅顯示未進警告）")
-                directionBlocked.append("本地深度停跑（雲端接管）")
+            if CloudGaussianClient.shared.warningStatus().active {
+                // v1.60：雲端距離場已進警告，本地深度停跑
+                // 不再擋方向；仍降級明示分工，不給綠。
+                degraded.append("雲端高斯障礙警告中（本地僅行人識別）")
             } else {
                 degraded.append("深度資料更新中，未知障礙層未確認")
                 directionBlocked.append("深度資料未更新")
@@ -7876,6 +7920,22 @@ final class WarningEngine: ObservableObject {
         } else if !depthOn {
             degraded.append("深度輔助已關閉")
             directionBlocked.append("深度輔助已關閉")
+        }
+        // v1.60 分工誠實標示：本地只行人，雲端未進警告
+        // （關閉/斷線/幀齡 >350ms）即障礙物未判斷，降級
+        // 明示並擋閃避方向（行人聲震警告不受影響）。
+        let cloudWarn = CloudGaussianClient.shared.warningStatus()
+        if !cloudWarn.active {
+            if cloudWarn.enabled {
+                let ageText = cloudWarn.ageMs.map {
+                    "幀齡 \($0)ms"
+                } ?? "未連線"
+                degraded.append("雲端障礙未判斷（\(ageText)），僅本地行人警告")
+                directionBlocked.append("雲端障礙未判斷")
+            } else {
+                degraded.append("雲端關閉，僅本地行人警告，障礙物未判斷")
+                directionBlocked.append("雲端關閉，障礙物未判斷")
+            }
         }
         if obstacleSaturated {
             degraded.append("障礙物過多或近距目標未確認，部分可能未列入")

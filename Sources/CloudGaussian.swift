@@ -4,11 +4,12 @@ import CoreVideo
 import CoreImage
 import Compression
 
-/// 雲端高斯輔助（驗證期最小版）：送 JPEG 幀到雲端伺服器，
-/// 收距離場柵格（proto2 另帶高度柵格，協定見
-/// cloud-gaussian/server/protocol.py）。
-/// 本地行人追蹤與警告決策不變；雲端只供雷達形體顯示，
-/// 斷線/過期即移除雲端層、回本地。預設關。
+/// 雲端高斯（v1.60 分工，Howard 確認）：送 JPEG 幀到
+/// 雲端伺服器，收距離場柵格（proto2 另帶高度柵格，協定
+/// 見 cloud-gaussian/server/protocol.py）。
+/// 本地偵測只做行人識別；障礙物判斷交雲端高斯——距離場
+/// 聚類後進警告決策（走廊距離/方向）。幀齡 >350ms 不進
+/// 警告；斷線/過期降級僅本地行人警告並誠實標示。預設關。
 final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     static let shared = CloudGaussianClient()
 
@@ -37,6 +38,10 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     private var nextSlotUptime: TimeInterval = 0
     private var recvTimes: [TimeInterval] = []
     private var lastGridUptime: TimeInterval = 0
+    // 警告用原始距離柵格（lock 保護）：與顯示 base64 同源
+    // 同幀，不另解碼。captureMs 為手機時鐘幀齡基準。
+    private var warnGrid: Data? = nil
+    private var warnCaptureMs: Int64 = 0
     private var reconnectAt: TimeInterval = 0
     private let ci = CIContext(options: [.useSoftwareRenderer: false])
     private let rgbSpace = CGColorSpaceCreateDeviceRGB()
@@ -74,6 +79,111 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         return snap.connected
             && ProcessInfo.processInfo.systemUptime
                 - lastGridUptime <= 0.5
+    }
+
+    /// 雲端障礙（距離場聚類結果）：dist=最近緣前向公尺，
+    /// lat=橫向中心（左負右正），halfWidth=橫向半寬。
+    struct CloudObstacle {
+        var dist: Double
+        var lat: Double
+        var halfWidth: Double
+        var cellCount: Int
+    }
+
+    /// 警告幀齡門檻：>350ms 距離場不進警告（步行 1.4m/s
+    /// 已移動約 0.5m，舊位置不可當現在）。顯示層 stale
+    /// 門檻 800ms 不變，兩者分開誠實標示。
+    static let warningMaxAgeMs = 350
+
+    /// 雲端警告狀態：active=已開啟、連線、且最新距離場
+    /// 幀齡 ≤350ms。publish 降級文案與 processFrame 注入
+    /// 障礙共用此判定，不各算各的。
+    func warningStatus() -> (enabled: Bool, active: Bool,
+                              ageMs: Int?) {
+        guard enabled else { return (false, false, nil) }
+        lock.lock(); defer { lock.unlock() }
+        guard snap.connected, warnGrid != nil else {
+            return (true, false, nil)
+        }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let age = Int(max(0, nowMs - warnCaptureMs))
+        return (true, age <= Self.warningMaxAgeMs, age)
+    }
+
+    /// 距離場 → 障礙聚類（4-鄰接連通域）。範圍：前向
+    /// 0.15–5m（雷達視角 5m）、橫向 ±1.2m（走廊 ±0.3
+    /// 加兩側閃避車道）。距離碼 0=未知/無回波，不是暢通，
+    /// 只聚佔據格、不由未知推論安全。最小面積濾噪：
+    /// 0.02m²（cell 0.05→8 格、0.1→3 格）。
+    /// 非 active 回空清單，呼叫端誠實降級，不假裝雲端在。
+    func warningObstacles() -> [CloudObstacle] {
+        let status = warningStatus()
+        guard status.active else { return [] }
+        lock.lock()
+        let grid = warnGrid
+        let gw = snap.gridW, gh = snap.gridH
+        let cell = snap.cellM
+        lock.unlock()
+        guard let grid, gw > 0, gh > 0,
+              grid.count == gw * gh,
+              cell >= 0.01, cell <= 1.0 else { return [] }
+        let xMin = -Double(gw) * cell / 2
+        let yMax = Double(gh) * cell
+        func xOf(_ c: Int) -> Double {
+            xMin + (Double(c) + 0.5) * cell
+        }
+        func yOf(_ r: Int) -> Double {
+            yMax - (Double(r) + 0.5) * cell
+        }
+        var occupied = [Bool](repeating: false, count: gw * gh)
+        for r in 0..<gh {
+            let y = yOf(r)
+            if y < 0.15 || y > 5.0 { continue }
+            for c in 0..<gw {
+                if abs(xOf(c)) > 1.2 { continue }
+                if grid[r * gw + c] != 0 {
+                    occupied[r * gw + c] = true
+                }
+            }
+        }
+        let minCells = max(3, Int((0.02 / (cell * cell)).rounded()))
+        var visited = [Bool](repeating: false, count: gw * gh)
+        var out: [CloudObstacle] = []
+        for start in 0..<(gw * gh) where occupied[start]
+            && !visited[start] {
+            var stack = [start]
+            visited[start] = true
+            var count = 0
+            var minY = Double.greatestFiniteMagnitude
+            var sumX = 0.0
+            var loX = Double.greatestFiniteMagnitude
+            var hiX = -Double.greatestFiniteMagnitude
+            while let idx = stack.popLast() {
+                let r = idx / gw, c = idx % gw
+                count += 1
+                minY = min(minY, yOf(r))
+                let x = xOf(c)
+                sumX += x
+                loX = min(loX, x); hiX = max(hiX, x)
+                for (dr, dc) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                    let nr = r + dr, nc = c + dc
+                    guard nr >= 0, nr < gh, nc >= 0, nc < gw
+                    else { continue }
+                    let nIdx = nr * gw + nc
+                    if occupied[nIdx], !visited[nIdx] {
+                        visited[nIdx] = true
+                        stack.append(nIdx)
+                    }
+                }
+            }
+            guard count >= minCells else { continue }
+            out.append(CloudObstacle(
+                dist: minY,
+                lat: sumX / Double(count),
+                halfWidth: (hiX - loX) / 2 + cell / 2,
+                cellCount: count))
+        }
+        return Array(out.sorted { $0.dist < $1.dist }.prefix(8))
     }
 
     func snapshot() -> Snapshot {
@@ -235,6 +345,8 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         snap.gridSeq += 1
         snap.ageMs = Int(max(0, nowMs - captureMs))
         snap.synthetic = flags & 0x01 != 0
+        warnGrid = Data(grid)
+        warnCaptureMs = captureMs
         snap.connected = true
         snap.status = snap.synthetic ? "雲端合成深度（驗證）" : "雲端連線"
         lastGridUptime = ProcessInfo.processInfo.systemUptime

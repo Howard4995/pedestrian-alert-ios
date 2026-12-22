@@ -1350,20 +1350,13 @@ final class Detector {
     ///   保留；球騰空時框底偏高、幾何報遠，深度融合與
     ///   接觸折減部分補償，屬已知殘留。
     static func superClass(of fineLabel: String) -> SuperClass {
+        // v1.60 分工（Howard 確認）：本地偵測只做行人識別，
+        // 障礙物判斷交雲端高斯距離場。非 person 一律
+        // .unknown 被白名單過濾，不進本地警告；雲端斷線時
+        // publish 誠實標示僅行人警告、障礙物未判斷。
         switch fineLabel.lowercased() {
-        case "car", "motorcycle", "bicycle", "bus", "truck", "train":
-            return .vehicle
         case "person":
             return .person
-        case "chair", "bench", "couch", "dining table", "potted plant",
-             "bed", "toilet", "refrigerator",
-             "fire hydrant", "parking meter",
-             // traffic cone/barrier 非 COCO 類別（死條目）已移除；
-             // 未來 ROD 模型加入時再連同模型一起加回。
-             "suitcase", "skateboard", "sports ball",
-             "dog", "cat", "horse", "sheep", "cow",
-             "elephant", "bear", "zebra", "giraffe":
-            return .static
         default: return .unknown
         }
     }

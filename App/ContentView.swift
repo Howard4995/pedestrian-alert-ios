@@ -3313,7 +3313,7 @@ struct ContentView: View {
             Toggle(isOn: Binding(
                 get: { CloudGaussianClient.shared.enabled },
                 set: { CloudGaussianClient.shared.enabled = $0 })) {
-                Text("雲端高斯輔助（上傳畫面）")
+                Text("雲端高斯障礙警告（上傳畫面）")
                     .font(.headline)
                     .foregroundStyle(PedNativeTheme.ink)
             }
@@ -3331,7 +3331,7 @@ struct ContentView: View {
                 .onChange(of: cloudTokenText) { _, v in
                     CloudGaussianClient.shared.token = v
                 }
-            Text("開啟後偵測期間相機畫面以 JPEG 上傳到你填的伺服器，雲端回距離場畫在雷達上；行人追蹤與警告仍在本地，斷線自動回本地、不影響警告。實收 fps 顯示於雷達左上。")
+            Text("開啟後偵測期間相機畫面以 JPEG 上傳到你填的伺服器，雲端高斯距離場進障礙警告並畫在雷達上；本地只做行人識別。雲端斷線或幀齡過高時僅本地行人警告、障礙物未判斷，畫面會明示。實收 fps 顯示於雷達左上。")
                 .font(.footnote)
                 .foregroundStyle(PedNativeTheme.ink2)
                 .fixedSize(horizontal: false, vertical: true)
