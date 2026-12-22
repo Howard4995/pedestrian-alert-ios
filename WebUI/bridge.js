@@ -917,6 +917,9 @@
     var target = pickDisplayTarget(p);
     var labelPts = [];
     obstacles.forEach(function (o) {
+      /* Howard v1.63：取消正方形/方塊障礙顯示（不準），
+         雷達只留高斯點雲 + 行人模型；警告邏輯在原生不變。 */
+      if (o.superClass !== "person") return;
       var dims = thinBoxDims(o), lat, dist;
       /* 牆面（heightM 非空）：寬×高 = planeExtent 實測
          （高封頂 3m），同空間比例畫薄板；位置用實際
