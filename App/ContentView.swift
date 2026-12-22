@@ -3308,6 +3308,8 @@ struct ContentView: View {
         CloudGaussianClient.shared.serverURL
     @State private var cloudTokenText: String =
         CloudGaussianClient.shared.token
+    @State private var cloudModelText: String =
+        CloudGaussianClient.shared.depthModel
     private var cloudGaussianRow: some View {
         VStack(alignment: .leading, spacing: 6) {
             Toggle(isOn: Binding(
@@ -3326,6 +3328,14 @@ struct ContentView: View {
                 .onChange(of: cloudURLText) { _, v in
                     CloudGaussianClient.shared.serverURL = v
                 }
+            Picker("雲端深度模型", selection: $cloudModelText) {
+                Text("DA3").tag("da3")
+                Text("DepthPro2").tag("depthpro2")
+            }
+            .pickerStyle(.segmented)
+            .onChange(of: cloudModelText) { _, v in
+                CloudGaussianClient.shared.depthModel = v
+            }
             SecureField("token（可空）", text: $cloudTokenText)
                 .textFieldStyle(.roundedBorder)
                 .onChange(of: cloudTokenText) { _, v in

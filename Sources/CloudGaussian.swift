@@ -63,6 +63,22 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         set { UserDefaults.standard.set(
                 newValue, forKey: "cloudGaussianURL") }
     }
+    /// 雲端深度模型（A/B 切換，Howard 自用非商業）：
+    /// "da3"（DA3Metric-Large，Apache-2.0）或
+    /// "depthpro2"（Apple DepthPro2，apple-amlr 非商業）。
+    /// 逐幀 meta 送伺服器，雙模型常駐即時切換免重連。
+    var depthModel: String {
+        get {
+            let v = UserDefaults.standard.string(
+                forKey: "cloudDepthModel") ?? "da3"
+            return v == "depthpro2" ? "depthpro2" : "da3"
+        }
+        set {
+            UserDefaults.standard.set(
+                newValue == "depthpro2" ? "depthpro2" : "da3",
+                forKey: "cloudDepthModel")
+        }
+    }
     var token: String {
         get { UserDefaults.standard.string(
                 forKey: "cloudGaussianToken") ?? "" }
@@ -456,6 +472,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             else { release(); return }
             var meta: [String: Any] = [
                 "proto": 2,
+                "depth_model": self.depthModel,
                 "seq": seq,
                 "capture_pts_ms": captureMs,
                 // 統一 tilt=光軸俯角（伺服器定義）
