@@ -492,6 +492,8 @@
      相機在自己後上方俯視前方（FSD 式視角），自己在下方。
      WebGL 不可用時退回 drawBev2D（舊 2D 路徑），不假裝 3D。 */
   var gl3d = null, gl3dFailed = false, glProg = null, glBuf = null;
+  var glPtProg = null, glPtBuf = null;
+  var cloudPtCache = { key: null, data: null };
   function hexRGB(h) {
     return [parseInt(h.slice(1, 3), 16) / 255,
             parseInt(h.slice(3, 5), 16) / 255,
@@ -562,6 +564,35 @@
         aCol: gl.getAttribLocation(prog, "aCol"),
         uMVP: gl.getUniformLocation(prog, "uMVP") };
       glBuf = gl.createBuffer();
+      /* 雲端高斯點雲 program：gl_Points 軟圓 splat，
+         點大小依透視距離（aSize 為世界尺寸公尺）。 */
+      var pvs = sh(gl.VERTEX_SHADER,
+        "attribute vec3 aPos; attribute vec4 aCol;" +
+        " attribute float aSize;" +
+        "uniform mat4 uMVP; uniform float uScale;" +
+        " varying vec4 vCol;" +
+        "void main(){ vCol=aCol;" +
+        " vec4 mv=uMVP*vec4(aPos,1.0); gl_Position=mv;" +
+        " gl_PointSize=clamp(aSize*uScale/max(1.0,mv.w)," +
+        " 2.0, 34.0); }");
+      var pfs = sh(gl.FRAGMENT_SHADER,
+        "precision mediump float; varying vec4 vCol;" +
+        "void main(){ float d=length(gl_PointCoord-vec2(0.5));" +
+        " float a=vCol.a*smoothstep(0.5,0.1,d);" +
+        " if(a<0.01) discard;" +
+        " gl_FragColor=vec4(vCol.rgb,a); }");
+      var pprog = gl.createProgram();
+      gl.attachShader(pprog, pvs); gl.attachShader(pprog, pfs);
+      gl.linkProgram(pprog);
+      if (!gl.getProgramParameter(pprog, gl.LINK_STATUS))
+        throw new Error(gl.getProgramInfoLog(pprog));
+      glPtProg = { prog: pprog,
+        aPos: gl.getAttribLocation(pprog, "aPos"),
+        aCol: gl.getAttribLocation(pprog, "aCol"),
+        aSize: gl.getAttribLocation(pprog, "aSize"),
+        uMVP: gl.getUniformLocation(pprog, "uMVP"),
+        uScale: gl.getUniformLocation(pprog, "uScale") };
+      glPtBuf = gl.createBuffer();
       gl3d = gl;
     } catch (e) { gl3dFailed = true; gl3d = null; }
     return gl3d;
@@ -704,41 +735,77 @@
         prev = pt;
       }
     });
-    /* 雲端高斯 3D 形體層（距離場柵格 100x100，0.1m/格，
-       x[-5,5) y[0,10) row0=遠）：同列連續佔據格合併
-       成有高度的 3D 塊（高斯點雲形體示意；柵格無
-       高度通道，高度依距離近高遠低、僅顯示不進
-       警告），顏色依最近距離：<1.5m 橘、<3m 紫、
-       其餘藍紫。本地行人畫在其上；stale 原生移除。 */
+    /* 雲端高斯真 3D 點雲層（距離柵格 100x100，0.1m/格，
+       x[-5,5) y[0,10) row0=遠）：每佔據格沿真高度
+       （proto2 高度柵格 code*0.02m，255>=5.1m）疊一柱
+       軟圓 splat 點，點大小依透視距離，顏色依距離
+       （近橘/中紫/遠藍）+ 高度提亮，半透明疊加。
+       高度未知（舊 server 無高度通道、或 code=0）用
+       示意高度且 alpha 減半，不冒充量測值。點數上限
+       抽稀（佔據格多時棋盤式跳格）不卡；同幀柵格
+       快取點陣列，雷達重繪不重算。僅顯示不進警告，
+       本地行人深度測試在其上；stale 原生移除。 */
+    var cloudPts = null;
     if (p.cloudGridB64) {
-      try {
-        var bin = atob(p.cloudGridB64);
-        if (bin.length === 10000) {
-          for (var r = 0; r < 100; r++) {
-            var distC = 10 - (r + 0.5) * 0.1;
-            if (distC > rangeM || distC < 0.2) continue;
-            var c = 0;
-            while (c < 100) {
-              if (!bin.charCodeAt(r * 100 + c)) { c++; continue; }
-              var c0 = c, minCode = 255;
-              while (c < 100 && bin.charCodeAt(r * 100 + c)) {
-                var cd = bin.charCodeAt(r * 100 + c);
-                if (cd < minCode) minCode = cd;
-                c++;
+      var cloudKey = p.cloudGridB64 + "|" +
+        (p.cloudHeightB64 || "") + "|" + rangeM;
+      if (cloudPtCache.key === cloudKey) {
+        cloudPts = cloudPtCache.data;
+      } else {
+        try {
+          var bin = atob(p.cloudGridB64);
+          var hbin = p.cloudHeightB64 ?
+            atob(p.cloudHeightB64) : null;
+          if (bin.length === 10000) {
+            if (hbin && hbin.length !== 10000) hbin = null;
+            var occupied = 0;
+            for (var i0 = 0; i0 < 10000; i0++)
+              if (bin.charCodeAt(i0)) occupied++;
+            var keepMod = Math.max(1,
+              Math.ceil(occupied / 1300));
+            var pts = [];
+            for (var r = 99; r >= 0; r--) {  // 近到遠，截斷先丟遠處
+              var distC = 10 - (r + 0.5) * 0.1;
+              if (distC > rangeM || distC < 0.2) continue;
+              for (var c = 0; c < 100; c++) {
+                var code = bin.charCodeAt(r * 100 + c);
+                if (!code) continue;
+                if (keepMod > 1 && ((r * 3 + c) % keepMod)) continue;
+                var latC = -5 + (c + 0.5) * 0.1;
+                var hCode = hbin ?
+                  hbin.charCodeAt(r * 100 + c) : 0;
+                var known = hCode > 0;
+                var hgt = known ?
+                  Math.min(5.1, hCode >= 255 ? 5.1 : hCode * 0.02) :
+                  Math.max(0.5, Math.min(1.5, 1.65 - distC * 0.13));
+                /* 顏色：距離分段 + 高度提亮 */
+                var base = distC < 1.5 ? [0.88, 0.47, 0.25] :
+                  distC < 3 ? [0.48, 0.35, 0.78] : [0.29, 0.42, 0.78];
+                var lift = Math.min(0.38, hgt / 3 * 0.38);
+                var cr = base[0] + (1 - base[0]) * lift;
+                var cg = base[1] + (1 - base[1]) * lift;
+                var cb = base[2] + (1 - base[2]) * lift;
+                var alpha = (known ? 0.62 : 0.30) *
+                  Math.max(0.45, Math.min(1, 1.15 - distC / 12));
+                var size = 0.11 + 0.06 * Math.exp(-distC / 1.5);
+                /* 確定性抖動打破柵格規律（高斯點雲感） */
+                var seed = Math.sin(r * 127.1 + c * 311.7) * 43758.5;
+                var jx = (seed - Math.floor(seed) - 0.5) * 0.06;
+                var seed2 = Math.sin(r * 269.5 + c * 183.3) * 28001.8;
+                var jz = (seed2 - Math.floor(seed2) - 0.5) * 0.06;
+                var step = Math.max(0.26, hgt / 13);
+                for (var y = 0.13; y <= hgt + 0.01; y += step) {
+                  if (pts.length >= 8000 * 8) break;
+                  pts.push(latC + jx, y, -distC + jz,
+                           cr, cg, cb, alpha, size);
+                }
               }
-              var runW = (c - c0) * 0.1;
-              var latC = -5 + (c0 + (c - c0) / 2) * 0.1;
-              var nearM = minCode === 255 ? 0.2 : minCode * 0.05;
-              var hgt = Math.max(0.5,
-                Math.min(1.5, 1.65 - distC * 0.13));
-              var hexC = nearM < 1.5 ? "#E07840" :
-                nearM < 3 ? "#7A5AC8" : "#4A6AC8";
-              g.box(latC, 0, -distC, runW, hgt, 0.12,
-                    rgba(hexC, 0.88));
             }
+            cloudPts = new Float32Array(pts);
           }
-        }
-      } catch (e) {}
+        } catch (e) { cloudPts = null; }
+        cloudPtCache = { key: cloudKey, data: cloudPts };
+      }
     }
     /* 障礙物：路人用 3D 路人模型，其他用三軸薄盒
        （thinBoxDims：實測寬×封頂高×薄深，近面錨定
@@ -845,7 +912,35 @@
       gl.vertexAttribPointer(glProg.aCol, 4, gl.FLOAT, false, stride, 24);
       gl.drawArrays(gl.TRIANGLES, 0, geo.v.length / 10);
     }
-    drawGeo(g); drawGeo(lines);
+    drawGeo(g);
+    /* 雲端點雲：半透明疊加，不寫深度（避免 splat 互相
+       挖洞），深度測試保留讓本地障礙物正確遮擋。 */
+    if (cloudPts && cloudPts.length && glPtProg) {
+      if (glProg.aNorm >= 0)
+        gl.disableVertexAttribArray(glProg.aNorm);
+      gl.useProgram(glPtProg.prog);
+      gl.uniformMatrix4fv(glPtProg.uMVP, false, mvp);
+      gl.uniform1f(glPtProg.uScale, cv.height * 0.96);
+      gl.bindBuffer(gl.ARRAY_BUFFER, glPtBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, cloudPts, gl.DYNAMIC_DRAW);
+      var pstride = 8 * 4;
+      gl.enableVertexAttribArray(glPtProg.aPos);
+      gl.vertexAttribPointer(glPtProg.aPos, 3, gl.FLOAT,
+                             false, pstride, 0);
+      gl.enableVertexAttribArray(glPtProg.aCol);
+      gl.vertexAttribPointer(glPtProg.aCol, 4, gl.FLOAT,
+                             false, pstride, 12);
+      gl.enableVertexAttribArray(glPtProg.aSize);
+      gl.vertexAttribPointer(glPtProg.aSize, 1, gl.FLOAT,
+                             false, pstride, 28);
+      gl.depthMask(false);
+      gl.drawArrays(gl.POINTS, 0, cloudPts.length / 8);
+      gl.depthMask(true);
+      gl.disableVertexAttribArray(glPtProg.aSize);
+      gl.useProgram(glProg.prog);
+      gl.uniformMatrix4fv(glProg.uMVP, false, mvp);
+    }
+    drawGeo(lines);
     /* 2D overlay：只放文字標籤（角度/距離/圖例），幾何全在 WebGL */
     var ctx = bctx;
     var os = fitCanvas(bev);

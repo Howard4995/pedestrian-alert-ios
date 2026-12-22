@@ -1,10 +1,12 @@
 import Foundation
+import CoreGraphics
 import CoreVideo
 import CoreImage
 import Compression
 
 /// 雲端高斯輔助（驗證期最小版）：送 JPEG 幀到雲端伺服器，
-/// 收距離場柵格（協定見 cloud-gaussian/server/protocol.py）。
+/// 收距離場柵格（proto2 另帶高度柵格，協定見
+/// cloud-gaussian/server/protocol.py）。
 /// 本地行人追蹤與警告決策不變；雲端只供雷達形體顯示，
 /// 斷線/過期即移除雲端層、回本地。預設關。
 final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
@@ -17,6 +19,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         var recvFps: Double = 0
         var ageMs: Int? = nil
         var gridB64: String? = nil   // 100x100 bytes base64
+        var heightB64: String? = nil // proto2 高度柵格 100x100
         var synthetic = false
     }
 
@@ -25,9 +28,9 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     private var task: URLSessionWebSocketTask?
     private var session: URLSession?
     private var seq: UInt64 = 0
-    private var sending = false
+    private var inFlight = 0         // queue 保護，WS 在途幀數
     private var submitBusy = false   // lock 保護，入口同步擋
-    private var lastSendUptime: TimeInterval = 0
+    private var nextSlotUptime: TimeInterval = 0
     private var recvTimes: [TimeInterval] = []
     private var lastGridUptime: TimeInterval = 0
     private var reconnectAt: TimeInterval = 0
@@ -80,6 +83,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             : 0
         if s.gridB64 != nil, now - lastGridUptime > 0.8 {
             s.gridB64 = nil            // stale 移除，不冒充新鮮
+            s.heightB64 = nil
             s.ageMs = nil
             if s.connected { s.status = "雲端無新資料（本地）" }
         }
@@ -98,6 +102,8 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         queue.async { [weak self] in
             self?.task?.cancel(with: .goingAway, reason: nil)
             self?.task = nil
+            self?.inFlight = 0
+            self?.nextSlotUptime = 0
             self?.setStatus(status, connected: false)
         }
     }
@@ -147,6 +153,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             case .failure:
                 self.queue.async {
                     if self.task === t { self.task = nil }
+                    self.inFlight = 0
                     self.reconnectAt =
                         ProcessInfo.processInfo.systemUptime + 2
                     self.setStatus("雲端斷線（本地）", connected: false)
@@ -175,24 +182,42 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             for i in 0..<4 { v |= Int(data[o + i]) << (8 * i) }
             return v
         }
+        let version = data[4]
         let gw = u16(6), gh = u16(8)
         let captureMs = i64(22)
         let plen = u32(46)
         guard gw > 0, gh > 0, data.count >= 50 + plen else { return }
         let payload = data.subdata(in: 50..<(50 + plen))
-        var grid: Data?
+        // proto2：flags bit4(0x10)=高度通道，payload =
+        // 距離柵格 gw*gh + 高度柵格 gw*gh（高度 0=未知，
+        // 1..254=code*0.02m，255>=5.1m）。舊 server
+        // v1/無 bit4 只有距離柵格，高度 nil，雷達用示意高度。
+        let hasHeight = version >= 2 && flags & 0x10 != 0
+        let cellCount = gw * gh
+        let expected = hasHeight ? cellCount * 2 : cellCount
+        var raw: Data?
         if flags & 0x04 != 0 {           // zlib
-            grid = Self.inflate(payload, expected: gw * gh)
+            raw = Self.inflate(payload, expected: expected)
+            if raw == nil, hasHeight {
+                // 伺服器標了 bit4 卻只給距離柵格：退回無高度，
+                // 不整幀丟棄、不假造高度。
+                raw = Self.inflate(payload, expected: cellCount)
+            }
         } else if flags & 0x02 != 0 {    // zstd：iOS 不支援
             setStatus("雲端柵格 zstd 不支援，請伺服器改 zlib（本地）")
             return
         } else {
-            grid = payload
+            raw = payload
         }
-        guard let grid, grid.count == gw * gh else { return }
+        guard let raw, raw.count == expected
+                || raw.count == cellCount else { return }
+        let grid = raw.prefix(cellCount)
+        let height: Data? = raw.count == cellCount * 2
+            ? raw.suffix(cellCount) : nil
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         lock.lock()
-        snap.gridB64 = grid.base64EncodedString()
+        snap.gridB64 = Data(grid).base64EncodedString()
+        snap.heightB64 = height.map { Data($0).base64EncodedString() }
         snap.ageMs = Int(max(0, nowMs - captureMs))
         snap.synthetic = flags & 0x01 != 0
         snap.connected = true
@@ -221,68 +246,94 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
 
     /// 相機幀入口（任意佇列）：目標 30fps、mailbox=1，
     /// 編碼/傳送忙碌即丟新幀，絕不排隊舊幀。
+    /// v1.59 送幀優化（實收 19 -> 接近 30）：
+    /// 1) JPEG 720x1280 q0.5 降 540x960 q0.42，位元組約
+    ///    減半，focal_px 同步 x0.75、meta 帶 proto:2 與
+    ///    實際編碼尺寸；
+    /// 2) 節拍改 slot 排程 + 4ms 容差：舊版「距上次送出
+    ///    >=33.3ms」硬門檻遇相機 30fps 抖動（32ms 到幀）
+    ///    整幀丟棄、下一幀 66ms 才送，平均被拖低；
+    /// 3) WS 在途允許 2 幀管線化（舊版 sending 序列化等
+    ///    flush 完成，吞吐被上行頻寬/RTT 鎖死），編碼完成
+    ///    交給 WS 即釋放 mailbox，不等傳送完成。在途上限
+    ///    2 幀封頂幀齡，滿了丟新幀不排隊。
     func submit(buffer: CVPixelBuffer, tiltDeg: Double,
                 phoneHeightM: Double, focalPx: Double) {
         guard enabled else { return }
-        // 入口同步擋：編碼/傳送忙碌直接丟新幀，不進
-        // 佇列排隊（舊版 queue.async 無條件排入，相機幀下
-        // 下佇列會累積舊幀、幀齡越送越舊）。
+        let captureMs = Int64(Date().timeIntervalSince1970 * 1000)
+        // 入口同步擋：編碼忙碌直接丟新幀，不進佇列排隊。
         lock.lock()
         if submitBusy { lock.unlock(); return }
         submitBusy = true
         lock.unlock()
         queue.async { [weak self] in
             guard let self else { return }
-            defer {
+            func release() {
                 self.lock.lock()
                 self.submitBusy = false
                 self.lock.unlock()
             }
             self.ensureConnected()
-            guard let t = self.task, !self.sending else { return }
+            guard let t = self.task, self.inFlight < 2 else {
+                release(); return
+            }
             let now = ProcessInfo.processInfo.systemUptime
-            guard now - self.lastSendUptime >= 1.0 / 30.0 else { return }
-            self.lastSendUptime = now
-            self.sending = true
+            // slot 排程：容差 4ms 內提前到幀照送，slot 仍以
+            // 33.3ms 步進，平均維持 30fps 不爆發；落後超過
+            // 一個 slot 直接重置，不補送舊幀追趕。
+            if now + 0.004 < self.nextSlotUptime {
+                release(); return
+            }
+            self.nextSlotUptime = max(now, self.nextSlotUptime)
+                + 1.0 / 30.0
             self.seq += 1
             let seq = self.seq
-            let w = CVPixelBufferGetWidth(buffer)
-            let h = CVPixelBufferGetHeight(buffer)
+            let scale: CGFloat = 0.75
+            let w = Int((CGFloat(CVPixelBufferGetWidth(buffer))
+                * scale).rounded())
+            let h = Int((CGFloat(CVPixelBufferGetHeight(buffer))
+                * scale).rounded())
             let img = CIImage(cvPixelBuffer: buffer)
+                .transformed(by: CGAffineTransform(
+                    scaleX: scale, y: scale))
             guard let jpeg = self.ci.jpegRepresentation(
                     of: img,
                     colorSpace: CGColorSpaceCreateDeviceRGB(),
                     options: [kCGImageDestinationLossyCompressionQuality
-                              as CIImageRepresentationOption: 0.5])
-            else { self.sending = false; return }
+                              as CIImageRepresentationOption: 0.42])
+            else { release(); return }
             let meta: [String: Any] = [
+                "proto": 2,
                 "seq": seq,
-                "capture_pts_ms": Int64(
-                    Date().timeIntervalSince1970 * 1000),
+                "capture_pts_ms": captureMs,
                 "tilt_deg": min(90, max(0, tiltDeg)),
                 "phone_height_m": phoneHeightM,
-                "focal_px": focalPx,
+                "focal_px": focalPx * Double(scale),
                 "width": w, "height": h,
             ]
             guard let metaData = try? JSONSerialization.data(
                     withJSONObject: meta) else {
-                self.sending = false; return
+                release(); return
             }
             var msg = Data()
             var lenBE = UInt32(metaData.count).bigEndian
             withUnsafeBytes(of: &lenBE) { msg.append(contentsOf: $0) }
             msg.append(metaData)
             msg.append(jpeg)
+            self.inFlight += 1
+            release()   // 交給 WS 即釋放，不等 flush
             t.send(.data(msg)) { [weak self] err in
                 self?.queue.async {
-                    self?.sending = false
+                    guard let self else { return }
+                    self.inFlight = max(0, self.inFlight - 1)
                     if err != nil {
-                        self?.task?.cancel(with: .abnormalClosure,
+                        self.task?.cancel(with: .abnormalClosure,
                                            reason: nil)
-                        self?.task = nil
-                        self?.reconnectAt =
+                        self.task = nil
+                        self.inFlight = 0
+                        self.reconnectAt =
                             ProcessInfo.processInfo.systemUptime + 2
-                        self?.setStatus("雲端斷線（本地）",
+                        self.setStatus("雲端斷線（本地）",
                                         connected: false)
                     }
                 }
