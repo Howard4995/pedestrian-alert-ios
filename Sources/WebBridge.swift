@@ -204,6 +204,9 @@ struct WebUIPayload: Encodable {
     var cloudFps: Double? = nil
     var cloudAgeMs: Int? = nil
     var cloudStatus: String? = nil
+    var cloudCodec: String? = nil
+    var displayHz: Double? = nil
+    var ackP95Ms: Double? = nil
     var cloudGridCleared: Bool? = nil
     /// 螢幕喚醒鎖實測（引擎 wakeLockHeld：isRunning 且系統
     /// isIdleTimerDisabled），不以意圖推測。
@@ -242,7 +245,7 @@ extension WebUIPayload {
         case warnTargetId, nearestId, depthFresh, depthAgeMs, depthFps
         case cloudGridB64, cloudHeightB64, cloudGridW, cloudGridH
         case cloudCellM, cloudGridSeq, cloudFps, cloudAgeMs, cloudStatus
-        case cloudGridCleared
+        case cloudGridCleared, cloudCodec, displayHz, ackP95Ms
         case wakeLockHeld, geometryCalibrated, depthScaleCalibrated
         case walkSpeedMps, walkSpeedSource, effectiveWalkSpeedMps
         case settings, bev, obstacles, sideWalls
@@ -298,6 +301,9 @@ extension WebUIPayload {
         try c.encode(cloudFps, forKey: .cloudFps)
         try c.encode(cloudAgeMs, forKey: .cloudAgeMs)
         try c.encode(cloudStatus, forKey: .cloudStatus)
+        try c.encode(cloudCodec, forKey: .cloudCodec)
+        try c.encode(displayHz, forKey: .displayHz)
+        try c.encode(ackP95Ms, forKey: .ackP95Ms)
         try c.encode(cloudGridCleared, forKey: .cloudGridCleared)
         try c.encode(wakeLockHeld, forKey: .wakeLockHeld)
         try c.encode(geometryCalibrated, forKey: .geometryCalibrated)
@@ -576,6 +582,7 @@ extension WarningEngine {
             cloudFps: clampFin(cloudSnap.recvFps, 0, 240, 1),
             cloudAgeMs: cloudSnap.ageMs,
             cloudStatus: cloudSnap.status,
+            cloudCodec: cloudSnap.codec,
             cloudGridCleared: cloudSnap.gridB64 == nil,
             wakeLockHeld: wakeLockHeld,
             geometryCalibrated: geometryCalibrated,
@@ -745,6 +752,10 @@ struct WebUIView: UIViewRepresentable {
         // drain 時重組最新 payload，不排隊舊包（danger 不丟、
         // 也不無界累積）。
         private var pendingPush = false
+        // v1.72 量測：上屏 Hz / ack p95 ring buffer
+        private var ackTimes: [TimeInterval] = []
+        private var ackLatenciesMs: [Double] = []
+        private var dispatchTimes: [Int: TimeInterval] = [:]
         private var pendingPushForce = false
         private var seq = 0
         private var engineCancellable: AnyCancellable?
@@ -1024,6 +1035,17 @@ struct WebUIView: UIViewRepresentable {
                 else { return }
                 self.lastAckSeq = ackSeq
                 let now = self.nowUptime()
+                self.ackTimes.append(now)
+                self.ackTimes.removeAll { now - $0 > 2 }
+                if let sent = self.dispatchTimes[ackSeq] {
+                    self.ackLatenciesMs.append((now - sent) * 1000)
+                    if self.ackLatenciesMs.count > 300 {
+                        self.ackLatenciesMs.removeFirst(
+                            self.ackLatenciesMs.count - 300)
+                    }
+                }
+                self.dispatchTimes = self.dispatchTimes
+                    .filter { $0.key > ackSeq }
                 // 任一合法 ack（含非 ok、同錨點心跳）都先證明
                 // JS + 雙 rAF 還活著：更新存活時刻。靜止畫面/
                 // 引擎未發布新幀時靠心跳 ack 維持存活，不因
@@ -2327,6 +2349,8 @@ struct WebUIView: UIViewRepresentable {
             let transition = engine.webSettingsOpen != lastSentSettingsOpen
                 || engine.isRunning != lastSentIsRunning
                 || (danger && lastSentLevel != "danger")
+                || (engine.state.level == .caution
+                    && lastSentLevel != "caution")
             // 新雲端幀繞過 28ms 節流（mailbox cap 仍把關）：
             // timer/到達通知相位錯開時不延遲一格。
             let newGridPending = CloudGaussianClient.shared
@@ -2340,10 +2364,18 @@ struct WebUIView: UIViewRepresentable {
             if !immediate, now - lastSentAt < 0.028 {
                 pendingPush = true; pendingPushForce = force; return
             }
+            // v1.72 無新柵格（雲端連線時）整包 >=100ms，
+            // 不 30Hz 重送無柵格包；danger/transition/force 豁免
+            if !immediate, !newGridPending,
+               CloudGaussianClient.shared.displayGridSeq() != nil,
+               now - lastSentAt < 0.1 {
+                pendingPush = true; pendingPushForce = force; return
+            }
             // latest-only mailbox：一般 cap 2、immediate cap 3
             // （danger 保留格、硬上限 3，不再無界）。滿時 latch，
             // eval completion drain 重組最新狀態補送。
-            if evalPending.count >= (immediate ? 3 : 2) {
+            // v1.72 止血：eval cap 1（danger 2），舊包不排隊
+            if evalPending.count >= (danger ? 2 : 1) {
                 pendingPush = true; pendingPushForce = force; return
             }
             pendingPush = false; pendingPushForce = false
@@ -2359,6 +2391,8 @@ struct WebUIView: UIViewRepresentable {
             // 去重失效、靜止畫面也 10Hz 重送；depthFresh 翻轉
             // 仍改指紋即時推送，圖齡顯示靠 0.25 秒心跳更新。
             fingerprintPayload.depthAgeMs = nil
+            fingerprintPayload.displayHz = nil
+            fingerprintPayload.ackP95Ms = nil
             // 雲端柵格 base64 約 107KB 不入指紋（只留
             // cloudGridSeq 判變化），否則每包主執行緒
             // JSON 編碼兩次大字串，手機卡頓主因之一。
@@ -2433,12 +2467,28 @@ struct WebUIView: UIViewRepresentable {
             // 約 35Hz），JS 沿用快取點雲；警告走原生全速柵格。
             if !force, payload.cloudGridB64 != nil,
                payload.cloudGridSeq == lastSentCloudGridSeq
-                || now - lastSentCloudGridAt < 0.028 {
+                || (danger && now - lastSentCloudGridAt < 0.028) {
                 payload.cloudGridB64 = nil
                 payload.cloudHeightB64 = nil
             }
             seq += 1
             payload.seq = seq
+            // v1.72 量測欄位（1Hz 量級更新，膠囊顯示）
+            let ackNow = nowUptime()
+            ackTimes.removeAll { ackNow - $0 > 2 }
+            payload.displayHz = ackTimes.count >= 2
+                ? Double(ackTimes.count - 1) / max(0.001,
+                    (ackTimes.last ?? ackNow) - (ackTimes.first ?? ackNow))
+                : nil
+            if !ackLatenciesMs.isEmpty {
+                let sorted = ackLatenciesMs.sorted()
+                payload.ackP95Ms = sorted[min(sorted.count - 1,
+                    Int(Double(sorted.count) * 0.95))]
+            }
+            dispatchTimes[seq] = ackNow
+            if dispatchTimes.count > 60 {
+                dispatchTimes = dispatchTimes.filter { $0.key > seq - 60 }
+            }
             payload.gen = loadGeneration
             payload.tsMs = Int64(Date().timeIntervalSince1970 * 1000)
             guard let data = try? encoder.encode(payload),

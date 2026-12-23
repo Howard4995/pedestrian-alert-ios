@@ -3,6 +3,8 @@ import CoreGraphics
 import CoreVideo
 import CoreImage
 import Compression
+import VideoToolbox
+import CoreMedia
 
 /// 雲端高斯（v1.60 分工，Howard 確認）：送 JPEG 幀到
 /// 雲端伺服器，收距離場柵格（proto2 另帶高度柵格，協定
@@ -33,6 +35,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         var gridSeq: Int64 = 0       // JS 點雲快取鍵
         var synthetic = false
         var gridCleared = false      // 柵格已移除，JS 清快取
+        var codec = "jpeg"           // v1.72 實際上行 codec
     }
 
     private let lock = NSLock()
@@ -57,6 +60,27 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     private var warnCellM = 0.1
     private var warnCaptureMs: Int64 = 0
     private var reconnectAt: TimeInterval = 0
+    // v1.72 H.264 上行 + 信用窗：sentSeq-ackedSeq<=6
+    // （acked=server 解碼 ack，跳推論仍 ack），encode 前
+    // 把關丟幀不傷參考鏈。ageEMA>180ms 降 fps/bitrate。
+    private var sentSeq: UInt64 = 0
+    private var ackedSeq: UInt64 = 0
+    private var vtSession: VTCompressionSession?
+    private var scaledPool: CVPixelBufferPool?
+    private var needKeyframe = true
+    private var jpegLatch = false
+    private var encodeErrors = 0
+    private var firstH264At: TimeInterval = 0
+    private var lastAckAt: TimeInterval = 0
+    private var ageEMAms: Double = 0
+    private var targetFps: Double = 30
+    private var submitBusySince: TimeInterval = 0
+    var uplinkCodec: String {
+        get { UserDefaults.standard.string(
+                forKey: "cloudUplinkCodec") ?? "h264" }
+        set { UserDefaults.standard.set(newValue,
+                                        forKey: "cloudUplinkCodec") }
+    }
     private let ci = CIContext(options: [.useSoftwareRenderer: false])
     private let rgbSpace = CGColorSpaceCreateDeviceRGB()
     private let queue = DispatchQueue(label: "cloud-gaussian",
@@ -309,6 +333,13 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             self?.task?.cancel(with: .goingAway, reason: nil)
             self?.task = nil
             self?.inFlight = 0
+            self?.ackedSeq = self?.sentSeq ?? 0
+            self?.needKeyframe = true
+            self?.firstH264At = 0
+            if let vt = self?.vtSession {
+                VTCompressionSessionInvalidate(vt)
+                self?.vtSession = nil
+            }
             self?.nextSlotUptime = 0
             self?.setStatus(status, connected: false)
         }
@@ -346,6 +377,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         task = t
         setStatus("雲端連線中…", connected: false)
         t.resume()
+        t.send(.string("{\"type\":\"hello\",\"uplink\":\"h264\"}")) { _ in }
         receiveLoop(t)
     }
 
@@ -355,15 +387,66 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             switch result {
             case .success(let msg):
                 if case .data(let data) = msg { self.handleResult(data) }
+                if case .string(let text) = msg {
+                    self.handleControl(text)
+                }
                 self.receiveLoop(t)
             case .failure:
                 self.queue.async {
                     if self.task === t { self.task = nil }
                     self.inFlight = 0
+                    self.ackedSeq = self.sentSeq
+                    self.needKeyframe = true
+                    self.firstH264At = 0
+                    self.jpegLatch = false
                     self.reconnectAt =
                         ProcessInfo.processInfo.systemUptime + 2
                     self.setStatus("雲端斷線（本地）", connected: false)
                 }
+            }
+        }
+    }
+
+    private func applyBitrate() {
+        guard let vt = vtSession else { return }
+        let bps = targetFps >= 30 ? 2_500_000
+            : targetFps >= 20 ? 1_800_000 : 1_200_000
+        VTSessionSetProperty(vt,
+            key: kVTCompressionPropertyKey_AverageBitRate,
+            value: bps as CFNumber)
+        VTSessionSetProperty(vt,
+            key: kVTCompressionPropertyKey_ExpectedFrameRate,
+            value: targetFps as CFNumber)
+    }
+
+    /// server 控制訊息：ack（解碼信用）/pli（要 IDR）/
+    /// config_ack（codec 協商）/fallback。
+    private func handleControl(_ text: String) {
+        guard let data = text.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(
+                with: data) as? [String: Any],
+              let type = obj["type"] as? String else { return }
+        queue.async { [weak self] in
+            guard let self else { return }
+            switch type {
+            case "ack":
+                if let n = obj["seq"] as? NSNumber,
+                   n.uint64Value > self.ackedSeq {
+                    self.ackedSeq = n.uint64Value
+                    self.lastAckAt =
+                        ProcessInfo.processInfo.systemUptime
+                }
+            case "pli":
+                self.needKeyframe = true
+            case "config_ack":
+                if (obj["codec"] as? String) != "h264" {
+                    self.jpegLatch = true
+                    self.setStatus("雲端伺服器不支援 H.264，已切 JPEG")
+                }
+            case "fallback":
+                self.jpegLatch = true
+            default:
+                break
             }
         }
     }
@@ -394,6 +477,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         let cellBits = UInt32(u32(10))
         let cellM = Double(Float(bitPattern: cellBits))
         let captureMs = i64(22)
+        let resultSeq = UInt64(bitPattern: i64(14))
         let plen = u32(46)
         guard gw > 0, gh > 0, gw <= 512, gh <= 512,
               gw * gh <= 262_144,
@@ -444,6 +528,24 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         let heightB64 = displayHeight?.base64EncodedString()
         let fullGrid = Data(grid)
         let fullHeight = height.map { Data($0) }
+        queue.async { [weak self] in
+            guard let self else { return }
+            if resultSeq > self.ackedSeq {
+                self.ackedSeq = resultSeq
+                self.lastAckAt = ProcessInfo.processInfo.systemUptime
+            }
+            let age = Double(max(0, nowMs - captureMs))
+            self.ageEMAms = self.ageEMAms == 0 ? age
+                : self.ageEMAms * 0.8 + age * 0.2
+            // 幀齡>180 降速、<120 恢復（遲滯）
+            if self.ageEMAms > 180, self.targetFps > 15 {
+                self.targetFps = self.targetFps > 20 ? 20 : 15
+                self.applyBitrate()
+            } else if self.ageEMAms < 120, self.targetFps < 30 {
+                self.targetFps = self.targetFps < 20 ? 20 : 30
+                self.applyBitrate()
+            }
+        }
         lock.lock()
         snap.gridB64 = gridB64
         snap.heightB64 = heightB64
@@ -509,6 +611,196 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     /// 任意、右轉為正，伺服器融合只用差值）；speedMps
     /// 為融合量測步速，未量測/過期傳 nil 不送（伺服器
     /// 無 speed 不做前進補償，不假造）。
+    // MARK: v1.72 H.264 上行
+    private final class PendingMeta {
+        var meta: [String: Any]
+        var seq: UInt64
+        init(_ m: [String: Any], _ s: UInt64) { meta = m; seq = s }
+    }
+
+    private func makeVTSession(w: Int, h: Int) -> Bool {
+        if vtSession != nil { return true }
+        var session: VTCompressionSession?
+        let spec: [CFString: Any] = [
+            kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true]
+        let status = VTCompressionSessionCreate(
+            allocator: nil, width: Int32(w), height: Int32(h),
+            codecType: kCMVideoCodecType_H264,
+            encoderSpecification: spec as CFDictionary,
+            imageBufferAttributes: nil, compressedDataAllocator: nil,
+            outputCallback: { refCon, sourceRefCon, status,
+                              infoFlags, sampleBuffer in
+                guard let sourceRefCon else { return }
+                let pending = Unmanaged<PendingMeta>
+                    .fromOpaque(sourceRefCon).takeRetainedValue()
+                guard let refCon else { return }
+                let client = Unmanaged<CloudGaussianClient>
+                    .fromOpaque(refCon).takeUnretainedValue()
+                client.queue.async {
+                    client.handleEncoded(pending, status: status,
+                                         sampleBuffer: sampleBuffer)
+                }
+            },
+            refcon: Unmanaged.passUnretained(self).toOpaque(),
+            compressionSessionOut: &session)
+        guard status == noErr, let session else { return false }
+        func set(_ key: CFString, _ value: Any) {
+            VTSessionSetProperty(session, key: key,
+                                 value: value as CFTypeRef)
+        }
+        set(kVTCompressionPropertyKey_RealTime, true)
+        set(kVTCompressionPropertyKey_AllowFrameReordering, false)
+        set(kVTCompressionPropertyKey_MaxFrameDelayCount, 0)
+        set(kVTCompressionPropertyKey_AllowTemporalCompression, true)
+        set(kVTCompressionPropertyKey_ProfileLevel,
+            kVTProfileLevel_H264_High_AutoLevel)
+        set(kVTCompressionPropertyKey_AverageBitRate, 2_500_000)
+        set(kVTCompressionPropertyKey_DataRateLimits,
+            [375_000, 1.0] as [Any])
+        set(kVTCompressionPropertyKey_ExpectedFrameRate, 30)
+        set(kVTCompressionPropertyKey_MaxKeyFrameInterval, 30)
+        VTCompressionSessionPrepareToEncodeFrames(session)
+        vtSession = session
+        return true
+    }
+
+    private func scaledNV12(_ buffer: CVPixelBuffer,
+                            w: Int, h: Int) -> CVPixelBuffer? {
+        if scaledPool == nil {
+            let attrs: [CFString: Any] = [
+                kCVPixelBufferPixelFormatTypeKey:
+                    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                kCVPixelBufferWidthKey: w,
+                kCVPixelBufferHeightKey: h,
+                kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary]
+            CVPixelBufferPoolCreate(nil, nil, attrs as CFDictionary,
+                                    &scaledPool)
+        }
+        guard let pool = scaledPool else { return nil }
+        var out: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &out)
+                == kCVReturnSuccess, let out else { return nil }
+        let scaleX = CGFloat(w) / CGFloat(CVPixelBufferGetWidth(buffer))
+        let scaleY = CGFloat(h) / CGFloat(CVPixelBufferGetHeight(buffer))
+        let img = CIImage(cvPixelBuffer: buffer).transformed(
+            by: CGAffineTransform(scaleX: scaleX, y: scaleY))
+        ci.render(img, to: out)
+        return out
+    }
+
+    private func handleEncoded(_ pending: PendingMeta,
+                               status: OSStatus,
+                               sampleBuffer: CMSampleBuffer?) {
+        func release() {
+            lock.lock(); submitBusy = false; lock.unlock()
+        }
+        guard status == noErr, let sampleBuffer,
+              let au = Self.annexB(sampleBuffer) else {
+            needKeyframe = true
+            encodeErrors += 1
+            if encodeErrors >= 3 {
+                jpegLatch = true
+                setStatus("雲端 H.264 編碼失敗，已切 JPEG")
+            }
+            release(); return
+        }
+        encodeErrors = 0
+        var meta = pending.meta
+        meta["keyframe"] = au.keyframe
+        sendFrame(meta: meta, payload: au.data, seq: pending.seq)
+        release()
+    }
+
+    private static func annexB(_ sb: CMSampleBuffer)
+        -> (data: Data, keyframe: Bool)? {
+        guard let fmt = CMSampleBufferGetFormatDescription(sb),
+              let block = CMSampleBufferGetDataBuffer(sb) else {
+            return nil
+        }
+        var keyframe = true
+        if let atts = CMSampleBufferGetSampleAttachmentsArray(
+                sb, createIfNecessary: false),
+           CFArrayGetCount(atts) > 0 {
+            let dict = unsafeBitCast(
+                CFArrayGetValueAtIndex(atts, 0),
+                to: CFDictionary.self)
+            if let v = CFDictionaryGetValue(
+                    dict, Unmanaged.passUnretained(
+                        kCMSampleAttachmentKey_NotSync).toOpaque()),
+               CFBooleanGetValue(unsafeBitCast(
+                    v, to: CFBoolean.self)) {
+                keyframe = false
+            }
+        }
+        var out = Data()
+        let start: [UInt8] = [0, 0, 0, 1]
+        if keyframe {
+            for i in 0..<2 {
+                var ptr: UnsafePointer<UInt8>?
+                var size = 0
+                let st = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                    fmt, parameterSetIndex: i,
+                    parameterSetPointerOut: &ptr,
+                    parameterSetSizeOut: &size,
+                    parameterSetCountOut: nil,
+                    nalUnitHeaderLengthOut: nil)
+                guard st == noErr, let ptr, size > 0 else { return nil }
+                out.append(contentsOf: start)
+                out.append(ptr, count: size)
+            }
+        }
+        var total = 0
+        var dataPtr: UnsafeMutablePointer<Int8>?
+        guard CMBlockBufferGetDataPointer(
+                block, atOffset: 0, lengthAtOffsetOut: nil,
+                totalLengthOut: &total,
+                dataPointerOut: &dataPtr) == noErr,
+              let dataPtr else { return nil }
+        let raw = Data(bytes: dataPtr, count: total)
+        var off = 0
+        while off + 4 <= raw.count {
+            let len = Int(raw[off]) << 24 | Int(raw[off + 1]) << 16
+                | Int(raw[off + 2]) << 8 | Int(raw[off + 3])
+            guard len > 0, off + 4 + len <= raw.count else { return nil }
+            out.append(contentsOf: start)
+            out.append(raw.subdata(in: (off + 4)..<(off + 4 + len)))
+            off += 4 + len
+        }
+        return out.isEmpty ? nil : (out, keyframe)
+    }
+
+    private func sendFrame(meta: [String: Any], payload: Data,
+                           seq: UInt64) {
+        guard let t = task,
+              let metaData = try? JSONSerialization.data(
+                withJSONObject: meta) else { return }
+        var msg = Data()
+        var lenBE = UInt32(metaData.count).bigEndian
+        withUnsafeBytes(of: &lenBE) { msg.append(contentsOf: $0) }
+        msg.append(metaData)
+        msg.append(payload)
+        sentSeq = max(sentSeq, seq)
+        inFlight += 1
+        t.send(.data(msg)) { [weak self] err in
+            self?.queue.async {
+                guard let self else { return }
+                self.inFlight = max(0, self.inFlight - 1)
+                if err != nil {
+                    self.task?.cancel(with: .abnormalClosure,
+                                       reason: nil)
+                    self.task = nil
+                    self.inFlight = 0
+                    self.ackedSeq = self.sentSeq
+                    self.needKeyframe = true
+                    self.reconnectAt =
+                        ProcessInfo.processInfo.systemUptime + 2
+                    self.setStatus("雲端斷線（本地）",
+                                    connected: false)
+                }
+            }
+        }
+    }
+
     func submit(buffer: CVPixelBuffer, appTiltDeg: Double,
                 phoneHeightM: Double, focalPx: Double,
                 fovDeg: Double? = nil, fovSource: String? = nil,
@@ -516,10 +808,18 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                 speedMps: Double? = nil) {
         guard enabled else { return }
         let captureMs = Int64(Date().timeIntervalSince1970 * 1000)
-        // 入口同步擋：編碼忙碌直接丟新幀，不進佇列排隊。
         lock.lock()
-        if submitBusy { lock.unlock(); return }
+        if submitBusy {
+            // watchdog：callback 遺失不死鎖
+            if ProcessInfo.processInfo.systemUptime
+                - submitBusySince > 0.5 {
+                submitBusy = false
+            } else {
+                lock.unlock(); return
+            }
+        }
         submitBusy = true
+        submitBusySince = ProcessInfo.processInfo.systemUptime
         lock.unlock()
         queue.async { [weak self] in
             guard let self else { return }
@@ -529,50 +829,29 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                 self.lock.unlock()
             }
             self.ensureConnected()
-            guard let t = self.task, self.inFlight < 2 else {
+            guard self.task != nil, self.inFlight < 4 else {
                 release(); return
             }
             let now = ProcessInfo.processInfo.systemUptime
-            // slot 排程：容差 4ms 內提前到幀照送，slot 仍以
-            // 33.3ms 步進，平均維持 30fps 不爆發；落後超過
-            // 一個 slot 直接重置，不補送舊幀追趕。
             if now + 0.004 < self.nextSlotUptime {
                 release(); return
             }
             self.nextSlotUptime = max(now, self.nextSlotUptime)
-                + 1.0 / 30.0
+                + 1.0 / self.targetFps
             self.seq += 1
             let seq = self.seq
-            // 450x800：深度模型 squash 768x768，上行解析度
-            // 超過此對距離場形體收益小；位元組較 540x960
-            // 再降約 35%，30fps 上行約 7Mbps 內，伺服器
-            // JPEG 解碼亦同步變輕（實收 19 的主因是上行
-            // 位元組+序列化，非相機）。
             let scale: CGFloat = 0.533
             let w = Int((CGFloat(CVPixelBufferGetWidth(buffer))
-                * scale).rounded())
+                * scale).rounded()) & ~1
             let h = Int((CGFloat(CVPixelBufferGetHeight(buffer))
-                * scale).rounded())
-            let img = CIImage(cvPixelBuffer: buffer)
-                .transformed(by: CGAffineTransform(
-                    scaleX: scale, y: scale))
-            guard let jpeg = self.ci.jpegRepresentation(
-                    of: img,
-                    colorSpace: self.rgbSpace,
-                    options: [kCGImageDestinationLossyCompressionQuality
-                              as CIImageRepresentationOption: 0.38])
-            else { release(); return }
+                * scale).rounded()) & ~1
             var meta: [String: Any] = [
                 "proto": 2,
                 "depth_model": self.depthModel,
                 "seq": seq,
                 "capture_pts_ms": captureMs,
-                // 統一 tilt=光軸俯角（伺服器定義）
                 "tilt_deg": min(90, max(-30, 90 - appTiltDeg)),
                 "phone_height_m": phoneHeightM,
-                // 方形像素+等比縮放，fx=fy；分開送讓伺服器
-                // 對 squash 後深度圖以 fx*(dw/w)、fy*(dh/h)
-                // 分別換算（舊版單一 f 套兩軸，fy 差 1.78x）
                 "focal_px": focalPx * Double(scale),
                 "focal_px_x": focalPx * Double(scale),
                 "focal_px_y": focalPx * Double(scale),
@@ -587,43 +866,80 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             if let speedMps, speedMps.isFinite {
                 meta["speed_mps"] = min(max(speedMps, 0), 6)
             }
-            // v1.68：meta 帶有效 FOV 與來源（hardware/
-            // calibration/setting），伺服器 log 記錄，對比
-            // DA3/DepthPro2/Metric3D 時確認三者同一焦距。
-            // optional 寫入：缺席即舊版 App，伺服器可區分。
-            if let fovDeg, fovDeg.isFinite {
-                meta["fov_deg"] = fovDeg
+            if let fovDeg, fovDeg.isFinite { meta["fov_deg"] = fovDeg }
+            if let fovSource { meta["fov_source"] = fovSource }
+            let useH264 = self.uplinkCodec == "h264" && !self.jpegLatch
+            // H.264 無 ack 2.5s 自動 fallback JPEG
+            if useH264, self.firstH264At > 0,
+               now - self.firstH264At > 2.5,
+               self.lastAckAt < self.firstH264At {
+                self.jpegLatch = true
+                self.setStatus("雲端 H.264 無回應，已切 JPEG")
             }
-            if let fovSource {
-                meta["fov_source"] = fovSource
-            }
-            guard let metaData = try? JSONSerialization.data(
-                    withJSONObject: meta) else {
-                release(); return
-            }
-            var msg = Data()
-            var lenBE = UInt32(metaData.count).bigEndian
-            withUnsafeBytes(of: &lenBE) { msg.append(contentsOf: $0) }
-            msg.append(metaData)
-            msg.append(jpeg)
-            self.inFlight += 1
-            release()   // 交給 WS 即釋放，不等 flush
-            t.send(.data(msg)) { [weak self] err in
-                self?.queue.async {
-                    guard let self else { return }
-                    self.inFlight = max(0, self.inFlight - 1)
-                    if err != nil {
-                        self.task?.cancel(with: .abnormalClosure,
-                                           reason: nil)
-                        self.task = nil
-                        self.inFlight = 0
-                        self.reconnectAt =
-                            ProcessInfo.processInfo.systemUptime + 2
-                        self.setStatus("雲端斷線（本地）",
-                                        connected: false)
+            if useH264 && !self.jpegLatch {
+                // 信用窗（僅 H.264）：encode 前把關丟幀不傷鏈；
+                // keyframe 豁免（PLI 恢復路徑永遠通），窗滿且
+                // 1s 無 ack 強制重開+IDR，防死鎖。
+                if !self.needKeyframe, self.sentSeq >= self.ackedSeq,
+                   self.sentSeq - self.ackedSeq >= 6 {
+                    if now - self.lastAckAt > 1.0 {
+                        self.ackedSeq = self.sentSeq
+                        self.needKeyframe = true
+                    } else {
+                        release(); return
                     }
                 }
+                meta["codec"] = "h264"
+                guard self.makeVTSession(w: w, h: h),
+                      let vt = self.vtSession,
+                      let scaled = self.scaledNV12(buffer, w: w, h: h)
+                else {
+                    self.jpegLatch = true
+                    release(); return
+                }
+                if self.firstH264At == 0 { self.firstH264At = now }
+                self.lock.lock(); self.snap.codec = "h264"
+                self.lock.unlock()
+                var frameProps: [CFString: Any]? = nil
+                if self.needKeyframe {
+                    frameProps = [
+                        kVTEncodeFrameOptionKey_ForceKeyFrame: true]
+                    self.needKeyframe = false
+                }
+                let pending = PendingMeta(meta, seq)
+                let pendingRef = Unmanaged.passRetained(pending)
+                let st = VTCompressionSessionEncodeFrame(
+                    vt, imageBuffer: scaled,
+                    presentationTimeStamp: CMTime(
+                        value: captureMs, timescale: 1000),
+                    duration: CMTime(value: 1, timescale: 30),
+                    frameProperties: frameProps as CFDictionary?,
+                    sourceFrameRefcon: pendingRef.toOpaque(),
+                    infoFlagsOut: nil)
+                if st != noErr {
+                    // callback 不會來，手動釋放 pending
+                    pendingRef.release()
+                    self.needKeyframe = true
+                    self.encodeErrors += 1
+                    if self.encodeErrors >= 3 { self.jpegLatch = true }
+                    release()
+                }
+                // 成功：submitBusy 由 callback 釋放
+                return
             }
+            meta["codec"] = "jpeg"
+            self.lock.lock(); self.snap.codec = "jpeg"
+            self.lock.unlock()
+            let img = CIImage(cvPixelBuffer: buffer)
+                .transformed(by: CGAffineTransform(
+                    scaleX: scale, y: scale))
+            guard let jpeg = self.ci.jpegRepresentation(
+                    of: img, colorSpace: self.rgbSpace,
+                    options: [kCGImageDestinationLossyCompressionQuality
+                              as CIImageRepresentationOption: 0.38])
+            else { release(); return }
+            self.sendFrame(meta: meta, payload: jpeg, seq: seq)
+            release()
         }
     }
 }

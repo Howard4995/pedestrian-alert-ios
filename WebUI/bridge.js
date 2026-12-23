@@ -517,6 +517,41 @@
   var cloudPtBufs = [new Float32Array(9000 * 8),
                      new Float32Array(9000 * 8)];
   var cloudPtBufFlip = 0, glPtBufAlloc = false;
+  /* v1.72 平滑過渡（5人研究共識）：ego-motion shader 補償
+     + 新幀淡入 + rAF 重畫。顯示層 only，警告不動。
+     shift=v*age 上限0.25m，age上限400ms，淡入50ms。 */
+  var cloudFrameAt = 0, cloudBaseAgeMs = 0, smoothRaf = 0;
+  var smoothLastDraw = 0;
+  var jsRenderMsRing = [];
+  function cloudCompMatrix(p) {
+    var ageMs = cloudBaseAgeMs +
+      (cloudFrameAt ? performance.now() - cloudFrameAt : 0);
+    var v = 0;
+    if (p && p.walkSpeedSource !== "stationary") {
+      v = isNum(p.walkSpeedMps) ? p.walkSpeedMps :
+        (p.settings && isNum(p.settings.walkSpeed)
+          ? p.settings.walkSpeed * 0.7 : 0);
+    }
+    var shift = Math.max(0, Math.min(0.25,
+      v * Math.max(0, Math.min(ageMs, 400)) / 1000));
+    var m = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,shift,1];
+    return m;
+  }
+  function scheduleSmooth() {
+    if (smoothRaf) return;
+    smoothRaf = requestAnimationFrame(function (ts) {
+      smoothRaf = 0;
+      if (ts - smoothLastDraw < 15) { scheduleSmooth(); return; }
+      smoothLastDraw = ts;
+      if (!last || !last.isRunning || staleShown ||
+          !cloudPtCache.data ||
+          document.visibilityState !== "visible") return;
+      try { drawBev(last); } catch (e) { return; }
+      var ageMs = cloudBaseAgeMs +
+        (performance.now() - cloudFrameAt);
+      if (ageMs < 420) scheduleSmooth();
+    });
+  }
   var heightLUT = null;
   function buildHeightLUT() {
     var ramp = [[0, 0.18, 0.62, 0.56], [0.5, 0.34, 0.72, 0.29],
@@ -632,9 +667,10 @@
         "attribute vec3 aPos; attribute vec4 aCol;" +
         " attribute float aSize;" +
         "uniform mat4 uMVP; uniform float uScale;" +
+        "uniform mat4 uComp; uniform float uFade;" +
         " varying vec4 vCol;" +
-        "void main(){ vCol=aCol;" +
-        " vec4 mv=uMVP*vec4(aPos,1.0); gl_Position=mv;" +
+        "void main(){ vCol=vec4(aCol.rgb,aCol.a*uFade);" +
+        " vec4 mv=uMVP*uComp*vec4(aPos,1.0); gl_Position=mv;" +
         " gl_PointSize=clamp(aSize*uScale/max(1.0,mv.w)," +
         " 2.0, 34.0); }");
       var pfs = sh(gl.FRAGMENT_SHADER,
@@ -653,7 +689,9 @@
         aCol: gl.getAttribLocation(pprog, "aCol"),
         aSize: gl.getAttribLocation(pprog, "aSize"),
         uMVP: gl.getUniformLocation(pprog, "uMVP"),
-        uScale: gl.getUniformLocation(pprog, "uScale") };
+        uScale: gl.getUniformLocation(pprog, "uScale"),
+        uComp: gl.getUniformLocation(pprog, "uComp"),
+        uFade: gl.getUniformLocation(pprog, "uFade") };
       glPtBuf = gl.createBuffer(); glPtBufAlloc = false;
       gl3d = gl;
     } catch (e) { gl3dFailed = true; gl3d = null; }
@@ -940,6 +978,9 @@
         } catch (e) { cloudPts = null; }
         cloudPtCache = { key: cloudKey, data: cloudPts,
                          uploaded: cloudPtCache.uploaded };
+        cloudFrameAt = performance.now();
+        cloudBaseAgeMs = isNum(p.cloudAgeMs) ? p.cloudAgeMs : 0;
+        scheduleSmooth();
       }
     }
     /* 障礙物：路人用 3D 路人模型，其他用三軸薄盒
@@ -1059,6 +1100,14 @@
       gl.useProgram(glPtProg.prog);
       gl.uniformMatrix4fv(glPtProg.uMVP, false, mvp);
       gl.uniform1f(glPtProg.uScale, cv.height * 0.96);
+      if (glPtProg.uComp)
+        gl.uniformMatrix4fv(glPtProg.uComp, false,
+                            cloudCompMatrix(p));
+      if (glPtProg.uFade)
+        gl.uniform1f(glPtProg.uFade, cloudFrameAt
+          ? 0.7 + 0.3 * Math.min(1,
+              (performance.now() - cloudFrameAt) / 50)
+          : 1);
       gl.bindBuffer(gl.ARRAY_BUFFER, glPtBuf);
       if (cloudPtCache.uploaded !== cloudKey) {
         if (!glPtBufAlloc) {
@@ -2502,10 +2551,23 @@ drawObstacle2D(x, y, o, isTarget);
         Math.round(p.depthFps) : "—";
       /* v1.70 年齡拆獨立 span：主文字守衛，age 只寫一個
          文字節點，不每包全寫 textContent+aria-label。 */
+      var jsP95 = null;
+      if (jsRenderMsRing.length >= 10) {
+        var sortedJs = jsRenderMsRing.slice().sort(
+          function (a, b) { return a - b; });
+        jsP95 = sortedJs[Math.min(sortedJs.length - 1,
+          Math.floor(sortedJs.length * 0.95))];
+      }
       var fpsHtml = "偵測 " + detTxt + " · 深度 " + depTxt + " fps" +
         (p.cloudStatus && p.cloudStatus !== "雲端關閉"
-          ? " · 雲端 " + (isNum(p.cloudFps) ? Math.round(p.cloudFps) : "—")
-          : "");
+          ? " · 雲端 " + (isNum(p.cloudFps) ? Math.round(p.cloudFps) : "—") +
+            (p.cloudCodec ? " " + p.cloudCodec : "")
+          : "") +
+        (isNum(p.displayHz)
+          ? " · 上屏 " + Math.round(p.displayHz) + "Hz" : "") +
+        (isNum(p.ackP95Ms)
+          ? " · ack " + Math.round(p.ackP95Ms) + "ms" : "") +
+        (jsP95 != null ? " · JS " + Math.round(jsP95) + "ms" : "");
       var ageEl = $("cloudAge");
       if (fpsHtml !== lastFpsChipHtml) {
         lastFpsChipHtml = fpsHtml;
@@ -3023,7 +3085,11 @@ drawObstacle2D(x, y, o, isTarget);
       return;
     }
     try {
+      var jsT0 = performance.now();
       renderBody(p);
+      jsRenderMsRing.push(performance.now() - jsT0);
+      if (jsRenderMsRing.length > 300)
+        jsRenderMsRing.splice(0, jsRenderMsRing.length - 300);
     } catch (e) {
       /* render 例外也要 ack + 推進 lastSeq：render=exception
          ack 只證明 JS/paint 存活、不冒充健康（連續 20 筆

@@ -95,6 +95,7 @@ targets:
       - sdk: QuartzCore.framework
       - sdk: SwiftUI.framework
       - sdk: UIKit.framework
+      - sdk: VideoToolbox.framework  # H.264 上行硬體編碼 v1.72
       - sdk: Vision.framework          # VNCoreMLRequest 偵測
       - sdk: WebKit.framework          # WKWebView（WebBridge/WebMessageHandler import WebKit）
     info:
