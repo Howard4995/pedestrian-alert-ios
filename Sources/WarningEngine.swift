@@ -3768,7 +3768,7 @@ final class WarningEngine: ObservableObject {
         else { return }
         // PiP 雷達圖與橫幅同源同幀；過期/未運行 stale 灰化。
         pip.updateRadar(PiPRadarState(
-            obstacles: obstacles.map { o in
+            obstacles: obstacles.filter { $0.superClass != .unknown || $0.heightM != nil }.map { o in // v1.69 PiP 不畫雲端紅盒
                 PiPRadarObstacle(
                     distM: o.dist, latM: o.lat, bearingDeg: o.bearing,
                     widthM: o.widthM, heightM: o.heightM,
@@ -7494,22 +7494,42 @@ final class WarningEngine: ObservableObject {
                         >= -GroundGeometry.corridorHalfWidthM - 0.05
                 let bearing = atan2(co.lat, co.dist)
                     * 180 / .pi
-                let level = Self.coldLevel(
+                var level = Self.coldLevel(
                     dist: co.dist, inCorridor: inCorridor,
                     bearing: bearing, superClass: .unknown,
                     areaGrowth: 0, growing: false)
+                // v1.69 低-only/舊幀不升 danger、不太近
+                let staleCloud = (cloudStatus.ageMs ?? 0) > 600
+                if (co.lowOnly || staleCloud), level == .danger {
+                    level = .caution
+                }
+                let cloudTooClose = co.dist < 0.8
+                    && !co.lowOnly && !staleCloud
+                // v1.69 行人合併：雲端聚類與行人重疊時等級
+                // 轉移給行人，不新增分身蓋標題
+                if let pi = final.firstIndex(where: {
+                    $0.superClass == .person
+                    && abs(($0.lat ?? 99) - co.lat)
+                        <= ($0.halfWidth + co.halfWidth)
+                    && abs(($0.dist ?? 99) - co.dist) <= 0.7 }) {
+                    if level > final[pi].level {
+                        final[pi].level = level
+                    }
+                    if cloudTooClose { final[pi].tooClose = true }
+                    continue
+                }
                 final.append(Obstacle(
                     id: "cloud-\(i)", label: "雲端障礙",
                     superClass: .unknown,
                     dist: co.dist, lat: co.lat,
                     bearing: bearing, level: level,
                     inCorridor: inCorridor,
-                    tooClose: co.dist < 0.8,
+                    tooClose: cloudTooClose,
                     depthUnknown: false,
                     distText: Self.fmtDist(
-                        co.dist, tooClose: co.dist < 0.8),
+                        co.dist, tooClose: cloudTooClose),
                     distRangeText: Self.fmtRange(
-                        co.dist, tooClose: co.dist < 0.8,
+                        co.dist, tooClose: cloudTooClose,
                         geo: geo, calibrated: false),
                     ttcText: "",
                     srcText: "雲端高斯距離場（幀齡 "

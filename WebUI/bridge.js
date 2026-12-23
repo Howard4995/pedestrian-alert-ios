@@ -509,8 +509,8 @@
      相機在自己後上方俯視前方（FSD 式視角），自己在下方。
      WebGL 不可用時退回 drawBev2D（舊 2D 路徑），不假裝 3D。 */
   var gl3d = null, gl3dFailed = false, glProg = null, glBuf = null;
-  var glMeshBuf = null;
-  var cloudMeshCache = { key: null, data: null, uploaded: null };
+  var glPtProg = null, glPtBuf = null;
+  var cloudPtCache = { key: null, data: null, uploaded: null };
   function hexRGB(h) {
     return [parseInt(h.slice(1, 3), 16) / 255,
             parseInt(h.slice(3, 5), 16) / 255,
@@ -581,7 +581,35 @@
         aCol: gl.getAttribLocation(prog, "aCol"),
         uMVP: gl.getUniformLocation(prog, "uMVP") };
       glBuf = gl.createBuffer();
-      glMeshBuf = gl.createBuffer();
+      /* 雲端高斯點雲 program：gl_Points 軟圓 splat，
+         點大小依透視距離（aSize 為世界尺寸公尺）。 */
+      var pvs = sh(gl.VERTEX_SHADER,
+        "attribute vec3 aPos; attribute vec4 aCol;" +
+        " attribute float aSize;" +
+        "uniform mat4 uMVP; uniform float uScale;" +
+        " varying vec4 vCol;" +
+        "void main(){ vCol=aCol;" +
+        " vec4 mv=uMVP*vec4(aPos,1.0); gl_Position=mv;" +
+        " gl_PointSize=clamp(aSize*uScale/max(1.0,mv.w)," +
+        " 2.0, 34.0); }");
+      var pfs = sh(gl.FRAGMENT_SHADER,
+        "precision mediump float; varying vec4 vCol;" +
+        "void main(){ float d=length(gl_PointCoord-vec2(0.5));" +
+        " float a=vCol.a*smoothstep(0.5,0.22,d);" +
+        " if(a<0.01) discard;" +
+        " gl_FragColor=vec4(vCol.rgb,a); }");
+      var pprog = gl.createProgram();
+      gl.attachShader(pprog, pvs); gl.attachShader(pprog, pfs);
+      gl.linkProgram(pprog);
+      if (!gl.getProgramParameter(pprog, gl.LINK_STATUS))
+        throw new Error(gl.getProgramInfoLog(pprog));
+      glPtProg = { prog: pprog,
+        aPos: gl.getAttribLocation(pprog, "aPos"),
+        aCol: gl.getAttribLocation(pprog, "aCol"),
+        aSize: gl.getAttribLocation(pprog, "aSize"),
+        uMVP: gl.getUniformLocation(pprog, "uMVP"),
+        uScale: gl.getUniformLocation(pprog, "uScale") };
+      glPtBuf = gl.createBuffer();
       gl3d = gl;
     } catch (e) { gl3dFailed = true; gl3d = null; }
     return gl3d;
@@ -673,7 +701,7 @@
        視角 5M 不要 10M）。v1.60 空間比例校正：眼高
        5.0->4.2、後退 2.8->3.2、fov 55->52，地面距離
        在畫面展開更均勻（0m 約 71% 高、5m 約 24%），
-       近大遠小由真透視投影決定，障礙/高斯面/網格同源。 */
+       近大遠小由真透視投影決定，障礙/點雲/網格同源。 */
     var eye = [0, 4.2, 3.2], center = [0, 0, -1.6];
     var mvp = matMul(
       matPerspective(52 * Math.PI / 180, w / Math.max(1, h), 0.1, 60),
@@ -757,26 +785,27 @@
         prev = pt;
       }
     });
-    /* 雲端高斯連成面（Howard v1.66：點連成面、面用
-       灰色）：柵格尺寸/cell 以 header 為準（cloudGridW/H/
-       cellM，舊殼缺欄退 100x100/0.1），x[-gw*cell/2,
-       +gw*cell/2)、row0=遠。每佔據格以真高度（proto2
-       code*0.02m，封頂 3.5m）建頂面，相鄰格高度落差
-       以立面連接、邊緣立面落到地面，整片連成連續
-       灰色表面（頂面淺灰、立面深灰，法線光照分面）。
+    /* 雲端高斯真 3D 點雲層：柵格尺寸/cell 以 header
+       為準（cloudGridW/H/cellM，舊殼缺欄退 100x100/0.1），
+       x[-gw*cell/2, +gw*cell/2)、y[0, gh*cell)、row0=遠，
+       伺服器柵格變細（例 200x200/0.05）自動適應。
+       每佔據格沿真高度（proto2 code*0.02m，255>=5.1m）
+       以 0.18m 步距疊密柱軟圓 splat，點大小依透視距離
+       且隨 cell 縮小，顏色高度色階分明（低青綠->綠->
+       黃->橘->高紫紅）再依距離淡化，半透明疊加。
        高度未知（舊 server/code=0）示意高度 + alpha
-       減半，不冒充量測。取樣步距使格約 0.1m，控制
-       三角數；同幀（cloudGridSeq）快取 mesh 且 GPU
-       buffer 只在新幀上傳，雷達重繪不重算不重傳。
+       減半 + 灰化，不冒充量測。點數上限 22000 抽稀，
+       同幀（cloudGridSeq）快取點陣列且 GPU buffer 只
+       在新幀上傳，雷達重繪不重算不重傳、不卡幀。
        僅顯示不進警告；stale 原生移除。 */
-    var cloudMesh = null, cloudKey = null;
+    var cloudPts = null, cloudKey = null;
     if (p.cloudGridCleared) {
-      cloudMeshCache = { key: null, data: null, uploaded: null };
-    } else if (!p.cloudGridB64 && cloudMeshCache.data) {
+      cloudPtCache = { key: null, data: null, uploaded: null };
+    } else if (!p.cloudGridB64 && cloudPtCache.data) {
       /* 原生顯示柵格 15Hz delta（效能），無新柵格沿用
-         快取 mesh；cleared 才清（上方），不閃爍不卡。 */
-      cloudMesh = cloudMeshCache.data;
-      cloudKey = cloudMeshCache.key;
+         快取點雲；cleared 才清（上方），不閃爍不卡。 */
+      cloudPts = cloudPtCache.data;
+      cloudKey = cloudPtCache.key;
     }
     if (p.cloudGridB64) {
       var gw = isNum(p.cloudGridW) && p.cloudGridW > 0 ?
@@ -789,8 +818,8 @@
         "b" + p.cloudGridB64.length + "_" +
         p.cloudGridB64.slice(0, 48)) +
         "|" + gw + "x" + gh + "@" + cell + "|" + rangeM;
-      if (cloudMeshCache.key === cloudKey) {
-        cloudMesh = cloudMeshCache.data;
+      if (cloudPtCache.key === cloudKey) {
+        cloudPts = cloudPtCache.data;
       } else {
         try {
           var bin = atob(p.cloudGridB64);
@@ -799,123 +828,86 @@
           var cells = gw * gh;
           if (bin.length === cells) {
             if (hbin && hbin.length !== cells) hbin = null;
-            /* 取樣：格約 0.1m（cell 0.05 -> step 2），
-               總格數封頂避免三角爆炸。 */
-            var step = Math.max(1, Math.round(0.1 / cell));
-            while ((gw / step) * (gh / step) > 16000) step++;
-            var sw = Math.ceil(gw / step), sh = Math.ceil(gh / step);
-            var hgtA = new Float32Array(sw * sh);
-            var knownA = new Uint8Array(sw * sh);
-            for (var i0 = 0; i0 < hgtA.length; i0++) hgtA[i0] = -1;
+            /* 只計顯示範圍（<=rangeM=5m）內佔據格：柵格
+               5–10m 已裁切不顯示，不佔抽稀預算，近距更密。 */
+            var occupied = 0;
+            for (var r0 = 0; r0 < gh; r0++) {
+              var d0 = gh * cell - (r0 + 0.5) * cell;
+              if (d0 > rangeM || d0 < 0.15) continue;
+              for (var c0 = 0; c0 < gw; c0++)
+                if (bin.charCodeAt(r0 * gw + c0)) occupied++;
+            }
+            var keepMod = Math.max(1,
+              Math.ceil(occupied / 1400));
+            /* 高度色階（公尺 -> RGB） */
+            var ramp = [[0, 0.18, 0.62, 0.56],
+                        [0.5, 0.34, 0.72, 0.29],
+                        [1.0, 0.89, 0.79, 0.23],
+                        [1.7, 0.88, 0.47, 0.25],
+                        [2.5, 0.78, 0.29, 0.78]];
+            function heightColor(hgt) {
+              for (var k = 1; k < ramp.length; k++) {
+                if (hgt <= ramp[k][0] || k === ramp.length - 1) {
+                  var a = ramp[k - 1], b = ramp[k];
+                  var t = Math.max(0, Math.min(1,
+                    (hgt - a[0]) / (b[0] - a[0])));
+                  return [a[1] + (b[1] - a[1]) * t,
+                          a[2] + (b[2] - a[2]) * t,
+                          a[3] + (b[3] - a[3]) * t];
+                }
+              }
+              return [0.78, 0.29, 0.78];
+            }
+            var pts = [];
             var xMin = -gw * cell / 2, yMax = gh * cell;
-            for (var sr = 0; sr < sh; sr++) {
-              for (var sc = 0; sc < sw; sc++) {
-                var bestKnown = -1, bestUnk = -1;
-                for (var dr = 0; dr < step; dr++) {
-                  var r = sr * step + dr;
-                  if (r >= gh) break;
-                  var distC = yMax - (r + 0.5) * cell;
-                  if (distC > rangeM || distC < 0.15) continue;
-                  for (var dc = 0; dc < step; dc++) {
-                    var c = sc * step + dc;
-                    if (c >= gw) break;
-                    var idx = r * gw + c;
-                    if (!bin.charCodeAt(idx)) continue;
-                    var hCode = hbin ? hbin.charCodeAt(idx) : 0;
-                    if (hCode > 0) {
-                      var hk = Math.min(3.5,
-                        hCode >= 255 ? 5.1 : hCode * 0.02);
-                      if (hk > bestKnown) bestKnown = hk;
-                    } else {
-                      var hu = Math.max(0.5, Math.min(1.5,
-                        1.65 - distC * 0.13));
-                      if (hu > bestUnk) bestUnk = hu;
-                    }
-                  }
+            for (var r = gh - 1; r >= 0; r--) {
+              var distC = yMax - (r + 0.5) * cell;
+              if (distC > rangeM || distC < 0.15) continue;
+              for (var c = 0; c < gw; c++) {
+                var idx = r * gw + c;
+                if (!bin.charCodeAt(idx)) continue;
+                if (keepMod > 1 && ((r * 3 + c) % keepMod)) continue;
+                var latC = xMin + (c + 0.5) * cell;
+                var hCode = hbin ? hbin.charCodeAt(idx) : 0;
+                var known = hCode > 0;
+                var hgt = known ?
+                  (hCode >= 255 ? 5.1 : hCode * 0.02) :
+                  0.3 /* v1.69 未知高度低點，不虛構牆面 */;
+                var col3 = heightColor(hgt);
+                /* 距離淡化：遠處降亮度/alpha，近處鮮明 */
+                var fade = Math.max(0.5,
+                  Math.min(1, 1.18 - distC / 11));
+                var cr = col3[0] * fade, cg = col3[1] * fade,
+                    cb = col3[2] * fade;
+                if (!known) {  // 未知高度灰化
+                  var grey = (cr + cg + cb) / 3;
+                  cr = cr * 0.45 + grey * 0.55;
+                  cg = cg * 0.45 + grey * 0.55;
+                  cb = cb * 0.45 + grey * 0.55;
                 }
-                var si = sr * sw + sc;
-                if (bestKnown >= 0) {
-                  hgtA[si] = bestKnown; knownA[si] = 1;
-                } else if (bestUnk >= 0) {
-                  hgtA[si] = bestUnk;
+                var alpha = (known ? 0.78 : 0.34) *
+                  Math.max(0.5, Math.min(1, 1.15 - distC / 12));
+                var size = Math.max(0.065, cell * 1.15) +
+                  0.035 * Math.exp(-distC / 1.5);
+                var seed = Math.sin(r * 127.1 + c * 311.7) * 43758.5;
+                var jx = (seed - Math.floor(seed) - 0.5) * cell * 0.5;
+                var seed2 = Math.sin(r * 269.5 + c * 183.3) * 28001.8;
+                var jz = (seed2 - Math.floor(seed2) - 0.5) * cell * 0.5;
+                var step = Math.max(0.26, hgt / 9);
+                for (var y = 0.09; y <= hgt + 0.01; y += step) {
+                  if (pts.length >= 9000 * 8) break;
+                  /* 柱內由下往上微提亮，形體層次分明 */
+                  var yl = 0.82 + 0.18 * Math.min(1, y / hgt);
+                  pts.push(latC + jx, y, -distC + jz,
+                           cr * yl, cg * yl, cb * yl, alpha, size);
                 }
               }
             }
-            /* 灰色面：頂面淺灰、近立面中灰、側立面深灰、
-               遠立面最深；距離微淡化，法線光照再分面。 */
-            var verts = [];
-            function mTri(a, b, cc, col) {
-              var ux = b[0]-a[0], uy = b[1]-a[1], uz = b[2]-a[2];
-              var vx = cc[0]-a[0], vy = cc[1]-a[1], vz = cc[2]-a[2];
-              var nx = uy*vz-uz*vy, ny = uz*vx-ux*vz,
-                  nz = ux*vy-uy*vx;
-              var l = Math.hypot(nx, ny, nz) || 1;
-              nx/=l; ny/=l; nz/=l;
-              [a, b, cc].forEach(function (pt) {
-                verts.push(pt[0], pt[1], pt[2], nx, ny, nz,
-                           col[0], col[1], col[2], col[3]);
-              });
-            }
-            function mQuad(a, b, cc, d, col) {
-              mTri(a, b, cc, col); mTri(a, cc, d, col);
-            }
-            var mCell = step * cell;
-            /* 近到遠建面，三角封頂時先保近處 */
-            for (var mr = sh - 1; mr >= 0; mr--) {
-              if (verts.length > 90000) break;
-              for (var mc = 0; mc < sw; mc++) {
-                var mi = mr * sw + mc;
-                var mh = hgtA[mi];
-                if (mh < 0) continue;
-                var mx0 = xMin + mc * mCell, mx1 = mx0 + mCell;
-                var mDistFar = yMax - mr * mCell;
-                var mDistNear = mDistFar - mCell;
-                var mzFar = -mDistFar, mzNear = -mDistNear;
-                var mDistC = (mDistFar + mDistNear) / 2;
-                var fade = Math.max(0.72,
-                  Math.min(1, 1.1 - mDistC / 14));
-                var alpha = knownA[mi] ? 0.97 : 0.55;
-                function grey(v) {
-                  return [v * fade, v * 1.02 * fade,
-                          v * 1.06 * fade, alpha];
-                }
-                /* 頂面 */
-                mQuad([mx0, mh, mzNear], [mx1, mh, mzNear],
-                      [mx1, mh, mzFar], [mx0, mh, mzFar],
-                      grey(0.62));
-                /* 四邊立面：鄰格較低/空缺才畫，落到鄰高
-                   （空缺落到地面），相鄰面連續不斷。 */
-                var nNear = mr + 1 < sh ? hgtA[mi + sw] : -1;
-                var nFar = mr > 0 ? hgtA[mi - sw] : -1;
-                var nLeft = mc > 0 ? hgtA[mi - 1] : -1;
-                var nRight = mc + 1 < sw ? hgtA[mi + 1] : -1;
-                if (mh - Math.max(0, nNear) > 0.04)
-                  mQuad([mx0, Math.max(0, nNear), mzNear],
-                        [mx1, Math.max(0, nNear), mzNear],
-                        [mx1, mh, mzNear], [mx0, mh, mzNear],
-                        grey(0.47));
-                if (mh - Math.max(0, nFar) > 0.04)
-                  mQuad([mx1, Math.max(0, nFar), mzFar],
-                        [mx0, Math.max(0, nFar), mzFar],
-                        [mx0, mh, mzFar], [mx1, mh, mzFar],
-                        grey(0.40));
-                if (mh - Math.max(0, nLeft) > 0.04)
-                  mQuad([mx0, Math.max(0, nLeft), mzFar],
-                        [mx0, Math.max(0, nLeft), mzNear],
-                        [mx0, mh, mzNear], [mx0, mh, mzFar],
-                        grey(0.52));
-                if (mh - Math.max(0, nRight) > 0.04)
-                  mQuad([mx1, Math.max(0, nRight), mzNear],
-                        [mx1, Math.max(0, nRight), mzFar],
-                        [mx1, mh, mzFar], [mx1, mh, mzNear],
-                        grey(0.52));
-              }
-            }
-            cloudMesh = new Float32Array(verts);
+            cloudPts = new Float32Array(pts);
           }
-        } catch (e) { cloudMesh = null; }
-        cloudMeshCache = { key: cloudKey, data: cloudMesh,
-                           uploaded: cloudMeshCache.uploaded };
+        } catch (e) { cloudPts = null; }
+        cloudPtCache = { key: cloudKey, data: cloudPts,
+                         uploaded: cloudPtCache.uploaded };
       }
     }
     /* 障礙物：路人用 3D 路人模型，其他用三軸薄盒
@@ -926,7 +918,7 @@
     var labelPts = [];
     obstacles.forEach(function (o) {
       /* Howard v1.63：取消正方形/方塊障礙顯示（不準），
-         雷達只留高斯面 + 行人模型；警告邏輯在原生不變。 */
+         雷達只留高斯點雲 + 行人模型；警告邏輯在原生不變。 */
       if (o.superClass !== "person") return;
       var dims = thinBoxDims(o), lat, dist;
       /* 牆面（heightM 非空）：寬×高 = planeExtent 實測
@@ -1027,27 +1019,35 @@
       gl.drawArrays(gl.TRIANGLES, 0, geo.v.length / 10);
     }
     drawGeo(g);
-    /* 雲端灰色面 mesh：寫深度、深度測試保留，
-       行人模型與面正確互相遮擋。 */
-    if (cloudMesh && cloudMesh.length) {
-      gl.bindBuffer(gl.ARRAY_BUFFER, glMeshBuf);
-      if (cloudMeshCache.uploaded !== cloudKey) {
-        gl.bufferData(gl.ARRAY_BUFFER, cloudMesh, gl.DYNAMIC_DRAW);
-        cloudMeshCache.uploaded = cloudKey;
+    /* 雲端點雲：半透明疊加，不寫深度（避免 splat 互相
+       挖洞），深度測試保留讓本地障礙物正確遮擋。 */
+    if (cloudPts && cloudPts.length && glPtProg) {
+      if (glProg.aNorm >= 0)
+        gl.disableVertexAttribArray(glProg.aNorm);
+      gl.useProgram(glPtProg.prog);
+      gl.uniformMatrix4fv(glPtProg.uMVP, false, mvp);
+      gl.uniform1f(glPtProg.uScale, cv.height * 0.96);
+      gl.bindBuffer(gl.ARRAY_BUFFER, glPtBuf);
+      if (cloudPtCache.uploaded !== cloudKey) {
+        gl.bufferData(gl.ARRAY_BUFFER, cloudPts, gl.DYNAMIC_DRAW);
+        cloudPtCache.uploaded = cloudKey;
       }
-      var mstride = 10 * 4;
-      gl.enableVertexAttribArray(glProg.aPos);
-      gl.vertexAttribPointer(glProg.aPos, 3, gl.FLOAT,
-                             false, mstride, 0);
-      if (glProg.aNorm >= 0) {
-        gl.enableVertexAttribArray(glProg.aNorm);
-        gl.vertexAttribPointer(glProg.aNorm, 3, gl.FLOAT,
-                               false, mstride, 12);
-      }
-      gl.enableVertexAttribArray(glProg.aCol);
-      gl.vertexAttribPointer(glProg.aCol, 4, gl.FLOAT,
-                             false, mstride, 24);
-      gl.drawArrays(gl.TRIANGLES, 0, cloudMesh.length / 10);
+      var pstride = 8 * 4;
+      gl.enableVertexAttribArray(glPtProg.aPos);
+      gl.vertexAttribPointer(glPtProg.aPos, 3, gl.FLOAT,
+                             false, pstride, 0);
+      gl.enableVertexAttribArray(glPtProg.aCol);
+      gl.vertexAttribPointer(glPtProg.aCol, 4, gl.FLOAT,
+                             false, pstride, 12);
+      gl.enableVertexAttribArray(glPtProg.aSize);
+      gl.vertexAttribPointer(glPtProg.aSize, 1, gl.FLOAT,
+                             false, pstride, 28);
+      gl.depthMask(false);
+      gl.drawArrays(gl.POINTS, 0, cloudPts.length / 8);
+      gl.depthMask(true);
+      gl.disableVertexAttribArray(glPtProg.aSize);
+      gl.useProgram(glProg.prog);
+      gl.uniformMatrix4fv(glProg.uMVP, false, mvp);
     }
     drawGeo(lines);
     /* 2D overlay：只放文字標籤（角度/距離/圖例），幾何全在 WebGL */

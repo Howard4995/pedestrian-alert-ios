@@ -2342,7 +2342,7 @@ struct WebUIView: UIViewRepresentable {
             }
             // eval 未回呼上限：JS 卡住時不無界累積推送，凍結偵測
             // 以最舊未回呼為準照常觸發；danger 仍可送。
-            if evalPending.count >= 90, !danger { return }
+            if evalPending.count >= 4, !danger { return } // v1.69 latest-only mailbox 防積壓凍結
             // 柵格 delta：同 cloudGridSeq 已送過且非 force
             // （JS 重載 force 必帶全柵格）就 strip，JS 沿用
             // 快取點雲；實際送出才更新 lastSentCloudGridSeq，
@@ -2352,7 +2352,7 @@ struct WebUIView: UIViewRepresentable {
             // 點雲，payload 從 ~107KB 降到小包，手機不卡。
             if !force, payload.cloudGridB64 != nil,
                payload.cloudGridSeq == lastSentCloudGridSeq
-                || now - lastSentCloudGridAt < 0.066 {
+                || now - lastSentCloudGridAt < 0.1 {
                 payload.cloudGridB64 = nil
                 payload.cloudHeightB64 = nil
             }

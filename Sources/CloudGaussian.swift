@@ -42,6 +42,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     // 警告用原始距離柵格（lock 保護）：與顯示 base64 同源
     // 同幀，不另解碼。captureMs 為手機時鐘幀齡基準。
     private var warnGrid: Data? = nil
+    private var warnHeight: Data? = nil
     private var warnCaptureMs: Int64 = 0
     private var reconnectAt: TimeInterval = 0
     private let ci = CIContext(options: [.useSoftwareRenderer: false])
@@ -106,6 +107,8 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         var lat: Double
         var halfWidth: Double
         var cellCount: Int
+        var p90HeightM: Double = 0 // v1.69 高度感知
+        var lowOnly: Bool = false
     }
 
     /// 警告幀齡門檻：>1500ms（Howard 定案，雲端往返延遲） 距離場不進警告（步行 1.4m/s
@@ -139,6 +142,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         guard status.active else { return [] }
         lock.lock()
         let grid = warnGrid
+        let heightGrid = warnHeight
         let gw = snap.gridW, gh = snap.gridH
         let cell = snap.cellM
         lock.unlock()
@@ -181,6 +185,8 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             var stack = [start]
             visited[start] = true
             var count = 0
+            var cells: [(Int,Int)] = []
+            var heights: [Double] = []
             var minY = Double.greatestFiniteMagnitude
             var sumX = 0.0
             var loX = Double.greatestFiniteMagnitude
@@ -188,11 +194,15 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             while let idx = stack.popLast() {
                 let r = idx / gw, c = idx % gw
                 count += 1
+                cells.append((r,c))
+                if let heightGrid, heightGrid[idx] > 0 {
+                    heights.append(Double(heightGrid[idx]) * 0.02)
+                }
                 minY = min(minY, yOf(r))
                 let x = xOf(c)
                 sumX += x
                 loX = min(loX, x); hiX = max(hiX, x)
-                for (dr, dc) in [(-1,-1),(-1,0),(-1,1),(0,-1),(0,1),(1,-1),(1,0),(1,1)] {
+                for (dr, dc) in [(-1,0),(1,0),(0,-1),(0,1)] { // v1.69 4-鄰接
                     let nr = r + dr, nc = c + dc
                     guard nr >= 0, nr < gh, nc >= 0, nc < gw
                     else { continue }
@@ -204,11 +214,35 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                 }
             }
             guard count >= minCells else { continue }
+            // v1.69 侵蝕核心抵銷 splat 3x3：core=4鄰居全佔據
+            let cellSet = Set(cells.map { $0.0 * gw + $0.1 })
+            var core: [(Int,Int)] = []
+            for (r,c) in cells {
+                if cellSet.contains((r-1)*gw+c), cellSet.contains((r+1)*gw+c),
+                   cellSet.contains(r*gw+c-1), cellSet.contains(r*gw+c+1) {
+                    core.append((r,c))
+                }
+            }
+            guard core.count >= 2 else { continue }
+            // 穩健近緣：[y,y+0.15] 帶內 core>=2 的最小 y
+            var robustY = minY
+            let coreYs = core.map { yOf($0.0) }.sorted()
+            for y in coreYs where coreYs.filter({ $0 >= y && $0 <= y + 0.15 }).count >= 2 {
+                robustY = y; break
+            }
+            heights.sort()
+            let p90 = heights.isEmpty ? 0
+                : heights[min(heights.count-1, Int(Double(heights.count)*0.9))]
+            let widthM = (hiX - loX) + cell
+            let depthM = (cells.map{yOf($0.0)}.max() ?? minY) - minY
+            // 地板片否決：寬觸兩緣+縱深大+低 => 不當牆
+            if widthM >= 2.0, depthM >= 1.0, p90 < 0.36, !heights.isEmpty { continue }
             out.append(CloudObstacle(
-                dist: minY,
+                dist: robustY,
                 lat: (loX + hiX) / 2,  // bbox 中點，區間=真實佔據
                 halfWidth: (hiX - loX) / 2 + cell / 2,
-                cellCount: count))
+                cellCount: count, p90HeightM: p90,
+                lowOnly: !heights.isEmpty && p90 < 0.24))
         }
         // 走廊內優先再比距離，真行人不被走廊外近塊擠掉
         return Array(out.sorted { a, b in
@@ -230,6 +264,10 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             ? Double(recvTimes.count - 1) /
               max(0.001, (recvTimes.last ?? now) - (recvTimes.first ?? now))
             : 0
+        if warnGrid != nil { // v1.69 幀齡即時老化，不凍結
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            s.ageMs = Int(max(0, nowMs - warnCaptureMs))
+        }
         if s.gridB64 != nil, now - lastGridUptime > 0.8 {
             s.gridB64 = nil            // stale 移除，不冒充新鮮
             s.heightB64 = nil
@@ -380,6 +418,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         snap.ageMs = Int(max(0, nowMs - captureMs))
         snap.synthetic = flags & 0x01 != 0
         warnGrid = Data(grid)
+        warnHeight = height.map { Data($0) }
         warnCaptureMs = captureMs
         snap.connected = true
         snap.status = snap.synthetic ? "雲端合成深度（驗證）" : "雲端連線"
