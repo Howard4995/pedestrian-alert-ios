@@ -112,7 +112,7 @@ final class WebMessageHandler: NSObject, WKScriptMessageHandler {
     private var readyArmed = true
     static let knownSettingKeys: Set<String> = [
         "phoneHeightM", "longEdgeFovDeg", "depthScale", "walkSpeed",
-        "previewOn", "soundOn", "vibrationOn", "depthOn",
+        "previewOn", "soundOn", "vibrationOn", "depthOn", "cloudFpsTarget",
     ]
     /// 控制事件最小間隔（JS 端已有 pending 鎖，這是原生第二道防連按/灌爆）。
     private var lastControlAt: [String: Date] = [:]
@@ -383,6 +383,11 @@ final class WebMessageHandler: NSObject, WKScriptMessageHandler {
         }
         if let v = Self.boolValue(values["depthOn"]),
            v != engine.depthOn { engine.depthOn = v }
+        // v1.73 雲端幀數（網頁熱更新可調，預設 30）
+        if let v = Self.numberValue(values["cloudFpsTarget"]) {
+            CloudGaussianClient.shared.targetFps =
+                Self.clamp(v, 10, 30)
+        }
     }
 
     // MARK: - 值萃取（JS 橋接過來的是 NSNumber，需分清 bool 與 number）

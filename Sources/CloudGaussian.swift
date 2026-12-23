@@ -60,9 +60,10 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     private var warnCellM = 0.1
     private var warnCaptureMs: Int64 = 0
     private var reconnectAt: TimeInterval = 0
-    // v1.72 H.264 上行 + 信用窗：sentSeq-ackedSeq<=6
-    // （acked=server 解碼 ack，跳推論仍 ack），encode 前
-    // 把關丟幀不傷參考鏈。ageEMA>180ms 降 fps/bitrate。
+    // v1.73 保持 30 幀（Howard）：信用窗 6->12（30fps x
+    // 300ms 管線需 9 幀在途，窗 6 上限僅 20fps）；取消
+    // 幀齡降 fps（基準幀齡 ~300ms 永遠跨不過 <120 恢復
+    // 線，targetFps 被釘死 15）。acked=server 解碼 ack。
     private var sentSeq: UInt64 = 0
     private var ackedSeq: UInt64 = 0
     private var vtSession: VTCompressionSession?
@@ -73,7 +74,28 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     private var firstH264At: TimeInterval = 0
     private var lastAckAt: TimeInterval = 0
     private var ageEMAms: Double = 0
-    private var targetFps: Double = 30
+    // v1.73 雲端幀數網頁熱更新可調（Howard）：設定頁滑桿
+    // 經 settings 通道寫入並持久化，預設 30，範圍 10-30
+    // （相機輸入 30 上限）。之後改預設/範圍只需熱更新
+    // WebUI，不用重簽。幀齡不自動降速。
+    var targetFps: Double {
+        get {
+            let v = UserDefaults.standard.double(
+                forKey: "cloudFpsTarget")
+            return v >= 10 && v <= 30 ? v : 30
+        }
+        set {
+            let v = min(30, max(10, newValue.rounded()))
+            UserDefaults.standard.set(v, forKey: "cloudFpsTarget")
+            queue.async { [weak self] in
+                if let vt = self?.vtSession {
+                    VTSessionSetProperty(vt,
+                        key: kVTCompressionPropertyKey_ExpectedFrameRate,
+                        value: v as CFNumber)
+                }
+            }
+        }
+    }
     private var submitBusySince: TimeInterval = 0
     var uplinkCodec: String {
         get { UserDefaults.standard.string(
@@ -407,18 +429,6 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
-    private func applyBitrate() {
-        guard let vt = vtSession else { return }
-        let bps = targetFps >= 30 ? 2_500_000
-            : targetFps >= 20 ? 1_800_000 : 1_200_000
-        VTSessionSetProperty(vt,
-            key: kVTCompressionPropertyKey_AverageBitRate,
-            value: bps as CFNumber)
-        VTSessionSetProperty(vt,
-            key: kVTCompressionPropertyKey_ExpectedFrameRate,
-            value: targetFps as CFNumber)
-    }
-
     /// server 控制訊息：ack（解碼信用）/pli（要 IDR）/
     /// config_ack（codec 協商）/fallback。
     private func handleControl(_ text: String) {
@@ -430,14 +440,20 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             guard let self else { return }
             switch type {
             case "ack":
+                // 任何 ack 都刷新 lastAckAt（防 watchdog 鎖死）
+                self.lastAckAt =
+                    ProcessInfo.processInfo.systemUptime
                 if let n = obj["seq"] as? NSNumber,
                    n.uint64Value > self.ackedSeq {
                     self.ackedSeq = n.uint64Value
-                    self.lastAckAt =
-                        ProcessInfo.processInfo.systemUptime
                 }
             case "pli":
                 self.needKeyframe = true
+                // v1.73：被丟幀不回 ack，PLI 時對帳釋放信用，
+                // 否則有效窗永久縮小、fps 越跑越低。
+                self.ackedSeq = max(self.ackedSeq, self.sentSeq)
+                self.lastAckAt =
+                    ProcessInfo.processInfo.systemUptime
             case "config_ack":
                 if (obj["codec"] as? String) != "h264" {
                     self.jpegLatch = true
@@ -537,14 +553,8 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             let age = Double(max(0, nowMs - captureMs))
             self.ageEMAms = self.ageEMAms == 0 ? age
                 : self.ageEMAms * 0.8 + age * 0.2
-            // 幀齡>180 降速、<120 恢復（遲滯）
-            if self.ageEMAms > 180, self.targetFps > 15 {
-                self.targetFps = self.targetFps > 20 ? 20 : 15
-                self.applyBitrate()
-            } else if self.ageEMAms < 120, self.targetFps < 30 {
-                self.targetFps = self.targetFps < 20 ? 20 : 30
-                self.applyBitrate()
-            }
+            // v1.73：幀齡只記錄不降 fps（Howard 保持 30 幀）。
+            _ = self.ageEMAms
         }
         lock.lock()
         snap.gridB64 = gridB64
@@ -657,7 +667,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         set(kVTCompressionPropertyKey_AverageBitRate, 2_500_000)
         set(kVTCompressionPropertyKey_DataRateLimits,
             [375_000, 1.0] as [Any])
-        set(kVTCompressionPropertyKey_ExpectedFrameRate, 30)
+        set(kVTCompressionPropertyKey_ExpectedFrameRate, targetFps)
         set(kVTCompressionPropertyKey_MaxKeyFrameInterval, 30)
         VTCompressionSessionPrepareToEncodeFrames(session)
         vtSession = session
@@ -829,11 +839,24 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                 self.lock.unlock()
             }
             self.ensureConnected()
-            guard self.task != nil, self.inFlight < 4 else {
+            guard self.task != nil, self.inFlight < 8 else {
                 release(); return
             }
             let now = ProcessInfo.processInfo.systemUptime
-            if now + 0.004 < self.nextSlotUptime {
+            // v1.73 信用檢查在 slot/seq 消耗之前：窗滿丟幀
+            // 不燒 slot，信用釋放後下一幀立刻能送。
+            if self.uplinkCodec == "h264", !self.jpegLatch,
+               !self.needKeyframe, self.sentSeq >= self.ackedSeq,
+               self.sentSeq - self.ackedSeq >= 12 {
+                if now - self.lastAckAt > 1.0 {
+                    self.ackedSeq = self.sentSeq
+                    self.needKeyframe = true
+                    self.lastAckAt = now  // 強制 IDR 限 1/s
+                } else {
+                    release(); return
+                }
+            }
+            if now + 0.016 < self.nextSlotUptime {
                 release(); return
             }
             self.nextSlotUptime = max(now, self.nextSlotUptime)
@@ -877,18 +900,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                 self.setStatus("雲端 H.264 無回應，已切 JPEG")
             }
             if useH264 && !self.jpegLatch {
-                // 信用窗（僅 H.264）：encode 前把關丟幀不傷鏈；
-                // keyframe 豁免（PLI 恢復路徑永遠通），窗滿且
-                // 1s 無 ack 強制重開+IDR，防死鎖。
-                if !self.needKeyframe, self.sentSeq >= self.ackedSeq,
-                   self.sentSeq - self.ackedSeq >= 6 {
-                    if now - self.lastAckAt > 1.0 {
-                        self.ackedSeq = self.sentSeq
-                        self.needKeyframe = true
-                    } else {
-                        release(); return
-                    }
-                }
+                // 信用窗已在 slot 前把關（v1.73，窗 12）。
                 meta["codec"] = "h264"
                 guard self.makeVTSession(w: w, h: h),
                       let vt = self.vtSession,

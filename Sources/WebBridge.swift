@@ -112,6 +112,7 @@ struct WebUIPayload: Encodable {
         var soundOn: Bool
         var vibrationOn: Bool
         var depthOn: Bool
+        var cloudFpsTarget: Double = 30
     }
     struct ObstacleDTO: Encodable {
         var id: String
@@ -598,7 +599,8 @@ extension WarningEngine {
                             depthScale: clampFin(depthScale, 0.5, 2.0, 3),
                             walkSpeed: clampFin(walkSpeed, 0.6, 2.2, 2),
                             previewOn: previewOn, soundOn: soundOn,
-                            vibrationOn: vibrationOn, depthOn: depthOn),
+                            vibrationOn: vibrationOn, depthOn: depthOn,
+                            cloudFpsTarget: CloudGaussianClient.shared.targetFps),
             bev: .init(corridorHalfM: GroundGeometry.corridorHalfWidthM,
                        hfovDeg: clampFin(hfovDeg, 10, 180, 1),
                        blindZoneM: clampFin(blindZoneM, 0, 99, 2),

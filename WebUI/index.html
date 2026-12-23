@@ -121,6 +121,11 @@
       <div class="hint" id="depthScaleHint">YOLO26n-depth 的公尺輸出乘上這個倍率。預設 1.00；捲尺校準後填「實際距離 ÷ 顯示距離」（例如實際 3 公尺、顯示 2.5 公尺就填 1.20）。只影響深度距離，不影響地面幾何。換 640 深度模型後舊校準自動失效，須重新捲尺校準。</div>
     </div>
     <div class="field form-row">
+      <label for="cloudFpsSlider">雲端幀數<span class="mono" id="cloudFpsVal">30 fps</span></label>
+      <input type="range" id="cloudFpsSlider" min="10" max="30" step="1" value="30" aria-label="雲端幀數">
+      <div class="hint">雲端高斯送幀目標，預設 30。此值經網頁熱更新調整，不用重簽 App。</div>
+    </div>
+    <div class="field form-row">
       <label for="walkSlider">步行速度<span class="mono" id="walkVal">1.4 公尺/秒</span></label>
       <input type="range" id="walkSlider" min="0.6" max="2.2" step="0.1" value="1.4" aria-label="步行速度">
       <div class="hint">一般步行約 1.2–1.5 公尺/秒。此設定參與警告計算：圖齡/漏偵測外推、接近速率先驗與目標排序都用它，請填你的實際步速。警告秒數另依追蹤實測接近速度估算。</div>

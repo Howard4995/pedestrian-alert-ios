@@ -69,7 +69,7 @@ EXPECTED_TYPES = {
 }
 EXPECTED_SETTING_KEYS = {
     "phoneHeightM", "longEdgeFovDeg", "depthScale", "walkSpeed",
-    "previewOn", "soundOn", "vibrationOn", "depthOn",
+    "previewOn", "soundOn", "vibrationOn", "depthOn", "cloudFpsTarget",
 }
 EXPECTED_LEVEL_RAW = {
     "notReady": 0, "degraded": 1, "clear": 2, "caution": 3, "danger": 4,
@@ -388,7 +388,7 @@ class BridgeContractTest(unittest.TestCase):
                 ("bridge.js settingEls 鍵", js_keys),
                 ("validatePayload s.* 欄位", validated)]:
             self.assertEqual(keys, EXPECTED_SETTING_KEYS,
-                             "%s 與定版 8 鍵不符" % label)
+                             "%s 與定版 9 鍵不符" % label)
         self.assertLessEqual(read_via_payload, EXPECTED_SETTING_KEYS,
                              "JS 讀了不存在的 settings 鍵：%s"
                              % (read_via_payload - EXPECTED_SETTING_KEYS))

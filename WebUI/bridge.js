@@ -1592,7 +1592,7 @@ drawObstacle2D(x, y, o, isTarget);
   var settingEls = [
     ["heightNum", "phoneHeightM", "num"], ["heightSlider", "phoneHeightM", "num"],
     ["fovSlider", "longEdgeFovDeg", "num"], ["depthScaleNum", "depthScale", "num"],
-    ["walkSlider", "walkSpeed", "num"],
+    ["walkSlider", "walkSpeed", "num"], ["cloudFpsSlider", "cloudFpsTarget", "num"],
     ["soundToggle", "soundOn", "bool"], ["vibToggle", "vibrationOn", "bool"],
     ["depthToggle", "depthOn", "bool"], ["previewToggle", "previewOn", "bool"]
   ];
@@ -1639,6 +1639,9 @@ drawObstacle2D(x, y, o, isTarget);
       shown("heightNum", p.settings.phoneHeightM));
     $("fovVal").textContent = Math.round(fovShown) + "°";
     $("walkVal").textContent = walkShown.toFixed(1) + " 公尺/秒";
+    var cfEl = $("cloudFpsVal");
+    if (cfEl) cfEl.textContent = Math.round(shown("cloudFpsSlider",
+      isNum(p.settings.cloudFpsTarget) ? p.settings.cloudFpsTarget : 30)) + " fps";
     $("setHeightVal").textContent = heightShown.toFixed(2) + "公尺";
     $("setFovVal").textContent = Math.round(fovShown) + "°";
     $("setWalkVal").textContent = walkShown.toFixed(1);
@@ -2120,6 +2123,8 @@ drawObstacle2D(x, y, o, isTarget);
         !isNum(s.longEdgeFovDeg) || s.longEdgeFovDeg < 40 || s.longEdgeFovDeg > 85 ||
         !isNum(s.depthScale) || s.depthScale < 0.5 || s.depthScale > 2.0 ||
         !isNum(s.walkSpeed) || s.walkSpeed < 0.6 || s.walkSpeed > 2.2) return false;
+    if ("cloudFpsTarget" in s && (!isNum(s.cloudFpsTarget) ||
+        s.cloudFpsTarget < 10 || s.cloudFpsTarget > 30)) return false;
     if (!isBool(s.soundOn) || !isBool(s.vibrationOn) || !isBool(s.depthOn) ||
         !isBool(s.previewOn)) return false;
     if (!Array.isArray(p.obstacles) || p.obstacles.length > 64) return false;
