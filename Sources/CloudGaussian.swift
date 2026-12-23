@@ -92,7 +92,11 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     private var sentSeq: UInt64 = 0
     private var ackedSeq: UInt64 = 0
     private var vtSession: VTCompressionSession?
+    private var vtWidth = 0
+    private var vtHeight = 0
     private var scaledPool: CVPixelBufferPool?
+    private var scaledPoolWidth = 0
+    private var scaledPoolHeight = 0
     private var needKeyframe = true
     private var jpegLatch = false
     private var encodeErrors = 0
@@ -118,6 +122,34 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                         key: kVTCompressionPropertyKey_ExpectedFrameRate,
                         value: v as CFNumber)
                 }
+            }
+        }
+    }
+    // v1.76 雲端送圖 scale（Howard 調高深度解析度）：
+    // 預設 0.75（720x1280 -> 540x960），server DA3 處理
+    // 長邊 644。設定頁滑桿熱更新可調，持久化，clamp
+    // 0.4-1.0。變更須在 queue 上失效 VT session + 清
+    // scaledPool + needKeyframe，下一幀以新尺寸/碼率重建。
+    var sendScale: Double {
+        get {
+            let v = UserDefaults.standard.double(
+                forKey: "cloudSendScale")
+            return v >= 0.4 && v <= 1.0 ? v : 0.75
+        }
+        set {
+            let v = min(1.0, max(0.4, newValue))
+            if v == sendScale { return }
+            UserDefaults.standard.set(v, forKey: "cloudSendScale")
+            queue.async { [weak self] in
+                guard let self else { return }
+                if let vt = self.vtSession {
+                    VTCompressionSessionInvalidate(vt)
+                    self.vtSession = nil
+                }
+                self.vtWidth = 0; self.vtHeight = 0
+                self.scaledPool = nil
+                self.scaledPoolWidth = 0; self.scaledPoolHeight = 0
+                self.needKeyframe = true
             }
         }
     }
@@ -458,6 +490,9 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                 VTCompressionSessionInvalidate(vt)
                 self?.vtSession = nil
             }
+            self?.vtWidth = 0; self?.vtHeight = 0
+            self?.scaledPool = nil
+            self?.scaledPoolWidth = 0; self?.scaledPoolHeight = 0
             self?.nextSlotUptime = 0
             self?.setStatus(status, connected: false)
         }
@@ -805,7 +840,16 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     }
 
     private func makeVTSession(w: Int, h: Int) -> Bool {
-        if vtSession != nil { return true }
+        if let vt = vtSession {
+            if vtWidth == w && vtHeight == h { return true }
+            // 尺寸不符（sendScale 變更/相機尺寸變）：重建，
+            // 否則 VT 以舊尺寸編碼、meta 卻宣稱新尺寸。
+            VTCompressionSessionInvalidate(vt)
+            vtSession = nil; vtWidth = 0; vtHeight = 0
+            scaledPool = nil
+            scaledPoolWidth = 0; scaledPoolHeight = 0
+            needKeyframe = true
+        }
         var session: VTCompressionSession?
         let spec: [CFString: Any] = [
             kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true]
@@ -840,18 +884,29 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         set(kVTCompressionPropertyKey_AllowTemporalCompression, true)
         set(kVTCompressionPropertyKey_ProfileLevel,
             kVTProfileLevel_H264_High_AutoLevel)
-        set(kVTCompressionPropertyKey_AverageBitRate, 2_500_000)
+        // v1.76 碼率隨 sendScale 面積比縮放：基準
+        // 0.533 -> 2.5Mbps，0.75 -> 約 4.95Mbps，
+        // clamp 2-10Mbps；DataRateLimits = 1.2x 平均
+        // 碼率的 bytes/s（舊值 375_000 = 2.5M*1.2/8）。
+        let ratio = sendScale / 0.533
+        let bitRate = min(10_000_000, max(2_000_000,
+            Int(2_500_000 * ratio * ratio)))
+        set(kVTCompressionPropertyKey_AverageBitRate, bitRate)
         set(kVTCompressionPropertyKey_DataRateLimits,
-            [375_000, 1.0] as [Any])
+            [Int(Double(bitRate) * 1.2 / 8.0), 1.0] as [Any])
         set(kVTCompressionPropertyKey_ExpectedFrameRate, targetFps)
         set(kVTCompressionPropertyKey_MaxKeyFrameInterval, 30)
         VTCompressionSessionPrepareToEncodeFrames(session)
-        vtSession = session
+        vtSession = session; vtWidth = w; vtHeight = h
         return true
     }
 
     private func scaledNV12(_ buffer: CVPixelBuffer,
                             w: Int, h: Int) -> CVPixelBuffer? {
+        if scaledPool != nil,
+           scaledPoolWidth != w || scaledPoolHeight != h {
+            scaledPool = nil
+        }
         if scaledPool == nil {
             let attrs: [CFString: Any] = [
                 kCVPixelBufferPixelFormatTypeKey:
@@ -861,6 +916,9 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                 kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary]
             CVPixelBufferPoolCreate(nil, nil, attrs as CFDictionary,
                                     &scaledPool)
+            if scaledPool != nil {
+                scaledPoolWidth = w; scaledPoolHeight = h
+            }
         }
         guard let pool = scaledPool else { return nil }
         var out: CVPixelBuffer?
@@ -1049,7 +1107,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                 + 1.0 / self.targetFps
             self.seq += 1
             let seq = self.seq
-            let scale: CGFloat = 0.533
+            let scale = CGFloat(self.sendScale)
             let w = Int((CGFloat(CVPixelBufferGetWidth(buffer))
                 * scale).rounded()) & ~1
             let h = Int((CGFloat(CVPixelBufferGetHeight(buffer))
@@ -1141,9 +1199,23 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             meta["codec"] = "jpeg"
             self.lock.lock(); self.snap.codec = "jpeg"
             self.lock.unlock()
+            // v1.76 JPEG fallback 獨立 cap scale <= 0.533：
+            // JPEG 無時間壓縮，跟著放大會爆上行；meta
+            // 尺寸/focal 同步改以 jpegScale 宣稱。
+            let jpegScale = min(scale, CGFloat(0.533))
+            if jpegScale != scale {
+                let jw = Int((CGFloat(CVPixelBufferGetWidth(buffer))
+                    * jpegScale).rounded()) & ~1
+                let jh = Int((CGFloat(CVPixelBufferGetHeight(buffer))
+                    * jpegScale).rounded()) & ~1
+                meta["width"] = jw; meta["height"] = jh
+                meta["focal_px"] = focalPx * Double(jpegScale)
+                meta["focal_px_x"] = focalPx * Double(jpegScale)
+                meta["focal_px_y"] = focalPx * Double(jpegScale)
+            }
             let img = CIImage(cvPixelBuffer: buffer)
                 .transformed(by: CGAffineTransform(
-                    scaleX: scale, y: scale))
+                    scaleX: jpegScale, y: jpegScale))
             guard let jpeg = self.ci.jpegRepresentation(
                     of: img, colorSpace: self.rgbSpace,
                     options: [kCGImageDestinationLossyCompressionQuality

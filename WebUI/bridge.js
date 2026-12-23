@@ -1596,10 +1596,22 @@ drawObstacle2D(x, y, o, isTarget);
   }
 
   /* ---------- 設定控制項 ---------- */
+  /* v1.76 雲端送圖 scale 檔位（720x1280 換算尺寸） */
+  var cloudScales = [0.533, 0.667, 0.75, 0.875, 1.0];
+  var cloudScaleSizes = ["384×682", "480×854", "540×960",
+    "630×1120", "720×1280"];
+  function cloudScaleIdx(v) {
+    var best = 2, bd = 1e9;
+    cloudScales.forEach(function (s, i) {
+      var d = Math.abs(s - v); if (d < bd) { bd = d; best = i; }
+    });
+    return best;
+  }
   var settingEls = [
     ["heightNum", "phoneHeightM", "num"], ["heightSlider", "phoneHeightM", "num"],
     ["fovSlider", "longEdgeFovDeg", "num"], ["depthScaleNum", "depthScale", "num"],
     ["walkSlider", "walkSpeed", "num"], ["cloudFpsSlider", "cloudFpsTarget", "num"],
+    ["cloudScaleSlider", "cloudSendScale", "num"],
     ["soundToggle", "soundOn", "bool"], ["vibToggle", "vibrationOn", "bool"],
     ["depthToggle", "depthOn", "bool"], ["previewToggle", "previewOn", "bool"]
   ];
@@ -1646,6 +1658,17 @@ drawObstacle2D(x, y, o, isTarget);
       shown("heightNum", p.settings.phoneHeightM));
     $("fovVal").textContent = Math.round(fovShown) + "°";
     $("walkVal").textContent = walkShown.toFixed(1) + " 公尺/秒";
+    var csEl = $("cloudScaleVal");
+    if (csEl) {
+      var csSlider = $("cloudScaleSlider");
+      var csIdx = cloudScaleIdx(
+        (csSlider && document.activeElement === csSlider)
+          ? parseFloat(csSlider.value)
+          : (isNum(p.settings.cloudSendScale)
+              ? p.settings.cloudSendScale : 0.75));
+      csEl.textContent = cloudScaleSizes[
+        Math.min(4, Math.max(0, csIdx))];
+    }
     var cfEl = $("cloudFpsVal");
     if (cfEl) cfEl.textContent = Math.round(shown("cloudFpsSlider",
       isNum(p.settings.cloudFpsTarget) ? p.settings.cloudFpsTarget : 30)) + " fps";
@@ -1720,6 +1743,12 @@ drawObstacle2D(x, y, o, isTarget);
          （確認/離開欄位）送，滑桿 input 照常即時合併送。 */
       if (!commit && el.type === "number") return;
       var value = row[2] === "bool" ? el.checked : parseFloat(el.value);
+      if (row[1] === "cloudSendScale") {
+        if (!isFinite(value)) return;
+        /* 檔位吸附：0.533/0.667/0.75/0.875/1.0 */
+        value = cloudScales[cloudScaleIdx(value)];
+        el.value = value;
+      }
       if (row[2] === "num" && !isFinite(value)) return;
       if (row[2] === "num" && commit) {
         /* 超出欄位範圍的輸入當場夾回並顯示，不留假值等原生修正 */
@@ -2132,6 +2161,8 @@ drawObstacle2D(x, y, o, isTarget);
         !isNum(s.walkSpeed) || s.walkSpeed < 0.6 || s.walkSpeed > 2.2) return false;
     if ("cloudFpsTarget" in s && (!isNum(s.cloudFpsTarget) ||
         s.cloudFpsTarget < 10 || s.cloudFpsTarget > 30)) return false;
+    if ("cloudSendScale" in s && (!isNum(s.cloudSendScale) ||
+        s.cloudSendScale < 0.4 || s.cloudSendScale > 1.0)) return false;
     if (!isBool(s.soundOn) || !isBool(s.vibrationOn) || !isBool(s.depthOn) ||
         !isBool(s.previewOn)) return false;
     if (!Array.isArray(p.obstacles) || p.obstacles.length > 64) return false;
