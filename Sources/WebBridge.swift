@@ -175,6 +175,9 @@ struct WebUIPayload: Encodable {
     var fps: Double
     var detectorReady: Bool
     var depthReady: Bool
+    /// v1.67 本地深度常駐狀態 loaded/deferredCloud/
+    /// loading/failed；舊殼缺欄 JS 退回 depthReady 文案。
+    var depthLoadState: String? = nil
     var gyroReady: Bool = false
     var soundReady: Bool = false
     var vibrationReady: Bool = false
@@ -233,7 +236,8 @@ extension WebUIPayload {
         case gateReady, isRunning, cameraReady, modeLabel
         case nearestArrow, nearestTitle, nearestDistance, nearestSub
         case tiltDeg, rollDeg, tiltValid, blindZoneM, hfovDeg, fps
-        case detectorReady, depthReady, gyroReady, soundReady
+        case detectorReady, depthReady, depthLoadState
+        case gyroReady, soundReady
         case vibrationReady, muted, muteRemaining, settingsOpen
         case warnTargetId, nearestId, depthFresh, depthAgeMs, depthFps
         case cloudGridB64, cloudHeightB64, cloudGridW, cloudGridH
@@ -273,6 +277,7 @@ extension WebUIPayload {
         try c.encode(fps, forKey: .fps)
         try c.encode(detectorReady, forKey: .detectorReady)
         try c.encode(depthReady, forKey: .depthReady)
+        try c.encode(depthLoadState, forKey: .depthLoadState)
         try c.encode(gyroReady, forKey: .gyroReady)
         try c.encode(soundReady, forKey: .soundReady)
         try c.encode(vibrationReady, forKey: .vibrationReady)
@@ -543,6 +548,7 @@ extension WarningEngine {
             hfovDeg: clampFin(hfovDeg, 10, 180, 1),
             fps: clampFin(fps, 0, 240, 1),
             detectorReady: detectorReady, depthReady: depthReady,
+            depthLoadState: depthLoadState,
             gyroReady: gyroFresh,
             soundReady: soundChannelReady,
             vibrationReady: vibrationChannelReady,

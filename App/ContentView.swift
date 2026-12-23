@@ -2929,8 +2929,11 @@ struct ContentView: View {
         }
         if !engine.depthOn {
             reasons.append("深度輔助已關閉")
-        } else if !engine.depthReady {
-            reasons.append("深度模型尚未就緒，未知障礙層停用")
+        } else if !engine.depthReady,
+                  engine.depthLoadState != "deferredCloud" {
+            reasons.append(engine.depthLoadState == "loading"
+                ? "本地深度載入中，未知障礙層未確認"
+                : "深度模型尚未就緒，未知障礙層停用")
         }
         if engine.isRunning, engine.state.gateReady, engine.fps < 3 {
             reasons.append("辨識速度過慢")
@@ -3002,7 +3005,13 @@ struct ContentView: View {
             ? "深度輔助：已關閉"
             : (engine.depthReady
                 ? "深度模型：已載入（\(engine.actualDepthBackend.displayName)\(engine.actualDepthBackend != engine.depthBackend ? "，切換待停止後生效" : "")）"
-                                 : "深度模型：尚未就緒")
+                                 : (engine.depthLoadState
+                                        == "deferredCloud"
+                                    ? "深度模型：雲端模式未載入（斷線自動載入）"
+                                    : engine.depthLoadState
+                                        == "loading"
+                                    ? "深度模型：載入中"
+                                    : "深度模型：尚未就緒"))
         return "\(detector) · \(depth)"
     }
 
@@ -3313,8 +3322,8 @@ struct ContentView: View {
     private var cloudGaussianRow: some View {
         VStack(alignment: .leading, spacing: 6) {
             Toggle(isOn: Binding(
-                get: { CloudGaussianClient.shared.enabled },
-                set: { CloudGaussianClient.shared.enabled = $0 })) {
+                get: { engine.cloudGaussianEnabled },
+                set: { engine.setCloudGaussianEnabled($0) })) {
                 Text("雲端高斯障礙警告（上傳畫面）")
                     .font(.headline)
                     .foregroundStyle(PedNativeTheme.ink)
@@ -3341,7 +3350,7 @@ struct ContentView: View {
                 .onChange(of: cloudTokenText) { _, v in
                     CloudGaussianClient.shared.token = v
                 }
-            Text("開啟後偵測期間相機畫面以 JPEG 上傳到你填的伺服器，雲端高斯距離場進障礙警告並畫在雷達上；本地只做行人識別。雲端斷線或幀齡過高時僅本地行人警告、障礙物未判斷，畫面會明示。實收 fps 顯示於雷達左上。")
+            Text("開啟後偵測期間相機畫面以 JPEG 上傳到你填的伺服器，雲端高斯距離場進障礙警告並畫在雷達上；本地只做行人識別。雲端開啟時本地深度模型不載入；雲端斷線或幀齡過高時自動載入本地深度接手，載入期間僅本地行人警告、障礙物未判斷，畫面會明示。實收 fps 顯示於雷達左上。")
                 .font(.footnote)
                 .foregroundStyle(PedNativeTheme.ink2)
                 .fixedSize(horizontal: false, vertical: true)

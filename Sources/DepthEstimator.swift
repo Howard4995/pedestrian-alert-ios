@@ -544,7 +544,23 @@ final class DepthEstimator {
         lastUnknownScanSession = nil
         lastEstimateCaptureT = -.infinity
         lastEstimateFingerprint = nil
+        // v1.67 卸載一併釋放 letterbox pool（estimate 持
+        // stateLock 取 pool，安全）。
+        letterboxPool = nil
+        letterboxPoolKey = ""
         stateLock.unlock()
+        // scratch 由掃描持 scanLock 取還（掃描內再取
+        // stateLock，順序 scan->state）；此處釋放 stateLock
+        // 後才取 scanLock 清除，避免反序死鎖與資料競態。
+        // 在途掃描先完成歸還，隨後被清，不抵銷釋放。
+        scanLock.lock()
+        scratchHorizontal = []
+        scratchLat = []
+        scratchRatio = []
+        scratchCandidate = []
+        scratchVisited = []
+        scratchCore = []
+        scanLock.unlock()
     }
 
     /// 深度圖：row-major 公尺值（已乘 scale），附寬高與擷取時間。

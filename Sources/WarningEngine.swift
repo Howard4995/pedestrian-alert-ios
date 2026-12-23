@@ -353,6 +353,32 @@ final class WarningEngine: ObservableObject {
     /// 「未載入」結論。
     @Published private(set) var detectorLoadFailure: String?
     @Published private(set) var depthReady = false
+    /// 本地深度模型常駐狀態（v1.67 Howard：雲端開時不載入
+    /// 本地深度，省記憶體/啟動；雲端關或斷線才載入）。
+    /// loaded/deferredCloud/loading/failed；depthReady 仍為
+    /// 真值（真的載入才 true），本欄只區分故意未載入/載入中/
+    /// 失敗，供降級文案與 watchdog 觸發，不假裝就緒。
+    @Published private(set) var depthLoadState = "loading"
+    @Published private(set) var cloudGaussianEnabled =
+        CloudGaussianClient.shared.enabled
+    private var cloudFallbackLatched = false
+    private var cloudEverHealthyThisSession = false
+    private var cloudGraceDeadlineUptime: TimeInterval = 0
+    private var depthLoadInFlight = false
+    private var depthLoadFailures = 0
+    private var nextDepthLoadRetryAt: TimeInterval = 0
+    nonisolated private let depthLoadGenLock = NSLock()
+    nonisolated(unsafe) private var depthLoadGenerationStorage = 0
+    nonisolated private func bumpDepthLoadGeneration() -> Int {
+        depthLoadGenLock.lock(); defer { depthLoadGenLock.unlock() }
+        depthLoadGenerationStorage += 1
+        return depthLoadGenerationStorage
+    }
+    nonisolated private func currentDepthLoadGeneration() -> Int {
+        depthLoadGenLock.lock(); defer { depthLoadGenLock.unlock() }
+        return depthLoadGenerationStorage
+    }
+    private var depthPairResyncNeeded = false
     @Published private(set) var muted = false
     @Published private(set) var muteRemaining = 0
     @Published private(set) var rollDeg: Double = 0
@@ -553,7 +579,14 @@ final class WarningEngine: ObservableObject {
         }
     }
     @Published var depthOn: Bool = true {
-        didSet { saveSettings(changed: depthOn != oldValue) }
+        didSet {
+            saveSettings(changed: depthOn != oldValue)
+            // v1.67：深度由關轉開且本地應常駐（雲端關/
+            // 已 fallback）立即補載；雲端延遲中不載。
+            if depthOn, depthOn != oldValue, localDepthDesired {
+                triggerLocalDepthLoadIfNeeded()
+            }
+        }
     }
     /// PiP 視訊預覽＋背景偵測開關（預設關、UserDefaults 持久化）。
     /// 誠實邊界：開啟且偵測中時啟用多工相機、attach PiP
@@ -657,6 +690,11 @@ final class WarningEngine: ObservableObject {
             UserDefaults.standard.set(depthBackend.rawValue,
                                       forKey: "depthBackend")
             guard depthBackend != oldValue, !isRunning else { return }
+            // v1.67：雲端開且深度延遲未載入時只記錄選擇，
+            // 不為了切後端把深度載回來；斷線 fallback 時
+            // 依當時選擇載入。
+            guard !CloudGaussianClient.shared.enabled
+                    || depthReady else { return }
             reloadModelsFromStoreIfIdle()
         }
     }
@@ -1242,6 +1280,7 @@ final class WarningEngine: ObservableObject {
             guard self.currentModelSwapState().swapping else { return }
             self.detectorReady = false
             self.depthReady = false
+            self.depthLoadState = "loading"
             if self.isRunning {
                 self.applyNotReady("模型切換中，警告暫停")
             }
@@ -1278,6 +1317,129 @@ final class WarningEngine: ObservableObject {
         detectorLoadFailure = loaded.detector
             ? nil : detector.lastLoadFailureReason
         depthReady = loaded.depth
+        // 成對載入結果為最新真相，作廢在途 depth-only
+        // 舊完成回呼，避免 stale ready 復活。
+        _ = bumpDepthLoadGeneration()
+        if loaded.depth { depthPairResyncNeeded = false }
+        // 載入途中使用者開雲端（閒置）：完成後不常駐，
+        // 立即卸載維持雲端模式不載入。
+        if loaded.depth, CloudGaussianClient.shared.enabled,
+           !isRunning, !cloudFallbackLatched {
+            unloadLocalDepthForCloud()
+            return
+        }
+        depthLoadState = loaded.depth ? "loaded"
+            : (!loaded.detector ? "failed"
+               : CloudGaussianClient.shared.enabled
+                && !cloudFallbackLatched
+                ? "deferredCloud" : "failed")
+    }
+
+    /// v1.67 雲端開關入口（UI 不再直接寫 singleton）：
+    /// 開＝閒置立即卸載本地深度（省記憶體），偵測中不
+    /// 卸載避免雲端未連上空窗（stop 時卸載）；關＝立即
+    /// 背景載入本地深度。警告邏輯不變。
+    func setCloudGaussianEnabled(_ on: Bool) {
+        CloudGaussianClient.shared.enabled = on
+        cloudGaussianEnabled = on
+        if on {
+            cloudFallbackLatched = false
+            cloudEverHealthyThisSession = false
+            cloudGraceDeadlineUptime =
+                ProcessInfo.processInfo.systemUptime + 5
+            if !isRunning { unloadLocalDepthForCloud() }
+        } else {
+            cloudFallbackLatched = true
+            nextDepthLoadRetryAt = 0
+            if !depthReady, depthLoadState == "deferredCloud" {
+                depthLoadState = "failed"
+            }
+            triggerLocalDepthLoadIfNeeded()
+        }
+    }
+
+    /// 卸載本地深度模型並清深度衍生快照（舊圖不可在
+    /// 卸載後繼續融合）；行人 tracks 不動。
+    private func unloadLocalDepthForCloud() {
+        let generation = bumpDepthLoadGeneration()
+        // 實際卸載派背景：unload 取 loadLock 與在途
+        // compile 互斥，不可堵 MainActor。持 pairLock
+        // 並核對世代：期間已有新載入意圖（世代變）就
+        // 跳過，不卸掉剛載好的深度。
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            self.modelPairLoadLock.lock()
+            if self.currentDepthLoadGeneration() == generation {
+                self.depth.unload()
+            }
+            self.modelPairLoadLock.unlock()
+        }
+        depthLock.lock()
+        lastDepthSnapshot = nil
+        depthCompletionTimes = []
+        depthAttemptID += 1
+        depthInFlight = false
+        depthLock.unlock()
+        depthReady = false
+        depthLoadState = "deferredCloud"
+    }
+
+    /// 背景載入本地深度（depth-only，不動偵測模型、
+    /// 不進 model swap，行人警告不暫停）。單飛＋失敗
+    /// 10 秒退避；載入中雲端恢復不取消，完成後依
+    /// v1.65 gate 停跑，stop 時卸載，避免抖動反覆載卸。
+    private func triggerLocalDepthLoadIfNeeded() {
+        guard depthOn, !depthReady, !depthLoadInFlight,
+              detectorReady, !arWallSessionActive,
+              ProcessInfo.processInfo.systemUptime
+                >= nextDepthLoadRetryAt else { return }
+        depthLoadInFlight = true
+        depthLoadState = "loading"
+        let generation = bumpDepthLoadGeneration()
+        DispatchQueue.global(qos: .userInitiated).async {
+            [weak self] in
+            guard let self else { return }
+            let ok = self.loadDepthOnly()
+            Task { @MainActor in
+                self.depthLoadInFlight = false
+                // 世代已變（期間卸載/切換意圖）：舊結果不
+                // 寫回；閒置且雲端開則再卸載，維持不常駐。
+                guard generation
+                    == self.currentDepthLoadGeneration()
+                else {
+                    if CloudGaussianClient.shared.enabled,
+                       !self.isRunning {
+                        self.unloadLocalDepthForCloud()
+                    }
+                    return
+                }
+                self.depthReady = ok
+                self.depthLoadState = ok ? "loaded" : "failed"
+                if ok {
+                    self.depthLoadFailures = 0
+                } else {
+                    self.depthLoadFailures += 1
+                    // 下載版深度補載失敗/版本不符：排成對
+                    // 重載 resync（quarantine 後退回），不
+                    // 無限重試同一壞版。
+                    if self.detectorModelVersion
+                        .hasPrefix("downloaded-")
+                        || self.depthLoadFailures >= 2 {
+                        self.depthPairResyncNeeded = true
+                    }
+                    self.nextDepthLoadRetryAt =
+                        ProcessInfo.processInfo.systemUptime + 10
+                    Self.log.error(
+                        "local depth fallback load failed (attempt \(self.depthLoadFailures, privacy: .public)); person warning continues, retry in 10s")
+                }
+            }
+        }
+    }
+
+    /// 本地深度是否應該常駐：雲端關、或雲端已判定失效
+    /// （fallback latch）才載入；雲端開且未失效＝延遲。
+    private var localDepthDesired: Bool {
+        !CloudGaussianClient.shared.enabled || cloudFallbackLatched
     }
 
     /// 模型載入單一入口（下載式，ModelStore 接線契約）：
@@ -1301,7 +1463,8 @@ final class WarningEngine: ObservableObject {
     /// 全量雜湊+compile 可能數秒，呼叫端須在背景執行緒
     /// （prepare 首次載入除外，與原 loadBundled 同位置）。
     nonisolated func loadModels(needDetector: Bool = true,
-                                needDepth: Bool = true)
+                                needDepth: Bool = true,
+                                includeDepth: Bool = true)
         -> (detector: Bool, depth: Bool) {
         guard needDetector || needDepth else {
             return (detector.isReady, depth.isReady)
@@ -1318,6 +1481,43 @@ final class WarningEngine: ObservableObject {
             rawValue: UserDefaults.standard
                 .object(forKey: "depthBackend") as? String ?? "")
             ?? .yolo26Depth
+        // v1.67 雲端模式 detector-only：本地深度完全不
+        // 建立 MLModel。例外：下載版 pending health 未
+        // 確認時先成對載入完成 confirm/quarantine（避免
+        // 試用閘門誤隔離可用偵測版），成功後立即卸載
+        // 深度（finishPairLoad），一次性成本。
+        func finishPairLoad() -> (detector: Bool, depth: Bool) {
+            if includeDepth { return (true, true) }
+            depth.unload()
+            return (true, false)
+        }
+        if !includeDepth,
+           ModelStore.pendingHealthVersion() == nil {
+            var detectorOK = false
+            if let downloaded =
+                ModelStore.verifiedInstalledModels() {
+                detectorOK = detector.load(
+                    modelURL: downloaded.detectorURL,
+                    version: "downloaded-\(downloaded.version)")
+                if detectorOK {
+                    ModelStore.confirmVersionHealthy(
+                        downloaded.version)
+                } else {
+                    detector.unload()
+                    ModelStore.quarantineFailedVersion(
+                        downloaded.version)
+                }
+            }
+            if !detectorOK {
+                detectorOK = detector.loadBundled()
+            }
+            depth.unload()
+            guard detectorOK else {
+                detector.unload()
+                return (false, false)
+            }
+            return (true, false)
+        }
         if chosenBackend == .depthAnythingV2 {
             // 偵測模型仍用下載版（若有），只換深度後端；
             // 下載偵測載入失敗隔離該版退 bundled。
@@ -1348,7 +1548,7 @@ final class WarningEngine: ObservableObject {
                     "depth-anything paired load failed (detector=\(detectorOK, privacy: .public) depth=\(depthOK, privacy: .public)); unloaded both")
                 return (false, false)
             }
-            return (true, true)
+            return finishPairLoad()
         }
         // 最多試 active＋previous 兩版下載版（外加防
         // verified 回傳同版的保險上限）：每版成對試載，
@@ -1369,7 +1569,7 @@ final class WarningEngine: ObservableObject {
                 modelURL: downloaded.depthURL, version: version)
             if detectorOK, depthOK {
                 ModelStore.confirmVersionHealthy(downloaded.version)
-                return (true, true)
+                return finishPairLoad()
             }
             // 任一失敗整對不用：先 unload 雙顆——成功
             // 的那顆已換上本版、失敗的那顆還留著舊版，
@@ -1396,7 +1596,48 @@ final class WarningEngine: ObservableObject {
                 "bundled models paired load failed (detector=\(detectorOK, privacy: .public) depth=\(depthOK, privacy: .public)); unloaded both, models not ready")
             return (false, false)
         }
-        return (true, true)
+        return finishPairLoad()
+    }
+
+    /// v1.67 depth-only 補載（雲端關/斷線 fallback）：
+    /// 只載深度、不動偵測、不進 model swap，行人警告
+    /// 不暫停。下載版深度須與目前偵測同版本（不混搭）；
+    /// 失敗只回 false 降級深度層，絕不卸載偵測模型。
+    nonisolated func loadDepthOnly() -> Bool {
+        modelPairLoadLock.lock()
+        defer { modelPairLoadLock.unlock() }
+        if depth.isReady { return true }
+        let chosenBackend = DepthEstimator.Backend(
+            rawValue: UserDefaults.standard
+                .object(forKey: "depthBackend") as? String ?? "")
+            ?? .yolo26Depth
+        if chosenBackend == .depthAnythingV2 {
+            return depth.loadBundled(backend: .depthAnythingV2)
+        }
+        let detectorVersion = detector.modelVersion
+        if detectorVersion.hasPrefix("downloaded-") {
+            let version = String(
+                detectorVersion.dropFirst("downloaded-".count))
+            guard let downloaded =
+                    ModelStore.verifiedInstalledModels(),
+                  downloaded.version == version else {
+                Self.log.error(
+                    "depth-only load: downloaded version mismatch (detector=\(detectorVersion, privacy: .public)); not mixing versions")
+                return false
+            }
+            let ok = depth.load(
+                modelURL: downloaded.depthURL,
+                version: "downloaded-\(version)")
+            if ok {
+                ModelStore.confirmVersionHealthy(version)
+            } else {
+                // 壞深度版隔離，成對重載退 previous/bundled，
+                // 不讓 watchdog 無限重試同一版。
+                ModelStore.quarantineFailedVersion(version)
+            }
+            return ok
+        }
+        return depth.loadBundled()
     }
 
     /// 目前偵測模型版本（downloaded-<版號> / bundled-… /
@@ -1415,7 +1656,9 @@ final class WarningEngine: ObservableObject {
         modelRetryInFlight = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
-            let loaded = self.loadModels()
+            let includeDepth = self.localDepthDesired
+            let loaded = self.loadModels(
+                includeDepth: includeDepth)
             let swapGen = self.currentModelSwapState().generation
             Task { @MainActor in
                 self.applyModelLoadResult(
@@ -2332,11 +2575,17 @@ final class WarningEngine: ObservableObject {
         // 下載版優先、bundled 備援（loadModels）；失敗保留
         // 舊模型（第4輪A P1-2）：ready 反映「有可用模型」，
         // 不可因重載失敗把能用的偵測/深度宣稱未載入。
-        let loadedModels = loadModels()
+        // v1.67：雲端開時啟動不載入本地深度（只載行人
+        // 偵測），雲端關/斷線才背景補載。
+        let loadedModels = loadModels(
+            includeDepth: localDepthDesired)
         detectorReady = loadedModels.detector
         detectorLoadFailure = detectorReady
             ? nil : detector.lastLoadFailureReason
         depthReady = loadedModels.depth
+        depthLoadState = loadedModels.depth ? "loaded"
+            : (CloudGaussianClient.shared.enabled
+                ? "deferredCloud" : "failed")
         // P0 #10：震動運行中失效（被系統停掉/播放失敗）立即回報降級，
         // 不等下一幀 publish 才撤綠；每幀 degraded 清單另持續呈現。
         haptics.setFailureHandler { [weak self] in
@@ -2495,6 +2744,24 @@ final class WarningEngine: ObservableObject {
             return
         }
         prepare()
+        // v1.67 雲端深度常駐判定：雲端開先不載本地深度，
+        // 給 5 秒連線寬限（重連延遲 2 秒＋握手＋首幀）；
+        // 寬限滿仍不健康/曾健康後斷線，watchdog 背景補載。
+        // 雲端關且深度未載入（閒置切換漏接）立即補載。
+        cloudGaussianEnabled = CloudGaussianClient.shared.enabled
+        cloudEverHealthyThisSession = false
+        cloudFallbackLatched = !cloudGaussianEnabled
+        cloudGraceDeadlineUptime =
+            ProcessInfo.processInfo.systemUptime + 5
+        if !cloudGaussianEnabled {
+            triggerLocalDepthLoadIfNeeded()
+        } else if depthReady {
+            // 雲端開啟動不常駐本地深度（寬限期誠實降級，
+            // 雲端健康後障礙由雲端判斷）。
+            unloadLocalDepthForCloud()
+        } else {
+            depthLoadState = "deferredCloud"
+        }
         camera.prepare()   // 授權後重試組裝（prepare 成功才 latch）
         // P0 #10：prepare latch 後震動偶發失敗永不重試是假通道；
         // 每次 start 重試重建（健康時 no-op），仍失敗由 degraded 呈現。
@@ -2725,12 +2992,45 @@ final class WarningEngine: ObservableObject {
                 if self.pausedUndelivered, !self.state.gateReady {
                     self.signalPausedIfNeeded()
                 }
+                // v1.67 雲端失效判定：曾健康後不健康（斷線/
+                // 逾 1500ms）、寬限滿仍不健康、或網址未設定/
+                // 格式錯誤，latch fallback 並背景補載本地深度。
+                if CloudGaussianClient.shared.enabled {
+                    if CloudGaussianClient.shared.isHealthy {
+                        self.cloudEverHealthyThisSession = true
+                    } else if self.depthOn, !self.depthReady,
+                              self.cloudFallbackLatched,
+                              !self.depthPairResyncNeeded {
+                        // 已 fallback：失敗退避後重試補載。
+                        self.triggerLocalDepthLoadIfNeeded()
+                    } else if self.depthOn, !self.depthReady,
+                              !self.cloudFallbackLatched {
+                        let url = CloudGaussianClient.shared
+                            .serverURL.trimmingCharacters(
+                                in: .whitespacesAndNewlines)
+                        let urlBad = url.isEmpty
+                            || !(url.hasPrefix("ws://")
+                                 || url.hasPrefix("wss://"))
+                        if urlBad
+                            || self.cloudEverHealthyThisSession
+                            || ProcessInfo.processInfo.systemUptime
+                                >= self.cloudGraceDeadlineUptime {
+                            self.cloudFallbackLatched = true
+                            self.triggerLocalDepthLoadIfNeeded()
+                        }
+                    }
+                } else if self.depthOn, !self.depthReady,
+                          !self.depthPairResyncNeeded {
+                    self.triggerLocalDepthLoadIfNeeded()
+                }
                 // 模型/通道載入失敗定期重試（10 秒節流）：
                 // prepare 的 latch 不可讓偶發失敗永久化。
                 // A3：寬限內暫緩重試且不吃節流名額（降級與
                 // 未送達暫停訊號重試上方已照常執行）。
                 if !inInactiveGrace,
-                   (!self.detectorReady || (self.depthOn && !self.depthReady)
+                   (!self.detectorReady
+                    || (self.depthOn && !self.depthReady
+                        && self.localDepthDesired)
                     || (self.vibrationOn && !self.haptics.isReady)
                     || (self.soundOn && !self.sound.isReady)),
                    now.timeIntervalSince(self.lastModelRetryAt) > 10 {
@@ -2738,18 +3038,19 @@ final class WarningEngine: ObservableObject {
                     // 模型重載（compileModel 可能數秒）不可在主
                     // 執行緒跑（第4輪A P1-4）：背景載入、完成回
                     // 主執行緒更新 ready；進行中不重複派工。
+                    // 只缺深度走上方 trigger depth-only 單飛；
+                    // 此處只處理偵測未就緒或深度壞版成對
+                    // resync，避免繞過單飛/退避。
                     if (!self.detectorReady
-                        || (self.depthOn && !self.depthReady)),
+                        || self.depthPairResyncNeeded),
                        !self.modelRetryInFlight {
                         self.modelRetryInFlight = true
-                        let needDetector = !self.detectorReady
-                        let needDepth = self.depthOn && !self.depthReady
+                        let includeDepth = self.localDepthDesired
                         DispatchQueue.global(qos: .utility).async {
                             [weak self] in
                             guard let self else { return }
                             let loaded = self.loadModels(
-                                needDetector: needDetector,
-                                needDepth: needDepth)
+                                includeDepth: includeDepth)
                             // 成對載入/卸載，ready 雙側同步
                             // 且世代核對（applyModelLoadResult）。
                             let swapGen =
@@ -2944,9 +3245,18 @@ final class WarningEngine: ObservableObject {
         updatePiPWarningBanner()   // 保留浮窗時送降級，不停舊等級
         clearDirectionLock()
         clearTrackingState(resetTrackIDs: true)
+        // v1.67：停止且雲端仍開，卸載本地深度釋放記憶體，
+        // 下次啟動重新延遲載入；fallback latch 重置。
+        cloudFallbackLatched = false
+        cloudEverHealthyThisSession = false
+        if CloudGaussianClient.shared.enabled {
+            // 載入中 stop 亦卸載/作廢在途完成回呼。
+            unloadLocalDepthForCloud()
+        }
         // 偵測中切換深度後端：停止後立即重載，下次啟動
-        // 即新後端（文案承諾）。
-        if depth.backend != depthBackend {
+        // 即新後端（文案承諾）。雲端延遲未載入時 backend
+        // 是預設值，不可誤觸發把深度載回來。
+        if depthReady, depth.backend != depthBackend {
             reloadModelsFromStoreIfIdle()
         }
     }
@@ -4511,7 +4821,8 @@ final class WarningEngine: ObservableObject {
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 guard let self else { return }
                 let loaded = self.loadModels(
-                    needDetector: true, needDepth: false)
+                    needDetector: true, needDepth: false,
+                    includeDepth: self.depth.isReady)
                 let swapGen = self.currentModelSwapState().generation
                 Task { @MainActor in
                     self.applyModelLoadResult(
@@ -4735,8 +5046,9 @@ final class WarningEngine: ObservableObject {
                 || abs(snap.roll - depthPose.rollDeg) > 6
         }()
         // 雲端輔助健康（連線＋距離場 1500ms 內）時本地
-        // 深度停跑（Howard 指令）：模型保留載入，斷線/
-        // 無新資料逾 1500ms 下一幀自動恢復排程。雲端
+        // 深度停跑（Howard 指令）；v1.67 雲端模式下模型
+        // 根本未載入，斷線/逾 1500ms 由 watchdog 背景
+        // 補載，完成後下一幀自動恢復排程。雲端
         // 距離場聚類進警告（幀齡 ≤1500ms），publish 誠實標示。
         if snap.depthOn, depth.isReady,
            !CloudGaussianClient.shared.isHealthy {
@@ -7906,8 +8218,16 @@ final class WarningEngine: ObservableObject {
                     && $0 <= DepthEstimator.maxDepthAgeSeconds
             } ?? false)
         if depthOn, !depthReady {
-            degraded.append("深度模型未載入，未知障礙層停用")
-            directionBlocked.append("深度模型未載入")
+            if CloudGaussianClient.shared.warningStatus().active {
+                // v1.67：雲端障礙警告中、本地深度故意未
+                // 載入，與深度已載入但停跑時等價，不擋方向。
+                degraded.append("雲端高斯障礙警告中（本地僅行人識別）")
+            } else {
+                degraded.append(depthLoadState == "loading"
+                    ? "雲端未判斷，本地深度載入中，未知障礙層未確認"
+                    : "深度模型未載入，未知障礙層停用")
+                directionBlocked.append("深度模型未載入")
+            }
         } else if depthOn, !depthFreshNow {
             if CloudGaussianClient.shared.warningStatus().active {
                 // v1.60：雲端距離場已進警告，本地深度停跑

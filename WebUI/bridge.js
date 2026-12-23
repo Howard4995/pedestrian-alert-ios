@@ -1989,6 +1989,10 @@ drawObstacle2D(x, y, o, isTarget);
     if ("depthFps" in p && !(p.depthFps == null ||
         (isNum(p.depthFps) && p.depthFps >= 0 &&
          p.depthFps <= 240))) return false;
+    /* v1.67 深度常駐狀態：舊殼缺欄放行，帶了只收已知集合 */
+    if ("depthLoadState" in p && !(p.depthLoadState == null ||
+        ["loaded", "deferredCloud", "loading", "failed"]
+          .indexOf(p.depthLoadState) >= 0)) return false;
     if (!isNum(p.tiltDeg) || p.tiltDeg < -180 || p.tiltDeg > 180 ||
         !isNum(p.rollDeg) || p.rollDeg < -180 || p.rollDeg > 180 ||
         !isNum(p.blindZoneM) || p.blindZoneM < 0 || p.blindZoneM > 99 ||
@@ -2525,7 +2529,11 @@ drawObstacle2D(x, y, o, isTarget);
     var depthText = !p.settings.depthOn ?
         "深度輔助已關閉，未知障礙層停用" :
       !p.depthReady ?
-        "深度未載入，未知障礙層停用" :
+        (p.depthLoadState === "deferredCloud" ?
+          "本地深度未載入（雲端模式，斷線自動載入）" :
+         p.depthLoadState === "loading" ?
+          "本地深度載入中，未知障礙層未確認" :
+          "深度未載入，未知障礙層停用") :
       depthFreshEffective(p) ?
         "深度資料新鮮" + depthAgeText :
       p.depthFresh === false || isNum(p.depthAgeMs) ?
@@ -2558,7 +2566,9 @@ drawObstacle2D(x, y, o, isTarget);
       (p.settings.depthOn && p.depthReady && depthFreshEffective(p) ?
        "on" : "warn");
     $("depthState").textContent = !p.settings.depthOn ? "已關閉" :
-      !p.depthReady ? "未載入" :
+      !p.depthReady ?
+        (p.depthLoadState === "deferredCloud" ? "雲端模式未載入" :
+         p.depthLoadState === "loading" ? "載入中" : "未載入") :
       depthFreshEffective(p) ? "資料新鮮" :
       (p.depthFresh === false || isNum(p.depthAgeMs)) ? "未更新" :
       "已載入";
