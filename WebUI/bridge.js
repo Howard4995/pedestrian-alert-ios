@@ -83,7 +83,7 @@
   var bootAt = monoNow();
   var lastNearestHtml = "", lastListKey = "", lastBannerKey = "";
   var lastSpeedChipHtml = "";
-  var lastFpsChipHtml = "";
+  var lastTiltHtml = null, lastFpsChipHtml = "";
 
   /* ---------- BEV 鳥瞰圖（移植網頁版 drawBev，資料來自原生） ---------- */
   var BEV_RANGE = 5;
@@ -511,6 +511,51 @@
   var gl3d = null, gl3dFailed = false, glProg = null, glBuf = null;
   var glPtProg = null, glPtBuf = null;
   var cloudPtCache = { key: null, data: null, uploaded: null };
+  /* v1.70 點雲重建預分配：ping-pong 兩塊 buffer 索引直寫，
+     不再 pts.push 增長 + Float32Array 全複製（尖峰 11-23ms
+     主因）。高度 LUT 開機預算 256 條（RGB/柱點 y/yl）。 */
+  var cloudPtBufs = [new Float32Array(9000 * 8),
+                     new Float32Array(9000 * 8)];
+  var cloudPtBufFlip = 0, glPtBufAlloc = false;
+  var heightLUT = null;
+  function buildHeightLUT() {
+    var ramp = [[0, 0.18, 0.62, 0.56], [0.5, 0.34, 0.72, 0.29],
+                [1.0, 0.89, 0.79, 0.23], [1.7, 0.88, 0.47, 0.25],
+                [2.5, 0.78, 0.29, 0.78]];
+    var lut = new Float32Array(256 * 28); // r,g,b,n, y/yl x12
+    for (var code = 0; code < 256; code++) {
+      var known = code > 0;
+      var hgt = known ? (code >= 255 ? 5.1 : code * 0.02) : 0.3;
+      var cr = 0.78, cg = 0.29, cb = 0.78;
+      for (var k = 1; k < ramp.length; k++) {
+        if (hgt <= ramp[k][0] || k === ramp.length - 1) {
+          var a = ramp[k - 1], b = ramp[k];
+          var t = Math.max(0, Math.min(1,
+            (hgt - a[0]) / (b[0] - a[0])));
+          cr = a[1] + (b[1] - a[1]) * t;
+          cg = a[2] + (b[2] - a[2]) * t;
+          cb = a[3] + (b[3] - a[3]) * t;
+          break;
+        }
+      }
+      if (!known) {
+        var grey = (cr + cg + cb) / 3;
+        cr = cr * 0.45 + grey * 0.55;
+        cg = cg * 0.45 + grey * 0.55;
+        cb = cb * 0.45 + grey * 0.55;
+      }
+      var o = code * 28;
+      lut[o] = cr; lut[o + 1] = cg; lut[o + 2] = cb;
+      var step = Math.max(0.26, hgt / 9), n = 0;
+      for (var y = 0.09; y <= hgt + 0.01 && n < 12; y += step) {
+        lut[o + 4 + n * 2] = y;
+        lut[o + 5 + n * 2] = 0.82 + 0.18 * Math.min(1, y / hgt);
+        n++;
+      }
+      lut[o + 3] = n;
+    }
+    return lut;
+  }
   function hexRGB(h) {
     return [parseInt(h.slice(1, 3), 16) / 255,
             parseInt(h.slice(3, 5), 16) / 255,
@@ -609,7 +654,7 @@
         aSize: gl.getAttribLocation(pprog, "aSize"),
         uMVP: gl.getUniformLocation(pprog, "uMVP"),
         uScale: gl.getUniformLocation(pprog, "uScale") };
-      glPtBuf = gl.createBuffer();
+      glPtBuf = gl.createBuffer(); glPtBufAlloc = false;
       gl3d = gl;
     } catch (e) { gl3dFailed = true; gl3d = null; }
     return gl3d;
@@ -802,7 +847,7 @@
     if (p.cloudGridCleared) {
       cloudPtCache = { key: null, data: null, uploaded: null };
     } else if (!p.cloudGridB64 && cloudPtCache.data) {
-      /* 原生顯示柵格 15Hz delta（效能），無新柵格沿用
+      /* 原生顯示柵格 30Hz delta（v1.70），無新柵格沿用
          快取點雲；cleared 才清（上方），不閃爍不卡。 */
       cloudPts = cloudPtCache.data;
       cloudKey = cloudPtCache.key;
@@ -828,82 +873,69 @@
           var cells = gw * gh;
           if (bin.length === cells) {
             if (hbin && hbin.length !== cells) hbin = null;
-            /* 只計顯示範圍（<=rangeM=5m）內佔據格：柵格
-               5–10m 已裁切不顯示，不佔抽稀預算，近距更密。 */
+            /* v1.70 單遍預分配重建：列範圍算術算出，佔據
+               計數與寫入同遍（keepMod 抽稀需先計數，故先
+               掃一遍計數、再寫入；兩遍皆只 charCodeAt，
+               重活全查 LUT/列快取，索引直寫預分配 buffer）。 */
+            if (!heightLUT) heightLUT = buildHeightLUT();
+            var rLo = Math.max(0, Math.ceil(
+              (gh * cell - rangeM) / cell - 0.5));
+            var rHi = Math.min(gh - 1, Math.floor(
+              (gh * cell - 0.15) / cell - 0.5));
             var occupied = 0;
-            for (var r0 = 0; r0 < gh; r0++) {
-              var d0 = gh * cell - (r0 + 0.5) * cell;
-              if (d0 > rangeM || d0 < 0.15) continue;
+            for (var r0 = rLo; r0 <= rHi; r0++) {
+              var base0 = r0 * gw;
               for (var c0 = 0; c0 < gw; c0++)
-                if (bin.charCodeAt(r0 * gw + c0)) occupied++;
+                if (bin.charCodeAt(base0 + c0)) occupied++;
             }
-            var keepMod = Math.max(1,
-              Math.ceil(occupied / 1400));
-            /* 高度色階（公尺 -> RGB） */
-            var ramp = [[0, 0.18, 0.62, 0.56],
-                        [0.5, 0.34, 0.72, 0.29],
-                        [1.0, 0.89, 0.79, 0.23],
-                        [1.7, 0.88, 0.47, 0.25],
-                        [2.5, 0.78, 0.29, 0.78]];
-            function heightColor(hgt) {
-              for (var k = 1; k < ramp.length; k++) {
-                if (hgt <= ramp[k][0] || k === ramp.length - 1) {
-                  var a = ramp[k - 1], b = ramp[k];
-                  var t = Math.max(0, Math.min(1,
-                    (hgt - a[0]) / (b[0] - a[0])));
-                  return [a[1] + (b[1] - a[1]) * t,
-                          a[2] + (b[2] - a[2]) * t,
-                          a[3] + (b[3] - a[3]) * t];
-                }
-              }
-              return [0.78, 0.29, 0.78];
-            }
-            var pts = [];
-            var xMin = -gw * cell / 2, yMax = gh * cell;
-            for (var r = gh - 1; r >= 0; r--) {
+            var keepMod = Math.max(1, Math.ceil(occupied / 1400));
+            cloudPtBufFlip ^= 1;
+            var buf = cloudPtBufs[cloudPtBufFlip];
+            var o = 0, xMin = -gw * cell / 2, yMax = gh * cell;
+            var sizeBase = Math.max(0.065, cell * 1.15);
+            outer:
+            for (var r = rHi; r >= rLo; r--) {
               var distC = yMax - (r + 0.5) * cell;
-              if (distC > rangeM || distC < 0.15) continue;
+              var fade = Math.max(0.5,
+                Math.min(1, 1.18 - distC / 11));
+              var aFade = Math.max(0.5,
+                Math.min(1, 1.15 - distC / 12));
+              var alphaK = 0.78 * aFade, alphaU = 0.34 * aFade;
+              var size = sizeBase + 0.035 * Math.exp(-distC / 1.5);
+              var rowBase = r * gw, r3 = r * 3;
               for (var c = 0; c < gw; c++) {
-                var idx = r * gw + c;
+                var idx = rowBase + c;
                 if (!bin.charCodeAt(idx)) continue;
-                if (keepMod > 1 && ((r * 3 + c) % keepMod)) continue;
-                var latC = xMin + (c + 0.5) * cell;
+                if (keepMod > 1 && ((r3 + c) % keepMod)) continue;
                 var hCode = hbin ? hbin.charCodeAt(idx) : 0;
-                var known = hCode > 0;
-                var hgt = known ?
-                  (hCode >= 255 ? 5.1 : hCode * 0.02) :
-                  0.3 /* v1.69 未知高度低點，不虛構牆面 */;
-                var col3 = heightColor(hgt);
-                /* 距離淡化：遠處降亮度/alpha，近處鮮明 */
-                var fade = Math.max(0.5,
-                  Math.min(1, 1.18 - distC / 11));
-                var cr = col3[0] * fade, cg = col3[1] * fade,
-                    cb = col3[2] * fade;
-                if (!known) {  // 未知高度灰化
-                  var grey = (cr + cg + cb) / 3;
-                  cr = cr * 0.45 + grey * 0.55;
-                  cg = cg * 0.45 + grey * 0.55;
-                  cb = cb * 0.45 + grey * 0.55;
-                }
-                var alpha = (known ? 0.78 : 0.34) *
-                  Math.max(0.5, Math.min(1, 1.15 - distC / 12));
-                var size = Math.max(0.065, cell * 1.15) +
-                  0.035 * Math.exp(-distC / 1.5);
-                var seed = Math.sin(r * 127.1 + c * 311.7) * 43758.5;
-                var jx = (seed - Math.floor(seed) - 0.5) * cell * 0.5;
-                var seed2 = Math.sin(r * 269.5 + c * 183.3) * 28001.8;
-                var jz = (seed2 - Math.floor(seed2) - 0.5) * cell * 0.5;
-                var step = Math.max(0.26, hgt / 9);
-                for (var y = 0.09; y <= hgt + 0.01; y += step) {
-                  if (pts.length >= 9000 * 8) break;
-                  /* 柱內由下往上微提亮，形體層次分明 */
-                  var yl = 0.82 + 0.18 * Math.min(1, y / hgt);
-                  pts.push(latC + jx, y, -distC + jz,
-                           cr * yl, cg * yl, cb * yl, alpha, size);
+                var lo = hCode * 28;
+                var cr = heightLUT[lo] * fade;
+                var cg = heightLUT[lo + 1] * fade;
+                var cb = heightLUT[lo + 2] * fade;
+                var alpha = hCode > 0 ? alphaK : alphaU;
+                var latC = xMin + (c + 0.5) * cell;
+                var hh = (r * 374761393 + c * 668265263) >>> 0;
+                hh = ((hh ^ (hh >>> 13)) * 1274126177) >>> 0;
+                var jx = (((hh >>> 22) & 1023) / 1023 - 0.5) *
+                  cell * 0.5;
+                var jz = (((hh >>> 12) & 1023) / 1023 - 0.5) *
+                  cell * 0.5;
+                var n = heightLUT[lo + 3];
+                for (var k2 = 0; k2 < n; k2++) {
+                  if (o >= 9000 * 8) break outer;
+                  var yl = heightLUT[lo + 5 + k2 * 2];
+                  buf[o++] = latC + jx;
+                  buf[o++] = heightLUT[lo + 4 + k2 * 2];
+                  buf[o++] = -distC + jz;
+                  buf[o++] = cr * yl;
+                  buf[o++] = cg * yl;
+                  buf[o++] = cb * yl;
+                  buf[o++] = alpha;
+                  buf[o++] = size;
                 }
               }
             }
-            cloudPts = new Float32Array(pts);
+            cloudPts = buf.subarray(0, o);
           }
         } catch (e) { cloudPts = null; }
         cloudPtCache = { key: cloudKey, data: cloudPts,
@@ -1029,7 +1061,12 @@
       gl.uniform1f(glPtProg.uScale, cv.height * 0.96);
       gl.bindBuffer(gl.ARRAY_BUFFER, glPtBuf);
       if (cloudPtCache.uploaded !== cloudKey) {
-        gl.bufferData(gl.ARRAY_BUFFER, cloudPts, gl.DYNAMIC_DRAW);
+        if (!glPtBufAlloc) {
+          gl.bufferData(gl.ARRAY_BUFFER, 9000 * 8 * 4,
+                        gl.DYNAMIC_DRAW);
+          glPtBufAlloc = true;
+        }
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, cloudPts);
         cloudPtCache.uploaded = cloudKey;
       }
       var pstride = 8 * 4;
@@ -2310,10 +2347,13 @@ drawObstacle2D(x, y, o, isTarget);
       $("tiltOverlay").innerHTML = "";
       var staleSpeed = $("speedChip");
       lastSpeedChipHtml = "";
-      lastFpsChipHtml = "";
+      lastFpsChipHtml = ""; lastTiltHtml = null;
       var staleFps = $("fpsChip");
       if (staleFps) {
-        staleFps.textContent = "偵測 — · 深度 — fps";
+        if (staleFps.firstChild)
+          staleFps.firstChild.nodeValue = "偵測 — · 深度 — fps";
+        var staleAge = $("cloudAge");
+        if (staleAge) staleAge.textContent = "";
         staleFps.setAttribute("aria-label", "模型實時幀率未知");
       }
       if (staleSpeed) {
@@ -2413,10 +2453,14 @@ drawObstacle2D(x, y, o, isTarget);
     var tiltPaused = p.isRunning && !p.gateReady &&
       (p.modeLabel ? p.modeLabel === "警告暫停" : !p.tiltValid);
     ov.classList.toggle("show", !!p.isRunning);
-    if (p.isRunning) {
-      ov.innerHTML = '<span class="tilt-num mono">' +
-        (p.gyroReady ? Math.round(p.tiltDeg) + '°' : '—°') + '</span>';
-    } else ov.innerHTML = "";
+    var tiltHtml = p.isRunning ?
+      '<span class="tilt-num mono">' +
+        (p.gyroReady ? Math.round(p.tiltDeg) + '°' : '—°') +
+        '</span>' : "";
+    if (tiltHtml !== lastTiltHtml) {
+      lastTiltHtml = tiltHtml;
+      ov.innerHTML = tiltHtml;
+    }
 
     /* 走路速度膠囊（雷達左上，角度下方）：量測值優先並標來源
        （GPS/步態/靜止）；無量測顯示設定步速並標「設定」，
@@ -2456,16 +2500,29 @@ drawObstacle2D(x, y, o, isTarget);
         Math.round(p.fps) : "—";
       var depTxt = p.isRunning && isNum(p.depthFps) ?
         Math.round(p.depthFps) : "—";
+      /* v1.70 年齡拆獨立 span：主文字守衛，age 只寫一個
+         文字節點，不每包全寫 textContent+aria-label。 */
       var fpsHtml = "偵測 " + detTxt + " · 深度 " + depTxt + " fps" +
         (p.cloudStatus && p.cloudStatus !== "雲端關閉"
-          ? " · 雲端 " + (isNum(p.cloudFps) ? Math.round(p.cloudFps) : "—") +
-            (isNum(p.cloudAgeMs) ? " (" + p.cloudAgeMs + "ms)" : "")
+          ? " · 雲端 " + (isNum(p.cloudFps) ? Math.round(p.cloudFps) : "—")
           : "");
+      var ageEl = $("cloudAge");
       if (fpsHtml !== lastFpsChipHtml) {
         lastFpsChipHtml = fpsHtml;
-        fpsChip.textContent = fpsHtml;
+        if (ageEl && fpsChip.firstChild) {
+          fpsChip.firstChild.nodeValue = fpsHtml;
+        } else {
+          fpsChip.textContent = fpsHtml;
+        }
         fpsChip.setAttribute("aria-label",
           "偵測 " + detTxt + " fps，深度 " + depTxt + " fps");
+      }
+      if (ageEl) {
+        var ageTxt = (p.cloudStatus &&
+          p.cloudStatus !== "雲端關閉" && isNum(p.cloudAgeMs))
+          ? " (" + p.cloudAgeMs + "ms)" : "";
+        if (ageEl.textContent !== ageTxt)
+          ageEl.textContent = ageTxt;
       }
     }
 
@@ -2491,6 +2548,9 @@ drawObstacle2D(x, y, o, isTarget);
     paintMuteButton(pendingMute ? pendingMute.muted : p.muted,
       p.muteRemaining, !!pendingMute);
 
+    /* v1.70 sheet 關閉時跳過整塊設定頁 DOM（約 45 個操作），
+       開 sheet 時原生 force 快照補畫第一幀。 */
+    if (sheetOpen) {
     var sheetStop = $("btnSheetStop");
     /* P0 停止永遠可用：未啟動/啟動未確認亦可送 stop（冪等） */
     sheetStop.textContent = "停止";
@@ -2639,7 +2699,8 @@ drawObstacle2D(x, y, o, isTarget);
         list.appendChild(el);
       });
     }
-    if (sheetOpen) renderSettings(p);
+    renderSettings(p);
+    } /* sheetOpen */
     /* 全部畫完才播報：中途 throw 時由 showStale 播中斷，
        不會先播出未落地的 clear/警告 */
     announceLive(p);
@@ -2894,7 +2955,8 @@ drawObstacle2D(x, y, o, isTarget);
   function drainPendingRender() {
     var item = pendingRender;
     cancelPendingRender();
-    if (item) processRender(item.p, item.receivedMono, item.receivedWall);
+    if (item) processRender(item.p, item.receivedMono,
+      item.receivedWall, item.validated);
   }
   function schedulePendingRender() {
     if (pendingRenderRaf == null)
@@ -2918,11 +2980,14 @@ drawObstacle2D(x, y, o, isTarget);
     schedulePaintAck(p.seq, p.gen, renderResult);
     try { applyModalInert(); } catch (e) {}
   }
-  function processRender(p, receivedMono, receivedWall) {
-    /* drain 時重驗（pending 期間物件若被竄改/狀態漂移仍把關；
-       seq 已在入口以 highestSeqSeen 把關，此處 validate 的
-       seq > lastSeq 仍成立，因 lastSeq 尚未推進到本包）。 */
-    if (!validatePayload(p)) { failRender(p, false, "invalid"); return; }
+  function processRender(p, receivedMono, receivedWall, validated) {
+    /* seq 廉價防禦：stale 新包處理後 pending 舊包不得復活 */
+    if (p.seq <= lastSeq) return;
+    /* v1.70 入口已驗證的包不重驗（validate 每包兩次是
+       30Hz 下的無效成本）；seq 順序入口已把關。 */
+    if (!validated && !validatePayload(p)) {
+      failRender(p, false, "invalid"); return;
+    }
     /* hidden 時不畫快照（未上屏不宣稱、回前景第一幀不可是
        背景期間畫好的舊綠）：打回 stale、推進 seq，ack 記入
        pending 待回前景強制重排新鏈雙 rAF 後送，render=hidden
@@ -3040,13 +3105,14 @@ drawObstacle2D(x, y, o, isTarget);
     /* 收到即過期同樣立即 stale，不進 pending 佔位延後恢復包。 */
     if (stateStale(p, ageAtReceiptMs(p, receivedWall),
         receivedMono, receivedMono)) {
-      processRender(p, receivedMono, receivedWall);
+      cancelPendingRender();
+      processRender(p, receivedMono, receivedWall, true);
       return;
     }
     /* latest-only：pending 只留最新包，舊 pending 直接取代
        不畫。收到時刻隨包保留，年齡/深度圖齡不因等待重置。 */
     pendingRender = { p: p, receivedMono: receivedMono,
-                      receivedWall: receivedWall };
+                      receivedWall: receivedWall, validated: true };
     schedulePendingRender();
   }
 

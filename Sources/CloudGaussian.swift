@@ -10,6 +10,12 @@ import Compression
 /// 本地偵測只做行人識別；障礙物判斷交雲端高斯——距離場
 /// 聚類後進警告決策（走廊距離/方向）。幀齡 >350ms 不進
 /// 警告；斷線/過期降級僅本地行人警告並誠實標示。預設關。
+extension Notification.Name {
+    /// v1.70 雲端新柵格到達（顯示鏈事件觸發，lock 外 post）
+    static let cloudGridReceived =
+        Notification.Name("cloudGridReceived")
+}
+
 final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     static let shared = CloudGaussianClient()
 
@@ -43,6 +49,12 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     // 同幀，不另解碼。captureMs 為手機時鐘幀齡基準。
     private var warnGrid: Data? = nil
     private var warnHeight: Data? = nil
+    // v1.70 警告柵格尺寸與顯示尺寸拆分：snap.gridH 改存
+    // 裁切後顯示列數，警告必須讀全尺寸 warn 欄位，否則
+    // count 斷言失敗、雲端警告整層消失。
+    private var warnGridW = 0
+    private var warnGridH = 0
+    private var warnCellM = 0.1
     private var warnCaptureMs: Int64 = 0
     private var reconnectAt: TimeInterval = 0
     private let ci = CIContext(options: [.useSoftwareRenderer: false])
@@ -143,8 +155,8 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         lock.lock()
         let grid = warnGrid
         let heightGrid = warnHeight
-        let gw = snap.gridW, gh = snap.gridH
-        let cell = snap.cellM
+        let gw = warnGridW, gh = warnGridH
+        let cell = warnCellM
         lock.unlock()
         guard let grid, gw > 0, gh > 0,
               grid.count == gw * gh,
@@ -252,6 +264,13 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                 && b.lat + b.halfWidth >= -0.35
             return ca != cb ? ca : a.dist < b.dist
         }.prefix(8))
+    }
+
+    /// v1.70 顯示鏈廉價檢查：目前可顯示柵格 seq（無柵格 nil），
+    /// 只上鎖讀兩欄，不組 snapshot。
+    func displayGridSeq() -> Int64? {
+        lock.lock(); defer { lock.unlock() }
+        return snap.gridB64 == nil ? nil : snap.gridSeq
     }
 
     func snapshot() -> Snapshot {
@@ -407,24 +426,49 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         let height: Data? = raw.count == cellCount * 2
             ? raw.suffix(cellCount) : nil
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-        lock.lock()
-        snap.gridB64 = Data(grid).base64EncodedString()
-        snap.heightB64 = height.map { Data($0).base64EncodedString() }
-        snap.gridW = gw
-        snap.gridH = gh
-        snap.cellM = (cellM.isFinite && cellM >= 0.01 && cellM <= 1.0)
+        let effCell = (cellM.isFinite && cellM >= 0.01 && cellM <= 1.0)
             ? cellM : 0.1
+        // v1.70 顯示裁切：JS 只畫 dist<=5m（BEV rangeM=5.0，
+        // WebBridge BEV.rangeM 改大時此常數須同步），遠半列
+        // 送過去全被丟。只送近端 suffix，JS 以 gridH/cellM
+        // 換算座標恆等、零改動相容舊 server/舊熱更新包。
+        // payload 107KB->53KB，30Hz 上屏流量減半。
+        // 警告 warnGrid 保持全尺寸，聚類邏輯零變動。
+        let keepRows = min(gh, max(1,
+            Int((5.0 / effCell).rounded(.up))))
+        let displayGrid = Data(grid.suffix(keepRows * gw))
+        let displayHeight = height.map {
+            Data($0.suffix(keepRows * gw)) }
+        // base64 在 lock 外編碼，主執行緒 snapshot 不等鎖
+        let gridB64 = displayGrid.base64EncodedString()
+        let heightB64 = displayHeight?.base64EncodedString()
+        let fullGrid = Data(grid)
+        let fullHeight = height.map { Data($0) }
+        lock.lock()
+        snap.gridB64 = gridB64
+        snap.heightB64 = heightB64
+        snap.gridW = gw
+        snap.gridH = keepRows
+        snap.cellM = effCell
         snap.gridSeq += 1
         snap.ageMs = Int(max(0, nowMs - captureMs))
         snap.synthetic = flags & 0x01 != 0
-        warnGrid = Data(grid)
-        warnHeight = height.map { Data($0) }
+        warnGrid = fullGrid
+        warnHeight = fullHeight
+        warnGridW = gw
+        warnGridH = gh
+        warnCellM = effCell
         warnCaptureMs = captureMs
         snap.connected = true
         snap.status = snap.synthetic ? "雲端合成深度（驗證）" : "雲端連線"
         lastGridUptime = ProcessInfo.processInfo.systemUptime
         recvTimes.append(lastGridUptime)
         lock.unlock()
+        // v1.70 到達觸發顯示推送（timer 30Hz 採樣平均加
+        // 16.7ms 相位延遲且會跳幀）；lock 外 post 不阻塞
+        // 警告路徑，節流/mailbox 在 WebBridge 把關。
+        NotificationCenter.default.post(
+            name: .cloudGridReceived, object: self)
     }
 
     private static func inflate(_ data: Data, expected: Int) -> Data? {

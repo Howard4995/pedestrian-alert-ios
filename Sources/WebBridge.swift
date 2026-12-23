@@ -741,6 +741,11 @@ struct WebUIView: UIViewRepresentable {
         private var lastSentAt: TimeInterval = -.infinity
         private var lastSentCloudGridSeq: Int64?
         private var lastSentCloudGridAt: TimeInterval = -.infinity
+        // v1.70 latest-only mailbox：eval 滿時只 latch 補送旗標，
+        // drain 時重組最新 payload，不排隊舊包（danger 不丟、
+        // 也不無界累積）。
+        private var pendingPush = false
+        private var pendingPushForce = false
         private var seq = 0
         private var engineCancellable: AnyCancellable?
         private var jsReady = false
@@ -812,6 +817,7 @@ struct WebUIView: UIViewRepresentable {
         /// 凍結與 ready 判定暫停；回前景時把這段期間從各年齡扣除。
         private var suspendedAt: TimeInterval?
         private var lifecycleObservers: [NSObjectProtocol] = []
+        private var cloudGridObserver: NSObjectProtocol?
         /// evaluateJavaScript 未回呼集合（evalID -> 送出單調時刻）。
         /// P0-1：舊寫法單一 evalPendingSince 每推一包就被覆寫成現在，
         /// 10Hz 推送把 2 秒凍結門檻永遠餵飽、永不觸發。改逐包追蹤，
@@ -945,6 +951,16 @@ struct WebUIView: UIViewRepresentable {
             self.onLoadFailed = onLoadFailed
             detached = false
             installLifecycleObservers()
+            if cloudGridObserver == nil {
+                cloudGridObserver = NotificationCenter.default
+                    .addObserver(forName: .cloudGridReceived,
+                                 object: nil, queue: .main) {
+                        [weak self] _ in
+                        MainActor.assumeIsolated {
+                            self?.pushSnapshot()
+                        }
+                    }
+            }
             messageHandler.onReady = { [weak self] in
                 // ready 綁載入世代：每世代只收一次。gate 已驗
                 // ready{gen} 恰為目前世代（A4 token，舊頁遲到
@@ -971,6 +987,7 @@ struct WebUIView: UIViewRepresentable {
                 self.staleResolutionReloads = 0
                 self.loadDeferredForDetecting = false
                 self.evalPending = [:]
+                self.pendingPush = false; self.pendingPushForce = false
                 self.evalFailures = 0
                 self.consecutiveRenderFailureAcks = 0
                 self.lastAckSeq = self.seq
@@ -1120,7 +1137,7 @@ struct WebUIView: UIViewRepresentable {
                 self?.pushSnapshot(force: true)
             }
             load()
-            // 10Hz 快照推送（與網頁版 BEV 重繪節奏一致）；內容不變不重送，
+            // 30Hz 快照推送（v1.70 點雲上屏 30Hz）；內容不變不重送，
             // 但傾角/倒數這類連續量靠 JSON 內容變化自然觸發。
             // timer 掛 .common mode：scheduledTimer 預設 .default，
             // UI tracking（捲動/手勢）期間停滯，快照中斷被 JS 誤判
@@ -1183,7 +1200,7 @@ struct WebUIView: UIViewRepresentable {
                     self.pushSnapshot()
                 }
             }
-            snapshotTimer.tolerance = 0.003
+            snapshotTimer.tolerance = 0.001 // v1.70 30Hz 點雲，容差縮小減相位抖動
             RunLoop.main.add(snapshotTimer, forMode: .common)
             timer = snapshotTimer
             // danger 立即推送：objectWillChange 在變更前觸發，async 到下一
@@ -1333,6 +1350,7 @@ struct WebUIView: UIViewRepresentable {
             loadGeneration += 1   // 在途 eval/規則編譯回呼一律失效
             currentNavigation = nil
             evalPending = [:]
+            pendingPush = false; pendingPushForce = false
             pendingFingerprints = [:]
             pendingSnapshotInfo = [:]
             paintAckDeadline = .infinity
@@ -1350,6 +1368,11 @@ struct WebUIView: UIViewRepresentable {
             loadedRootURL = nil
             invalidatedLoadedVersion = nil
             suspendedAt = nil
+            if let cloudGridObserver {
+                NotificationCenter.default.removeObserver(
+                    cloudGridObserver)
+                self.cloudGridObserver = nil
+            }
             for observer in lifecycleObservers {
                 NotificationCenter.default.removeObserver(observer)
             }
@@ -1565,6 +1588,7 @@ struct WebUIView: UIViewRepresentable {
             lastSentSettingsOpen = nil
             lastSentIsRunning = nil
             evalPending = [:]
+            pendingPush = false; pendingPushForce = false
             evalFailures = 0
             consecutiveRenderFailureAcks = 0
             pendingSnapshotInfo = [:]
@@ -2020,6 +2044,7 @@ struct WebUIView: UIViewRepresentable {
             currentNavigation = nil   // 死導航遲到 didFail 不再觸發恢復
             messageGate.closeForRecovery()
             evalPending = [:]
+            pendingPush = false; pendingPushForce = false
             pendingFingerprints = [:]
             pendingSnapshotInfo = [:]
             paintAckDeadline = .infinity
@@ -2292,17 +2317,37 @@ struct WebUIView: UIViewRepresentable {
             // 背景不推送：JS 被凍結，eval 只會累積；回前景 force 同步。
             guard UIApplication.shared.applicationState != .background
             else { return }
-            var payload = engine.webPayload()
+            // v1.70 廉價檢查前移：先以引擎廉價欄位判定
+            // immediate/節流/mailbox，被擋的 tick 不組包
+            // （webPayload 含障礙 DTO/多邊形/cloud snapshot 上鎖）。
+            // 同 MainActor 同步執行、無 await，判定值與 payload 同源。
             let now = nowUptime()
-            let danger = payload.level == "danger"
-            let transition = payload.settingsOpen != lastSentSettingsOpen
-                || payload.isRunning != lastSentIsRunning
+            let force = force || pendingPushForce
+            let danger = engine.state.level == .danger
+            let transition = engine.webSettingsOpen != lastSentSettingsOpen
+                || engine.isRunning != lastSentIsRunning
                 || (danger && lastSentLevel != "danger")
+            // 新雲端幀繞過 28ms 節流（mailbox cap 仍把關）：
+            // timer/到達通知相位錯開時不延遲一格。
+            let newGridPending = CloudGaussianClient.shared
+                .displayGridSeq().map { $0 != lastSentCloudGridSeq }
+                ?? false
             let immediate = force || danger || transition
+                || newGridPending
             // inactive（來電/控制中心）期間只送 danger/force，
             // 一般快照等回 active 的 force 同步，不餵 eval 佇列。
             if suspendedAt != nil, !immediate { return }
-            if !immediate, now - lastSentAt < 0.028 { return }
+            if !immediate, now - lastSentAt < 0.028 {
+                pendingPush = true; pendingPushForce = force; return
+            }
+            // latest-only mailbox：一般 cap 2、immediate cap 3
+            // （danger 保留格、硬上限 3，不再無界）。滿時 latch，
+            // eval completion drain 重組最新狀態補送。
+            if evalPending.count >= (immediate ? 3 : 2) {
+                pendingPush = true; pendingPushForce = force; return
+            }
+            pendingPush = false; pendingPushForce = false
+            var payload = engine.webPayload()
             // 指紋不含 seq/tsMs/stateAgeMs，否則每包都不同、去重失效。
             // 心跳重送時帶的是當下重算的 stateAgeMs，JS 靠它判 stale。
             var fingerprintPayload = payload
@@ -2319,11 +2364,49 @@ struct WebUIView: UIViewRepresentable {
             // JSON 編碼兩次大字串，手機卡頓主因之一。
             fingerprintPayload.cloudGridB64 = nil
             fingerprintPayload.cloudHeightB64 = nil
+            // v1.70 遙測量化（只動指紋副本，payload 原值照送）：
+            // 靜止/雲端停滯時不因 age/fps 抖動 30Hz 全量重畫；
+            // cloudAge 量化 100ms，膠囊停滯時 10Hz 更新年齡。
+            // 安全欄位（tilt/roll/blindZone/obstacles/muteRemaining/
+            // depthFresh/cloudGridSeq）保持精確不量化。
+            if let a = fingerprintPayload.cloudAgeMs {
+                fingerprintPayload.cloudAgeMs = a / 100 * 100
+            }
+            if let f = fingerprintPayload.cloudFps {
+                fingerprintPayload.cloudFps = f.rounded()
+            }
+            if let f = fingerprintPayload.depthFps {
+                fingerprintPayload.depthFps = f.rounded()
+            }
+            if fingerprintPayload.fps >= 3 {
+                fingerprintPayload.fps = fingerprintPayload.fps.rounded()
+            }
+            if let w = fingerprintPayload.walkSpeedMps {
+                fingerprintPayload.walkSpeedMps = (w * 10).rounded() / 10
+            }
+            fingerprintPayload.effectiveWalkSpeedMps = 0
+            fingerprintPayload.sideWalls.imuDelayMs = nil
+            fingerprintPayload.sideWalls.left.confidence =
+                (fingerprintPayload.sideWalls.left.confidence * 10)
+                    .rounded() / 10
+            fingerprintPayload.sideWalls.right.confidence =
+                (fingerprintPayload.sideWalls.right.confidence * 10)
+                    .rounded() / 10
             let encoder = JSONEncoder()
-            encoder.outputFormatting = [.sortedKeys]
-            guard let fpData = try? encoder.encode(fingerprintPayload),
-                  let fingerprint = String(data: fpData, encoding: .utf8)
-            else { return }
+            // 手寫 encode 固定順序，輸出確定性，不需 sortedKeys
+            // 逐物件排序（障礙最多 64 個）。
+            // 新雲端幀指紋必然不同，跳過指紋 encode 用哨兵值。
+            let isNewGrid = payload.cloudGridB64 != nil
+                && payload.cloudGridSeq != lastSentCloudGridSeq
+            let fingerprint: String
+            if isNewGrid {
+                fingerprint = "live:\(seq + 1)"
+            } else {
+                guard let fpData = try? encoder.encode(fingerprintPayload),
+                      let fp = String(data: fpData, encoding: .utf8)
+                else { return }
+                fingerprint = fp
+            }
             if !force {
                 // 已 ack 且內容相同：心跳間隔前不重送（danger
                 // 亦然，畫面已確認 paint 該 danger）。心跳
@@ -2340,19 +2423,17 @@ struct WebUIView: UIViewRepresentable {
                    fingerprint != lastAckedPayloadJSON,
                    now - lastSentAt < (danger ? 0.15 : 0.3) { return }
             }
-            // eval 未回呼上限：JS 卡住時不無界累積推送，凍結偵測
-            // 以最舊未回呼為準照常觸發；danger 仍可送。
-            if evalPending.count >= 4, !danger { return } // v1.69 latest-only mailbox 防積壓凍結
+            // eval 上限已在組包前以 mailbox 把關（cap 2/3）。
             // 柵格 delta：同 cloudGridSeq 已送過且非 force
             // （JS 重載 force 必帶全柵格）就 strip，JS 沿用
             // 快取點雲；實際送出才更新 lastSentCloudGridSeq，
             // 節流/去重 early-return 不消耗新幀。
-            // 顯示柵格 15Hz 足夠（警告走原生全速柵格）：
-            // 距上次送柵格 <66ms 直接 strip，JS 沿用快取
-            // 點雲，payload 從 ~107KB 降到小包，手機不卡。
+            // v1.70 顯示柵格 30Hz（Howard）：距上次送柵格
+            // <28ms 才 strip（danger 繞過節流時的頻率上限，
+            // 約 35Hz），JS 沿用快取點雲；警告走原生全速柵格。
             if !force, payload.cloudGridB64 != nil,
                payload.cloudGridSeq == lastSentCloudGridSeq
-                || now - lastSentCloudGridAt < 0.1 {
+                || now - lastSentCloudGridAt < 0.028 {
                 payload.cloudGridB64 = nil
                 payload.cloudHeightB64 = nil
             }
@@ -2395,9 +2476,13 @@ struct WebUIView: UIViewRepresentable {
                     .filter { $0.key > seq - 60 }
             }
             // U+2028/U+2029 在 JSON 字串內合法、JS 字面值需跳脫。
-            let safeJSON = json
-                .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
-                .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+            let safeJSON = (json.contains("\u{2028}")
+                || json.contains("\u{2029}"))
+                ? json.replacingOccurrences(
+                    of: "\u{2028}", with: "\\u2028")
+                    .replacingOccurrences(
+                        of: "\u{2029}", with: "\\u2029")
+                : json
             // 逐包追蹤（P0-1/P1 eval generation）：每包獨立 ID +
             // 載入世代；回呼只清自己那包，舊世代回呼不碰新頁面計數，
             // 後續推送不覆寫最舊未回呼時刻，凍結門檻不被餵飽。
@@ -2416,6 +2501,12 @@ struct WebUIView: UIViewRepresentable {
                     guard let self, !self.detached,
                           self.loadGeneration == generation else { return }
                     self.evalPending[evalID] = nil
+                    defer {
+                        // mailbox drain：slot 空出補送最新狀態
+                        if self.pendingPush, self.jsReady {
+                            self.pushSnapshot()
+                        }
+                    }
                     if let error {
                         WebDiagnostics.shared.log(
                             "eval error gen=\(generation) \((error as NSError).domain) code=\((error as NSError).code) \(error.localizedDescription)")
@@ -2424,6 +2515,8 @@ struct WebUIView: UIViewRepresentable {
                         // 不等心跳。
                         self.lastPayloadJSON = ""
                         self.lastAckedPayloadJSON = ""
+                        // 失敗包的柵格下一 tick 重送，不被同 seq strip 困住
+                        self.lastSentCloudGridSeq = nil
                         if self.evalFailures >= 3 {
                             self.evalFailures = 0
                             self.recoverFromDeadBridge(cause: .evalFailure)
@@ -2509,6 +2602,7 @@ struct WebUIView: UIViewRepresentable {
                 jsReady = false
                 recovering = false
                 evalPending = [:]
+                pendingPush = false; pendingPushForce = false
                 evalFailures = 0
                 consecutiveRenderFailureAcks = 0
                 pendingFingerprints = [:]
