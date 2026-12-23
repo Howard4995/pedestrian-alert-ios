@@ -432,7 +432,8 @@ struct PreviewOverlayModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .overlay(alignment: .topTrailing) {
+            // v1.73 預覽移右下（Howard：不遮警告卡）
+            .overlay(alignment: .bottomTrailing) {
                 if isVisible {
                     PreviewOverlay(
                         camera: engine.camera,
@@ -451,7 +452,7 @@ struct PreviewOverlayModifier: ViewModifier {
                             || engine.previewFrozen,
                         onClose: { engine.previewOn = false }
                     )
-                    .padding(.top, topPadding)
+                    .padding(.bottom, topPadding > 30 ? 176 : 96)
                     .padding(.trailing, trailingPadding)
                     .transition(.opacity)
                 }

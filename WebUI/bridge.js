@@ -2563,16 +2563,17 @@ drawObstacle2D(x, y, o, isTarget);
         jsP95 = sortedJs[Math.min(sortedJs.length - 1,
           Math.floor(sortedJs.length * 0.95))];
       }
-      var fpsHtml = "偵測 " + detTxt + " · 深度 " + depTxt + " fps" +
+      /* v1.73 膠囊縮短防截斷（Howard）：短標籤一行塞滿 */
+      var fpsHtml = "偵" + detTxt + " 深" + depTxt +
         (p.cloudStatus && p.cloudStatus !== "雲端關閉"
-          ? " · 雲端 " + (isNum(p.cloudFps) ? Math.round(p.cloudFps) : "—") +
-            (p.cloudCodec ? " " + p.cloudCodec : "")
+          ? " 雲" + (isNum(p.cloudFps) ? Math.round(p.cloudFps) : "—") +
+            (p.cloudCodec ? p.cloudCodec : "")
           : "") +
         (isNum(p.displayHz)
-          ? " · 上屏 " + Math.round(p.displayHz) + "Hz" : "") +
+          ? " 上" + Math.round(p.displayHz) : "") +
         (isNum(p.ackP95Ms)
-          ? " · ack " + Math.round(p.ackP95Ms) + "ms" : "") +
-        (jsP95 != null ? " · JS " + Math.round(jsP95) + "ms" : "");
+          ? " ack" + Math.round(p.ackP95Ms) : "") +
+        (jsP95 != null ? " JS" + Math.round(jsP95) : "");
       var ageEl = $("cloudAge");
       if (fpsHtml !== lastFpsChipHtml) {
         lastFpsChipHtml = fpsHtml;
