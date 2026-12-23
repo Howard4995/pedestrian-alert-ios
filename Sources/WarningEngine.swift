@@ -41,7 +41,7 @@ struct Obstacle: Identifiable {
     var halfWidth: Double = 0.35
     /// 實測物理寬度（公尺）：bbox 左右緣 lat 跨度（已知）或深度區塊跨度（未知），不含不確定性餘裕。nil=無法反推。
     var widthM: Double? = nil
-    /// 實測物理高度（公尺）：目前只有 ARKit 牆面
+    /// 實測物理高度（公尺）：目前無生產者（v1.71 取消 ARKit，欄位保留相容）
     /// planeExtent.height。非 nil 時雷達畫寬×高牆面薄板
     /// （同空間比例），不是邊長=widthM 的正方體。
     var heightM: Double? = nil
@@ -620,14 +620,6 @@ final class WarningEngine: ObservableObject {
     /// 同值呼叫亦處理殘留：關閉同值清 armed/active/failed/
     /// dismissed 殘留 phase；開啟同值且偵測中、phase idle
     /// 時補武裝（anchor 晚掛/先前延後）。
-    /// ARKit 牆面實驗模式（預設關、持久化）：開啟後下次
-    /// 啟動偵測改由 ARSession 持有鏡頭做 vertical
-    /// planeDetection，YOLO/深度/PiP 暫停（相機獨佔，
-    /// 不能並行）；<1.5m 觸發 danger 停下警告。未偵測到
-    /// 平面不代表無牆，永不給綠。
-    @Published var arWallEnabled: Bool = false {
-        didSet { UserDefaults.standard.set(arWallEnabled, forKey: "arWallEnabled") }
-    }
     /// 自動步速（GPS Doppler＋步態融合，預設關、持久化）：
     /// 開啟當下才請求定位授權；偵測期間量測步速，警告用
     /// effWalk=max(設定步速, 融合警告速度) 只提前不延後，
@@ -698,32 +690,6 @@ final class WarningEngine: ObservableObject {
             reloadModelsFromStoreIfIdle()
         }
     }
-    @Published private(set) var arWallStatusText = "牆面輔助：關閉（不偵測牆面）"
-    @Published private(set) var arWallDistanceM: Double?
-    /// ARKit 模式新鮮度（遮罩解除用）：最近一筆 ARFrame 讀數
-    /// 時刻（單調時鐘）與該筆 tracking 是否 normal。ARKit
-    /// 模式不啟動 AVCapture，cameraReady 永遠 false，遮罩
-    /// 不可以它為解除條件（確定性死鎖）；改以 ARSession
-    /// 運行＋最近讀數為新鮮定義。gateReady 仍恆 false，
-    /// 永不給綠語意不變。
-    @Published private(set) var arWallTrackingNormal = false
-    @Published private(set) var arWallLastReadingUptime: TimeInterval?
-    /// 本輪 session 是否由 ARKit 持有鏡頭（start 時捕捉、
-    /// stop 清除）。不可讀即時開關 arWallEnabled：運行中
-    /// 切換開關只影響下次啟動，若遮罩/讀數改查開關，
-    /// 非 ARKit 運行中開開關會等永遠不會來的 AR 讀數、
-    /// ARKit 運行中關開關會等永遠不會來的 cameraReady，
-    /// 兩者皆重現遮罩死鎖。
-    @Published private(set) var arWallSessionActive = false
-    var arWallModeActive: Bool { isRunning && arWallSessionActive }
-    var arWallReadingFresh: Bool {
-        guard arWallModeActive, arWall.isRunning,
-              let t = arWallLastReadingUptime else { return false }
-        let age = ProcessInfo.processInfo.systemUptime - t
-        return age >= 0 && age < 1.2
-    }
-    private let arWall = ARKitWallDetector()
-    private var arWallDangerActive = false
     func setPiPEnabled(_ enabled: Bool) {
         if enabled == pipEnabled {
             if enabled {
@@ -1390,7 +1356,7 @@ final class WarningEngine: ObservableObject {
     /// v1.65 gate 停跑，stop 時卸載，避免抖動反覆載卸。
     private func triggerLocalDepthLoadIfNeeded() {
         guard depthOn, !depthReady, !depthLoadInFlight,
-              detectorReady, !arWallSessionActive,
+              detectorReady,
               ProcessInfo.processInfo.systemUptime
                 >= nextDepthLoadRetryAt else { return }
         depthLoadInFlight = true
@@ -2095,7 +2061,6 @@ final class WarningEngine: ObservableObject {
         depthOn = d.object(forKey: "depthOn") as? Bool ?? true
         // PiP 開關預設關：無紀錄/損壞值一律關，不自動浮窗。
         pipEnabled = d.object(forKey: "pipEnabled") as? Bool ?? false
-        arWallEnabled = d.object(forKey: "arWallEnabled") as? Bool ?? false
         depthBackend = DepthEstimator.Backend(
             rawValue: d.object(forKey: "depthBackend") as? String ?? "")
             ?? .yolo26Depth
@@ -2273,7 +2238,6 @@ final class WarningEngine: ObservableObject {
         // 避免其他設定 didSet 期間浮窗仍武裝；同值（本來就
         // 關）didSet 不觸發，殘留 phase 在此強制清理。
         pipEnabled = false
-        arWallEnabled = false
         autoSpeedEnabled = false
         depthBackend = .yolo26Depth
         forceClearPiPState()
@@ -2838,23 +2802,6 @@ final class WarningEngine: ObservableObject {
             cancelPiPAttachRetry()
             preparePiPBackgroundContinuation(allowBeforeRunning: true)
         }
-        if arWallEnabled {
-            // ARKit 牆面模式：ARSession 獨佔鏡頭，不啟動
-            // AVCapture/YOLO/PiP/watchdog（幀管線未跑，
-            // watchdog 會誤判停擺）。狀態誠實標示互斥。
-            isRunning = true
-            refreshSettingsSnapshot()
-            degradedReasons = ["ARKit 牆面模式：YOLO/深度/PiP 已暫停，未偵測到平面不代表無牆"]
-            directionBlockedReasons = degradedReasons
-            arWallSessionActive = true
-            arWallTrackingNormal = false
-            arWallLastReadingUptime = nil
-            arWall.onReading = { [weak self] reading in
-                self?.handleARWallReading(reading)
-            }
-            arWall.start()
-            return
-        }
         camera.start()
         isRunning = true
         refreshSettingsSnapshot()
@@ -3093,71 +3040,6 @@ final class WarningEngine: ObservableObject {
     /// 手動停止（預設）一律解除武裝並收窗，之後切背景不
     /// 浮起。兩條路徑的偵測 fail-closed 語意相同，停止後
     /// PiP 不延續、不恢復偵測。
-    /// ARKit 牆面讀數處理：<1.5m danger 停下（聲震走既有
-    /// 通道與 gate，靜音只擋聲音）；1.5–2.5m caution 顯示；
-    /// 未找到/受限一律 degraded，永不給綠。
-    private func handleARWallReading(_ reading: ARKitWallDetector.Reading) {
-        guard isRunning, arWallSessionActive else { return }
-        arWallStatusText = reading.statusText
-        arWallDistanceM = reading.forwardM
-        arWallTrackingNormal = reading.trackingNormal
-        if reading.isFrameReading {
-            arWallLastReadingUptime =
-                ProcessInfo.processInfo.systemUptime
-        }
-        if let dist = reading.forwardM {
-            let danger = dist < 1.5 || (arWallDangerActive && dist < 1.8)
-            arWallDangerActive = danger
-            let level: WarningLevel = danger ? .danger : (dist <= 2.5 ? .caution : .degraded)
-            // 雷達尺寸 = planeExtent 實測寬×高（同空間比例），
-            // 中心 = extent 中心 lat；不再用走廊裁切寬（上限
-            // 1.2m）冒充牆面大小。planeExtent 是已偵測到的
-            // 範圍，牆面實際可能更大，widthTruncated 保留。
-            let planeW = min(max(reading.planeWidthM, 0.3), 12.0)
-            let planeH = min(max(reading.planeHeightM, 0.3), 12.0)
-            obstacles = [Obstacle(
-                id: "arkit-wall", label: "前方牆面",
-                superClass: .static, dist: dist,
-                lat: reading.centerLatM,
-                bearing: atan2(reading.centerLatM, dist) * 180 / .pi,
-                level: level, inCorridor: true,
-                tooClose: dist < 0.8, depthUnknown: false,
-                distText: String(format: "約 %.1f 公尺", dist),
-                distRangeText: "", ttcText: "",
-                srcText: "ARKit 平面偵測",
-                halfWidth: max(0.6, planeW / 2),
-                widthM: planeW, heightM: planeH,
-                widthTruncated: true, blocksAhead: true)]
-            state = WarningState(
-                level: level,
-                bannerText: danger
-                    ? String(format: "⚠ 前方疑似牆面約 %.1f 公尺，請停下", dist)
-                    : String(format: "前方疑似牆面約 %.1f 公尺", dist),
-                nearestArrow: "↑", nearestTitle: "前方牆面",
-                nearestDistance: String(format: "約 %.1f 公尺", dist),
-                nearestSub: String(
-                    format: "ARKit 牆面模式：寬 %.1f × 高 %.1f 公尺；YOLO/深度已暫停；素面牆/玻璃可能漏檢",
-                    reading.planeWidthM, reading.planeHeightM),
-                gateReady: false, modeLabel: "ARKit 牆面")
-            if danger || dist <= 2.5 {
-                if vibrationOn { haptics.warn(level: level, direction: "stop") }
-                if soundOn, !muted { sound.warn(level: level, direction: "stop") }
-            }
-        } else {
-            arWallDangerActive = false
-            obstacles = []
-            sideWalls = SideWallDetector.Pair()
-            state = WarningState(
-                level: .degraded,
-                bannerText: "⚠ \(reading.statusText)，無法確認前方是否安全",
-                nearestArrow: "?", nearestTitle: "牆面偵測中",
-                nearestDistance: "",
-                nearestSub: "ARKit 牆面模式：YOLO/深度已暫停；未找到平面不代表無牆",
-                gateReady: false, modeLabel: "ARKit 牆面")
-        }
-        updatePiPWarningBanner()
-    }
-
     func stop(preservePiPForBackground: Bool = false) {
         cancelInactiveGrace()
         // 引擎層冪等：未在跑重複 stop 不 bump generation/
@@ -3185,12 +3067,6 @@ final class WarningEngine: ObservableObject {
         abandonInferenceForSessionChange()   // 在途推論放棄換新 queue
         pipBackgroundContinuationActive = false
         speedFusion.stop()
-        arWall.stop()
-        arWallDistanceM = nil
-        arWallDangerActive = false
-        arWallTrackingNormal = false
-        arWallLastReadingUptime = nil
-        arWallSessionActive = false
         camera.stop()
         // 偵測停止即停用多工相機並 detach PiP preview：
         // camera.stop 已先排入 camera queue，旗標停用在

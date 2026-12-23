@@ -113,7 +113,7 @@ struct PiPRadarObstacle: Sendable, Equatable {
     var latM: Double?
     var bearingDeg: Double
     var widthM: Double?
-    /// 實測高度（ARKit 牆面 planeExtent.height）；非 nil
+    /// 實測高度（v1.71 取消 ARKit，無生產者保留相容）；非 nil
     /// 畫寬×高牆面薄板而非正方體。
     var heightM: Double? = nil
     /// 安全半寬（公尺）：地面半透明不確定帶半寬，與

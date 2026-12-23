@@ -2800,13 +2800,7 @@ struct ContentView: View {
     /// 前，年齡必然大於經過時間，不冒充新幀）。非遮罩啟動
     /// 路徑（awaiting 為 nil）只查串流與年齡。
     private var coverFreshFrameConfirmed: Bool {
-        // ARKit 牆面模式不啟動 AVCapture，cameraReady 永遠
-        // false：新鮮定義改 ARSession 運行＋最近 ARFrame
-        // 讀數（<1.2 秒）；tracking 受限的讀數亦算新鮮
-        // （橫幅誠實降級、永不給綠），手動顯示介面不死鎖。
-        let streamFresh = engine.arWallModeActive
-            ? engine.arWallReadingFresh
-            : engine.cameraReady
+        let streamFresh = engine.cameraReady
         guard engine.isRunning, streamFresh,
               engine.stateAgeMs < 1200 else { return false }
         guard let since = coverAwaitingFreshSinceUptime
@@ -2827,12 +2821,7 @@ struct ContentView: View {
     private func dismissSceneCoverWhenFresh() async {
         guard sceneCoverVisible, scenePhase == .active else { return }
         while !Task.isCancelled {
-            // ARKit 模式 gateReady 恆 false（永不給綠），自動
-            // 撤遮罩改要求 tracking normal 的新鮮讀數；tracking
-            // 受限時不自動撤，但手動按鈕已可按（見遮罩按鈕）。
             let gateOK = engine.state.gateReady
-                || (engine.arWallModeActive
-                    && engine.arWallTrackingNormal)
             if coverFreshFrameConfirmed, gateOK {
                 coverAwaitingFreshSinceUptime = nil
                 sceneCoverVisible = false
@@ -2913,13 +2902,7 @@ struct ContentView: View {
             reasons.append("偵測結果已超過1.2秒未更新（狀態凍結），"
                 + "畫面不可視為安全")
         }
-        if engine.arWallModeActive {
-            if !engine.arWallReadingFresh {
-                reasons.append("ARKit 牆面讀數尚未驗證新鮮")
-            } else if !engine.arWallTrackingNormal {
-                reasons.append("ARKit 追蹤受限，牆面可能漏檢")
-            }
-        } else if engine.isRunning, !engine.cameraReady {
+        if engine.isRunning, !engine.cameraReady {
             reasons.append("相機串流尚未驗證")
         }
         if engine.isRunning, !engine.gyroFresh {
@@ -3157,7 +3140,6 @@ struct ContentView: View {
                 .accessibilityHint("開啟診斷 log，可複製或分享回報")
                 pipToggleRow
                 depthBackendRow
-                arWallToggleRow
                 autoSpeedToggleRow
                 cloudGaussianRow
             }
@@ -3228,9 +3210,6 @@ struct ContentView: View {
     /// 150+預覽124+邊距）。半透明小 pill 仍遮左上小塊
     /// BEV 遠區，取捨換偵測中可達性；sheet/遮罩/備援開啟
     /// 時隱藏（那些畫面已有開關列或緊急停止優先）。
-    /// ARKit 牆面實驗模式開關（原生層，預設關）：開啟後
-    /// 下次啟動偵測改 ARSession 持有鏡頭，YOLO/深度/PiP
-    /// 暫停；<1.5m 警告。未找到平面不代表無牆。
     /// 深度模型切換（原生層）：YOLO26n-depth（預設、
     /// metric）與 DepthAnythingV2（相對深度地面錨定、
     /// 永遠降級）並存，舊模型不刪。偵測中切換下次啟動
@@ -3255,30 +3234,6 @@ struct ContentView: View {
                  : "YOLO26n-depth：metric 公尺深度（預設）。切換 DepthAnythingV2 不刪舊模型，隨時切回。")
                 .font(.footnote)
                 .foregroundStyle(PedNativeTheme.ink2)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var arWallToggleRow: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Toggle(isOn: Binding(get: { engine.arWallEnabled },
-                                 set: { engine.arWallEnabled = $0 })) {
-                Text("ARKit 牆面偵測（實驗）")
-                    .font(.headline)
-                    .foregroundStyle(PedNativeTheme.ink)
-            }
-            .tint(PedNativeTheme.amber)
-            .frame(minHeight: 44)
-            Text(engine.arWallEnabled
-                 ? "下次啟動偵測生效：ARKit 接管鏡頭偵測前方牆面，<1.5 公尺警告；YOLO/深度/PiP 同時暫停。素面白牆/玻璃可能找不到平面，未找到不代表無牆。"
-                 : "關閉：維持 YOLO+深度偵測，不偵測牆面。")
-                .font(.footnote)
-                .foregroundStyle(PedNativeTheme.ink2)
-                .fixedSize(horizontal: false, vertical: true)
-            Text(engine.arWallStatusText)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(PedNativeTheme.amber)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -3710,7 +3665,6 @@ struct ContentView: View {
             // 切背景嘗試浮起視訊預覽窗（不保證），關閉
             // 解除武裝收窗（背景/鎖屏續跑中關閉即暫停）。
             pipToggleRow
-            arWallToggleRow
             autoSpeedToggleRow
             Divider()
                 .background(PedNativeTheme.hairline)

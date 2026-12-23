@@ -8,7 +8,7 @@ import Compression
 /// 雲端伺服器，收距離場柵格（proto2 另帶高度柵格，協定
 /// 見 cloud-gaussian/server/protocol.py）。
 /// 本地偵測只做行人識別；障礙物判斷交雲端高斯——距離場
-/// 聚類後進警告決策（走廊距離/方向）。幀齡 >350ms 不進
+/// 聚類後進警告決策（走廊距離/方向）。幀齡 >1500ms 不進
 /// 警告；斷線/過期降級僅本地行人警告並誠實標示。預設關。
 extension Notification.Name {
     /// v1.70 雲端新柵格到達（顯示鏈事件觸發，lock 外 post）

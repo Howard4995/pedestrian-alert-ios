@@ -121,7 +121,7 @@ struct WebUIPayload: Encodable {
         var lat: Double?
         var bearing: Double
         var widthM: Double?
-        /// 實測高度（ARKit 牆面 planeExtent.height）；非 null
+        /// 實測高度（v1.71 取消 ARKit，無生產者保留相容）；非 null
         /// 時雷達畫寬×高牆面薄板。舊熱更新包忽略此欄。
         var heightM: Double?
         /// 安全半寬（公尺，Obstacle.halfWidth）：雷達地面

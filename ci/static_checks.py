@@ -779,7 +779,7 @@ def workflow_required_errors(yml: str) -> list:
 # 產物斷言必連結 framework（PiP 靠 AVKit：只在連結 allowlist
 # 允許、卻沒列入 critical 清單時，AVKit 沒連結上 CI 照樣綠，
 # PiP 會在真機才爆——故 critical 與 allowlist 兩處都要有）。
-CRITICAL_FRAMEWORKS = ["AVFoundation", "AVKit", "ARKit",
+CRITICAL_FRAMEWORKS = ["AVFoundation", "AVKit",
                        "CoreLocation", "CoreML",
                        "Vision", "CoreMotion", "CoreHaptics",
                        "WebKit"]
@@ -2908,54 +2908,6 @@ def check_hotupdate():
             err(e)
 
 
-def check_arkit_cover_contract():
-    """ARKit 遮罩死鎖契約：ARKit 模式不啟動 AVCapture，
-    cameraReady 永遠 false，遮罩新鮮度必須分流到 ARFrame
-    讀數；session 旗標須 start 捕捉（不可讀即時開關，
-    運行中切換會重現死鎖）；佔位讀數不可冒充新鮮。"""
-    detector = read("Sources/ARKitWallDetector.swift")
-    engine = read("Sources/WarningEngine.swift")
-    content = read("App/ContentView.swift")
-    checks = [
-        (detector, "var isFrameReading: Bool = false",
-         "ARKit Reading.isFrameReading 預設必須 false"),
-        (engine, "var arWallModeActive: Bool { isRunning && arWallSessionActive }",
-         "arWallModeActive 必須讀 session 旗標非即時開關"),
-        (engine, "guard isRunning, arWallSessionActive else { return }",
-         "handleARWallReading 必須以 session 旗標把關"),
-        (content, "? engine.arWallReadingFresh",
-         "coverFreshFrameConfirmed 必須對 ARKit 分流新鮮度"),
-        (content, "&& engine.arWallTrackingNormal",
-         "自動撤遮罩 ARKit 分支必須要求 tracking normal"),
-        (content, "ARKit 牆面讀數尚未驗證新鮮",
-         "降級理由必須有 ARKit 分流文案"),
-    ]
-    for text, needle, msg in checks:
-        if needle not in text:
-            err(f"ARKit cover contract: {msg}（缺 {needle!r}）")
-    if "if reading.isFrameReading" not in engine:
-        err("ARKit cover contract: 只有 isFrameReading 可刷新新鮮度")
-    # planeExtent 大小進雷達契約：寬/高實測值須一路貫穿
-    # detector -> engine Obstacle.heightM -> bridge DTO ->
-    # bridge.js 牆面薄板，不可退回走廊裁切寬正方體。
-    bridge_swift = read("Sources/WebBridge.swift")
-    bridge_js = read("WebUI/bridge.js")
-    for text, needle, msg in [
-        (detector, "planeWidthM: planeW, planeHeightM: planeH",
-         "Reading 必須帶 planeExtent 寬/高"),
-        (engine, "widthM: planeW, heightM: planeH",
-         "ARKit Obstacle 必須以 planeExtent 寬/高進雷達"),
-        (bridge_swift, "heightM: clampOpt(o.heightM, 0.05, 12, 3)",
-         "bridge DTO 必須輸出 heightM"),
-        (bridge_js, "h: clamp(o.heightM, 0.15, 3.0), d: 0.15",
-         "3D 雷達必須以 planeExtent 寬/高畫牆面薄板（高封頂 3m、厚 0.15）"),
-    ]:
-        if needle not in text:
-            err(f"ARKit planeExtent contract: {msg}（缺 {needle!r}）")
-
-
-
-
 def check_pip_landscape_contract() -> None:
     """PiP 大尺寸橫式契約（Howard 指定如影片 PiP 滿寬
     橫窗）：preferredContentSize 恰 640×360、上方字體
@@ -3313,7 +3265,7 @@ def check_corridor_60cm_contract() -> None:
     """走廊總寬 60cm 契約（Howard 2026-12-20）：半寬
     0.3m 單一來源 GroundGeometry，物體決策區間進入
     ±0.3m 線內才算進走廊提示；bridge.js 藍帶封頂
-    60cm（舊殼 payload ±0.6 不得蓋回），PiP/ARKit/
+    60cm（舊殼 payload ±0.6 不得蓋回），PiP/
     Depth/WebBridge 全同步。任一漂移即紅。"""
     geo = read("Sources/Geometry.swift")
     engine = read("Sources/WarningEngine.swift")
@@ -3321,7 +3273,6 @@ def check_corridor_60cm_contract() -> None:
     bridge_swift = read("Sources/WebBridge.swift")
     bridge_js = read("WebUI/bridge.js")
     pip = read("Sources/PiPController.swift")
-    arkit = read("Sources/ARKitWallDetector.swift")
     for text, needle, msg in [
         (geo, "static let corridorWidthM: Double = 0.6",
          "走廊總寬必須 0.6m"),
@@ -3337,8 +3288,6 @@ def check_corridor_60cm_contract() -> None:
          "雷達圖例必須標示藍帶 60cm"),
         (pip, "GroundGeometry.corridorWidthM * scale",
          "PiP 走廊寬必須用 60cm 常數"),
-        (arkit, "GroundGeometry.corridorHalfWidthM - simd_dot",
-         "ARKit 走廊裁切必須用半寬常數"),
         (depth, "corridorHalfM: Double = GroundGeometry.corridorHalfWidthM",
          "DepthEstimator 預設走廊必須用半寬常數"),
         (bridge_swift, "corridorHalfM: GroundGeometry.corridorHalfWidthM",
@@ -3371,7 +3320,6 @@ def main() -> int:
     check_verify_script()
     check_hotupdate_state_harness()
     check_hotupdate()
-    check_arkit_cover_contract()
     check_pip_landscape_contract()
     check_side_wall_ransac_contract()
     check_unknown_wall_contract()
