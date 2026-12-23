@@ -143,6 +143,12 @@ targets:
         UIBackgroundModes:
           - audio
           - voip
+        # v1.75 深連結自動填雲端 URL/token（Howard）：
+        # pedestrian://cloud?url=<wss>&token=<token>
+        CFBundleURLTypes:
+          - CFBundleURLName: com.howard.pedestrian.cloud
+            CFBundleURLSchemes:
+              - pedestrian
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.howard.pedestrian   # 與 ci/ExportOptions-*.plist 一致，勿單邊改

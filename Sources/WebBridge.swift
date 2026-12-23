@@ -208,6 +208,9 @@ struct WebUIPayload: Encodable {
     var cloudCodec: String? = nil
     var displayHz: Double? = nil
     var ackP95Ms: Double? = nil
+    var cloudUpMbps: Double? = nil
+    var cloudDownMbps: Double? = nil
+    var cpuPct: Double? = nil
     var cloudGridCleared: Bool? = nil
     /// 螢幕喚醒鎖實測（引擎 wakeLockHeld：isRunning 且系統
     /// isIdleTimerDisabled），不以意圖推測。
@@ -247,6 +250,7 @@ extension WebUIPayload {
         case cloudGridB64, cloudHeightB64, cloudGridW, cloudGridH
         case cloudCellM, cloudGridSeq, cloudFps, cloudAgeMs, cloudStatus
         case cloudGridCleared, cloudCodec, displayHz, ackP95Ms
+        case cloudUpMbps, cloudDownMbps, cpuPct
         case wakeLockHeld, geometryCalibrated, depthScaleCalibrated
         case walkSpeedMps, walkSpeedSource, effectiveWalkSpeedMps
         case settings, bev, obstacles, sideWalls
@@ -305,6 +309,9 @@ extension WebUIPayload {
         try c.encode(cloudCodec, forKey: .cloudCodec)
         try c.encode(displayHz, forKey: .displayHz)
         try c.encode(ackP95Ms, forKey: .ackP95Ms)
+        try c.encode(cloudUpMbps, forKey: .cloudUpMbps)
+        try c.encode(cloudDownMbps, forKey: .cloudDownMbps)
+        try c.encode(cpuPct, forKey: .cpuPct)
         try c.encode(cloudGridCleared, forKey: .cloudGridCleared)
         try c.encode(wakeLockHeld, forKey: .wakeLockHeld)
         try c.encode(geometryCalibrated, forKey: .geometryCalibrated)
@@ -371,6 +378,60 @@ extension WebUIPayload.ObstacleDTO {
 }
 
 extension WarningEngine {
+    // v1.75 CPU 調用%（Howard）：task_info 累計 CPU 時間
+    // 差分，1Hz 快取不卡主執行緒；100%=一核滿載。
+    private static var cpuCache: (at: TimeInterval,
+        cpuSec: Double, pct: Double?) = (0, 0, nil)
+    static func cpuUsagePct() -> Double? {
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - cpuCache.at < 1 { return cpuCache.pct }
+        var info = mach_task_basic_info()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<mach_task_basic_info>.size
+            / MemoryLayout<natural_t>.size)
+        let kr = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self,
+                capacity: Int(count)) {
+                task_info(mach_task_self_,
+                    task_flavor_t(MACH_TASK_BASIC_INFO),
+                    $0, &count)
+            }
+        }
+        guard kr == KERN_SUCCESS else { return cpuCache.pct }
+        // basic 的 user/system 只含已終止執行緒，活執行緒
+        // 另讀 TASK_THREAD_TIMES_INFO 相加才是真 CPU 時間。
+        var liveSec = 0.0
+        var tinfo = task_thread_times_info()
+        var tcount = mach_msg_type_number_t(
+            MemoryLayout<task_thread_times_info>.size
+            / MemoryLayout<natural_t>.size)
+        let tkr = withUnsafeMutablePointer(to: &tinfo) {
+            $0.withMemoryRebound(to: integer_t.self,
+                capacity: Int(tcount)) {
+                task_info(mach_task_self_,
+                    task_flavor_t(TASK_THREAD_TIMES_INFO),
+                    $0, &tcount)
+            }
+        }
+        if tkr == KERN_SUCCESS {
+            liveSec = Double(tinfo.user_time.seconds)
+                + Double(tinfo.user_time.microseconds) / 1e6
+                + Double(tinfo.system_time.seconds)
+                + Double(tinfo.system_time.microseconds) / 1e6
+        }
+        let cpuSec = liveSec
+            + Double(info.user_time.seconds)
+            + Double(info.user_time.microseconds) / 1e6
+            + Double(info.system_time.seconds)
+            + Double(info.system_time.microseconds) / 1e6
+        var pct: Double? = cpuCache.pct
+        if cpuCache.at > 0, now > cpuCache.at {
+            pct = max(0, (cpuSec - cpuCache.cpuSec)
+                / (now - cpuCache.at) * 100)
+        }
+        cpuCache = (now, cpuSec, pct)
+        return pct
+    }
     /// 組 bridge 快照（主執行緒）。
     func webPayload() -> WebUIPayload {
         func levelName(_ l: WarningLevel) -> String {
@@ -584,6 +645,9 @@ extension WarningEngine {
             cloudAgeMs: cloudSnap.ageMs,
             cloudStatus: cloudSnap.status,
             cloudCodec: cloudSnap.codec,
+            cloudUpMbps: clampFin(cloudSnap.upMbps, 0, 1000, 2),
+            cloudDownMbps: clampFin(cloudSnap.downMbps, 0, 1000, 2),
+            cpuPct: clampOpt(Self.cpuUsagePct(), 0, 400, 0),
             cloudGridCleared: cloudSnap.gridB64 == nil,
             wakeLockHeld: wakeLockHeld,
             geometryCalibrated: geometryCalibrated,
@@ -2395,6 +2459,9 @@ struct WebUIView: UIViewRepresentable {
             fingerprintPayload.depthAgeMs = nil
             fingerprintPayload.displayHz = nil
             fingerprintPayload.ackP95Ms = nil
+            fingerprintPayload.cloudUpMbps = nil
+            fingerprintPayload.cloudDownMbps = nil
+            fingerprintPayload.cpuPct = nil
             // 雲端柵格 base64 約 107KB 不入指紋（只留
             // cloudGridSeq 判變化），否則每包主執行緒
             // JSON 編碼兩次大字串，手機卡頓主因之一。

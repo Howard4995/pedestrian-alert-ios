@@ -2578,6 +2578,12 @@ drawObstacle2D(x, y, o, isTarget);
           : "") +
         (isNum(p.displayHz)
           ? " 上" + Math.round(p.displayHz) : "") +
+        (p.cloudStatus && p.cloudStatus !== "雲端關閉" &&
+          isNum(p.cloudUpMbps) && isNum(p.cloudDownMbps)
+          ? "\n↑" + p.cloudUpMbps.toFixed(1) +
+            " ↓" + p.cloudDownMbps.toFixed(1) + "M"
+          : "\n") +
+        (isNum(p.cpuPct) ? " CPU" + Math.round(p.cpuPct) + "%" : "") +
         (isNum(p.ackP95Ms)
           ? " ack" + Math.round(p.ackP95Ms) : "") +
         (jsP95 != null ? " JS" + Math.round(jsP95) : "");

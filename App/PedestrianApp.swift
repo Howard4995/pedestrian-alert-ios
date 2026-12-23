@@ -68,6 +68,10 @@ struct PedestrianApp: App {
             ContentView()
                 .environmentObject(engine)
                 .environmentObject(hotSession)
+                .onOpenURL { link in
+                    CloudGaussianClient.shared
+                        .applyDeepLink(link)
+                }
         }
         .onChange(of: scenePhase) { _, phase in
             // 本 closure 在 @MainActor App 內，engine 存取同隔離。

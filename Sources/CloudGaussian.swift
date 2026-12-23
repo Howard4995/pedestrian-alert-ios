@@ -36,6 +36,9 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         var synthetic = false
         var gridCleared = false      // 柵格已移除，JS 清快取
         var codec = "jpeg"           // v1.72 實際上行 codec
+        var upMbps: Double = 0       // v1.75 上行 Mbps（server 統計優先）
+        var downMbps: Double = 0     // v1.75 下行 Mbps（server 統計優先）
+        var serverNetAt: TimeInterval = 0 // server net_stats 時刻
         var latchReason: String? = nil // v1.74 JPEG latch 原因（短）
     }
 
@@ -52,6 +55,23 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     private var submitBusy = false   // lock 保護，入口同步擋
     private var nextSlotUptime: TimeInterval = 0
     private var recvTimes: [TimeInterval] = []
+    // v1.75 上下行量測（lock 保護，2 秒滑窗）
+    private var txEvents: [(t: TimeInterval, bytes: Int)] = []
+    private var rxEvents: [(t: TimeInterval, bytes: Int)] = []
+    private func recordTx(_ bytes: Int) {
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        txEvents.append((now, bytes))
+        txEvents.removeAll { now - $0.t > 2 }
+        lock.unlock()
+    }
+    private func recordRx(_ bytes: Int) {
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        rxEvents.append((now, bytes))
+        rxEvents.removeAll { now - $0.t > 2 }
+        lock.unlock()
+    }
     private var lastGridUptime: TimeInterval = 0
     // 警告用原始距離柵格（lock 保護）：與顯示 base64 同源
     // 同幀，不另解碼。captureMs 為手機時鐘幀齡基準。
@@ -142,6 +162,33 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                 newValue == "depthpro2" ? "depthpro2" : "da3",
                 forKey: "cloudDepthModel")
         }
+    }
+    /// v1.75 深連結自動填 URL/token（Howard）：
+    /// pedestrian://cloud?url=<wss...>&token=<...>
+    /// 只收 wss（iOS 擋明文 ws），token 8-128 字元；
+    /// 填入並開啟雲端、斷舊連線重連。回傳是否套用。
+    @discardableResult
+    func applyDeepLink(_ link: URL) -> Bool {
+        guard link.scheme == "pedestrian",
+              let comps = URLComponents(url: link,
+                  resolvingAgainstBaseURL: false),
+              let items = comps.queryItems else { return false }
+        func q(_ names: [String]) -> String? {
+            items.first { names.contains($0.name) }?.value
+        }
+        guard let rawURL = q(["url", "server"]),
+              let srv = URL(string: rawURL),
+              srv.scheme == "wss", srv.host != nil,
+              let tok = q(["token"]),
+              tok.count >= 8, tok.count <= 128,
+              !tok.contains(where: { $0.isWhitespace })
+        else { return false }
+        serverURL = rawURL
+        token = tok
+        disconnect(status: "雲端設定已更新")
+        enabled = true
+        setStatus("雲端設定已填入，連線中…", connected: false)
+        return true
     }
     var token: String {
         get { UserDefaults.standard.string(
@@ -330,6 +377,15 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         s.enabled = enabled
         let now = ProcessInfo.processInfo.systemUptime
         recvTimes.removeAll { now - $0 > 2 }
+        txEvents.removeAll { now - $0.t > 2 }
+        rxEvents.removeAll { now - $0.t > 2 }
+        if now - s.serverNetAt > 3 {
+            // server 統計過期才退回手機端量測
+            s.upMbps = Double(txEvents.reduce(0) { $0 + $1.bytes })
+                * 8 / 2 / 1_000_000
+            s.downMbps = Double(rxEvents.reduce(0) { $0 + $1.bytes })
+                * 8 / 2 / 1_000_000
+        }
         s.recvFps = recvTimes.count >= 2
             ? Double(recvTimes.count - 1) /
               max(0.001, (recvTimes.last ?? now) - (recvTimes.first ?? now))
@@ -454,6 +510,19 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             guard let self else { return }
             switch result {
             case .success(let msg):
+                // v1.75 下行計數（含控制訊息，擋舊連線）
+                self.lock.lock()
+                let isCur = self.currentTaskID
+                    == ObjectIdentifier(t)
+                self.lock.unlock()
+                if isCur {
+                    switch msg {
+                    case .data(let d): self.recordRx(d.count)
+                    case .string(let s):
+                        self.recordRx(s.utf8.count)
+                    @unknown default: break
+                    }
+                }
                 if case .data(let data) = msg {
                     self.handleResult(data, from: t)
                 }
@@ -530,6 +599,18 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                     self.latchJPEG(
                         reason: "伺服器不支援",
                         status: "雲端伺服器不支援 H.264，已切 JPEG（重連重試）")
+                }
+            case "net_stats":
+                // v1.75 server 統計上下行（Howard），顯示以
+                // server 為準，手機量測只作過期備援。
+                if let up = obj["up_mbps"] as? NSNumber,
+                   let down = obj["down_mbps"] as? NSNumber {
+                    self.lock.lock()
+                    self.snap.upMbps = min(max(up.doubleValue, 0), 1000)
+                    self.snap.downMbps = min(max(down.doubleValue, 0), 1000)
+                    self.snap.serverNetAt =
+                        ProcessInfo.processInfo.systemUptime
+                    self.lock.unlock()
                 }
             case "fallback":
                 self.latchJPEG(
@@ -889,7 +970,9 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         msg.append(payload)
         sentSeq = max(sentSeq, seq)
         inFlight += 1
+        let msgBytes = msg.count
         t.send(.data(msg)) { [weak self] err in
+            if err == nil { self?.recordTx(msgBytes) }
             self?.queue.async {
                 // v1.74 舊連線 send completion 不污染新連線：
                 // 不扣新連線 inFlight、不 cancel 新 task。
