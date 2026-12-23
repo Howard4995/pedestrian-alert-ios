@@ -36,11 +36,16 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         var synthetic = false
         var gridCleared = false      // 柵格已移除，JS 清快取
         var codec = "jpeg"           // v1.72 實際上行 codec
+        var latchReason: String? = nil // v1.74 JPEG latch 原因（短）
     }
 
     private let lock = NSLock()
     private var snap = Snapshot()
     private var task: URLSessionWebSocketTask?
+    // v1.74 目前連線身分（lock 保護）：handleResult 在 lock
+    // 內比對，舊連線柵格不寫入新連線 snapshot；queue 內
+    // 另以 task === 做權威檢查（control/send/receive）。
+    private var currentTaskID: ObjectIdentifier?
     private var session: URLSession?
     private var seq: UInt64 = 0
     private var inFlight = 0         // queue 保護，WS 在途幀數
@@ -350,14 +355,49 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         lock.unlock()
     }
 
+    // v1.74 H264 latch 修復：latch 只綁單條連線。每條新
+    // 連線/disconnect/send-error/receive-failure 都重置
+    // 以下四欄重試 H.264，不再黏死 JPEG（舊版只有 receive
+    // failure 清 latch，disconnect/send-error 後重連仍
+    // JPEG，且 firstH264At 未清會在重連瞬間誤觸無回應
+    // latch）。queue 內呼叫。
+    private func resetH264RetryState() {
+        jpegLatch = false
+        encodeErrors = 0
+        firstH264At = 0
+        lastAckAt = 0
+        lock.lock(); snap.latchReason = nil; lock.unlock()
+    }
+
+    /// latch 到 JPEG 並留下可分辨原因：reason 短詞進
+    /// snapshot（handleResult 每幀 status 保留，不被
+    /// 「雲端連線」蓋掉），status 為完整文案。queue 內呼叫。
+    private func latchJPEG(reason: String, status: String) {
+        jpegLatch = true
+        lock.lock()
+        snap.latchReason = reason
+        snap.codec = "jpeg"
+        lock.unlock()
+        setStatus(status)
+    }
+
+    /// task 指派統一入口（queue 內呼叫）：同步 lock 保護
+    /// 的 currentTaskID，供 lock 內身分檢查原子比對。
+    private func setCurrentTask(_ t: URLSessionWebSocketTask?) {
+        task = t
+        lock.lock()
+        currentTaskID = t.map(ObjectIdentifier.init)
+        lock.unlock()
+    }
+
     private func disconnect(status: String) {
         queue.async { [weak self] in
             self?.task?.cancel(with: .goingAway, reason: nil)
-            self?.task = nil
+            self?.setCurrentTask(nil)
             self?.inFlight = 0
             self?.ackedSeq = self?.sentSeq ?? 0
             self?.needKeyframe = true
-            self?.firstH264At = 0
+            self?.resetH264RetryState()
             if let vt = self?.vtSession {
                 VTCompressionSessionInvalidate(vt)
                 self?.vtSession = nil
@@ -396,7 +436,13 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         session = s
         let t = s.webSocketTask(with: url)
         t.maximumMessageSize = 4 * 1024 * 1024
-        task = t
+        // v1.74 每條新連線重試 H.264：清上一條連線的
+        // latch/編碼錯誤/無回應計時，信用對帳歸零。
+        resetH264RetryState()
+        inFlight = 0
+        ackedSeq = sentSeq
+        needKeyframe = true
+        setCurrentTask(t)
         setStatus("雲端連線中…", connected: false)
         t.resume()
         t.send(.string("{\"type\":\"hello\",\"uplink\":\"h264\"}")) { _ in }
@@ -408,19 +454,24 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             guard let self else { return }
             switch result {
             case .success(let msg):
-                if case .data(let data) = msg { self.handleResult(data) }
+                if case .data(let data) = msg {
+                    self.handleResult(data, from: t)
+                }
                 if case .string(let text) = msg {
-                    self.handleControl(text)
+                    self.handleControl(text, from: t)
                 }
                 self.receiveLoop(t)
             case .failure:
                 self.queue.async {
-                    if self.task === t { self.task = nil }
+                    // v1.74 舊連線 failure 不污染新連線：
+                    // 身分不符整包忽略（不清 inFlight/latch/
+                    // status、不推 reconnectAt）。
+                    guard self.task === t else { return }
+                    self.setCurrentTask(nil)
                     self.inFlight = 0
                     self.ackedSeq = self.sentSeq
                     self.needKeyframe = true
-                    self.firstH264At = 0
-                    self.jpegLatch = false
+                    self.resetH264RetryState()
                     self.reconnectAt =
                         ProcessInfo.processInfo.systemUptime + 2
                     self.setStatus("雲端斷線（本地）", connected: false)
@@ -431,13 +482,16 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
 
     /// server 控制訊息：ack（解碼信用）/pli（要 IDR）/
     /// config_ack（codec 協商）/fallback。
-    private func handleControl(_ text: String) {
+    private func handleControl(_ text: String,
+                               from t: URLSessionWebSocketTask) {
         guard let data = text.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(
                 with: data) as? [String: Any],
               let type = obj["type"] as? String else { return }
         queue.async { [weak self] in
-            guard let self else { return }
+            // v1.74 舊連線 control 不污染新連線（舊 ack/pli/
+            // fallback/config_ack 不得 latch 或對帳新連線）。
+            guard let self, self.task === t else { return }
             switch type {
             case "ack":
                 // 任何 ack 都刷新 lastAckAt（防 watchdog 鎖死）
@@ -455,12 +509,32 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                 self.lastAckAt =
                     ProcessInfo.processInfo.systemUptime
             case "config_ack":
-                if (obj["codec"] as? String) != "h264" {
-                    self.jpegLatch = true
-                    self.setStatus("雲端伺服器不支援 H.264，已切 JPEG")
+                if (obj["codec"] as? String) == "h264" {
+                    // v1.74 伺服器確認 H.264：清 latch 重試。
+                    // firstH264At 一併歸零重起 2.5s 無回應窗，
+                    // 否則舊時間戳下一幀瞬間再 latch；
+                    // lastAckAt 刷新為協商成功證據。
+                    let wasLatched = self.jpegLatch
+                    self.jpegLatch = false
+                    self.encodeErrors = 0
+                    self.firstH264At = 0
+                    self.lastAckAt =
+                        ProcessInfo.processInfo.systemUptime
+                    self.lock.lock()
+                    self.snap.latchReason = nil
+                    self.lock.unlock()
+                    if wasLatched {
+                        self.setStatus("雲端 H.264 已協商，重試中")
+                    }
+                } else {
+                    self.latchJPEG(
+                        reason: "伺服器不支援",
+                        status: "雲端伺服器不支援 H.264，已切 JPEG（重連重試）")
                 }
             case "fallback":
-                self.jpegLatch = true
+                self.latchJPEG(
+                    reason: "伺服器要求",
+                    status: "雲端伺服器要求切 JPEG（重連重試 H.264）")
             default:
                 break
             }
@@ -469,7 +543,14 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
 
     /// 下行 50B LE header + 柵格（zlib/raw；iOS 無 zstd，
     /// 伺服器須以 zlib 回傳，見部署說明）。
-    private func handleResult(_ data: Data) {
+    private func handleResult(_ data: Data,
+                              from t: URLSessionWebSocketTask) {
+        // v1.74 舊連線柵格不污染新連線（先粗檢，寫入
+        // snapshot 時在 lock 內再原子複檢）。
+        lock.lock()
+        let isCurrent = currentTaskID == ObjectIdentifier(t)
+        lock.unlock()
+        guard isCurrent else { return }
         guard data.count >= 50,
               data[0] == 0x43, data[1] == 0x47,
               data[2] == 0x44, data[3] == 0x31 else { return }
@@ -545,7 +626,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         let fullGrid = Data(grid)
         let fullHeight = height.map { Data($0) }
         queue.async { [weak self] in
-            guard let self else { return }
+            guard let self, self.task === t else { return }
             if resultSeq > self.ackedSeq {
                 self.ackedSeq = resultSeq
                 self.lastAckAt = ProcessInfo.processInfo.systemUptime
@@ -557,6 +638,9 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             _ = self.ageEMAms
         }
         lock.lock()
+        guard currentTaskID == ObjectIdentifier(t) else {
+            lock.unlock(); return
+        }
         snap.gridB64 = gridB64
         snap.heightB64 = heightB64
         snap.gridW = gw
@@ -572,7 +656,12 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         warnCellM = effCell
         warnCaptureMs = captureMs
         snap.connected = true
-        snap.status = snap.synthetic ? "雲端合成深度（驗證）" : "雲端連線"
+        // v1.74 latch 原因每幀保留在 status，不被「雲端
+        // 連線」蓋掉（舊版原因文案一幀就消失、無從分辨）。
+        snap.status = snap.synthetic ? "雲端合成深度（驗證）"
+            : snap.latchReason.map {
+                "雲端連線·JPEG（\($0)，重連重試H.264）"
+              } ?? "雲端連線"
         lastGridUptime = ProcessInfo.processInfo.systemUptime
         recvTimes.append(lastGridUptime)
         lock.unlock()
@@ -625,7 +714,13 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     private final class PendingMeta {
         var meta: [String: Any]
         var seq: UInt64
-        init(_ m: [String: Any], _ s: UInt64) { meta = m; seq = s }
+        // v1.74 編碼所屬連線：VT callback 非同步，舊連線
+        // 編碼結果/錯誤不得送進或 latch 新連線。
+        var task: URLSessionWebSocketTask?
+        init(_ m: [String: Any], _ s: UInt64,
+             task: URLSessionWebSocketTask?) {
+            meta = m; seq = s; self.task = task
+        }
     }
 
     private func makeVTSession(w: Int, h: Int) -> Bool {
@@ -704,13 +799,16 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         func release() {
             lock.lock(); submitBusy = false; lock.unlock()
         }
+        // v1.74 舊連線編碼回呼整包丟棄（不計 encodeErrors、
+        // 不 latch 新連線、不把舊幀送進新連線）。
+        guard task === pending.task else { release(); return }
         guard status == noErr, let sampleBuffer,
               let au = Self.annexB(sampleBuffer) else {
             needKeyframe = true
             encodeErrors += 1
             if encodeErrors >= 3 {
-                jpegLatch = true
-                setStatus("雲端 H.264 編碼失敗，已切 JPEG")
+                latchJPEG(reason: "編碼失敗",
+                          status: "雲端 H.264 編碼失敗，已切 JPEG（重連重試）")
             }
             release(); return
         }
@@ -793,15 +891,20 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         inFlight += 1
         t.send(.data(msg)) { [weak self] err in
             self?.queue.async {
-                guard let self else { return }
+                // v1.74 舊連線 send completion 不污染新連線：
+                // 不扣新連線 inFlight、不 cancel 新 task。
+                guard let self, self.task === t else { return }
                 self.inFlight = max(0, self.inFlight - 1)
                 if err != nil {
-                    self.task?.cancel(with: .abnormalClosure,
-                                       reason: nil)
-                    self.task = nil
+                    t.cancel(with: .abnormalClosure, reason: nil)
+                    self.setCurrentTask(nil)
                     self.inFlight = 0
                     self.ackedSeq = self.sentSeq
                     self.needKeyframe = true
+                    // v1.74 send-error 重置 latch 四欄：舊版
+                    // 不清 latch/firstH264At，重連後黏 JPEG
+                    // 或瞬間誤觸無回應 latch。
+                    self.resetH264RetryState()
                     self.reconnectAt =
                         ProcessInfo.processInfo.systemUptime + 2
                     self.setStatus("雲端斷線（本地）",
@@ -896,17 +999,26 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             if useH264, self.firstH264At > 0,
                now - self.firstH264At > 2.5,
                self.lastAckAt < self.firstH264At {
-                self.jpegLatch = true
-                self.setStatus("雲端 H.264 無回應，已切 JPEG")
+                self.latchJPEG(reason: "無回應2.5s",
+                               status: "雲端 H.264 無回應，已切 JPEG（重連重試）")
             }
             if useH264 && !self.jpegLatch {
                 // 信用窗已在 slot 前把關（v1.73，窗 12）。
                 meta["codec"] = "h264"
+                // v1.74 VT/縮放失敗不再靜默 latch：原因分開
+                // 標示（舊版 :909 無文案，黏 JPEG 無從分辨）。
                 guard self.makeVTSession(w: w, h: h),
-                      let vt = self.vtSession,
-                      let scaled = self.scaledNV12(buffer, w: w, h: h)
+                      let vt = self.vtSession else {
+                    self.latchJPEG(
+                        reason: "編碼器建立失敗",
+                        status: "雲端 H.264 編碼器建立失敗，已切 JPEG（重連重試）")
+                    release(); return
+                }
+                guard let scaled = self.scaledNV12(buffer, w: w, h: h)
                 else {
-                    self.jpegLatch = true
+                    self.latchJPEG(
+                        reason: "縮放失敗",
+                        status: "雲端 H.264 縮放失敗，已切 JPEG（重連重試）")
                     release(); return
                 }
                 if self.firstH264At == 0 { self.firstH264At = now }
@@ -918,7 +1030,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                         kVTEncodeFrameOptionKey_ForceKeyFrame: true]
                     self.needKeyframe = false
                 }
-                let pending = PendingMeta(meta, seq)
+                let pending = PendingMeta(meta, seq, task: self.task)
                 let pendingRef = Unmanaged.passRetained(pending)
                 let st = VTCompressionSessionEncodeFrame(
                     vt, imageBuffer: scaled,
@@ -933,7 +1045,11 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                     pendingRef.release()
                     self.needKeyframe = true
                     self.encodeErrors += 1
-                    if self.encodeErrors >= 3 { self.jpegLatch = true }
+                    if self.encodeErrors >= 3 {
+                        self.latchJPEG(
+                            reason: "編碼失敗",
+                            status: "雲端 H.264 編碼失敗，已切 JPEG（重連重試）")
+                    }
                     release()
                 }
                 // 成功：submitBusy 由 callback 釋放

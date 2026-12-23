@@ -198,6 +198,32 @@ final class WarningSound {
     private var player: AVAudioPlayerNode?
     private var gate = AlertRepeatGate()
     private var sessionActive = false
+    /// v1.74 setCategory 只設一次（每聲 setCategory+setActive
+    /// 同步 IPC 卡主執行緒 publish/WebBridge；Howard 實測
+    /// 不發報警聲就不卡）。media services reset 後才重設。
+    private var categoryConfigured = false
+    /// v1.74 最後一聲警告活動時刻：deactivate 改閒置釋放
+    /// （最後一聲後 9 秒），caution 間隔 1.2s/退避上限 6s、
+    /// danger 2.4s 皆 <9s，警告期間 session 不再每聲
+    /// toggle；warn 進 play 先 cancel 舊排程再重排。
+    private var lastWarnActivityAt: Date = .distantPast
+    private static let idleDeactivateSeconds: TimeInterval = 9
+    /// v1.74 tone buffer 快取：警告 6 組（caution/danger x
+    /// 左/中/右 pan）+ 暫停/恢復訊號 2 組，整組快取不再
+    /// 每聲在主執行緒逐 sample 合成。組內每段獨立 buffer
+    /// 實例（danger 雙聲同頻率不可在同一佇列排同一實例
+    /// 兩次）；跨聲重用整組（play 前 player.stop 清舊
+    /// 排程）。MainActor 保護。
+    private struct ToneKey: Hashable {
+        var frequency: Double
+        var seconds: Double
+    }
+    private struct ToneGroupKey: Hashable {
+        var tones: [ToneKey]
+        var pan: Float
+    }
+    private var toneBufferCache: [ToneGroupKey: [AVAudioPCMBuffer]] = [:]
+    private var cachedFormat: AVAudioFormat?
     /// session 類別已設定且 engine 已驗證可跑（duck 只在播放時啟用）
     private var sessionConfigured = false
     private var deactivateWork: DispatchWorkItem?
@@ -393,7 +419,8 @@ final class WarningSound {
             engineVerifiedAt = Date()
             selfHealAttempts = 0
             let signalRemaining = signalPlaybackEndsAt.timeIntervalSinceNow
-            scheduleDeactivate(after: max(0.1, signalRemaining + 0.4))
+            scheduleDeactivate(after: idleDeactivateDelay(
+                minimum: max(0.1, signalRemaining + 0.4)))
         } else {
             sessionConfigured = false
             engineVerifiedAt = nil
@@ -470,7 +497,20 @@ final class WarningSound {
         } catch { return false }
     }
 
-    /// 播放後短暫釋放 session（音樂恢復），下次播放再啟用 duck。
+    /// v1.74 閒置釋放延遲：至少 minimum，且不早於最後一聲
+    /// 警告後 idleDeactivateSeconds（prepare/recover 驗證
+    /// 啟用不可把警告期間的 session 提早釋放造成 toggle；
+    /// 無警告活動時維持原本短延遲，不無故 duck 音樂）。
+    private func idleDeactivateDelay(
+        minimum: TimeInterval) -> TimeInterval {
+        max(minimum, lastWarnActivityAt
+            .addingTimeInterval(Self.idleDeactivateSeconds)
+            .timeIntervalSinceNow)
+    }
+
+    /// 播放後釋放 session（音樂恢復），下次播放再啟用 duck。
+    /// v1.74 警告聲改閒置 9 秒才釋放（見 lastWarnActivityAt），
+    /// 暫停/恢復訊號與驗證啟用維持短延遲。
     /// P1-3：釋放失敗不假裝已釋放——保留 sessionActive 並重試
     /// 一次，duck 不可無聲地永久壓住使用者音樂。暫停/恢復訊號
     /// 還在播時延後釋放，不截斷訊號（P0-3）。
@@ -839,13 +879,23 @@ final class WarningSound {
     }
 
     private func activateSession() {
+        // v1.74 已 active 不重複 setCategory/setActive 同步
+        // IPC（閒置釋放窗內每聲都走這裡，舊版每聲完整
+        // toggle 卡主執行緒）。
+        if sessionActive { interrupted = false; return }
         let session = AVAudioSession.sharedInstance()
         do {
             // .playback：不受側邊靜音開關影響（舊 ambient/系統音
             // 會被靜音開關吃掉且無提示）。duckOthers：壓低音樂
             // 讓警告突出，stop() 釋放後自動恢復。
-            try session.setCategory(.playback, mode: .default,
-                                    options: [.duckOthers])
+            // v1.74 category 只設一次（media reset 後重設）；
+            // setCategory 成功但 setActive 失敗時下次只重試
+            // setActive。
+            if !categoryConfigured {
+                try session.setCategory(.playback, mode: .default,
+                                        options: [.duckOthers])
+                categoryConfigured = true
+            }
             try session.setActive(true)
             sessionActive = true
             duckReleaseFailed = false
@@ -1010,6 +1060,8 @@ final class WarningSound {
                 self.player = nil
                 self.engine = nil
                 self.sessionActive = false
+                // v1.74 media reset 後 category 須重設一次。
+                self.categoryConfigured = false
                 self.sessionConfigured = false
                 self.engineVerifiedAt = nil
                 self.failInFlightPlaybackIfNeeded()
@@ -1046,7 +1098,8 @@ final class WarningSound {
             selfHealAttempts = 0
             recoveryWork?.cancel(); recoveryWork = nil
             let signalRemaining = signalPlaybackEndsAt.timeIntervalSinceNow
-            scheduleDeactivate(after: max(0.1, signalRemaining + 0.4))
+            scheduleDeactivate(after: idleDeactivateDelay(
+                minimum: max(0.1, signalRemaining + 0.4)))
         } else {
             sessionConfigured = false
             engineVerifiedAt = nil
@@ -1091,7 +1144,9 @@ final class WarningSound {
         wantActive = true
         deferredStopWork?.cancel(); deferredStopWork = nil
         stopPending = false
+        // v1.74 warn 取消閒置釋放排程，播完重排 +9s。
         deactivateWork?.cancel()
+        if !isSignal { lastWarnActivityAt = Date() }
         if !sessionActive { activateSession() }
         // 任一失敗路徑都清驗證 + 釋放 duck + 通知降級（P1-3/P1-4）：
         // 不可 session 啟用失敗/engine 死掉還留著舊 isReady，
@@ -1099,13 +1154,21 @@ final class WarningSound {
         func fail() -> Bool {
             sessionConfigured = false
             engineVerifiedAt = nil
-            if sessionActive { scheduleDeactivate(after: 0.1) }
+            // v1.74 警告播放失敗也走閒置釋放：gate 0.8s 後
+            // 重試，不因 0.1s 釋放每重試 toggle 一次 session。
+            if sessionActive {
+                scheduleDeactivate(after: idleDeactivateDelay(
+                    minimum: 0.1))
+            }
             onDegradationChange?()
             return false
         }
         guard sessionActive, !interrupted else { return fail() }
-        guard let format = AVAudioFormat(standardFormatWithSampleRate: 44_100,
-                                         channels: 2) else { return fail() }
+        if cachedFormat == nil {
+            cachedFormat = AVAudioFormat(
+                standardFormatWithSampleRate: 44_100, channels: 2)
+        }
+        guard let format = cachedFormat else { return fail() }
         guard ensureEngine(), let engine, let player else { return fail() }
         sessionConfigured = true
         engineVerifiedAt = Date()
@@ -1121,12 +1184,23 @@ final class WarningSound {
         playbackSignalKind = signalKind
         let generation = playbackGeneration
         playbackWatchdogWork?.cancel(); playbackWatchdogWork = nil
+        guard let buffers = cachedToneBuffers(
+            format: format, tones: tones, pan: pan) else {
+            // 合成失敗比照排程不完整結案：作廢世代、被截斷
+            // 舊訊號回報未送達，不假送達。
+            playbackGeneration += 1
+            playbackCompletedGeneration = playbackGeneration
+            playbackSignalKind = nil
+            signalPlaybackEndsAt = .distantPast
+            if let truncatedKind {
+                setLastSignalFailureAt(.distantPast, for: truncatedKind)
+                let handler = onSignalDeliveryFailure
+                DispatchQueue.main.async { handler?(truncatedKind) }
+            }
+            return fail()
+        }
         var scheduled = 0
-        for (index, tone) in tones.enumerated() {
-            guard let buffer = Self.toneBuffer(format: format,
-                                               frequency: tone.frequency,
-                                               seconds: tone.seconds,
-                                               pan: pan) else { continue }
+        for (index, buffer) in buffers.enumerated() {
             if index == tones.count - 1 {
                 // 最後一段以 dataPlayedBack 回呼驗證真的播出：
                 // schedule 成功不等於有聲音（路由/engine 靜默
@@ -1234,7 +1308,6 @@ final class WarningSound {
         playbackWatchdogWork = watchdog
         DispatchQueue.main.asyncAfter(
             deadline: .now() + totalForWatchdog + 0.6, execute: watchdog)
-        // duck 只涵蓋播放期間：音長總和 + 0.4 秒後釋放。
         let total = tones.reduce(0) { $0 + $1.seconds }
         if isSignal {
             signalPlaybackEndsAt = Date().addingTimeInterval(total)
@@ -1245,13 +1318,47 @@ final class WarningSound {
             // 防 suspend 截斷釋放造成 duck 殘留。
             signalPlaybackEndsAt = .distantPast
         }
-        scheduleDeactivate(after: total + 0.4)
+        // v1.74 警告聲：最後一聲播完後閒置 9 秒才釋放
+        // duck（舊版 total+0.4，caution 1.2s 間隔每聲完整
+        // setCategory/setActive/engine toggle 卡主執行緒）。
+        // 暫停/恢復訊號維持 total+0.4 短釋放，不在暫停後
+        // 無故 duck 音樂 9 秒；stop/teardown 仍立即釋放。
+        if isSignal {
+            scheduleDeactivate(after: total + 0.4)
+        } else {
+            lastWarnActivityAt = Date().addingTimeInterval(total)
+            scheduleDeactivate(
+                after: total + Self.idleDeactivateSeconds)
+        }
         if let truncatedKind, truncatedKind != signalKind {
             setLastSignalFailureAt(.distantPast, for: truncatedKind)
             let handler = onSignalDeliveryFailure
             DispatchQueue.main.async { handler?(truncatedKind) }
         }
         return true
+    }
+
+    /// v1.74 tone buffer 整組快取入口（MainActor）：同
+    /// (音序,pan) 只合成一次。任一段合成失敗整組不快取
+    /// 回 nil（呼叫端 fail，不排殘段）。合成公式/增益不變。
+    private func cachedToneBuffers(
+        format: AVAudioFormat,
+        tones: [(frequency: Double, seconds: Double)],
+        pan: Float) -> [AVAudioPCMBuffer]? {
+        let key = ToneGroupKey(
+            tones: tones.map {
+                ToneKey(frequency: $0.frequency, seconds: $0.seconds)
+            }, pan: pan)
+        if let cached = toneBufferCache[key] { return cached }
+        var buffers: [AVAudioPCMBuffer] = []
+        for tone in tones {
+            guard let buffer = Self.toneBuffer(
+                format: format, frequency: tone.frequency,
+                seconds: tone.seconds, pan: pan) else { return nil }
+            buffers.append(buffer)
+        }
+        toneBufferCache[key] = buffers
+        return buffers
     }
 
     /// 立體聲單聲 buffer：基音加弱二次諧波（小喇叭較聽得見）、
