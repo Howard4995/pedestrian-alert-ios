@@ -20,7 +20,7 @@ enum WarningLevel: Int, Comparable {
 }
 
 /// BEV 與巨字共用的障礙物（對齊網頁版 state.obstacles）。
-struct Obstacle: Identifiable {
+struct Obstacle: Identifiable, Equatable { // v1.74 publish 去重比對
     var id: String
     var label: String
     var superClass: SuperClass
@@ -7962,7 +7962,12 @@ final class WarningEngine: ObservableObject {
         // fps NaN/inf/負值 fail-closed 顯示 0 並在
         // 下方 degraded 明示，不把 NaN 寫進 Published
         // 讓 UI/bridge 比較全失效。
-        fps = fpsNow.isFinite && fpsNow >= 0 ? fpsNow : 0
+        // v1.74 @Published 去重：publish 每幀無條件寫入
+        // 11 個 @Published 扇出 SwiftUI/WebBridge 重繪；
+        // 值未變不寫（state 除外：didSet 錨定幀齡，
+        // 每幀必須寫入刷新 stateAnchorUptime，不可去重）。
+        let newFps = fpsNow.isFinite && fpsNow >= 0 ? fpsNow : 0
+        if fps != newFps { fps = newFps }
         // 傾角/roll/gyro 用發布當下值，不用推論開始的快照。
         let tilt = tiltDeg
         let roll = rollDeg
@@ -8012,11 +8017,16 @@ final class WarningEngine: ObservableObject {
         // 下方全程用消毒後清單（同名遮蔽，防漏改一處
         // 又讀到 NaN 原清單）。
         let newObstacles = sanitizedObstacles
-        obstacles = newObstacles
+        if obstacles != newObstacles { obstacles = newObstacles }
         // 側牆顯示與本幀同源；nil（非 processFrame 路徑）
         // 清空，不殘留舊牆線。
-        sideWalls = newSideWalls ?? SideWallDetector.Pair()
-        lastDepthCaptureT = depthCaptureT
+        let resolvedSideWalls = newSideWalls ?? SideWallDetector.Pair()
+        if sideWalls != resolvedSideWalls {
+            sideWalls = resolvedSideWalls
+        }
+        if lastDepthCaptureT != depthCaptureT {
+            lastDepthCaptureT = depthCaptureT
+        }
         // 傾角閘門改 Geometry tiltGate（第5輪整合，含 bias
         // 與遲滯帶）：accepted 才可評估/給 clear/方向；
         // hysteresisHold 降級明示、不可 clear（幾何回 nil）；
@@ -8040,7 +8050,9 @@ final class WarningEngine: ObservableObject {
         let effectiveBlind = max(sanitizedBlind(blind),
                                  sanitizedBlind(currentBlind),
                                  sanitizedBlind(blindZoneM))
-        blindZoneM = effectiveBlind
+        if blindZoneM != effectiveBlind {
+            blindZoneM = effectiveBlind
+        }
         let gate = publishGeo.tiltGate(rawTiltDeg: tilt,
                                        wasInRange: tiltInRange)
         tiltInRange = gate != .paused
@@ -8057,10 +8069,17 @@ final class WarningEngine: ObservableObject {
                 ? "手機後仰，後鏡頭沒有朝向路面，警告暫停"
                 : effTilt < 50 ? "角度太低，請把手機立起來，警告暫停"
                 : "手機後仰太多，警告暫停"
-            degradedReasons = [reason]
-            directionBlockedReasons = [reason]
-            sideWalls = SideWallDetector.Pair()
-            warnTargetId = nil; nearestId = nil
+            if degradedReasons != [reason] {
+                degradedReasons = [reason]
+            }
+            if directionBlockedReasons != [reason] {
+                directionBlockedReasons = [reason]
+            }
+            if sideWalls != SideWallDetector.Pair() {
+                sideWalls = SideWallDetector.Pair()
+            }
+            if warnTargetId != nil { warnTargetId = nil }
+            if nearestId != nil { nearestId = nil }
             state = WarningState(level: .degraded,
                                  bannerText: "⚠ \(reason)，無法確認前方是否安全",
                                  nearestArrow: "?",
@@ -8115,8 +8134,10 @@ final class WarningEngine: ObservableObject {
             .min { ($0.dist ?? 99) < ($1.dist ?? 99) }
             ?? newObstacles.min { ($0.dist ?? 99) < ($1.dist ?? 99) }
 
-        warnTargetId = warnTarget?.id
-        nearestId = nearest?.id
+        if warnTargetId != warnTarget?.id {
+            warnTargetId = warnTarget?.id
+        }
+        if nearestId != nearest?.id { nearestId = nearest?.id }
         var degraded: [String] = []
         // 擋方向的降級（第5輪P1 degraded仍給方向）：幾何/
         // 掃描/姿態不可信時方向一律 stop；未校準亦擋方向
@@ -8531,8 +8552,12 @@ final class WarningEngine: ObservableObject {
             sub = [sub, "危險剛解除"].filter { !$0.isEmpty }
                 .joined(separator: " · ")
         }
-        degradedReasons = degraded
-        directionBlockedReasons = directionBlocked
+        if degradedReasons != degraded {
+            degradedReasons = degraded
+        }
+        if directionBlockedReasons != directionBlocked {
+            directionBlockedReasons = directionBlocked
+        }
         state = WarningState(level: level, bannerText: banner,
                              nearestArrow: arrow, nearestTitle: title,
                              nearestDistance: distance, nearestSub: sub,

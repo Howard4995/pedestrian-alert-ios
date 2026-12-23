@@ -521,7 +521,14 @@
      + 新幀淡入 + rAF 重畫。顯示層 only，警告不動。
      shift=v*age 上限0.25m，age上限400ms，淡入50ms。 */
   var cloudFrameAt = 0, cloudBaseAgeMs = 0, smoothRaf = 0;
-  var smoothLastDraw = 0;
+  /* v1.74 smooth 降 30Hz 總量上限：舊版 smooth rAF 以
+     15ms 門檻全量 drawBev ~60次/秒 + renderBody 30次/秒
+     = 60-90次/秒全量重建靜態幾何/bufferData/雙canvas
+     合成，主因卡頓。改以「距上次任一 drawBev >=33ms」
+     把關，render+smooth 合計 <=~30Hz；點雲 ego 補償/
+     淡入 30Hz 更新（雲端實收 17-22fps 本就低於此）。
+     顯示層 only，警告不動。 */
+  var lastBevDrawAt = 0;
   var jsRenderMsRing = [];
   function cloudCompMatrix(p) {
     var ageMs = cloudBaseAgeMs +
@@ -541,8 +548,7 @@
     if (smoothRaf) return;
     smoothRaf = requestAnimationFrame(function (ts) {
       smoothRaf = 0;
-      if (ts - smoothLastDraw < 15) { scheduleSmooth(); return; }
-      smoothLastDraw = ts;
+      if (ts - lastBevDrawAt < 33) { scheduleSmooth(); return; }
       if (!last || !last.isRunning || staleShown ||
           !cloudPtCache.data ||
           document.visibilityState !== "visible") return;
@@ -1281,6 +1287,7 @@
     return true;
   }
   function drawBev(p) {
+    lastBevDrawAt = performance.now();
     try { if (drawBev3D(p)) return; } catch (e) { gl3dFailed = true; }
     drawBev2D(p);
   }
