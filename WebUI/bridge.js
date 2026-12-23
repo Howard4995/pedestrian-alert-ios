@@ -169,7 +169,7 @@
       p.gyroReady === true &&
       isNum(p.fps) && p.fps >= 3 &&
       isNum(p.blindZoneM) && p.blindZoneM > 0 && p.blindZoneM <= 1.2 &&
-      isNum(p.tiltDeg) && p.tiltDeg >= 50 && p.tiltDeg <= 90 && p.tiltValid === true && isNum(p.rollDeg) && Math.abs(p.rollDeg) <= 25 && !!nativeVisiblePolygon(p,bevRangeOf(p)) && !nativeVisiblePolygon(p,bevRangeOf(p)).invalid &&
+      isNum(p.tiltDeg) && p.tiltDeg >= 50 && p.tiltDeg <= 120 && p.tiltValid === true && isNum(p.rollDeg) && Math.abs(p.rollDeg) <= 25 && !!nativeVisiblePolygon(p,bevRangeOf(p)) && !nativeVisiblePolygon(p,bevRangeOf(p)).invalid &&
       s.depthOn === true && p.depthReady === true &&
       depthFreshEffective(p) && calibrationOk(p) &&
       s.soundOn === true && p.soundReady === true &&
@@ -354,7 +354,7 @@
        橫向射線斜率。aMax=tan(hfov/2)；roll 使長邊視野混入
        橫向，bMax 以直向比例 aMax×1280/720 估（追隨原生有效
        FOV，含校準/硬體值）。係數以原生幾何掃描校準
-       （tilt 50–90/roll ±25/h 0.8–1.4/長邊 40–85）：合法列寬
+       （tilt 50–120/roll ±25/h 0.8–1.4/長邊 40–85）：合法列寬
        ≤2·coef·斜距的 0.94 倍、|lat| ≤coef·斜距的 1.24 倍，
        此處各留約 15% 餘裕；舊 schema 的 lat ±20m/dist 20m
        宣稱在此被擋（雷達 rangeM 外、視野外皆不宣稱）。 */
@@ -422,7 +422,7 @@
   function groundVisiblePolygon(p, rangeM) {
     if (!p.isRunning || !p.gateReady) return null;
     var tilt = p.tiltDeg, roll = p.rollDeg;
-    if (!(tilt >= 50 && tilt <= 90) || Math.abs(roll) > 25) return null;
+    if (!(tilt >= 50 && tilt <= 120) || Math.abs(roll) > 25) return null;
     var blind = p.blindZoneM;
     if (!(blind > 0 && blind < 90)) return null;  // 盲區未知不宣稱覆蓋
     var longEdge = p.settings && p.settings.longEdgeFovDeg;
@@ -2399,8 +2399,8 @@ drawObstacle2D(x, y, o, isTarget);
     $("idleMsg").classList.toggle("hidden", !!p.isRunning);
 
     /* P1 傾角覆蓋以原生裁決為準，不自行判定：payload 的 tiltValid 是
-       瞬時 50–90°，但原生警告閘門帶 ±2° 遲滯（48–92° 才退出、回到
-       50–90° 才恢復，另含側傾暫停）。舊寫法 !tiltValid 就蓋「警告暫停」，
+       瞬時 50–120°，但原生警告閘門帶 ±2° 遲滯（48–122° 才退出、回到
+       50–120° 才恢復，另含側傾暫停）。舊寫法 !tiltValid 就蓋「警告暫停」，
        49°/91° 遲滯帶內會與原生橫幅（偵測中）自相矛盾。改看原生
        modeLabel「警告暫停」+ gateReady，文案直接用原生 nearestSub 原因；
        舊殼缺 modeLabel 時退回「閘門已關且瞬時角度無效」——閘門開著時
@@ -2574,7 +2574,7 @@ drawObstacle2D(x, y, o, isTarget);
     st.className = "angle-state " + (!p.isRunning ? "neutral" :
       (p.gateReady ? "ok" : "bad"));
     $("angleSrc").textContent = p.isRunning ? "陀螺儀" : "—";
-    $("scaleMin").textContent = "50°"; $("scaleMax").textContent = "90°";
+    $("scaleMin").textContent = "50°"; $("scaleMax").textContent = "120°";
     /* 針位置是連續值，用 CSS 變數（CSSOM，非 style 屬性，
        CSP style-src 不擋）；顯隱用 class。 */
     $("needle").classList.toggle("needle-off", !p.isRunning);

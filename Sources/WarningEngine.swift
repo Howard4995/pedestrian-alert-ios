@@ -4387,7 +4387,7 @@ final class WarningEngine: ObservableObject {
         // 系統自身降頻造成的實際 fps 下降以實時 fps 誠實顯示。
         // 丟的是新幀不是舊幀，幀齡不受影響。
         let minInterval: TimeInterval =
-            CloudGaussianClient.shared.warningStatus().active
+            CloudGaussianClient.shared.isHealthy
             ? 1.0 / 20 : 1.0 / 30
         let uptime = ProcessInfo.processInfo.systemUptime
         if minInterval != lastDetectionInterval,
@@ -4734,12 +4734,12 @@ final class WarningEngine: ObservableObject {
                 || abs(snap.tilt - depthPose.tiltDeg) > 6
                 || abs(snap.roll - depthPose.rollDeg) > 6
         }()
-        // 雲端輔助健康（連線＋距離場 500ms 內）時本地
+        // 雲端輔助健康（連線＋距離場 1500ms 內）時本地
         // 深度停跑（Howard 指令）：模型保留載入，斷線/
-        // 無新資料逾 500ms 下一幀自動恢復排程。雲端
-        // 距離場聚類進警告（幀齡 ≤350ms），publish 誠實標示。
+        // 無新資料逾 1500ms 下一幀自動恢復排程。雲端
+        // 距離場聚類進警告（幀齡 ≤1500ms），publish 誠實標示。
         if snap.depthOn, depth.isReady,
-           !CloudGaussianClient.shared.warningStatus().active {
+           !CloudGaussianClient.shared.isHealthy {
             scheduleDepthIfDue(
                 buffer: buffer, now: captureNow,
                 scale: snap.scale,
@@ -6466,7 +6466,7 @@ final class WarningEngine: ObservableObject {
                     }
                 }
             }
-            // 有效姿態（tilt 50–90、roll ≤25）可評估比例約
+            // 有效姿態（tilt 50–120、roll ≤25）可評估比例約
             // 0.37–0.92（複算），門檻 0.20 遠高於 DepthEstimator
             // 內部 1/20 釋放閘門線，預檢通過即內部不會因幾何
             // 不可評估回假 []。
@@ -7144,7 +7144,7 @@ final class WarningEngine: ObservableObject {
             calibrationReasons.append(reason)
         }
         // v1.60 分工（Howard 確認）：本地只行人識別，雲端
-        // 高斯距離場聚類進警告決策。幀齡 ≤350ms 才注入
+        // 高斯距離場聚類進警告決策。幀齡 ≤1500ms 才注入
         // （warningObstacles 內把關）；斷線/幀齡過高回空，
         // publish 誠實標示僅本地行人警告。等級沿用
         // coldLevel（走廊 ≤1.2m danger、≤4.5m caution，
@@ -7927,7 +7927,7 @@ final class WarningEngine: ObservableObject {
             directionBlocked.append("深度輔助已關閉")
         }
         // v1.60 分工誠實標示：本地只行人，雲端未進警告
-        // （關閉/斷線/幀齡 >350ms）即障礙物未判斷，降級
+        // （關閉/斷線/幀齡 >1500ms）即障礙物未判斷，降級
         // 明示並擋閃避方向（行人聲震警告不受影響）。
         let cloudWarn = CloudGaussianClient.shared.warningStatus()
         if !cloudWarn.active {

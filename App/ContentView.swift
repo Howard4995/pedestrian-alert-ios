@@ -2925,7 +2925,7 @@ struct ContentView: View {
         if engine.isRunning, !engine.gyroFresh {
             reasons.append("陀螺儀無新資料")
         } else if engine.isRunning, !engine.tiltValid {
-            reasons.append("手機傾角不在50–90°，警告暫停")
+            reasons.append("手機傾角不在50–120°，警告暫停")
         }
         if !engine.depthOn {
             reasons.append("深度輔助已關閉")

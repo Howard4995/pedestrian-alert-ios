@@ -308,13 +308,13 @@ struct GroundGeometry {
     /// 必須靠框底裁切下限與降級提示補（見 WarningEngine）。
     static let dangerDistM: Double = 1.2
 
-    // MARK: - 單一真相常數（呼叫端共用，禁止再寫死 50/90/48/92/25/5）
+    // MARK: - 單一真相常數（呼叫端共用，禁止再寫死 50/120/48/122/25/5）
     /// 幾何接受域（有效傾角 = raw + bias）：射線 API 只在此域內回值。
-    static let acceptedTiltRangeDeg: ClosedRange<Double> = 50...90
+    static let acceptedTiltRangeDeg: ClosedRange<Double> = 50...120
     /// publish 遲滯帶：已在域內時傾角在此帶內不立刻切暫停橫幅，
-    /// 但 48–50 / 90–92 幾何仍不可評估（見 TiltGate.hysteresisHold）。
+    /// 但 48–50 / 120–122 幾何仍不可評估（見 TiltGate.hysteresisHold）。
     /// 恢復（wasInRange = false）必須回到接受域，不可在遲滯帶恢復。
-    static let tiltHysteresisRangeDeg: ClosedRange<Double> = 48...92
+    static let tiltHysteresisRangeDeg: ClosedRange<Double> = 48...122
     /// 警告閘門 roll 上限：超過暫停警告（publish 把關）。
     static let maxRollDegForWarning: Double = 25
     /// 射線數學 roll 上限：25–45° 幾何仍可算（供降級文案/盲區提示），
@@ -401,7 +401,7 @@ struct GroundGeometry {
         return Self.isTiltAccepted(effectiveTiltDeg: tilt)
     }
     /// 遲滯狀態機：wasInRange 時遲滯帶內維持 true，否則須回接受域。
-    /// 注意回 true 不代表幾何可評估——遲滯帶內（48–50/90–92）
+    /// 注意回 true 不代表幾何可評估——遲滯帶內（48–50/120–122）
     /// 射線仍回 nil，publish 必須以 tiltGate 區分、不可給 clear。
     static func nextTiltInRange(effectiveTiltDeg: Double,
                                 wasInRange: Bool) -> Bool {
