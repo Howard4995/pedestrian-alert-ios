@@ -129,12 +129,12 @@ body{ height:100dvh;
   background-image:var(--atmosphere-scenic);
   background-repeat:no-repeat;
   /* 頂部預留原生 PiP chip/pill 單列（69+44），banner 不與其重疊 */
-  padding:calc(env(safe-area-inset-top,0px) + 64px)
-          max(16px, env(safe-area-inset-right,0px))
+  padding:calc(env(safe-area-inset-top,0px) + 52px)
+          max(8px, env(safe-area-inset-right,0px))
           max(env(safe-area-inset-bottom,0px), var(--bottom-padding,0px))
-          max(16px, env(safe-area-inset-left,0px)); }
+          max(8px, env(safe-area-inset-left,0px)); }
 .wrap{ max-width:560px; height:100%; margin:0 auto; position:relative;
-  display:flex; flex-direction:column; gap:10px; }
+  display:flex; flex-direction:column; gap:6px; }
 button,input,select{ font:inherit; }
 button{ cursor:pointer; }
 button:focus-visible, input:focus-visible, summary:focus-visible{
@@ -194,10 +194,10 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
   text-overflow:ellipsis; }
 
 /* ---------- 警告橫幅：全畫面最大字，語意色只在此與最近卡 ---------- */
-.banner{ position:relative; z-index:5; flex:none; min-height:52px; max-height:110px; overflow:hidden;
+.banner{ position:relative; z-index:5; flex:none; min-height:40px; max-height:76px; overflow:hidden;
   display:none; align-items:center; justify-content:center;
-  padding:8px 16px; border-radius:var(--radius-tile); text-align:center;
-  font-size:clamp(18px,5.2vw,22px); font-weight:700; line-height:1.32;
+  padding:6px 12px; border-radius:var(--radius-tile); text-align:center;
+  font-size:clamp(16px,4.6vw,20px); font-weight:700; line-height:1.32;
   overflow-wrap:anywhere; pointer-events:none;
   color:var(--caution-ink); background:var(--caution-bg);
   border:1.5px solid var(--rim);
@@ -280,7 +280,7 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
    先縮 BEV、永不把控制列（停止鈕）擠出畫面。近區/ego
    在 canvas 底部（ego 距底 30px），原生狀態條入流後
    不再疊住此區。 */
-.bev-wrap{ flex:1 1 auto; min-height:min(300px,36dvh); position:relative;
+.bev-wrap{ flex:1 1 auto; min-height:min(380px,46dvh); position:relative;
   border-radius:var(--radius-hero); border:1px solid var(--rim);
   box-shadow:var(--shadow-panel); overflow:hidden; background:var(--bev-bg); }
 .bev-wrap canvas.bev{ position:absolute; inset:0; width:100%; height:100%;
@@ -385,7 +385,7 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
   color:var(--ink); white-space:nowrap; overflow:hidden;
   text-overflow:ellipsis;
   font-variant-numeric:tabular-nums; }
-.nearest-line1{ font-size:clamp(24px,7vw,34px); }
+.nearest-line1{ font-size:clamp(20px,6vw,28px); }
 .nearest-line2{ font-size:clamp(22px,6.4vw,31px); }
 /* 巨字自適應縮字階梯（JS 以 class 切換，勿改字級） */
 .nearest-line1.fit-34{font-size:34px}.nearest-line1.fit-32{font-size:32px}
@@ -473,11 +473,11 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
   border-color:var(--rim); color:var(--ink-on-glow); }
 .btn.stop{ flex:1; color:var(--danger-ink);
   border-color:var(--danger-border); background:var(--danger-bg); }
-.btn.toggle-main{ flex:1.7; height:60px;
+.btn.toggle-main{ flex:1.7; height:52px;
   font-size:clamp(17px,5.4vw,20px); }
 .btn.toggle-main.running{ background:var(--danger-bg);
   border-color:var(--danger-border); color:var(--danger-ink); }
-.btn.side{ flex:1; height:60px; font-size:clamp(13px,3.8vw,15px); }
+.btn.side{ flex:1; height:52px; font-size:clamp(13px,3.8vw,15px); }
 #btnMute{ flex:1.25; }
 .btn.side.muted{ border-color:var(--caution-border);
   color:var(--caution-ink); background:var(--caution-bg); }
@@ -728,7 +728,7 @@ summary{ cursor:pointer; min-height:48px; display:flex; align-items:center;
   line-height:1.3; color:var(--ink-2); }
 .hero .nearest-card{ background:transparent; border-color:transparent;
   box-shadow:none; border-radius:var(--radius-tile);
-  padding:8px; margin:0 -8px;
+  padding:4px 8px; margin:0 -8px;
   backdrop-filter:none; -webkit-backdrop-filter:none; }
 .hero .nearest-card.level-danger{ background:var(--danger-bg);
   border-color:var(--danger-border); }

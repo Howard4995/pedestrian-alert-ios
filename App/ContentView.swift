@@ -3066,7 +3066,7 @@ struct ContentView: View {
                     nativeStatusStripCard
                 }
                 .frame(maxHeight: verticalSizeClass == .compact
-                       ? 80 : 128)
+                       ? 64 : 72)
                 .scrollBounceBehavior(.basedOnSize)
             }
             .accessibilityElement(children: .ignore)
@@ -3078,7 +3078,7 @@ struct ContentView: View {
                     nativeStatusStripCard
                 }
                 .frame(maxHeight: verticalSizeClass == .compact
-                       ? 104 : 160)
+                       ? 88 : 112)
                 .scrollBounceBehavior(.basedOnSize)
             }
             .accessibilityElement(children: .contain)
@@ -3090,8 +3090,8 @@ struct ContentView: View {
         content()
             .frame(maxWidth: .infinity)
             .padding(.horizontal, 16)
-            .padding(.top, 8)
-            .padding(.bottom, 8)
+            .padding(.top, 4)
+            .padding(.bottom, 4)
     }
 
     /// 偵測中狀態條 VO：降級文案 + PiP 失敗結果（單一真相
