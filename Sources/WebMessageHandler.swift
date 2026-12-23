@@ -113,7 +113,6 @@ final class WebMessageHandler: NSObject, WKScriptMessageHandler {
     static let knownSettingKeys: Set<String> = [
         "phoneHeightM", "longEdgeFovDeg", "depthScale", "walkSpeed",
         "previewOn", "soundOn", "vibrationOn", "depthOn", "cloudFpsTarget",
-        "cloudSendScale",
     ]
     /// 控制事件最小間隔（JS 端已有 pending 鎖，這是原生第二道防連按/灌爆）。
     private var lastControlAt: [String: Date] = [:]
@@ -388,11 +387,6 @@ final class WebMessageHandler: NSObject, WKScriptMessageHandler {
         if let v = Self.numberValue(values["cloudFpsTarget"]) {
             CloudGaussianClient.shared.targetFps =
                 Self.clamp(v, 10, 30)
-        }
-        // v1.76 雲端送圖 scale（預設 0.75 = 540x960）
-        if let v = Self.numberValue(values["cloudSendScale"]) {
-            CloudGaussianClient.shared.sendScale =
-                Self.clamp(v, 0.4, 1.0)
         }
     }
 

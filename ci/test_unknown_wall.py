@@ -677,7 +677,7 @@ class SourceContractTest(unittest.TestCase):
             self.assertIn(needle, pip)
         js = (ROOT / "WebUI/bridge.js").read_text()
         self.assertIn("function thinBoxDims(o)", js)
-        self.assertIn("eye = [0, 5.0, 2.8]", js)
+        self.assertIn("eye = [0, 3.6, 3.2]", js)
         self.assertIn("speedChip", js)
         self.assertNotIn("g.cube(", js)
 

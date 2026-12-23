@@ -86,11 +86,11 @@
   var lastTiltHtml = null, lastFpsChipHtml = "";
 
   /* ---------- BEV 鳥瞰圖（移植網頁版 drawBev，資料來自原生） ---------- */
-  var BEV_RANGE = 5;
-  /* 雷達顯示範圍 5m（Howard 2026-12-23，不要 10m 視角）：
-     原生 payload rangeM 與此對齊；舊殼仍送 6 時熱更新 JS
-     封頂 5，5m 外（含雲端柵格 5–10m）一律裁切不顯示，
-     近距比例放大。警告/綠燈判定距離不隨顯示範圍縮小。 */
+  var BEV_RANGE = 8;
+  /* 雷達顯示範圍 8m（Howard 2026-12-23 晚，5m->8m 都顯示）：
+     原生 payload rangeM 與此對齊；舊殼送 5 時 min 封頂 5，
+     8m 外（含雲端柵格 8–10m）裁切不顯示。警告/綠燈判定
+     距離不隨顯示範圍改變（雲端警告仍掃 <=5m，門檻不變）。 */
   function bevRangeOf(p) {
     var raw = (p.bev && isNum(p.bev.rangeM)) ? p.bev.rangeM : BEV_RANGE;
     return Math.min(raw, BEV_RANGE);
@@ -363,9 +363,9 @@
     var sinRoll = Math.sin(p.rollDeg * Math.PI / 180);
     var coef = Math.sqrt(aMax * aMax + bMax * bMax * sinRoll * sinRoll);
     var rows = poly.length / 2, prevDist = null;
-    /* 顯示範圍 5m：舊殼多邊形掃到 6m 時驗證照舊全列，
-       回傳環裁切到 rangeM 內（子集宣稱，不擴大覆蓋）；
-       超出舊上限 6m 仍整區不宣稱。 */
+    /* 顯示範圍 8m：多邊形驗證全列，回傳環裁切到
+       rangeM 內（子集宣稱，不擴大覆蓋）；超出
+       max(rangeM,6)m 上限仍整區不宣稱。 */
     var clipLeft = [], clipRight = [];
     var nearD = null, nearLeft = null, nearRight = null;
     for (var i = 0; i < rows; i++) {
@@ -786,14 +786,16 @@
     var rangeM = bevRangeOf(p);
     var corridorHalf = corridorHalfOf(p);  // 總寬 60cm 藍帶
     var ds = displayState(p);
-    /* 相機：自己後上方，俯視前方 5m 3D 空間（Howard：
-       視角 5M 不要 10M）。v1.60 空間比例校正：眼高
-       5.0->4.2、後退 2.8->3.2、fov 55->52，地面距離
-       在畫面展開更均勻（0m 約 71% 高、5m 約 24%），
+    /* 相機：自己後上方，俯視前方 8m 3D 空間（Howard
+       2026-12-23：雷達 8m、眼高 3.6）。眼高 4.2->3.6
+       （研究：3.6 約成人身高 2.1 倍，人物/點雲高度不
+       壓扁）；8m 取景 center -1.6->-2.4、fov 52->50，
+       地面 0m 約 80% 高、8m 約 21%、8m 人物頭頂約 4%
+       入框，0-1.2m 近區間距約 17.7% 優於舊 16.5%。
        近大遠小由真透視投影決定，障礙/點雲/網格同源。 */
-    var eye = [0, 4.2, 3.2], center = [0, 0, -1.6];
+    var eye = [0, 3.6, 3.2], center = [0, 0, -2.4];
     var mvp = matMul(
-      matPerspective(52 * Math.PI / 180, w / Math.max(1, h), 0.1, 60),
+      matPerspective(50 * Math.PI / 180, w / Math.max(1, h), 0.1, 60),
       matLookAt(eye, center, [0, 1, 0]));
     function project(x, y, z) {
       var cx = mvp[0]*x + mvp[4]*y + mvp[8]*z + mvp[12];
@@ -827,30 +829,41 @@
               [vis.right[0].lat,0.02,-vis.right[0].dist],
               rgba("#E8D9B0", 0.85));
     }
+    /* 覆蓋上限：可見多邊形實際掃到的最遠列；走廊/格線/
+       距離圈只畫到覆蓋內，不在未覆蓋暗區暗示覆蓋（8m
+       遠列幾何算不出時 ring 截斷，此處跟著截）。 */
+    var coverM = rangeM;
+    if (ring) {
+      coverM = 0;
+      ring.forEach(function (pt) {
+        if (pt[1] > coverM) coverM = pt[1];
+      });
+      coverM = Math.min(coverM, rangeM);
+    }
     /* 通道帶 */
     if (ring) g.quad([-corridorHalf,0.025,0],[corridorHalf,0.025,0],
-      [corridorHalf,0.025,-rangeM],[-corridorHalf,0.025,-rangeM],
+      [corridorHalf,0.025,-coverM],[-corridorHalf,0.025,-coverM],
       rgba("#9CC4E8", 0.55));
     /* 地面比例網格（v1.60）：0.5m 交替色帶 + 縱線每
        0.5m（x -2..2）+ 橫線每 0.5m，1m 主線加深。
        距離一眼可讀：數格子即公尺，不靠猜透視。 */
     if (ring) {
-      for (var bd = 0; bd < rangeM; bd += 0.5) {
+      for (var bd = 0; bd < coverM; bd += 0.5) {
         if (Math.round(bd * 2) % 2 === 0) continue;
         g.quad([-2.5, 0.028, -bd], [2.5, 0.028, -bd],
-               [2.5, 0.028, -Math.min(rangeM, bd + 0.5)],
-               [-2.5, 0.028, -Math.min(rangeM, bd + 0.5)],
+               [2.5, 0.028, -Math.min(coverM, bd + 0.5)],
+               [-2.5, 0.028, -Math.min(coverM, bd + 0.5)],
                rgba("#C9D4DE", 0.35));
       }
       for (var gx = -2; gx <= 2.001; gx += 0.5) {
         var majorX = Math.abs(gx % 1) < 0.01;
         lines.quad([gx - 0.008, 0.032, 0], [gx + 0.008, 0.032, 0],
-                   [gx + 0.008, 0.032, -rangeM],
-                   [gx - 0.008, 0.032, -rangeM],
+                   [gx + 0.008, 0.032, -coverM],
+                   [gx - 0.008, 0.032, -coverM],
                    rgba(majorX ? "#7E8FA0" : "#A9B8C6",
                         majorX ? 0.75 : 0.45));
       }
-      for (var gd = 0.5; gd <= rangeM + 0.001; gd += 0.5) {
+      for (var gd = 0.5; gd <= coverM + 0.001; gd += 0.5) {
         var majorD = Math.abs(gd % 1) < 0.01;
         lines.quad([-2.5, 0.032, -gd - 0.008],
                    [2.5, 0.032, -gd - 0.008],
@@ -860,9 +873,9 @@
                         majorD ? 0.9 : 0.45));
       }
     }
-    /* 距離圈 1–5m：3D 地面圓弧線（5m 範圍逐米精細） */
-    [1, 2, 3, 4, 5].forEach(function (d) {
-      if (d > rangeM || !ring) return;
+    /* 距離圈 1–8m：3D 地面圓弧線（逐米） */
+    [1, 2, 3, 4, 5, 6, 7, 8].forEach(function (d) {
+      if (d > coverM || !ring) return;
       var prev = null;
       for (var a = -70; a <= 70; a += 5) {
         var rad = a * Math.PI / 180;
@@ -926,8 +939,13 @@
               (gh * cell - rangeM) / cell - 0.5));
             var rHi = Math.min(gh - 1, Math.floor(
               (gh * cell - 0.15) / cell - 0.5));
-            var occupied = 0;
+            /* v1.77 8m：keepMod 只以 <=5m 近區佔據計，
+               5-8m 遠區另 x3 抽稀，近距點雲密度不被
+               遠區稀釋；9000 點上限不放大（保效能），
+               近而遠寫入觸頂先截遠處。 */
+            var occupied = 0, yMax0 = gh * cell;
             for (var r0 = rLo; r0 <= rHi; r0++) {
+              if (yMax0 - (r0 + 0.5) * cell > 5) continue;
               var base0 = r0 * gw;
               for (var c0 = 0; c0 < gw; c0++)
                 if (bin.charCodeAt(base0 + c0)) occupied++;
@@ -941,16 +959,17 @@
             for (var r = rHi; r >= rLo; r--) {
               var distC = yMax - (r + 0.5) * cell;
               var fade = Math.max(0.5,
-                Math.min(1, 1.18 - distC / 11));
+                Math.min(1, 1.18 - distC / 13));
               var aFade = Math.max(0.5,
-                Math.min(1, 1.15 - distC / 12));
+                Math.min(1, 1.15 - distC / 14));
               var alphaK = 0.78 * aFade, alphaU = 0.34 * aFade;
               var size = sizeBase + 0.035 * Math.exp(-distC / 1.5);
               var rowBase = r * gw, r3 = r * 3;
               for (var c = 0; c < gw; c++) {
                 var idx = rowBase + c;
                 if (!bin.charCodeAt(idx)) continue;
-                if (keepMod > 1 && ((r3 + c) % keepMod)) continue;
+                var mod = distC > 5 ? keepMod * 3 : keepMod;
+                if (mod > 1 && ((r3 + c) % mod)) continue;
                 var hCode = hbin ? hbin.charCodeAt(idx) : 0;
                 var lo = hCode * 28;
                 var cr = heightLUT[lo] * fade;
@@ -1172,14 +1191,15 @@
       ctx.fillRect(w - lw - 6, 8, lw, 20);
       ctx.fillStyle = "rgba(60,70,80,.95)";
       ctx.fillText(legend, w - lw, 18.5);
-      if (ring) [1, 2, 3, 4, 5].forEach(function (d) {
-        if (d > rangeM) return;
+      if (ring) [1, 2, 3, 4, 5, 6, 7, 8].forEach(function (d) {
+        if (d > coverM) return;
         /* 距離標示左右兩側 + 白描邊，任何位置一眼對照
            網格/距離圈讀出公尺（v1.60 空間比例） */
         [-1.15, 1.15].forEach(function (lx) {
           var pt = project(lx, 0, -d);
           if (!pt) return;
-          ctx.font = "700 13px 'PingFang TC',sans-serif";
+          ctx.font = "700 " + (d > 5 ? 11 : 13) +
+            "px 'PingFang TC',sans-serif";
           ctx.textAlign = "center";
           ctx.lineWidth = 3;
           ctx.strokeStyle = "rgba(255,255,255,.9)";
@@ -1376,7 +1396,7 @@
       ctx.lineTo(egoX + lat * scale, egoY - R); ctx.stroke();
     });
     ctx.setLineDash([]);
-    [1, 2, 3, 4, 5].forEach(function (d) {
+    [1, 2, 3, 4, 5, 6, 7, 8].forEach(function (d) {
       if (d > rangeM) return;
       ctx.strokeStyle = "rgba(80,95,110,.70)"; ctx.lineWidth = 1.4;
       ctx.beginPath(); ctx.arc(egoX, egoY, d * scale, Math.PI, 2 * Math.PI);
@@ -1387,9 +1407,19 @@
       ctx.fillStyle = "rgba(50,62,74,.95)";
       ctx.font = "12px 'PingFang TC',sans-serif";
       ctx.textAlign = "left"; ctx.textBaseline = "middle";
-      if (visPoly) [1, 2, 3, 4, 5].forEach(function (d) {
-        if (d <= rangeM) ctx.fillText(d + "m", egoX + 6, egoY - d * scale);
-      });
+      if (visPoly) {
+        var cover2 = 0;
+        if (vis && vis.ring) vis.ring.forEach(function (pt) {
+          if (pt[1] > cover2) cover2 = pt[1];
+        });
+        else if (vis && vis.left) vis.left.forEach(function (pt) {
+          if (pt.dist > cover2) cover2 = pt.dist;
+        });
+        [1, 2, 3, 4, 5, 6, 7, 8].forEach(function (d) {
+          if (d <= Math.min(rangeM, cover2))
+            ctx.fillText(d + "m", egoX + 6, egoY - d * scale);
+        });
+      }
       /* 圖例：亮/黃/暗語意誠實標示，保守估計不冒充精確覆蓋 */
       ctx.font = "11px 'PingFang TC',sans-serif";
       ctx.fillStyle = "rgba(255,255,255,.78)";
@@ -1596,22 +1626,10 @@ drawObstacle2D(x, y, o, isTarget);
   }
 
   /* ---------- 設定控制項 ---------- */
-  /* v1.76 雲端送圖 scale 檔位（720x1280 換算尺寸） */
-  var cloudScales = [0.533, 0.667, 0.75, 0.875, 1.0];
-  var cloudScaleSizes = ["384×682", "480×854", "540×960",
-    "630×1120", "720×1280"];
-  function cloudScaleIdx(v) {
-    var best = 2, bd = 1e9;
-    cloudScales.forEach(function (s, i) {
-      var d = Math.abs(s - v); if (d < bd) { bd = d; best = i; }
-    });
-    return best;
-  }
   var settingEls = [
     ["heightNum", "phoneHeightM", "num"], ["heightSlider", "phoneHeightM", "num"],
     ["fovSlider", "longEdgeFovDeg", "num"], ["depthScaleNum", "depthScale", "num"],
     ["walkSlider", "walkSpeed", "num"], ["cloudFpsSlider", "cloudFpsTarget", "num"],
-    ["cloudScaleSlider", "cloudSendScale", "num"],
     ["soundToggle", "soundOn", "bool"], ["vibToggle", "vibrationOn", "bool"],
     ["depthToggle", "depthOn", "bool"], ["previewToggle", "previewOn", "bool"]
   ];
@@ -1658,17 +1676,6 @@ drawObstacle2D(x, y, o, isTarget);
       shown("heightNum", p.settings.phoneHeightM));
     $("fovVal").textContent = Math.round(fovShown) + "°";
     $("walkVal").textContent = walkShown.toFixed(1) + " 公尺/秒";
-    var csEl = $("cloudScaleVal");
-    if (csEl) {
-      var csSlider = $("cloudScaleSlider");
-      var csIdx = cloudScaleIdx(
-        (csSlider && document.activeElement === csSlider)
-          ? parseFloat(csSlider.value)
-          : (isNum(p.settings.cloudSendScale)
-              ? p.settings.cloudSendScale : 0.75));
-      csEl.textContent = cloudScaleSizes[
-        Math.min(4, Math.max(0, csIdx))];
-    }
     var cfEl = $("cloudFpsVal");
     if (cfEl) cfEl.textContent = Math.round(shown("cloudFpsSlider",
       isNum(p.settings.cloudFpsTarget) ? p.settings.cloudFpsTarget : 30)) + " fps";
@@ -1743,12 +1750,6 @@ drawObstacle2D(x, y, o, isTarget);
          （確認/離開欄位）送，滑桿 input 照常即時合併送。 */
       if (!commit && el.type === "number") return;
       var value = row[2] === "bool" ? el.checked : parseFloat(el.value);
-      if (row[1] === "cloudSendScale") {
-        if (!isFinite(value)) return;
-        /* 檔位吸附：0.533/0.667/0.75/0.875/1.0 */
-        value = cloudScales[cloudScaleIdx(value)];
-        el.value = value;
-      }
       if (row[2] === "num" && !isFinite(value)) return;
       if (row[2] === "num" && commit) {
         /* 超出欄位範圍的輸入當場夾回並顯示，不留假值等原生修正 */
@@ -2161,8 +2162,6 @@ drawObstacle2D(x, y, o, isTarget);
         !isNum(s.walkSpeed) || s.walkSpeed < 0.6 || s.walkSpeed > 2.2) return false;
     if ("cloudFpsTarget" in s && (!isNum(s.cloudFpsTarget) ||
         s.cloudFpsTarget < 10 || s.cloudFpsTarget > 30)) return false;
-    if ("cloudSendScale" in s && (!isNum(s.cloudSendScale) ||
-        s.cloudSendScale < 0.4 || s.cloudSendScale > 1.0)) return false;
     if (!isBool(s.soundOn) || !isBool(s.vibrationOn) || !isBool(s.depthOn) ||
         !isBool(s.previewOn)) return false;
     if (!Array.isArray(p.obstacles) || p.obstacles.length > 64) return false;

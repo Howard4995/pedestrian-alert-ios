@@ -126,11 +126,6 @@
       <div class="hint">雲端高斯送幀目標，預設 30。此值經網頁熱更新調整，不用重簽 App。</div>
     </div>
     <div class="field form-row">
-      <label for="cloudScaleSlider">雲端送圖解析度<span class="mono" id="cloudScaleVal">540×960</span></label>
-      <input type="range" id="cloudScaleSlider" min="0.4" max="1" step="0.001" value="0.75" aria-label="雲端送圖解析度">
-      <div class="hint">送往雲端深度模型的影像尺寸，預設 540×960（深度處理長邊 644）。調高更細但上行碼率與幀齡增加；384×682 為舊版尺寸。</div>
-    </div>
-    <div class="field form-row">
       <label for="walkSlider">步行速度<span class="mono" id="walkVal">1.4 公尺/秒</span></label>
       <input type="range" id="walkSlider" min="0.6" max="2.2" step="0.1" value="1.4" aria-label="步行速度">
       <div class="hint">一般步行約 1.2–1.5 公尺/秒。此設定參與警告計算：圖齡/漏偵測外推、接近速率先驗與目標排序都用它，請填你的實際步速。警告秒數另依追蹤實測接近速度估算。</div>

@@ -77,7 +77,7 @@ import Foundation
 struct WebUIPayload: Encodable {
     /// BEV 鳥瞰圖參數（rangeM/corridorHalfM 對齊 bridge.js 與 ContentView）。
     struct BEV: Encodable {
-        var rangeM: Double = 5.0
+        var rangeM: Double = 8.0
         var corridorHalfM: Double = GroundGeometry.corridorHalfWidthM
         var hfovDeg: Double
         var blindZoneM: Double
@@ -113,7 +113,6 @@ struct WebUIPayload: Encodable {
         var vibrationOn: Bool
         var depthOn: Bool
         var cloudFpsTarget: Double = 30
-        var cloudSendScale: Double = 0.75
     }
     struct ObstacleDTO: Encodable {
         var id: String
@@ -561,8 +560,8 @@ extension WarningEngine {
             var left: [[Double]] = []
             var right: [[Double]] = []
             var d = 0.2
-            while d <= 5.0 + 0.001 {
-                let dist = min(d, 5.0)
+            while d <= 8.0 + 0.001 {
+                let dist = min(d, 8.0)
                 guard let range = geo.visibleLatRangeM(
                     atForwardM: dist, tiltDeg: tiltDeg,
                     rollDeg: rollDeg) else {
@@ -665,8 +664,7 @@ extension WarningEngine {
                             walkSpeed: clampFin(walkSpeed, 0.6, 2.2, 2),
                             previewOn: previewOn, soundOn: soundOn,
                             vibrationOn: vibrationOn, depthOn: depthOn,
-                            cloudFpsTarget: CloudGaussianClient.shared.targetFps,
-                            cloudSendScale: CloudGaussianClient.shared.sendScale),
+                            cloudFpsTarget: CloudGaussianClient.shared.targetFps),
             bev: .init(corridorHalfM: GroundGeometry.corridorHalfWidthM,
                        hfovDeg: clampFin(hfovDeg, 10, 180, 1),
                        blindZoneM: clampFin(blindZoneM, 0, 99, 2),
