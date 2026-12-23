@@ -544,12 +544,12 @@ canvas.bev{ flex:1 1 auto; min-height:0; width:100%; display:block;
 .anglebar{ flex:none; position:relative; height:20px;
   border-radius:var(--radius-ribbon); background:var(--well);
   overflow:hidden; margin-top:8px; }
-.anglebar .zone-ok{ position:absolute; top:0; bottom:0; left:50%; width:40%;
+.anglebar .zone-ok{ position:absolute; top:0; bottom:0; left:38.5%; width:53.8%;
   background:var(--ok-bg);
   border-left:1px solid var(--ok-border);
   border-right:1px solid var(--ok-border); }
 .anglebar .zone-best{ position:absolute; top:0; bottom:0;
-  left:58%; width:8%; background:rgba(63,125,88,.32); }
+  left:44.6%; width:6.2%; background:rgba(63,125,88,.32); }
 .anglebar .needle{ position:absolute; top:2px; bottom:2px; width:5px;
   margin-left:-2.5px; left:var(--needle-left,65%);
   background:var(--amber); border-radius:var(--radius-full);
@@ -561,8 +561,8 @@ canvas.bev{ flex:1 1 auto; min-height:0; width:100%; display:block;
   font-variant-numeric:tabular-nums; }
 .angle-scale span{ position:absolute; top:0; white-space:nowrap; }
 .angle-scale .s0{ left:0; }
-.angle-scale #scaleMin{ left:50%; transform:translateX(-50%); }
-.angle-scale #scaleMax{ left:90%; transform:translateX(-50%); }
+.angle-scale #scaleMin{ left:38.5%; transform:translateX(-50%); }
+.angle-scale #scaleMax{ left:92.3%; transform:translateX(-50%); }
 .angle-scale .oklbl{ color:var(--ok-ink); }
 .angle-hint{ flex:none; margin-top:auto; padding-top:6px; font-size:13px;
   color:var(--ink-2); line-height:1.45; }

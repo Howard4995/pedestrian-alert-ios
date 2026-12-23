@@ -87,15 +87,16 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     }
 
     /// 雲端健康：已開啟、已連線、且最近一張距離場
-    /// 在 500ms 內到達。本地深度停跑只認這個狀態；
-    /// 斷線/無新資料超過 500ms 即不健康，本地深度
+    /// 在 1500ms 內到達（Howard 定案）。本地深度停跑只認這個狀態；
+    /// 斷線/無新資料超過 1500ms 即不健康，本地深度
     /// 下一幀自動恢復（不補幀、不假裝雲端還在）。
     var isHealthy: Bool {
         guard enabled else { return false }
         lock.lock(); defer { lock.unlock() }
-        return snap.connected
+        return snap.connected && warnGrid != nil
+            && !snap.synthetic
             && ProcessInfo.processInfo.systemUptime
-                - lastGridUptime <= 0.5
+                - lastGridUptime <= 1.5
     }
 
     /// 雲端障礙（距離場聚類結果）：dist=最近緣前向公尺，
@@ -107,13 +108,13 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         var cellCount: Int
     }
 
-    /// 警告幀齡門檻：>350ms 距離場不進警告（步行 1.4m/s
+    /// 警告幀齡門檻：>1500ms（Howard 定案，雲端往返延遲） 距離場不進警告（步行 1.4m/s
     /// 已移動約 0.5m，舊位置不可當現在）。顯示層 stale
     /// 門檻 800ms 不變，兩者分開誠實標示。
-    static let warningMaxAgeMs = 350
+    static let warningMaxAgeMs = 1500
 
     /// 雲端警告狀態：active=已開啟、連線、且最新距離場
-    /// 幀齡 ≤350ms。publish 降級文案與 processFrame 注入
+    /// 幀齡 ≤1500ms。publish 降級文案與 processFrame 注入
     /// 障礙共用此判定，不各算各的。
     func warningStatus() -> (enabled: Bool, active: Bool,
                               ageMs: Int?) {
@@ -483,7 +484,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                 "seq": seq,
                 "capture_pts_ms": captureMs,
                 // 統一 tilt=光軸俯角（伺服器定義）
-                "tilt_deg": min(90, max(0, 90 - appTiltDeg)),
+                "tilt_deg": min(90, max(-30, 90 - appTiltDeg)),
                 "phone_height_m": phoneHeightM,
                 // 方形像素+等比縮放，fx=fy；分開送讓伺服器
                 // 對 squash 後深度圖以 fx*(dw/w)、fy*(dh/h)
