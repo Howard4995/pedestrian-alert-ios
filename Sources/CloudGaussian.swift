@@ -428,6 +428,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     /// 無 speed 不做前進補償，不假造）。
     func submit(buffer: CVPixelBuffer, appTiltDeg: Double,
                 phoneHeightM: Double, focalPx: Double,
+                fovDeg: Double? = nil, fovSource: String? = nil,
                 headingDeg: Double? = nil,
                 speedMps: Double? = nil) {
         guard enabled else { return }
@@ -502,6 +503,16 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             }
             if let speedMps, speedMps.isFinite {
                 meta["speed_mps"] = min(max(speedMps, 0), 6)
+            }
+            // v1.68：meta 帶有效 FOV 與來源（hardware/
+            // calibration/setting），伺服器 log 記錄，對比
+            // DA3/DepthPro2/Metric3D 時確認三者同一焦距。
+            // optional 寫入：缺席即舊版 App，伺服器可區分。
+            if let fovDeg, fovDeg.isFinite {
+                meta["fov_deg"] = fovDeg
+            }
+            if let fovSource {
+                meta["fov_source"] = fovSource
             }
             guard let metaData = try? JSONSerialization.data(
                     withJSONObject: meta) else {

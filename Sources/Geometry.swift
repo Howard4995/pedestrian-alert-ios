@@ -165,6 +165,16 @@ struct GeometryConfig {
            hw.isFinite, (30...100).contains(hw) { return hw }
         return usableCalibration?.longEdgeFovDeg ?? longEdgeFovDeg
     }
+    /// effectiveLongEdgeFovDeg 實際來源（雲端 meta fov_source
+    /// 與降級文案用）：判定順序必須與 effectiveLongEdgeFovDeg
+    /// 完全一致，標籤不可脫離計算來源（舊 P0 同型錯誤）。
+    /// 不可用 effectiveFOVKnowledge 代替：它在無硬體時把
+    /// 校準降回 .assumed，但 effective FOV 仍用了校準值。
+    var effectiveFovSource: String {
+        if hasHardwareFov { return "hardware" }
+        if usableCalibration != nil { return "calibration" }
+        return "setting"
+    }
     /// usableCalibration 的 FOV 與硬體 FOV 差（度，絕對值）；
     /// 無可用紀錄或無硬體值回 nil。> fovMismatchToleranceDeg
     /// （2°）即降級：焦距雖以硬體值算，bias 卻是在校準

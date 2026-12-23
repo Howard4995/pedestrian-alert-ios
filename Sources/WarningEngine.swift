@@ -4665,19 +4665,39 @@ final class WarningEngine: ObservableObject {
                     - cloudSpeedUptime <= 4.0)
                 ? cloudSpeedMps : nil
             motionLock.unlock()
-            let bh = Double(CVPixelBufferGetHeight(buffer))
-            let fov = UserDefaults.standard.double(
-                forKey: "longEdgeFovDeg")
-            let focal = (bh / 2) / tan(
-                (fov > 10 ? fov : 60) * Double.pi / 360)
-            CloudGaussianClient.shared.submit(
-                buffer: buffer,
-                appTiltDeg: cloudTilt.isFinite ? cloudTilt : 60,
-                phoneHeightM: UserDefaults.standard.object(
-                    forKey: "phoneHeightM") as? Double ?? 1.10,
-                focalPx: focal,
-                headingDeg: cloudYaw,
-                speedMps: cloudSpeed)
+            // v1.68 焦距修復（Howard）：雲端 focal 改用與本地
+            // 幾何相同的有效 FOV（硬體優先、校準其次、設定
+            // 最後），不再直讀 UserDefaults 設定值——舊版設定
+            // 停在 60° 而硬體 70° 時雲端距離整體偏遠約 21%。
+            // handleFrame 為 nonisolated，用設定快照組
+            // GeometryConfig（同 processFrame 本地路徑）；
+            // phoneHeightM 同批改快照，不再直讀 UserDefaults。
+            // 設定無效不送幀（fail-closed，寧缺勿錯距）；
+            // 硬體未知時 source=calibration/setting，publish
+            // 既有 fovUnknown 降級擋方向覆蓋雲端警告路徑。
+            let snap = currentSettingsSnapshot()
+            let cfg = GeometryConfig(
+                phoneHeightM: snap.height,
+                longEdgeFovDeg: snap.fov,
+                tiltBiasDeg: snap.tiltBias,
+                calibrated: snap.geometryCalibrated,
+                calibration: snap.calibration,
+                fovKnowledge: snap.fovKnowledge,
+                hardwareLongEdgeFovDeg: snap.hardwareFov)
+            if cfg.isValid {
+                let bh = Double(CVPixelBufferGetHeight(buffer))
+                let fov = cfg.effectiveLongEdgeFovDeg
+                let focal = (bh / 2) / tan(fov * Double.pi / 360)
+                CloudGaussianClient.shared.submit(
+                    buffer: buffer,
+                    appTiltDeg: cloudTilt.isFinite ? cloudTilt : 60,
+                    phoneHeightM: snap.height,
+                    focalPx: focal,
+                    fovDeg: fov,
+                    fovSource: cfg.effectiveFovSource,
+                    headingDeg: cloudYaw,
+                    speedMps: cloudSpeed)
+            }
         }
         let stamp = FrameStamp(
             ptsSeconds: ptsSec,
@@ -8370,9 +8390,13 @@ final class WarningEngine: ObservableObject {
         // 硬體 FOV 組合未驗證，降級擋方向需重校。硬體值
         // 未知時才退回設定值 fallback（未驗證），降級擋方向
         // 不可當相符給綠。
+        // v1.68：硬體 FOV 落在幾何有效域 30…100 外（如
+        // 超廣角 >100）時 effective FOV 靜默退回校準/設定
+        // 值，必須同 unknown 降級擋方向，不可無標示用錯距。
         let fovUnknown = fovStatusUnknown
             || hardwareFovDeg == nil
             || !(hardwareFovDeg?.isFinite ?? false)
+            || !(30...100).contains(hardwareFovDeg ?? -1)
         let fovMismatch = !fovUnknown
             && (geometryCalibrationRecord.map { cal in
                 hardwareFovDeg.map {
