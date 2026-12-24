@@ -678,6 +678,11 @@
      ±Xm、「地圖僅供參考，障礙以點雲警告為準」，地圖
      實際顯示時加「Apple 地圖」attribution。背景不用
      白色（零白維持）。 */
+  /* v1.85 Howard：雷達向下擴張不是放大。投影以參考高
+     href=min(h, w*1.04) 錨定頂部：原點/使用者/公尺標籤
+     位置與比例不隨擴張改變，擴張區只延續地面/地圖背景。
+     Metal 同公式（Sources/MetalRadar.swift）。 */
+  function radarRefH(w, h) { return Math.min(h, w * 1.04); }
   function drawMapLabel(ctx, p, w, h, mapShowing) {
     if (typeof p.mapStatus !== "string" ||
         p.mapStatus === "off" || !p.mapStatus) return;
@@ -689,19 +694,19 @@
         mapTex.failedSeq >= p.mapSeq)
       lines.push("地圖圖載入失敗，等待重產");
     if (mapShowing) lines.push("Apple 地圖");
-    ctx.font = "700 11px 'PingFang TC',sans-serif";
+    ctx.font = "700 9px 'PingFang TC',sans-serif";
     var lw = 0;
     lines.forEach(function (t) {
       lw = Math.max(lw, ctx.measureText(t).width);
     });
-    lw = Math.min(lw + 14, w - 12);
-    var lh = lines.length * 15 + 8;
+    lw = Math.min(lw + 10, w * 0.42);
+    var lh = lines.length * 12 + 6;
     ctx.fillStyle = "rgba(233,235,238,.88)";
     ctx.fillRect(6, h - lh - 6, lw, lh);
     ctx.fillStyle = "rgba(35,48,62,.98)";
     ctx.textAlign = "left"; ctx.textBaseline = "middle";
     lines.forEach(function (t, i) {
-      ctx.fillText(t, 13, h - lh + 8 + i * 15, lw - 12);
+      ctx.fillText(t, 11, h - lh + 6 + i * 12, lw - 8);
     });
   }
   var cloudPtCache = { key: null, data: null, uploaded: null };
@@ -1080,9 +1085,17 @@
        入框，0-1.2m 近區間距約 17.7% 優於舊 16.5%。
        近大遠小由真透視投影決定，障礙/點雲/網格同源。 */
     var eye = [0, 3.6, 3.2], center = [0, 0, -2.4];
+    var href = radarRefH(w, h);
     var mvp = matMul(
-      matPerspective(50 * Math.PI / 180, w / Math.max(1, h), 0.1, 60),
+      matPerspective(50 * Math.PI / 180, w / Math.max(1, href), 0.1, 60),
       matLookAt(eye, center, [0, 1, 0]));
+    /* 頂部錨定：clipY' = a*clipY + (1-a)*clipW，
+       a=href/h。href 內像素位置不變，下方擴張區由
+       地面/地圖幾何自然延續（不拉伸、不放大）。 */
+    var anchorA = href / Math.max(1, h);
+    for (var mc = 0; mc < 4; mc++)
+      mvp[mc * 4 + 1] = anchorA * mvp[mc * 4 + 1] +
+        (1 - anchorA) * mvp[mc * 4 + 3];
     function project(x, y, z) {
       var cx = mvp[0]*x + mvp[4]*y + mvp[8]*z + mvp[12];
       var cy = mvp[1]*x + mvp[5]*y + mvp[9]*z + mvp[13];
@@ -1559,7 +1572,7 @@
         gl.disableVertexAttribArray(glProg.aNorm);
       gl.useProgram(glPtProg.prog);
       gl.uniformMatrix4fv(glPtProg.uMVP, false, mvp);
-      gl.uniform1f(glPtProg.uScale, cv.height * 0.96);
+      gl.uniform1f(glPtProg.uScale, cv.height * anchorA * 0.96);
       if (glPtProg.uComp)
         gl.uniformMatrix4fv(glPtProg.uComp, false,
                             cloudCompMatrix(p));
@@ -1766,8 +1779,9 @@
     ctx.clearRect(0, 0, w, h);
     var rangeM = bevRangeOf(p);
     var corridorHalf = corridorHalfOf(p);  // 總寬 60cm 藍帶
-    var egoX = w / 2, egoY = h - 30;
-    var scale = Math.min(w / 7.6, Math.max(0, h - 56) / (rangeM + 0.6));
+    var href = radarRefH(w, h);
+    var egoX = w / 2, egoY = href - 30;
+    var scale = Math.min(w / 7.6, Math.max(0, href - 56) / (rangeM + 0.6));
     if (!(scale > 0) || !isFinite(scale)) scale = 0.01;
     var R = rangeM * scale;
     var ds = displayState(p);

@@ -287,15 +287,26 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
         let rectPx = SIMD4<Float>(
             Float(rect.minX * scaleX), Float(rect.minY * scaleY),
             Float(rect.width * scaleX), Float(rect.height * scaleY))
-        let aspect = Float(rect.width / rect.height)
-        let mvp = Self.perspective(
+        // v1.85 Howard：雷達向下擴張不是放大。投影以
+        // 參考高 href=min(h, w*1.04) 錨定頂部（同
+        // bridge.js radarRefH）：原點/使用者/公尺位置
+        // 不變，擴張區只延續地面/地圖背景。
+        let href = min(rect.height, rect.width * 1.04)
+        let anchorA = Float(href / max(rect.height, 1))
+        let aspect = Float(rect.width / max(href, 1))
+        var mvp = Self.perspective(
             fovY: 50 * .pi / 180, aspect: aspect, near: 0.1, far: 60)
             * Self.lookAt(eye: SIMD3(0, 3.6, 3.2),
                           center: SIMD3(0, 0, -2.4),
                           up: SIMD3(0, 1, 0))
+        // clipY' = a*clipY + (1-a)*clipW（頂部錨定）
+        for c in 0..<4 {
+            mvp[c][1] = anchorA * mvp[c][1]
+                + (1 - anchorA) * mvp[c][3]
+        }
         var uniforms = Uniforms(
             mvp: mvp, params: SIMD4(1, 0.3, 1, 0), rect: rectPx,
-            misc: SIMD4(Float(rect.height * scaleY),
+            misc: SIMD4(Float(href * scaleY),
                         Float(28 * scaleX), 0, 0))
 
         let ring = validatedRing(engine: engine)

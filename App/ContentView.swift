@@ -2491,14 +2491,9 @@ struct ContentView: View {
             if sceneCoverVisible {
                 sceneCover
             }
-            // 頂部版本號原生 overlay 中央膠囊：左 PiP pill、
-            // 右 fps+預覽不動；設定 sheet 開啟時隱藏，橫向
-            // 只顯示單行 IPA 版號。備援/遮罩時仍顯示供辨認
-            // 版號，不攔觸控。
-            if !engine.webSettingsOpen, !pipSheetOpen,
-               !diagSheetOpen {
-                topVersionCapsule
-            }
+            // v1.85 Howard：綠色版本膠囊在這一頁（偵測頁）
+            // 刪除不顯示；版本仍在設定/診斷頁與未偵測
+            // 狀態條 versionIdentityText。
             if showPiPRunningPill {
                 pipRunningPill
             }
@@ -3086,6 +3081,12 @@ struct ContentView: View {
     /// sheet 開啟時一般不顯示（不蓋 sheet 內容/停止鈕），唯雙
     /// 通道關閉是關鍵降級、必須即時明示，例外顯示。
     private var showNativeStatusStrip: Bool {
+        // v1.85 Howard：黃色降級說明整塊刪掉不顯示
+        // （偵測中）。降級邏輯/聲音/震動與 hero
+        // 主標題不變；未偵測狀態條含 PiP/地圖/雲端
+        // 開關，保留。刪後控制列落到畫面最底部
+        // （黃色原區域），雷達向下擴張填滿。
+        if engine.isRunning { return false }
         guard !webUILoadFailed, !sceneCoverVisible,
               scenePhase == .active else { return false }
         if engine.webSettingsOpen {
@@ -4281,6 +4282,7 @@ private struct PiPAnchorHost: UIViewRepresentable {
 /// 膠囊與搜尋 sheet 皆可切。目的地不儲存。
 @MainActor
 private struct NavigationOverlayView: View {
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @ObservedObject var manager: NavigationManager
     var sheetStopVisible: Bool
     var onOpenSearch: () -> Void
@@ -4289,7 +4291,11 @@ private struct NavigationOverlayView: View {
         VStack {
             Spacer()
             if manager.isActive {
-                capsule
+                HStack {
+                    Spacer()
+                    capsule
+                        .frame(maxWidth: 210)
+                }
             } else {
                 HStack {
                     Spacer()
@@ -4315,7 +4321,11 @@ private struct NavigationOverlayView: View {
             }
         }
         .padding(.horizontal, 12)
-        .padding(.bottom, sheetStopVisible ? 196 : 132)
+        // v1.85 Howard：走路提示往下移入雷達擴張區底部
+        // （控制列上方、GPS 提示右側靠右）；距離數字
+        // 本身不變。sheet 緊急停止鈕在左下時再上移避開。
+        .padding(.bottom, sheetStopVisible ? 196
+            : (verticalSizeClass == .compact ? 124 : 84))
     }
 
     private var entryText: String {
