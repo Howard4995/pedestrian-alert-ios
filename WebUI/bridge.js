@@ -2971,8 +2971,13 @@ drawObstacle2D(x, y, o, isTarget);
       lastCloudAgeText = "";
       var staleFps = $("fpsChip");
       if (staleFps) {
-        if (staleFps.firstChild)
+        var staleLine1 = $("fpsLine1"), staleRest = $("fpsRest");
+        if (staleLine1 && staleRest) {
+          staleLine1.textContent = "偵測 — · 深度 — fps";
+          staleRest.textContent = "";
+        } else if (staleFps.firstChild) {
           staleFps.firstChild.nodeValue = "偵測 — · 深度 — fps";
+        }
         var staleAge = $("cloudAge");
         if (staleAge) staleAge.textContent = "";
         staleFps.setAttribute("aria-label", "模型實時幀率未知");
@@ -3161,8 +3166,11 @@ drawObstacle2D(x, y, o, isTarget);
       if (jsRenderMsRing.length >= 10) {
         var sortedJs = jsRenderMsRing.slice().sort(
           function (a, b) { return a - b; });
+        /* nearest-rank p95（與原生 PerfSignpost/ack 統一）：
+           rank = ceil(95n/100)（1-based，整數運算）。 */
+        var jsRank = Math.floor((95 * sortedJs.length + 99) / 100);
         jsP95 = sortedJs[Math.min(sortedJs.length - 1,
-          Math.floor(sortedJs.length * 0.95))];
+          Math.max(jsRank - 1, 0))];
       }
       /* 膠囊三行固定排版、不折行壓雷達：CSS max-width
          58vw + pre-line 時長行（perfLine/網路行）會軟
@@ -3196,17 +3204,30 @@ drawObstacle2D(x, y, o, isTarget);
         line2Parts.push("p95 " + Math.round(p.ackP95Ms));
       if (jsP95 != null)
         line2Parts.push("JS" + Math.round(jsP95));
-      var fpsLines = [line1];
-      if (line2Parts.length) fpsLines.push(line2Parts.join(" "));
-      if (p.perfLine) fpsLines.push(p.perfLine);
-      var fpsHtml = fpsLines.join("\n");
+      /* cloudAge span 固定在第一行尾（fpsLine1 之後、
+         fpsRest 之前）：舊結構 span 在整段多行文字之後，
+         age 落在 perfLine 尾端加長最長行、溢出膠囊。
+         perfLine 的 NBSP 換普通空格＋fpsRest pre-wrap
+         （style.css）：平常不折行，超寬才折、不溢出螢幕。 */
+      var restLines = [];
+      if (line2Parts.length) restLines.push(line2Parts.join(" "));
+      if (p.perfLine)
+        restLines.push(String(p.perfLine).replace(/\u00a0/g, " "));
+      var fpsHtml = line1 + "\n" + restLines.join("\n");
       var ageEl = $("cloudAge");
       if (fpsHtml !== lastFpsChipHtml) {
         lastFpsChipHtml = fpsHtml;
-        if (ageEl && fpsChip.firstChild) {
-          fpsChip.firstChild.nodeValue = fpsHtml;
+        var line1El = $("fpsLine1"), restEl = $("fpsRest");
+        if (line1El && restEl) {
+          line1El.textContent = line1;
+          restEl.textContent = restLines.length
+            ? "\n" + restLines.join("\n") : "";
+        } else if (ageEl && fpsChip.firstChild) {
+          fpsChip.firstChild.nodeValue =
+            [line1].concat(restLines).join("\n");
         } else {
-          fpsChip.textContent = fpsHtml;
+          fpsChip.textContent =
+            [line1].concat(restLines).join("\n");
         }
         fpsChip.setAttribute("aria-label",
           "偵測 " + detTxt + " fps，深度 " + depTxt + " fps");

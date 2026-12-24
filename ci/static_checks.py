@@ -3380,8 +3380,8 @@ def check_map_version_contract() -> None:
     if not hub:
         err("Sources/LocationHub.swift missing")
     # CI 注入值明確斷言 == 本版帳本版號（升版同步改此處）。
-    if 'PEDESTRIAN_IPA_VERSION: "1.91"' not in project:
-        err('project PEDESTRIAN_IPA_VERSION must be "1.91"')
+    if 'PEDESTRIAN_IPA_VERSION: "1.92"' not in project:
+        err('project PEDESTRIAN_IPA_VERSION must be "1.92"')
     # v1.81 Howard 實機看不到地圖：muted/低 alpha 不得回歸。
     if "userInterfaceStyle: .dark" not in overlay:
         err("map snapshot must be dark style (Apple Maps dark grey roads)")
@@ -3431,6 +3431,28 @@ def check_map_version_contract() -> None:
         err("eval cap must stay 2 (danger 3)")
     if "capDrawableScale" not in metal:
         err("drawable @2x cap missing")
+    # v1.92 P1/P2 不得回歸：base64 延到去重/strip 後
+    # （webPayload 不編碼）、payloadEncode 起點在
+    # webPayload 前、Metal 健康 strip 死碼已刪、
+    # pointSize clamp 隨 drawable scale、ack/JS p95
+    # nearest-rank、cloudAge span 在第一行。
+    if "cloudSnap.gridData?.base64EncodedString()" in bridge:
+        err("v1.92 deferred base64 regressed (webPayload encodes)")
+    if bridge.find('PerfSignpost.start("payloadEncode")') > \
+            bridge.find("var payload = engine.webPayload()") or \
+            'PerfSignpost.start("payloadEncode")' not in bridge:
+        err("payloadEncode must start before webPayload")
+    if "if metalHealthy, payload.cloudGridB64" in bridge:
+        err("Metal-healthy strip dead code regressed")
+    if "(34.0 / 3.0) * ptScale" not in metal:
+        err("pointSize clamp must scale with drawable")
+    if "(95 * sorted.count + 99) / 100" not in bridge:
+        err("ack p95 must stay nearest-rank")
+    if "95 * sortedJs.length + 99" not in js:
+        err("JS p95 must stay nearest-rank")
+    if 'id="fpsLine1"' not in read("WebUI/index.html") or \
+            'id="fpsRest"' not in read("WebUI/index.html"):
+        err("cloudAge span must stay on first capsule line")
     # v1.79 Howard：地圖無效能守衛凍結，不得回歸。
     for needle in ["perfTier", "perfFrozen", "noteDisplayMetrics",
                    "alarmLevelProvider", "mapAlarmUntil"]:

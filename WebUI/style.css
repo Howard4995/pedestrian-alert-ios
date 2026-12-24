@@ -351,6 +351,10 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
   box-shadow:var(--shadow-panel); pointer-events:none;
   backdrop-filter:blur(var(--glass-blur));
   -webkit-backdrop-filter:blur(var(--glass-blur)); }
+/* fpsRest（網路行/perfLine）：pre-wrap 保留分行，
+   超寬時以空格折行，不溢出膠囊/螢幕（cloudAge 在
+   第一行尾，不再加長 perfLine）。 */
+#fpsRest{ white-space:pre-wrap; overflow-wrap:break-word; }
 
 .start-status{ display:none; position:absolute; z-index:9;
   left:10px; right:10px; bottom:10px;

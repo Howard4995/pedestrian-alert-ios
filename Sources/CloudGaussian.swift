@@ -32,7 +32,8 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         // WKJSScriptingBuffer 為 iOS 27 API，部署目標
         // iOS 18 / CI Xcode 16.4 不可用；Metal 健康時
         // WebBridge 不送 JS 柵格，WebGL fallback 才在
-        // 送出當下 base64（見 WebBridge.webPayload）。
+        // 送出當下才 base64（見 WebBridge.pushSnapshot
+        // 延遲編碼，v1.92 去重/strip 後才編）。
         // MetalRadar 直接讀 Data，不再 base64 解回。
         var gridData: Data? = nil    // 顯示柵格 raw bytes
         var heightData: Data? = nil  // proto2 高度柵格 raw
@@ -631,15 +632,17 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         let gen = probeGeneration
         lock.lock(); snap.codec = "jpeg·探測中"; lock.unlock()
         setStatus("雲端 JPEG·H.264 探測中")
+        // v1.92 vtEncode 區間再擴大：探測路徑的 session
+        // 重建（invalidateVTSession+makeVTSession）也涵蓋
+        // （v1.91 只涵蓋 scaledNV12+提交、漏重建，與主路徑
+        // 涵蓋 makeVTSession 不一致）。非同步 callback
+        // （annexB+sendFrame）另計 vtCallback，不假裝同步
+        // 區間涵蓋硬體編碼本身。
+        let _perf = PerfSignpost.start("vtEncode")
+        defer { PerfSignpost.stop("vtEncode", _perf) }
         invalidateVTSession()
         guard makeVTSession(w: w, h: h), let vt = vtSession
         else { failProbe(); return }
-        // v1.91 vtEncode 區間擴大：涵蓋 scaledNV12 縮放
-        // + VT 同步提交（舊版只量提交、漏縮放）。非同步
-        // callback（annexB+sendFrame）另計 vtCallback，
-        // 不假裝同步區間涵蓋硬體編碼本身。
-        let _perf = PerfSignpost.start("vtEncode")
-        defer { PerfSignpost.stop("vtEncode", _perf) }
         guard let scaled = scaledNV12(buffer, w: w, h: h)
         else { failProbe(); return }
         needKeyframe = false

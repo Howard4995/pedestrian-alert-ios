@@ -234,6 +234,12 @@ struct WebUIPayload: Encodable {
     var depthFps: Double? = nil
     var cloudGridB64: String? = nil
     var cloudHeightB64: String? = nil
+    /// v1.92 延遲 base64：webPayload 只帶 raw Data（不入
+    /// CodingKeys、encode 不輸出），Coordinator 去重/strip
+    /// 判定通過、真正送出前才 base64 填入上方兩欄。
+    /// 被去重丟棄或 strip 的 tick 不付 base64 成本。
+    var cloudGridData: Data? = nil
+    var cloudHeightData: Data? = nil
     var cloudGridW: Int? = nil
     var cloudGridH: Int? = nil
     var cloudCellM: Double? = nil
@@ -733,14 +739,16 @@ extension WarningEngine {
             depthFresh: depthFresh,
             depthAgeMs: depthAgeMs.map { min(max($0, 0), 86_400_000) },
             depthFps: clampFin(depthFpsNow(), 0, 240, 1),
-            // v1.91 二進位砍法：柵格 raw Data 存放；Metal
-            // 健康時 JS labelsOnly 不解碼，完全不 base64；
-            // WebGL fallback 才在組包當下 base64。seq/尺寸
-            // 照送（去重/新幀判定），cleared 只看 raw 有無。
-            cloudGridB64: (metalRadarEnabled && !metalRadarFailed)
-                ? nil : cloudSnap.gridData?.base64EncodedString(),
-            cloudHeightB64: (metalRadarEnabled && !metalRadarFailed)
-                ? nil : cloudSnap.heightData?.base64EncodedString(),
+            // v1.92 延遲 base64：組包只帶 raw Data（COW 參照，
+            // 不複製不編碼）；Metal 健康時 JS labelsOnly 不解碼，
+            // raw 也不帶。WebGL fallback 的 base64 延到
+            // Coordinator 去重/strip 判定後、真正送出前才編，
+            // 被丟棄/strip 的 tick 不付成本。seq/尺寸照送
+            // （去重/新幀判定），cleared 只看 raw 有無。
+            cloudGridData: (metalRadarEnabled && !metalRadarFailed)
+                ? nil : cloudSnap.gridData,
+            cloudHeightData: (metalRadarEnabled && !metalRadarFailed)
+                ? nil : cloudSnap.heightData,
             cloudGridW: cloudSnap.gridData == nil ? nil : cloudSnap.gridW,
             cloudGridH: cloudSnap.gridData == nil ? nil : cloudSnap.gridH,
             cloudCellM: cloudSnap.gridData == nil ? nil : cloudSnap.cellM,
@@ -2658,6 +2666,20 @@ struct WebUIView: UIViewRepresentable {
                 pendingPush = true; pendingPushForce = force; return
             }
             pendingPush = false; pendingPushForce = false
+            // payloadEncode 量測全段（v1.92 起點前移）：自
+            // webPayload 組包起，涵蓋指紋組裝/encode、去重、
+            // strip 後的延遲 base64、payload encode+String
+            // 轉換+safeJSON 跳脫+eval 字串組裝止，不再漏量
+            // 組包成本。early-return 由 defer 收尾記錄該 tick
+            // 已付成本；正常送出在組裝完顯式 stop，不含
+            // evaluateJavaScript IPC 本身。
+            let perfToken = PerfSignpost.start("payloadEncode")
+            var perfStopped = false
+            defer {
+                if !perfStopped {
+                    PerfSignpost.stop("payloadEncode", perfToken)
+                }
+            }
             var payload = engine.webPayload()
             // 地圖開關關->開可恢復停送狀態；停送期間狀態
             // 誠實明示，不假裝顯示中。
@@ -2703,11 +2725,14 @@ struct WebUIView: UIViewRepresentable {
             fingerprintPayload.cloudUpMbps = nil
             fingerprintPayload.cloudDownMbps = nil
             fingerprintPayload.cpuPct = nil
-            // 雲端柵格 base64 約 107KB 不入指紋（只留
-            // cloudGridSeq 判變化），否則每包主執行緒
-            // JSON 編碼兩次大字串，手機卡頓主因之一。
+            // 雲端柵格不入指紋（只留 cloudGridSeq 判變化）：
+            // v1.92 指紋階段 cloudGridB64 恆 nil（base64 延到
+            // 送出前）、raw Data 不入 CodingKeys 不輸出，
+            // 指紋 encode 不碰約 107KB 大字串。
             fingerprintPayload.cloudGridB64 = nil
             fingerprintPayload.cloudHeightB64 = nil
+            fingerprintPayload.cloudGridData = nil
+            fingerprintPayload.cloudHeightData = nil
             // v1.70 遙測量化（只動指紋副本，payload 原值照送）：
             // 靜止/雲端停滯時不因 age/fps 抖動 30Hz 全量重畫；
             // cloudAge 量化 100ms，膠囊停滯時 10Hz 更新年齡。
@@ -2737,20 +2762,8 @@ struct WebUIView: UIViewRepresentable {
                 (fingerprintPayload.sideWalls.right.confidence * 10)
                     .rounded() / 10
             let encoder = JSONEncoder()
-            // payloadEncode 量測全段：指紋 encode+String
-            // 轉換起，至 payload encode+String 轉換+safeJSON
-            // 跳脫+eval 字串組裝止（含其間去重/遙測組包），
-            // 不再只量 encoder.encode 一段而低估主執行緒
-            // 成本。early-return 由 defer 收尾記錄該 tick
-            // 已付的指紋成本；正常送出在組裝完顯式 stop，
-            // 不含 evaluateJavaScript IPC 本身。
-            let perfToken = PerfSignpost.start("payloadEncode")
-            var perfStopped = false
-            defer {
-                if !perfStopped {
-                    PerfSignpost.stop("payloadEncode", perfToken)
-                }
-            }
+            // payloadEncode 起點在 webPayload 之前（見上），
+            // 指紋 encode 起全段皆在量測內。
             // 手寫 encode 固定順序，輸出確定性，不需 sortedKeys
             // 逐物件排序（障礙最多 64 個）。
             // 新雲端幀指紋必然不同，跳過指紋 encode 用哨兵值。
@@ -2796,23 +2809,30 @@ struct WebUIView: UIViewRepresentable {
             // 約 35Hz），JS 沿用快取點雲；警告走原生全速柵格。
             // 補送包繞過 delta/danger strip，必帶全柵格。
             if !force, !cloudGridResendNeeded,
-               payload.cloudGridB64 != nil,
+               payload.cloudGridData != nil,
                payload.cloudGridSeq == lastSentCloudGridSeq
                 || (danger && now - lastSentCloudGridAt < 0.028) {
-                payload.cloudGridB64 = nil
-                payload.cloudHeightB64 = nil
+                payload.cloudGridData = nil
+                payload.cloudHeightData = nil
             }
-            // Metal 健康：JS labelsOnly 不解碼柵格，停送
-            // base64（約 107KB/包的 encode+eval 傳輸全省），
-            // 只留 seq/尺寸/cell 與 cleared=false，JS 保留
-            // 快取不誤清；警告判定走原生柵格，不受影響。
-            // lastSent 不前進，失敗/關閉轉換靠 resend 旗標
-            // 立即補送當前幀（上方 immediate/去重/delta
-            // 三處皆已放行）。
-            if metalHealthy, payload.cloudGridB64 != nil {
-                payload.cloudGridB64 = nil
-                payload.cloudHeightB64 = nil
+            // Metal 健康停送柵格在 webPayload 已完成（raw
+            // 不帶、只留 seq/尺寸/cell 與 cleared=false，JS
+            // 保留快取不誤清；警告判定走原生柵格）。同
+            // MainActor 同步路徑 metalHealthy 與組包旗標同源，
+            // 此處再 strip 是死碼（v1.92 刪除）；lastSent 不
+            // 前進，失敗/關閉轉換靠 resend 旗標立即補送當前
+            // 幀（immediate/去重/delta 三處皆已放行）。
+            // v1.92 延遲 base64 落點：去重/strip 判定全通過、
+            // 確定送出後才編（payloadEncode 量測段內）；
+            // 被丟棄/strip 的 tick 零 base64 成本。
+            if let gridData = payload.cloudGridData {
+                payload.cloudGridB64 =
+                    gridData.base64EncodedString()
+                payload.cloudHeightB64 = payload.cloudHeightData?
+                    .base64EncodedString()
             }
+            payload.cloudGridData = nil
+            payload.cloudHeightData = nil
             seq += 1
             payload.seq = seq
             // v1.72 量測欄位（1Hz 量級更新，膠囊顯示）
@@ -2827,9 +2847,12 @@ struct WebUIView: UIViewRepresentable {
                     (ackTimes.last ?? ackNow) - (ackTimes.first ?? ackNow))
                 : nil
             if !ackLatenciesMs.isEmpty {
+                // nearest-rank p95（與 PerfSignpost/JS 統一）：
+                // rank = ceil(95n/100)（1-based，整數運算）。
                 let sorted = ackLatenciesMs.sorted()
-                payload.ackP95Ms = sorted[min(sorted.count - 1,
-                    Int(Double(sorted.count) * 0.95))]
+                let rank = (95 * sorted.count + 99) / 100
+                payload.ackP95Ms = sorted[min(
+                    max(rank - 1, 0), sorted.count - 1)]
             }
             // 版本真值蓋章：paint 確認後才帶實際 UI seq，
             // 未確認誠實 UI 未ready（頂部膠囊同源）。
@@ -2871,7 +2894,7 @@ struct WebUIView: UIViewRepresentable {
             }
             if payload.cloudGridB64 != nil {
                 // 真正帶柵格送 JS 才前進 lastSent 並解除
-                // 補送旗標；Metal 健康期 strip 的包不算送達。
+                // 補送旗標；Metal 健康期未帶柵格的包不算送達。
                 lastSentCloudGridSeq = payload.cloudGridSeq
                 lastSentCloudGridAt = now
                 cloudGridResendNeeded = false

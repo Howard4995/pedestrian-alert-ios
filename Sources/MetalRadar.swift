@@ -83,7 +83,8 @@ struct MetalRadarView: UIViewRepresentable {
     /// drawable 解析度上限 @2x：@3x 裝置像素量降約 55%
     /// （(2/3)^2），fragment 成本同比例降。scaleX/scaleY
     /// 由 drawableSize/bounds 推導，rectPx/圓角半徑/點
-    /// 大小皆隨 drawable 等比，幾何/原點/距離比例不變，
+    /// 大小（含 pointSize clamp，misc.z 帶 scale 換算）
+    /// 皆隨 drawable 等比，幾何/原點/距離比例不變，
     /// 只是雷達層以 @2x 渲染後放大顯示（標籤仍 WebUI
     /// 原生解析度）。@1x/@2x 裝置不動。
     static func capDrawableScale(_ view: MTKView) {
@@ -120,7 +121,8 @@ private struct Uniforms {
     var mvp: simd_float4x4
     var params: SIMD4<Float>   // alpha, corridorHalf, fade, hasRing
     var rect: SIMD4<Float>     // originX, originY, width, height (px)
-    var misc: SIMD4<Float>     // viewportHeightPx, radiusPx, 0, 0
+    var misc: SIMD4<Float>     // viewportHeightPx, radiusPx,
+                               // drawableScale, 0
 }
 
 /// MTLBuffer 重用池：每幀 5–7 個頂點 buffer 改 checkout
@@ -475,7 +477,7 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
         var uniforms = Uniforms(
             mvp: mvp, params: SIMD4(1, 0.3, 1, 0), rect: rectPx,
             misc: SIMD4(Float(href * scaleY),
-                        Float(28 * scaleX), 0, 0))
+                        Float(28 * scaleX), Float(scaleY), 0))
 
         let ring = validatedRing(engine: engine)
         let mapFields = engine.mapOverlay.fields()
@@ -1606,9 +1608,14 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
         float4 clip = u.mvp * float4(verts[vid].position, 1.0);
         out.position = clip;
         out.color = verts[vid].color;
+        // clamp 常數原為 @3x 的 px 值（2..34px =
+        // 0.67..11.33pt）；隨 drawable scale 換算
+        // （misc.z，@2x 上限後為 2），視覺 pt 尺寸
+        // 不因 @2x cap 放大 1.5 倍。
+        float ptScale = max(u.misc.z, 0.5);
         out.pointSize = clamp(
             verts[vid].size * u.misc.x * 0.96 / max(1.0, clip.w),
-            2.0, 34.0);
+            (2.0 / 3.0) * ptScale, (34.0 / 3.0) * ptScale);
         return out;
     }
     fragment float4 pointFragment(
