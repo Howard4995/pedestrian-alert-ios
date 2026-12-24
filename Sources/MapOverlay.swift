@@ -5,7 +5,8 @@ import UIKit
 
 /// Apple 地圖貼雷達（顯示 only，絕不進警告/綠燈/方向決策）：
 /// MKMapSnapshotter 北向俯視快照（20×20m、512pt×2=1024px、
-/// mutedStandard、POI 全關、關 traffic、鎖 light）→ JPEG
+/// standard（v1.81：muted 與雷達地面同色系、alpha 下
+/// 不可見，Howard 實機回報）、POI 全關、鎖 light）→ JPEG
 /// 經獨立 eval 送 JS，WebGL 地面 quad 與點雲共用雷達 MVP
 /// （eye 3.6 / center -2.4 / fov 50，見 bridge.js）。
 /// GPS 中心點釘雷達原點 (0,0)，地圖 1 公尺＝雷達 1 公尺，
@@ -438,11 +439,21 @@ final class MapOverlayController {
             width: sidePoints, height: sidePoints)
         options.size = CGSize(width: 512, height: 512)
         options.scale = 2
-        options.mapType = .mutedStandard
-        options.pointOfInterestFilter = .excludingAll
-        // snapshot Options 無 showsTraffic（交通層不進快照）
-        options.traitCollection = UITraitCollection(
-            userInterfaceStyle: .light)
+        // Apple 文檔：preferredConfiguration 為現行配置
+        // API（mapType/showsBuildings/pointOfInterestFilter
+        // 已 soft-deprecated）。standard 預設 emphasis
+        // （非 muted，muted 設計上是淡化背景、與雷達地面
+        // #D6DADE 同色系，v1.80 實機看不到地圖）、flat
+        // elevation 防 3D 建築擠出位移、POI 全關。
+        let config = MKStandardMapConfiguration(
+            elevationStyle: .flat, emphasisStyle: .default)
+        config.pointOfInterestFilter = .excludingAll
+        options.preferredConfiguration = config
+        // traitCollection 合併而非取代（保留 options 原有
+        // traits 如 displayScale），只鎖 light。
+        options.traitCollection = UITraitCollection(traitsFrom: [
+            options.traitCollection,
+            UITraitCollection(userInterfaceStyle: .light)])
         let snapshotter = MKMapSnapshotter(options: options)
         self.snapshotter = snapshotter
         let anchorCoord = fix.coordinate
@@ -537,8 +548,21 @@ final class MapOverlayController {
             Double(anchorPx.y - size.height / 2) / Double(pxPerMeter))
         guard spanM >= 10, spanM <= 40 else { return nil }
 
+        // v1.81：snapshot 原生 CGImage 的 alpha 通道不可
+        // 信任（紋理 shader 曾乘 c.a，alpha 異常即整圖
+        // 消失且無 fallback）。重繪進 opaque renderer，
+        // 保證 alpha=1，JPEG 與 Metal 紋理同源。
+        let opaqueFormat = UIGraphicsImageRendererFormat()
+        opaqueFormat.scale = snapshot.image.scale
+        opaqueFormat.opaque = true
+        let opaqueRenderer = UIGraphicsImageRenderer(
+            size: size, format: opaqueFormat)
+        let opaqueImage = opaqueRenderer.image { _ in
+            snapshot.image.draw(in: CGRect(origin: .zero,
+                                           size: size))
+        }
         let maxBytes = 150 * 1024
-        var image = snapshot.image
+        var image = opaqueImage
         for quality in [0.72, 0.6, 0.5, 0.4] {
             if let data = image.jpegData(
                 compressionQuality: CGFloat(quality)),
@@ -554,8 +578,9 @@ final class MapOverlayController {
             format.scale = 1
             let renderer = UIGraphicsImageRenderer(
                 size: target, format: format)
+            format.opaque = true
             image = renderer.image { _ in
-                snapshot.image.draw(
+                opaqueImage.draw(
                     in: CGRect(origin: .zero, size: target))
             }
             if let data = image.jpegData(compressionQuality: 0.6),

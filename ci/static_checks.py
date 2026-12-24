@@ -3340,7 +3340,8 @@ def check_map_version_contract() -> None:
     verify = read("ci/verify_ipa.py")
     for needle, text, label in [
             ("MKMapSnapshotter", overlay, "snapshotter"),
-            (".mutedStandard", overlay, "muted map type"),
+            ("MKStandardMapConfiguration", overlay, "standard map config"),
+            ("emphasisStyle: .default", overlay, "non-muted emphasis"),
             (".excludingAll", overlay, "POI off"),
             ("radarMapEnabled: Bool = false", engine,
              "map toggle default off"),
@@ -3379,8 +3380,14 @@ def check_map_version_contract() -> None:
     if not hub:
         err("Sources/LocationHub.swift missing")
     # CI 注入值明確斷言 == 本版帳本版號（升版同步改此處）。
-    if 'PEDESTRIAN_IPA_VERSION: "1.80"' not in project:
-        err('project PEDESTRIAN_IPA_VERSION must be "1.80"')
+    if 'PEDESTRIAN_IPA_VERSION: "1.81"' not in project:
+        err('project PEDESTRIAN_IPA_VERSION must be "1.81"')
+    # v1.81 Howard 實機看不到地圖：muted/低 alpha 不得回歸。
+    if ".mutedStandard" in overlay or "emphasisStyle: .muted" in overlay:
+        err("map must not use muted style (invisible on radar)")
+    if "c.a * a" in read("Sources/MetalRadar.swift") or \
+            "c.a*a" in js:
+        err("map shader must not multiply texture alpha")
     # v1.79 Howard：地圖無效能守衛凍結，不得回歸。
     for needle in ["perfTier", "perfFrozen", "noteDisplayMetrics",
                    "alarmLevelProvider", "mapAlarmUntil"]:

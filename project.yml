@@ -21,7 +21,7 @@ settings:
     # 勿直接升 6.0。全檔只能定義一次；CI 以 -showBuildSettings 斷言實際值 5.0，
     # ci/static_checks.py 亦斷言單一來源。
     SWIFT_VERSION: "5.0"
-    PEDESTRIAN_IPA_VERSION: "1.80"  # IPA帳本版號注入Info.plist（gh無workflow scope，版號放project設定，升版同步改）
+    PEDESTRIAN_IPA_VERSION: "1.81"  # IPA帳本版號注入Info.plist（gh無workflow scope，版號放project設定，升版同步改）
     MARKETING_VERSION: "0.1.2"        # 全檔只能定義一次（CI 斷言單一來源並與 Info.plist 比對）
     CURRENT_PROJECT_VERSION: "1"        # 本機預設；CI 以 run_number*100+run_attempt 注入（rerun 不撞號），勿靠改這裡升版
     TARGETED_DEVICE_FAMILY: "1"        # iPhone only；project 層與 target 層（下方 settings.base）須各明示一處、值皆 "1"：只寫 project 層時交付 IPA 實測 UIDeviceFamily=[1,2] 被 target 預設蓋掉（A6），ci/static_checks.py 斷言恰兩處

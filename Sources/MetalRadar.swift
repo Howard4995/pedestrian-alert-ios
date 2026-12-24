@@ -521,8 +521,13 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
                 self.mapLoadingSeq = 0
                 guard let texture else {
                     // 失敗記 seq，同 seq 不重試（新圖重產
-                    // 換 seq 才再試）。
+                    // 換 seq 才再試）。v1.81：同時回退 WebGL
+                    // 雷達——Metal 健康時 bridge 停送 JS 圖，
+                    // 紋理失敗若不回退，JS 斷糧＋狀態假顯示
+                    // 「顯示中」永久無地圖。回退後 bridge
+                    // 補送 current 給 JS。
                     self.mapFailedSeq = seq
+                    self.fail()
                     return
                 }
                 self.mapPrevTex = self.mapCurTex
@@ -666,21 +671,25 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
 
     /// 地圖 alpha（鏡像 bridge.js mapAlphaBase）：GPS
     /// accuracy 分級、圖齡衰減、未知區（無 ring）上限
-    /// 0.28。報警不壓 alpha（v1.79 Howard 不要守衛設計）。
+    /// 0.40（v1.81 上調，舊 0.28 實機不可見）。報警不壓 alpha（v1.79 Howard 不要守衛設計）。
     /// ring 內/外逐 fragment 的 0.28 上限在 map shader。
     private func mapAlpha(
         fields: MapOverlayController.Fields,
         hasRing: Bool
     ) -> Float {
         let acc = fields.accuracyM ?? 99
-        var a: Double = acc <= 5 ? 0.45 : acc <= 10 ? 0.36
-            : acc <= 15 ? 0.26 : acc <= 25 ? 0.16 : 0.10
+        // v1.81（Howard 實機看不到）：舊分級 ±14m=0.26，
+        // muted 地圖與地面同色系合成後只差 1–9 level。
+        // 上調並改 standard 地圖；仍隨精度單調下降，
+        // 不暗示精確對齊（GPS ±Xm 標示照舊）。
+        var a: Double = acc <= 5 ? 0.75 : acc <= 10 ? 0.65
+            : acc <= 15 ? 0.55 : acc <= 25 ? 0.42 : 0.30
         let ageMs = Double(fields.ageMs ?? 0)
-        if ageMs > 30000 { a *= 0.45 }
+        if ageMs > 30000 { a *= 0.6 }
         else if ageMs > 15000 {
-            a *= 1 - 0.4 * min(1, (ageMs - 15000) / 15000)
+            a *= 1 - 0.25 * min(1, (ageMs - 15000) / 15000)
         }
-        if !hasRing { a = min(a, 0.28) }
+        if !hasRing { a = min(a, 0.40) }
         return Float(a)
     }
 
@@ -748,7 +757,7 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
         ring: [[Double]]?
     ) -> [ColorVertex] {
         var v: [ColorVertex] = []
-        let color = Self.hex(0x5A6B7A, 0.30)
+        let color = Self.hex(0x5A6B7A, 0.18)
         var hx = -9.0
         while hx <= 9 {
             var hd = -1.0
@@ -836,7 +845,7 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
             // 可見亮區（fan 三角化，同 WebGL）
             let c0 = SIMD3(Float(ring[0][0]), 0.012,
                            Float(-ring[0][1]))
-            let bright = Self.hex(0xF4F6F8, mapActive ? 0.18 : 1)
+            let bright = Self.hex(0xF4F6F8, mapActive ? 0.06 : 1)
             for i in 1..<(ring.count - 1) {
                 tri(&scene.overlay, c0,
                     SIMD3(Float(ring[i][0]), 0.012,
@@ -859,7 +868,8 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
             // 走廊藍帶 ±0.3m（總寬 60cm，只到 coverM）
             quad(&scene.overlay, [-0.3, 0.025, 0], [0.3, 0.025, 0],
                  [0.3, 0.025, -coverM], [-0.3, 0.025, -coverM],
-                 color: Self.hex(0x9CC4E8, 0.55))
+                 color: Self.hex(0x9CC4E8,
+                                 mapActive ? 0.35 : 0.55))
             // 0.5m 交替色帶
             var bd: Float = 0
             while bd < coverM {
@@ -868,7 +878,7 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
                     quad(&scene.overlay,
                          [-2.5, 0.028, -bd], [2.5, 0.028, -bd],
                          [2.5, 0.028, -far], [-2.5, 0.028, -far],
-                         color: Self.hex(0xC9D4DE, 0.35))
+                         color: Self.hex(0xC9D4DE, mapActive ? 0.15 : 0.35))
                 }
                 bd += 0.5
             }
@@ -1230,16 +1240,20 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
                 inside = in.world.x > bin.x
                     && in.world.x < bin.y;
             }
-            if (!inside) a = min(a, 0.28);
+            if (!inside) a = min(a, 0.40);
         }
-        if (abs(in.world.x) <= u.params.y) a *= 0.5;
-        a *= 0.35 + 0.65 * smoothstep(0.0, 1.2, d);
+        // v1.81 衰減放寬（舊疊加把對比保留率壓到
+        // 0.03–0.21，實機看不到地圖）。
+        if (abs(in.world.x) <= u.params.y) a *= 0.75;
+        a *= 0.65 + 0.35 * smoothstep(0.0, 1.2, d);
         if (d > 5.0) {
-            a *= mix(1.0, 0.55, clamp((d - 5.0) / 3.0, 0.0, 1.0));
+            a *= mix(1.0, 0.75, clamp((d - 5.0) / 3.0, 0.0, 1.0));
         }
         a *= 1.0 - smoothstep(8.0, 9.5, r);
-        if (d < 0.0) a *= 0.4;
-        return float4(c.rgb, c.a * a);
+        if (d < 0.0) a *= 0.6;
+        // 不乘紋理 alpha：snapshot alpha 不可信任，
+        // 異常即整圖消失（v1.81，encode 亦已 opaque 化）。
+        return float4(c.rgb, a);
     }
     """
 }

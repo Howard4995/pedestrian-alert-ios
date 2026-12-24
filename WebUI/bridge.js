@@ -619,18 +619,20 @@
       isNum(p.mapSpanM) && p.mapSpanM >= 5 && p.mapSpanM <= 60;
   }
   function mapAlphaBase(p, hasRing) {
-    /* GPS accuracy 分級 alpha（上限 0.45，不隱藏）：
-       <=5m 0.45、5-10 0.36、10-15 0.26、15-25 0.16、
-       >25 0.10；圖齡再乘係數，未知區（無 ring）上限
-       0.28。報警不壓 alpha（v1.79）。 */
+    /* GPS accuracy 分級 alpha（v1.81 上調：舊分級
+       ±14m=0.26，muted 地圖與地面同色系實機看不到；
+       改 standard 地圖＋上調，仍隨精度單調下降）：
+       <=5m 0.75、5-10 0.65、10-15 0.55、15-25 0.42、
+       >25 0.30；圖齡再乘係數，未知區（無 ring）上限
+       0.40。報警不壓 alpha（v1.79）。 */
     var acc = isNum(p.mapAccuracyM) ? p.mapAccuracyM : 99;
-    var a = acc <= 5 ? 0.45 : acc <= 10 ? 0.36 :
-      acc <= 15 ? 0.26 : acc <= 25 ? 0.16 : 0.10;
+    var a = acc <= 5 ? 0.75 : acc <= 10 ? 0.65 :
+      acc <= 15 ? 0.55 : acc <= 25 ? 0.42 : 0.30;
     var ageMs = isNum(p.mapAgeMs) ? p.mapAgeMs : 0;
-    if (ageMs > 30000) a *= 0.45;
+    if (ageMs > 30000) a *= 0.6;
     else if (ageMs > 15000)
-      a *= 1 - 0.4 * Math.min(1, (ageMs - 15000) / 15000);
-    if (!hasRing) a = Math.min(a, 0.28);
+      a *= 1 - 0.25 * Math.min(1, (ageMs - 15000) / 15000);
+    if (!hasRing) a = Math.min(a, 0.40);
     return a;
   }
   function setMapImage(seq, b64) {
@@ -932,15 +934,16 @@
         "   float br=enc.g*16.0-8.0;" +
         "   inside=vWorld.x>bl&&vWorld.x<br;" +
         "  }" +
-        "  if(!inside) a=min(a,0.28);" +
+        "  if(!inside) a=min(a,0.40);" +
         " }" +
-        " if(abs(vWorld.x)<=uCorridorHalf) a*=0.5;" +
-        " a*=0.35+0.65*smoothstep(0.0,1.2,d);" +
-        " if(d>5.0) a*=mix(1.0,0.55," +
+        /* v1.81 衰減放寬＋不乘紋理 alpha（同 Metal） */
+        " if(abs(vWorld.x)<=uCorridorHalf) a*=0.75;" +
+        " a*=0.65+0.35*smoothstep(0.0,1.2,d);" +
+        " if(d>5.0) a*=mix(1.0,0.75," +
         " clamp((d-5.0)/3.0,0.0,1.0));" +
         " a*=1.0-smoothstep(8.0,9.5,r);" +
-        " if(d<0.0) a*=0.4;" +
-        " gl_FragColor=vec4(c.rgb,c.a*a); }");
+        " if(d<0.0) a*=0.6;" +
+        " gl_FragColor=vec4(c.rgb,a); }");
       var mprog = gl.createProgram();
       gl.attachShader(mprog, mvs); gl.attachShader(mprog, mfs);
       gl.linkProgram(mprog);
@@ -1115,7 +1118,7 @@
       for (var i = 1; i + 1 < ring.length; i++)
         g.tri(c0, [ring[i][0],0.012,-ring[i][1]],
               [ring[i+1][0],0.012,-ring[i+1][1]],
-              rgba("#F4F6F8", mapActive ? 0.18 : 1));
+              rgba("#F4F6F8", mapActive ? 0.06 : 1));
       /* 近盲區 */
       if (vis.nearD > 0.3 && vis.left && vis.right)
         g.tri([0,0.02,0], [vis.left[0].lat,0.02,-vis.left[0].dist],
@@ -1136,7 +1139,7 @@
     /* 通道帶 */
     if (ring) g.quad([-corridorHalf,0.025,0],[corridorHalf,0.025,0],
       [corridorHalf,0.025,-coverM],[-corridorHalf,0.025,-coverM],
-      rgba("#9CC4E8", 0.55));
+      rgba("#9CC4E8", mapActive ? 0.35 : 0.55));
     /* 地面比例網格（v1.60）：0.5m 交替色帶 + 縱線每
        0.5m（x -2..2）+ 橫線每 0.5m，1m 主線加深。
        距離一眼可讀：數格子即公尺，不靠猜透視。 */
@@ -1146,7 +1149,7 @@
         g.quad([-2.5, 0.028, -bd], [2.5, 0.028, -bd],
                [2.5, 0.028, -Math.min(coverM, bd + 0.5)],
                [-2.5, 0.028, -Math.min(coverM, bd + 0.5)],
-               rgba("#C9D4DE", 0.35));
+               rgba("#C9D4DE", mapActive ? 0.15 : 0.35));
       }
       for (var gx = -2; gx <= 2.001; gx += 0.5) {
         var majorX = Math.abs(gx % 1) < 0.01;
@@ -1191,7 +1194,7 @@
           if (ring && pointInPolygon(mx, md, ring)) continue;
           hatchG.quad([hx,0.016,-hd],[hx+0.05,0.016,-hd],
             [hx+0.37,0.016,-hd-0.32],[hx+0.32,0.016,-hd-0.32],
-            rgba("#5A6B7A", 0.30));
+            rgba("#5A6B7A", 0.18));
         }
       }
       /* GPS 精度圈 1:1 半徑畫在原點周圍：超過 8m 部分
@@ -1831,7 +1834,7 @@
       visPoly.slice(1).forEach(function (pt) { ctx.lineTo(pt[0], pt[1]); });
       ctx.closePath();
       ctx.fillStyle = mapShowing2D ?
-        "rgba(244,246,248,.18)" : "rgba(255,255,255,.55)";
+        "rgba(244,246,248,.06)" : "rgba(255,255,255,.55)";
       ctx.fill();
       ctx.strokeStyle = "rgba(90,105,120,.85)"; ctx.lineWidth = 2;
       ctx.stroke();
