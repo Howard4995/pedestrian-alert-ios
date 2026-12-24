@@ -247,6 +247,7 @@ struct WebUIPayload: Encodable {
     var cloudUpMbps: Double? = nil
     var cloudDownMbps: Double? = nil
     var cpuPct: Double? = nil
+    var perfLine: String? = nil
     var cloudGridCleared: Bool? = nil
     /// 螢幕喚醒鎖實測（引擎 wakeLockHeld：isRunning 且系統
     /// isIdleTimerDisabled），不以意圖推測。
@@ -304,7 +305,7 @@ extension WebUIPayload {
         case cloudGridB64, cloudHeightB64, cloudGridW, cloudGridH
         case cloudCellM, cloudGridSeq, cloudFps, cloudAgeMs, cloudStatus
         case cloudGridCleared, cloudCodec, displayHz, ackP95Ms
-        case cloudUpMbps, cloudDownMbps, cpuPct
+        case cloudUpMbps, cloudDownMbps, cpuPct, perfLine
         case wakeLockHeld, geometryCalibrated, depthScaleCalibrated
         case walkSpeedMps, walkSpeedSource, effectiveWalkSpeedMps
         case mapSeq, mapCorners, mapSpanM, mapAccuracyM
@@ -368,6 +369,7 @@ extension WebUIPayload {
         try c.encode(cloudUpMbps, forKey: .cloudUpMbps)
         try c.encode(cloudDownMbps, forKey: .cloudDownMbps)
         try c.encode(cpuPct, forKey: .cpuPct)
+        try c.encode(perfLine, forKey: .perfLine)
         try c.encode(cloudGridCleared, forKey: .cloudGridCleared)
         try c.encode(wakeLockHeld, forKey: .wakeLockHeld)
         try c.encode(geometryCalibrated, forKey: .geometryCalibrated)
@@ -2746,6 +2748,7 @@ struct WebUIView: UIViewRepresentable {
             // v1.72 量測欄位（1Hz 量級更新，膠囊顯示）
             let ackNow = nowUptime()
             ackTimes.removeAll { ackNow - $0 > 2 }
+            payload.perfLine = PerfSignpost.capsuleLine()
             payload.displayHz = ackTimes.count >= 2
                 ? Double(ackTimes.count - 1) / max(0.001,
                     (ackTimes.last ?? ackNow) - (ackTimes.first ?? ackNow))
@@ -2766,7 +2769,7 @@ struct WebUIView: UIViewRepresentable {
             }
             payload.gen = loadGeneration
             payload.tsMs = Int64(Date().timeIntervalSince1970 * 1000)
-            guard let data = try? encoder.encode(payload),
+            guard let data = try? PerfSignpost.measure("payloadEncode") { try encoder.encode(payload) },
                   let json = String(data: data, encoding: .utf8) else { return }
             lastPayloadJSON = fingerprint
             lastSentLevel = payload.level

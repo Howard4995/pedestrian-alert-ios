@@ -788,6 +788,8 @@ final class Detector {
     /// alloc）與模型推論本身。截斷/丟棄近距候選時
     /// DetectionBatch.saturated = true 回報，不沉默。
     func detectBatch(pixelBuffer: CVPixelBuffer) -> DetectionBatch? {
+        let _perf = PerfSignpost.start("detector")
+        defer { PerfSignpost.stop("detector", _perf) }
         // 失敗（nil）預設飽和，成功才以實際旗標覆寫。
         var batchSaturated = true
         defer {

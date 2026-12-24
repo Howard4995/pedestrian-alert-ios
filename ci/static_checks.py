@@ -3380,8 +3380,8 @@ def check_map_version_contract() -> None:
     if not hub:
         err("Sources/LocationHub.swift missing")
     # CI 注入值明確斷言 == 本版帳本版號（升版同步改此處）。
-    if 'PEDESTRIAN_IPA_VERSION: "1.89"' not in project:
-        err('project PEDESTRIAN_IPA_VERSION must be "1.89"')
+    if 'PEDESTRIAN_IPA_VERSION: "1.90"' not in project:
+        err('project PEDESTRIAN_IPA_VERSION must be "1.90"')
     # v1.81 Howard 實機看不到地圖：muted/低 alpha 不得回歸。
     if "userInterfaceStyle: .dark" not in overlay:
         err("map snapshot must be dark style (Apple Maps dark grey roads)")
@@ -3404,6 +3404,19 @@ def check_map_version_contract() -> None:
         err("paint-ack single-chain guard regressed (display ~15Hz)")
     if "PAINT_ACK_MAX_CHAINS = 3" not in js:
         err("paint-ack parallel chain cap must stay 3")
+    # v1.90 Howard：signpost 量測不得被移除（先量再砍）。
+    for needle, path in [
+            ("cloudDecode", "Sources/CloudGaussian.swift"),
+            ("cloudCluster", "Sources/CloudGaussian.swift"),
+            ("vtEncode", "Sources/CloudGaussian.swift"),
+            ("payloadEncode", "Sources/WebBridge.swift"),
+            ("metalDraw", "Sources/MetalRadar.swift"),
+            ("detector", "Sources/Detector.swift")]:
+        if f'PerfSignpost.start("{needle}")' not in read(path) and \
+                f'PerfSignpost.measure("{needle}")' not in read(path):
+            err(f"perf signpost call missing: {needle} in {path}")
+    if "p.perfLine" not in js:
+        err("perfLine capsule display missing")
     # v1.79 Howard：地圖無效能守衛凍結，不得回歸。
     for needle in ["perfTier", "perfFrozen", "noteDisplayMetrics",
                    "alarmLevelProvider", "mapAlarmUntil"]:

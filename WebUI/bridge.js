@@ -3176,7 +3176,11 @@ drawObstacle2D(x, y, o, isTarget);
         (isNum(p.cpuPct) ? " CPU" + Math.round(p.cpuPct) + "%" : "") +
         (isNum(p.ackP95Ms)
           ? " ack" + Math.round(p.ackP95Ms) : "") +
-        (jsP95 != null ? " JS" + Math.round(jsP95) : "");
+        (jsP95 != null ? " JS" + Math.round(jsP95) : "") +
+        (p.cloudStatus && p.cloudStatus !== "雲端關閉" &&
+          isNum(p.cloudAgeMs)
+          ? " (" + p.cloudAgeMs + "ms)" : "") +
+        (p.perfLine ? "\n" + p.perfLine : "");
       var ageEl = $("cloudAge");
       if (fpsHtml !== lastFpsChipHtml) {
         lastFpsChipHtml = fpsHtml;
@@ -3188,13 +3192,8 @@ drawObstacle2D(x, y, o, isTarget);
         fpsChip.setAttribute("aria-label",
           "偵測 " + detTxt + " fps，深度 " + depTxt + " fps");
       }
-      if (ageEl) {
-        var ageTxt = (p.cloudStatus &&
-          p.cloudStatus !== "雲端關閉" && isNum(p.cloudAgeMs))
-          ? " (" + p.cloudAgeMs + "ms)" : "";
-        if (ageEl.textContent !== ageTxt)
-          ageEl.textContent = ageTxt;
-      }
+      if (ageEl && ageEl.textContent !== "")
+        ageEl.textContent = "";
     }
 
     drawBev(p);

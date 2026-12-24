@@ -236,6 +236,8 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
     }
 
     private func drawMain(in view: MTKView) {
+        let _perf = PerfSignpost.start("metalDraw")
+        defer { PerfSignpost.stop("metalDraw", _perf) }
         let now = ProcessInfo.processInfo.systemUptime
         // 停繪間隔（背景/sheet 遮住 display link 暫停）：
         // 恢復首幀重置失敗時鐘，不拿遮住期間誤殺。

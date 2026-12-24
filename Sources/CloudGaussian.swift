@@ -269,6 +269,8 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     /// 0.02m²（cell 0.05→8 格、0.1→3 格）。
     /// 非 active 回空清單，呼叫端誠實降級，不假裝雲端在。
     func warningObstacles() -> [CloudObstacle] {
+        let _perf = PerfSignpost.start("cloudCluster")
+        defer { PerfSignpost.stop("cloudCluster", _perf) }
         let status = warningStatus()
         guard status.active else { return [] }
         lock.lock()
@@ -637,14 +639,15 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         let pendingRef = Unmanaged.passRetained(pending)
         let frameProps: [CFString: Any] = [
             kVTEncodeFrameOptionKey_ForceKeyFrame: true]
-        let st = VTCompressionSessionEncodeFrame(
+        let st = PerfSignpost.measure("vtEncode") {
+            VTCompressionSessionEncodeFrame(
             vt, imageBuffer: scaled,
             presentationTimeStamp: CMTime(
                 value: captureMs, timescale: 1000),
             duration: CMTime(value: 1, timescale: 30),
             frameProperties: frameProps as CFDictionary,
             sourceFrameRefcon: pendingRef.toOpaque(),
-            infoFlagsOut: nil)
+            infoFlagsOut: nil) }
         if st != noErr {
             pendingRef.release()
             encodeErrors += 1
@@ -861,6 +864,8 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     /// 伺服器須以 zlib 回傳，見部署說明）。
     private func handleResult(_ data: Data,
                               from t: URLSessionWebSocketTask) {
+        let _perf = PerfSignpost.start("cloudDecode")
+        defer { PerfSignpost.stop("cloudDecode", _perf) }
         // v1.74 舊連線柵格不污染新連線（先粗檢，寫入
         // snapshot 時在 lock 內再原子複檢）。
         lock.lock()
@@ -1428,14 +1433,15 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                 }
                 let pending = PendingMeta(meta, seq, task: self.task)
                 let pendingRef = Unmanaged.passRetained(pending)
-                let st = VTCompressionSessionEncodeFrame(
+                let st = PerfSignpost.measure("vtEncode") {
+                    VTCompressionSessionEncodeFrame(
                     vt, imageBuffer: scaled,
                     presentationTimeStamp: CMTime(
                         value: captureMs, timescale: 1000),
                     duration: CMTime(value: 1, timescale: 30),
                     frameProperties: frameProps as CFDictionary?,
                     sourceFrameRefcon: pendingRef.toOpaque(),
-                    infoFlagsOut: nil)
+                    infoFlagsOut: nil) }
                 if st != noErr {
                     // callback 不會來，手動釋放 pending
                     pendingRef.release()
