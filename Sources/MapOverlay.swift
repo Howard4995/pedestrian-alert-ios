@@ -82,6 +82,14 @@ final class MapOverlayController {
     private var backoffUntil: TimeInterval = 0
     private var failureStreak = 0
     private var forceRegen = false
+    // v1.88 Howard 真機「等待產圖」無地圖：snapshot 失敗
+    // 原本把 error 丟棄、只退避，狀態永遠只寫等待產圖，
+    // 無從分辨卡在哪。改為記錄失敗原因進狀態文案，並
+    // 依序降級重試產圖規格（26m/640pt → 26m/512pt →
+    // 20m/512pt，皆 1m=1m、深灰樣式不變）；成功規格
+    // 黏住，之後重產直接用成功的那組，不反覆撞失敗規格。
+    private var snapshotVariant = 0
+    private var lastFailureText: String?
 
     // v1.79（Howard）：無效能守衛凍結——fps/ack/報警/過熱/
     // 雲端幀齡都不擋產圖、傳送、換圖，地圖照常顯示。
@@ -136,6 +144,7 @@ final class MapOverlayController {
     /// 偵測啟動（engine.start，開關開時呼叫）。
     func start() {
         running = true
+        lastFailureText = nil
         guard enabled else { return }
         // 開關持久化 ON 但授權被重置（換版重簽/只允許
         // 一次）時，啟動偵測是使用者手勢：補請求授權，
@@ -369,6 +378,13 @@ final class MapOverlayController {
     }
 
     private func evaluate() {
+        // foreground 旗標自癒：回前景通知若因 applicationState
+        // 時序漏接，旗標會卡 false 使 evaluate 永不產圖、
+        // 狀態卻只寫等待產圖。App 實際 active 即視為前景。
+        if !foreground,
+           UIApplication.shared.applicationState == .active {
+            foreground = true
+        }
         // course 來源失效 >2s（speed<1/courseAcc 無效使
         // lastCourseValidAt 不再更新）且無有效 true 接手：
         // 清 heading 不假裝方向。
@@ -408,7 +424,11 @@ final class MapOverlayController {
         let displaced = anchor.map {
             fix.distance(from: $0) >= 3.0
         } ?? false
-        let aged = current.map { now - $0.generatedAt > 15 }
+        // 圖齡重產 15s→45s：地圖會隨 fix 在腳下捲動，
+        // 不需頻繁重產；每 15s 打一次 snapshotter 易觸
+        // Apple loadingThrottled，失敗後連首圖都出不來。
+        // 位移 ≥3m 觸發不變，顯示不凍結。
+        let aged = current.map { now - $0.generatedAt > 45 }
             ?? false
         guard current == nil || displaced || aged || forceRegen
         else { return }
@@ -422,7 +442,10 @@ final class MapOverlayController {
         guard let fix = latestFix,
               fix.horizontalAccuracy >= 0,
               fix.horizontalAccuracy <= 50,
-              Date().timeIntervalSince(fix.timestamp) <= 5,
+              // 與 fields()/狀態文案的 10s 門檻一致：原本
+              // 產圖 5s、顯示 10s，fix 更新稍慢時狀態顯示
+              // GPS 正常卻永不產圖（等待產圖卡死）。
+              Date().timeIntervalSince(fix.timestamp) <= 10,
               Date().timeIntervalSince(fix.timestamp) >= -1
         else { return nil }
         return fix
@@ -439,13 +462,21 @@ final class MapOverlayController {
             fix.coordinate.latitude)
         // v1.87 上方擴張地圖：span 20→26m，地圖往上
         // 延續更遠（1m=1m 不變，corners 由 spanM 反推）；
-        // size 同步放大維持 px/m 與路名字級。
-        let sidePoints = 26.0 * pointsPerMeter
+        // size 同步放大維持 px/m 與路名字級。v1.88 失敗
+        // 降級：640pt 產不出來就退 512pt、再退 span 20m
+        // （v1.86 以前實機可產的規格），先有地圖再說。
+        let variants: [(spanM: Double, sidePt: Double)] = [
+            (26, 640), (26, 512), (20, 512),
+        ]
+        let variant = variants[min(snapshotVariant,
+                                   variants.count - 1)]
+        let sidePoints = variant.spanM * pointsPerMeter
         options.mapRect = MKMapRect(
             x: center.x - sidePoints / 2,
             y: center.y - sidePoints / 2,
             width: sidePoints, height: sidePoints)
-        options.size = CGSize(width: 640, height: 640)
+        options.size = CGSize(width: variant.sidePt,
+                              height: variant.sidePt)
         options.scale = 2
         // Apple 文檔：preferredConfiguration 為現行配置
         // API（mapType/showsBuildings/pointOfInterestFilter
@@ -480,15 +511,16 @@ final class MapOverlayController {
                 self.snapshotter?.cancel()
                 self.snapshotter = nil
                 self.snapshotDeadline = nil
-                self.applyFailureBackoff()
+                self.handleSnapshotFailure(reason: "逾時9s")
                 self.evaluate()
             }
         }
         snapshotDeadline = deadline
         DispatchQueue.main.asyncAfter(
             deadline: .now() + 9, execute: deadline)
-        let queue = DispatchQueue.global(qos: .utility)
-        snapshotter.start(with: queue) { [weak self] snapshot, _ in
+        let queue = DispatchQueue.global(qos: .userInitiated)
+        snapshotter.start(with: queue) {
+            [weak self] snapshot, error in
             // 產圖/編碼全離主執行緒低優先級，
             // 不與報警共用 lock。
             var result: (jpeg: Data, cgImage: CGImage?,
@@ -498,6 +530,15 @@ final class MapOverlayController {
                 result = Self.encode(snapshot: snapshot,
                                      anchor: anchorCoord)
             }
+            // 失敗原因不再丟棄：snapshot error code 與
+            // encode 失敗分開，進狀態文案供真機判讀。
+            let failureReason: String? = result != nil ? nil
+                : (error.map {
+                    "Apple產圖錯誤\($0._code)"
+                  } ?? "編碼失敗")
+            // MKError.loadingThrottled=3：Apple 限流，降規格
+            // 重打只會更撞牆，改長退避等限流解除。
+            let throttled = error?._code == 3
             Task { @MainActor [weak self] in
                 guard let self, self.generation == gen else {
                     return
@@ -509,6 +550,7 @@ final class MapOverlayController {
                       self.foreground else { return }
                 if let result {
                     self.failureStreak = 0
+                    self.lastFailureText = nil
                     self.nextSeq += 1
                     self.pending = StoredImage(
                         seq: self.nextSeq,
@@ -519,7 +561,9 @@ final class MapOverlayController {
                         spanM: result.spanM,
                         generatedAt: self.now)
                 } else {
-                    self.applyFailureBackoff()
+                    self.handleSnapshotFailure(
+                        reason: failureReason ?? "產圖失敗",
+                        throttled: throttled)
                 }
                 self.evaluate()
             }
@@ -557,7 +601,10 @@ final class MapOverlayController {
         let centerEN = (
             Double(size.width / 2 - anchorPx.x) / Double(pxPerMeter),
             Double(anchorPx.y - size.height / 2) / Double(pxPerMeter))
-        guard spanM >= 10, spanM <= 40 else { return nil }
+        // span 接受 8–60m（同 JS mapFieldsValid 上限）：
+        // MapKit clamp mapRect 時實測 span 可能偏離請求值，
+        // corners 由實測 spanM 反推、1m=1m 不變，不整圖丟棄。
+        guard spanM >= 8, spanM <= 60 else { return nil }
 
         // v1.81：snapshot 原生 CGImage 的 alpha 通道不可
         // 信任（紋理 shader 曾乘 c.a，alpha 異常即整圖
@@ -583,13 +630,13 @@ final class MapOverlayController {
         }
         // 仍超限：縮到 768/512px 再編（顯示 quad 不變，
         // span/UV 不受像素尺寸影響，1:1 維持）。
-        for side in [768.0, 512.0] {
+        for side in [768.0, 512.0, 384.0] {
             let target = CGSize(width: side, height: side)
             let format = UIGraphicsImageRendererFormat()
             format.scale = 1
+            format.opaque = true
             let renderer = UIGraphicsImageRenderer(
                 size: target, format: format)
-            format.opaque = true
             image = renderer.image { _ in
                 opaqueImage.draw(
                     in: CGRect(origin: .zero, size: target))
@@ -612,10 +659,32 @@ final class MapOverlayController {
         lastCourseValidAt = -.infinity
     }
 
-    /// 失敗退避 5/15/30s（產圖失敗與 deadline 共用），
-    /// 舊圖保留，永不擋警告。
+    /// 產圖失敗：記錄原因、降一級規格 1s 後重試；三級
+    /// 都失敗才走退避並回到第一級下一輪再試。舊圖保留
+    /// 顯示，永不擋警告。首圖未出時退避較短，不讓
+    /// 「等待產圖」拖滿 30s。
+    private func handleSnapshotFailure(reason: String,
+                                       throttled: Bool = false) {
+        lastFailureText = reason
+        if throttled {
+            backoffUntil = now + 60
+            failureStreak += 1
+        } else if snapshotVariant < 2 {
+            snapshotVariant += 1
+            backoffUntil = now + 1
+            // evaluate 的 5s 最小間隔同步放行降級重試。
+            lastAttemptAt = now - 4
+        } else {
+            snapshotVariant = 0
+            applyFailureBackoff()
+        }
+    }
+
+    /// 失敗退避（產圖失敗與 deadline 共用），舊圖保留，
+    /// 永不擋警告。無圖可顯示時 2/5/10s，有圖時 5/15/30s。
     private func applyFailureBackoff() {
-        let backoffs: [TimeInterval] = [5, 15, 30]
+        let backoffs: [TimeInterval] = displayImage() == nil
+            ? [2, 5, 10] : [5, 15, 30]
         let idx = min(failureStreak, backoffs.count - 1)
         backoffUntil = now + backoffs[idx]
         failureStreak += 1
@@ -716,9 +785,14 @@ final class MapOverlayController {
                 : "雷達地圖：GPS 精度不足，不顯示地圖"
         }
         if displayImage() == nil {
-            return snapshotter != nil
-                ? "雷達地圖：載入中（Apple 地圖）"
-                : "雷達地圖：等待產圖（Apple 地圖）"
+            if snapshotter != nil {
+                return "雷達地圖：載入中（Apple 地圖）"
+            }
+            if let lastFailureText {
+                return "雷達地圖：產圖失敗（\(lastFailureText)）"
+                    + "，重試中"
+            }
+            return "雷達地圖：等待產圖（Apple 地圖）"
         }
         return "雷達地圖：顯示中（只顯示不判別）"
     }

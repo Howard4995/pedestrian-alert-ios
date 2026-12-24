@@ -3380,8 +3380,8 @@ def check_map_version_contract() -> None:
     if not hub:
         err("Sources/LocationHub.swift missing")
     # CI 注入值明確斷言 == 本版帳本版號（升版同步改此處）。
-    if 'PEDESTRIAN_IPA_VERSION: "1.87"' not in project:
-        err('project PEDESTRIAN_IPA_VERSION must be "1.87"')
+    if 'PEDESTRIAN_IPA_VERSION: "1.88"' not in project:
+        err('project PEDESTRIAN_IPA_VERSION must be "1.88"')
     # v1.81 Howard 實機看不到地圖：muted/低 alpha 不得回歸。
     if "userInterfaceStyle: .dark" not in overlay:
         err("map snapshot must be dark style (Apple Maps dark grey roads)")
@@ -3390,6 +3390,14 @@ def check_map_version_contract() -> None:
     if "c.a * a" in read("Sources/MetalRadar.swift") or \
             "c.a*a" in js:
         err("map shader must not multiply texture alpha")
+    # v1.88 Howard 真機「等待產圖」無地圖：失敗原因不得
+    # 再被丟棄、規格降級與 foreground 自癒不得回歸。
+    for needle in ["lastFailureText", "handleSnapshotFailure",
+                   "snapshotVariant", "applicationState == .active"]:
+        if needle not in overlay:
+            err(f"map snapshot failure handling missing: {needle}")
+    if "snapshot, _ in" in overlay:
+        err("map snapshot error must not be discarded")
     # v1.79 Howard：地圖無效能守衛凍結，不得回歸。
     for needle in ["perfTier", "perfFrozen", "noteDisplayMetrics",
                    "alarmLevelProvider", "mapAlarmUntil"]:
