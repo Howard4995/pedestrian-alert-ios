@@ -5,7 +5,8 @@ import CoreLocation
 /// CLLocationManager，避免兩個 manager 各自請求授權/搶
 /// heading。consumer 以 refcount 概念登記（speed/map/navigation 各
 /// 一個布林），任一 consumer 需要才啟動定位更新，全部
-/// 停止才停；heading 在地圖/導航 consumer 啟用時更新。
+/// 停止才停；heading 只在地圖 consumer 啟用時更新
+/// （導航箭頭由路線幾何算，不需要 heading）。
 ///
 /// 授權邊界：requestAuthorizationIfNeeded 只准由使用者
 /// 開關手勢呼叫（WarningEngine 的 autoSpeedEnabled /
@@ -117,7 +118,7 @@ final class LocationHub: NSObject, CLLocationManagerDelegate {
         let manager = ensureManager()
         if isAuthorized {
             manager.startUpdatingLocation()
-            if mapActive || navigationActive, CLLocationManager.headingAvailable() {
+            if mapActive, CLLocationManager.headingAvailable() {
                 manager.startUpdatingHeading()
             } else {
                 manager.stopUpdatingHeading()
@@ -154,7 +155,7 @@ final class LocationHub: NSObject, CLLocationManagerDelegate {
         let trueHeading = newHeading.trueHeading
         let accuracy = newHeading.headingAccuracy
         Task { @MainActor [weak self] in
-            guard let self, self.mapActive || self.navigationActive else { return }
+            guard let self, self.mapActive else { return }
             for observer in self.headingObservers {
                 observer(trueHeading, accuracy)
             }

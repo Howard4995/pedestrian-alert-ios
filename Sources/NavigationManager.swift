@@ -9,9 +9,12 @@ import AVFoundation
 /// 綠燈/閃避決策，警告邏輯零改。座標、目的地與路線只留
 /// 記憶體：不存磁碟、不上雲（搜尋/路線請求本身送 Apple，
 /// 見定位授權文案）、不進 JS、不進 log。目的地不儲存，
-/// 結束導航即清除。語音播前查警告狀態（注入 closure），
-/// caution/danger 中直接丟棄不補播；不碰 AVAudioSession，
-/// 警告音的 session 由 WarningSound 獨佔管理。
+/// 結束/失敗/關 sheet 即清除殘留。語音播前查警告狀態
+/// （注入 closure），caution/danger 中直接丟棄不補播；
+/// 播音期間輪詢警告狀態，警告出現立即 stopSpeaking
+/// 搶斷（警告邏輯零改）。不碰 AVAudioSession，警告音
+/// 的 session 由 WarningSound 獨佔管理。不需要 heading
+/// （箭頭由路線幾何算），不訂閱 heading observer。
 @MainActor
 final class NavigationManager: NSObject, ObservableObject,
     MKLocalSearchCompleterDelegate {
@@ -49,6 +52,7 @@ final class NavigationManager: NSObject, ObservableObject,
                                       forKey: "navVoiceEnabled")
             if !voiceEnabled {
                 synthesizer.stopSpeaking(at: .immediate)
+                stopSpeechWatch()
             }
         }
     }
@@ -72,7 +76,6 @@ final class NavigationManager: NSObject, ObservableObject,
     private var searchSessionOpen = false
     private var sessionActive = false
     private var latestFix: CLLocation?
-    private var headingDeg: Double?
     private var regionCenter: CLLocationCoordinate2D?
 
     private var destinationItem: MKMapItem?
@@ -103,6 +106,14 @@ final class NavigationManager: NSObject, ObservableObject,
     private var lastRerouteAt: TimeInterval = -.infinity
     private var staleTimer: Timer?
 
+    // 到達連續確認：單筆 fix 不觸發到達。
+    private var arrivalCandidateCount = 0
+
+    // 語音搶斷輪詢（僅播音期間，警告出現即停播）。
+    private var speechWatchTimer: Timer?
+    private var speechWatchTicks = 0
+    private var speechWatchSawSpeaking = false
+
     private var now: TimeInterval {
         ProcessInfo.processInfo.systemUptime
     }
@@ -116,12 +127,6 @@ final class NavigationManager: NSObject, ObservableObject,
         completer.resultTypes = [.pointOfInterest, .address]
         hub.addLocationObserver { [weak self] loc in
             self?.handleFix(loc)
-        }
-        hub.addHeadingObserver { [weak self] trueHeading, accuracy in
-            guard let self, self.sessionActive,
-                  trueHeading >= 0, accuracy >= 0, accuracy <= 25
-            else { return }
-            self.headingDeg = trueHeading
         }
     }
 
@@ -145,14 +150,23 @@ final class NavigationManager: NSObject, ObservableObject,
 
     /// 關閉搜尋 sheet：導航/規劃中保留 consumer，
     /// 其餘停止定位並清建議（目的地不儲存）。
+    /// .searching 關 sheet 必須取消在途搜尋＋deadline
+    /// 並 generation++，遲到 callback 不得復活成
+    /// 無定位 consumer 的導航。
     func endSearchSession() {
         searchSessionOpen = false
         guard !isActive else { return }
+        cancelInFlight()
+        synthesizer.stopSpeaking(at: .immediate)
+        stopSpeechWatch()
+        clearRoute()
+        clearSessionResidues(clearDestination: true)
         sessionActive = false
         hub.stopConsumer(.navigation)
         completer.queryFragment = ""
         suggestions = []
         completions = []
+        rerouting = false
         if state == .searching || isFailed {
             state = .idle
             statusText = ""
@@ -220,7 +234,8 @@ final class NavigationManager: NSObject, ObservableObject,
         let request = MKLocalSearch.Request()
         request.naturalLanguageQuery = q
         request.resultTypes = [.pointOfInterest, .address]
-        if let fix = latestFix {
+        // 搜尋偏置只用新鮮 fix（≤30s），舊座標不外送。
+        if let fix = latestFix, isFresh(fix, within: 30) {
             request.region = MKCoordinateRegion(
                 center: fix.coordinate,
                 latitudinalMeters: 20000,
@@ -275,8 +290,7 @@ final class NavigationManager: NSObject, ObservableObject,
             statusText = "規劃步行路線中…"
         }
         let request = MKDirections.Request()
-        if let fix = latestFix,
-           Date().timeIntervalSince(fix.timestamp) <= 30 {
+        if let fix = latestFix, isFresh(fix, within: 30) {
             request.source = MKMapItem(placemark: MKPlacemark(
                 coordinate: fix.coordinate))
         } else {
@@ -322,7 +336,10 @@ final class NavigationManager: NSObject, ObservableObject,
                 self.rerouting = false
                 self.state = .navigating
                 self.startStaleTimer()
-                if let fix = self.latestFix {
+                // adopt 後 force 進度也查 fix 年齡（≤10s），
+                // 舊 fix 不得觸發到達/偏離。
+                if let fix = self.latestFix,
+                   self.isFresh(fix, within: 10) {
                     self.updateProgress(fix: fix, force: true)
                 }
                 if wasReroute {
@@ -376,6 +393,7 @@ final class NavigationManager: NSObject, ObservableObject,
         currentStepIndex = 0
         announcedKeys = []
         deviationCount = 0
+        arrivalCandidateCount = 0
         remainingDistanceM = total
         remainingTimeSec = routeExpectedSec
         refreshInstruction()
@@ -385,16 +403,11 @@ final class NavigationManager: NSObject, ObservableObject,
     // MARK: - 結束/失敗
 
     func endNavigation() {
-        generation += 1
-        deadlineWork?.cancel()
-        activeSearch?.cancel()
-        activeDirections?.cancel()
-        activeSearch = nil
-        activeDirections = nil
+        cancelInFlight()
         synthesizer.stopSpeaking(at: .immediate)
+        stopSpeechWatch()
         clearRoute()
-        destinationItem = nil
-        destinationName = ""
+        clearSessionResidues(clearDestination: true)
         suggestions = []
         completions = []
         completer.queryFragment = ""
@@ -408,6 +421,14 @@ final class NavigationManager: NSObject, ObservableObject,
     }
 
     private func fail(_ message: String) {
+        // 失敗即取消在途請求＋清路線/目的地/定位殘留，
+        // 遲到 callback 不得復活；sheet 開著時 consumer
+        // 保留供重試，新 fix 會重新填 latestFix。
+        cancelInFlight()
+        synthesizer.stopSpeaking(at: .immediate)
+        stopSpeechWatch()
+        clearRoute()
+        clearSessionResidues(clearDestination: true)
         state = .failed(message)
         statusText = message
         rerouting = false
@@ -415,6 +436,44 @@ final class NavigationManager: NSObject, ObservableObject,
             sessionActive = false
             hub.stopConsumer(.navigation)
         }
+    }
+
+    /// 取消在途搜尋/路線/deadline 並 generation++，
+    /// 所有遲到 callback 以 generation 不符丟棄。
+    private func cancelInFlight() {
+        generation += 1
+        deadlineWork?.cancel()
+        deadlineWork = nil
+        activeSearch?.cancel()
+        activeDirections?.cancel()
+        activeSearch = nil
+        activeDirections = nil
+    }
+
+    /// 清定位/搜尋偏置殘留；clearDestination 時連
+    /// 目的地一併清（到達顯示期間保留目的地名稱）。
+    /// completer.region 為 non-optional struct，重置為
+    /// 無效 region（0,0/span 0）即無偏置。
+    private func clearSessionResidues(clearDestination: Bool) {
+        latestFix = nil
+        regionCenter = nil
+        completer.region = MKCoordinateRegion(
+            center: CLLocationCoordinate2D(
+                latitude: 0, longitude: 0),
+            span: MKCoordinateSpan(
+                latitudeDelta: 0, longitudeDelta: 0))
+        if clearDestination {
+            destinationItem = nil
+            destinationName = ""
+        }
+    }
+
+    /// fix 新鮮度：年齡 ≤ seconds 且時間戳不在未來
+    /// 5 秒以上（未來時間戳視為不可信）。
+    private func isFresh(_ fix: CLLocation,
+                         within seconds: TimeInterval) -> Bool {
+        let age = Date().timeIntervalSince(fix.timestamp)
+        return age >= -5 && age <= seconds
     }
 
     private func clearRoute() {
@@ -427,6 +486,7 @@ final class NavigationManager: NSObject, ObservableObject,
         currentStepIndex = 0
         announcedKeys = []
         deviationCount = 0
+        arrivalCandidateCount = 0
         instructionText = ""
         distanceToTurnM = nil
         remainingDistanceM = nil
@@ -474,6 +534,15 @@ final class NavigationManager: NSObject, ObservableObject,
 
     private func updateProgress(fix: CLLocation, force: Bool) {
         guard routePoints.count >= 2 else { return }
+        // 過期（>10s）/未來時間戳 fix 整筆丟：不更新
+        // 進度、不觸發到達/偏離，防單筆舊/跳點誤觸。
+        guard isFresh(fix, within: 10) else {
+            arrivalCandidateCount = 0
+            if !rerouting {
+                statusText = "GPS 訊號過期，導航提示可能不準"
+            }
+            return
+        }
         if !force, now - lastProgressAt < 0.4 { return }
         lastProgressAt = now
         guard let proj = project(fix: fix) else { return }
@@ -483,17 +552,26 @@ final class NavigationManager: NSObject, ObservableObject,
         remainingTimeSec = routeTotalM > 0
             ? routeExpectedSec * remaining / routeTotalM : 0
 
-        // 到達判定：距目的地近且精度可信才算，
-        // 不拿爛 GPS 假裝到達。
+        // 到達判定：距目的地近、精度可信、進度已接近
+        // 終點（防環形路線起點就靠近目的地誤觸），且
+        // 連續 2 筆新鮮 fix 確認，單筆跳點不算到達。
         let destDist = destinationItem.map {
             Self.distanceM(from: fix.coordinate,
                            to: $0.placemark.coordinate)
         } ?? remaining
-        if (destDist <= 20 || remaining <= 15),
+        let nearDestination = destDist <= 20 || remaining <= 15
+        let progressGuard =
+            remaining <= max(60, routeTotalM * 0.15)
+        if nearDestination, progressGuard,
            fix.horizontalAccuracy >= 0,
            fix.horizontalAccuracy <= 30 {
-            arrive()
-            return
+            arrivalCandidateCount += 1
+            if arrivalCandidateCount >= 2 {
+                arrive()
+                return
+            }
+        } else {
+            arrivalCandidateCount = 0
         }
 
         // 目前 step：第一個邊界在進度之後者。
@@ -572,6 +650,13 @@ final class NavigationManager: NSObject, ObservableObject,
     }
 
     private func arrive() {
+        // 取消在途 reroute/deadline 並 generation++，
+        // 遲到路線 callback 不得把 arrived 打回
+        // navigating。目的地名稱保留供到達顯示，
+        // 定位殘留先清，結束導航再清目的地。
+        cancelInFlight()
+        rerouting = false
+        arrivalCandidateCount = 0
         state = .arrived
         instructionText = destinationName.isEmpty
             ? "已到達目的地" : "已到達\(destinationName)"
@@ -580,6 +665,7 @@ final class NavigationManager: NSObject, ObservableObject,
         remainingDistanceM = 0
         remainingTimeSec = 0
         statusText = "已到達目的地，點結束關閉導航"
+        clearSessionResidues(clearDestination: false)
         sessionActive = false
         hub.stopConsumer(.navigation)
         stopStaleTimer()
@@ -754,7 +840,7 @@ final class NavigationManager: NSObject, ObservableObject,
         return text
     }
 
-    // MARK: - 語音（警告優先，丟棄不補播）
+    // MARK: - 語音（警告優先，丟棄不補播＋播中搶斷）
 
     private func speak(_ text: String) {
         guard voiceEnabled, !text.isEmpty else { return }
@@ -767,5 +853,42 @@ final class NavigationManager: NSObject, ObservableObject,
             language: "zh-TW")
         utterance.rate = 0.52
         synthesizer.speak(utterance)
+        startSpeechWatch()
+    }
+
+    /// 播音期間每 0.25s 輪詢警告狀態（只讀注入的
+    /// provider，警告邏輯零改）：警告出現立即
+    /// stopSpeaking 搶斷，不與警告音重疊。播完自停，
+    /// 上限 80 tick（20s）防合成器未啟動時常駐輪詢。
+    private func startSpeechWatch() {
+        stopSpeechWatch()
+        speechWatchTicks = 0
+        speechWatchSawSpeaking = false
+        let t = Timer(timeInterval: 0.25, repeats: true) {
+            [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.speechWatchTicks += 1
+                if self.warningActiveProvider?() == true {
+                    self.synthesizer.stopSpeaking(at: .immediate)
+                    self.stopSpeechWatch()
+                    return
+                }
+                if self.synthesizer.isSpeaking {
+                    self.speechWatchSawSpeaking = true
+                } else if self.speechWatchSawSpeaking
+                            || self.speechWatchTicks >= 80 {
+                    self.stopSpeechWatch()
+                }
+            }
+        }
+        t.tolerance = 0.05
+        RunLoop.main.add(t, forMode: .common)
+        speechWatchTimer = t
+    }
+
+    private func stopSpeechWatch() {
+        speechWatchTimer?.invalidate()
+        speechWatchTimer = nil
     }
 }

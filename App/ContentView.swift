@@ -2542,7 +2542,13 @@ struct ContentView: View {
                }) {
             NavigationSearchSheet(
                 manager: engine.navigation,
-                isPresented: $navSheetOpen)
+                engine: engine,
+                isPresented: $navSheetOpen,
+                onEmergencyStop: {
+                    lastFallbackRunTapAt = Date()
+                    engine.stop()
+                    navSheetOpen = false
+                })
         }
         .sheet(isPresented: $diagSheetOpen) {
             // 既有診斷面板（死因/ready/ack/log/複製/分享）
@@ -4346,7 +4352,7 @@ private struct NavigationOverlayView: View {
                     Image(systemName: manager.voiceEnabled
                           ? "speaker.wave.2.fill"
                           : "speaker.slash.fill")
-                        .frame(minWidth: 44, minHeight: 36)
+                        .frame(minWidth: 44, minHeight: 44)
                 }
                 .foregroundStyle(PedNativeTheme.ink)
                 .accessibilityLabel(manager.voiceEnabled
@@ -4358,7 +4364,7 @@ private struct NavigationOverlayView: View {
                     Text("結束")
                         .font(.system(size: 16, weight: .semibold))
                         .padding(.horizontal, 14)
-                        .frame(minHeight: 40)
+                        .frame(minHeight: 44)
                 }
                 .foregroundStyle(.white)
                 .pedNativeCapsule(fill: PedNativeTheme.danger)
@@ -4408,11 +4414,15 @@ private struct NavigationOverlayView: View {
 
 /// 搜尋 sheet：輸入＋建議＋開始。開啟即請求定位
 /// （使用者手勢）；選建議或按搜尋開始即規劃，成功
-/// 自動收 sheet 露出膠囊。目的地不儲存。
+/// 自動收 sheet 露出膠囊。目的地不儲存。偵測中比照
+/// PiP sheet 留原生緊急停止，sheet 蓋住畫面時停止
+/// 永遠可達。
 @MainActor
 private struct NavigationSearchSheet: View {
     @ObservedObject var manager: NavigationManager
+    @ObservedObject var engine: WarningEngine
     @Binding var isPresented: Bool
+    var onEmergencyStop: () -> Void
     @State private var query = ""
 
     var body: some View {
@@ -4421,11 +4431,24 @@ private struct NavigationSearchSheet: View {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("請先停下再操作。導航只提示方向，"
                          + "不判別障礙；障礙警告聲震永遠優先，"
-                         + "警告中導航語音會被丟棄不補播。")
+                         + "警告中導航語音會被丟棄或立即停止，"
+                         + "不補播。")
                         .font(.footnote)
                         .foregroundStyle(PedNativeTheme.ink2)
                         .fixedSize(horizontal: false,
                                    vertical: true)
+                    if engine.isRunning {
+                        Button(action: onEmergencyStop) {
+                            Text("■ 緊急停止")
+                                .font(.headline)
+                                .frame(maxWidth: .infinity,
+                                       minHeight: 50)
+                        }
+                        .foregroundStyle(.white)
+                        .pedNativeCapsule(
+                            fill: PedNativeTheme.danger)
+                        .accessibilityLabel("緊急停止偵測")
+                    }
                     TextField("目的地（地點或地址）",
                               text: $query)
                         .font(.system(size: 17))
