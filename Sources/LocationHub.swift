@@ -32,6 +32,11 @@ final class LocationHub: NSObject, CLLocationManagerDelegate {
         [((_ trueHeading: Double, _ accuracy: Double) -> Void)] = []
     private var authorizationObservers:
         [(CLAuthorizationStatus) -> Void] = []
+    private var errorObservers: [(CLError.Code) -> Void] = []
+    /// 授權請求已發出且待決（彈窗期間）：inactive
+    /// 豁免只認這個旗標，不認 notDetermined 本身
+    /// （從未請求者永久 notDetermined，不可廢掉暫停）。
+    private(set) var authorizationRequestPending = false
 
     var authorizationStatus: CLAuthorizationStatus {
         // ensureManager 取系統真值（建立 manager 不彈窗），
@@ -65,12 +70,30 @@ final class LocationHub: NSObject, CLLocationManagerDelegate {
         authorizationObservers.append(observer)
     }
 
+    /// 定位錯誤只傳 CLError.Code（不傳座標）：consumer
+    /// 據此明示定位服務關閉/訊號不足，不再沉默吞錯。
+    func addErrorObserver(
+        _ observer: @escaping (CLError.Code) -> Void) {
+        errorObservers.append(observer)
+    }
+
+    /// 快取值：locationServicesEnabled() 主執行緒同步
+    /// IPC 可能卡 UI，只在授權請求/變更時更新。
+    private(set) var locationServicesEnabled =
+        CLLocationManager.locationServicesEnabled()
+    func refreshLocationServicesEnabled() {
+        locationServicesEnabled =
+            CLLocationManager.locationServicesEnabled()
+    }
+
     /// 唯一權限請求點：使用者把開關關→開的明確手勢。
     /// denied/restricted 不重複彈窗（系統也不會再彈），
     /// 狀態文案由 consumer 誠實顯示。
     func requestAuthorizationIfNeeded() {
+        refreshLocationServicesEnabled()
         let manager = ensureManager()
         if manager.authorizationStatus == .notDetermined {
+            authorizationRequestPending = true
             manager.requestWhenInUseAuthorization()
         }
         notifyAuthorization()
@@ -167,6 +190,10 @@ final class LocationHub: NSObject, CLLocationManagerDelegate {
     ) {
         Task { @MainActor [weak self] in
             guard let self else { return }
+            if self.authorizationStatus != .notDetermined {
+                self.authorizationRequestPending = false
+            }
+            self.refreshLocationServicesEnabled()
             self.updateManagerState()
             self.notifyAuthorization()
         }
@@ -181,7 +208,12 @@ final class LocationHub: NSObject, CLLocationManagerDelegate {
     nonisolated func locationManager(
         _ manager: CLLocationManager, didFailWithError error: Error
     ) {
-        // locationUnknown 為暫時性：consumer 靠新鮮度過期
-        // 自然回退/明示，不在此處理、不寫 log（座標不進 log）。
+        // 只傳錯誤碼給 consumer 明示（定位服務關閉/
+        // 訊號不足），不寫 log、不傳座標。
+        let code = (error as? CLError)?.code ?? .locationUnknown
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            for observer in self.errorObservers { observer(code) }
+        }
     }
 }

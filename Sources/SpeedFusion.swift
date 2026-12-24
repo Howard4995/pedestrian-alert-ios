@@ -83,6 +83,9 @@ final class SpeedFusionProvider {
         peakSpeed = 0
         lastStepCount = nil
         lastStepChangeUptime = now
+        // 同地圖：持久化 ON＋授權重置時，啟動偵測手勢
+        // 補請求授權，不留死路。
+        hub.requestAuthorizationIfNeeded()
         hub.startConsumer(.speed)
         if CMPedometer.isStepCountingAvailable() {
             let gen = generation

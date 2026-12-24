@@ -408,10 +408,29 @@ class NavigationContractTest(unittest.TestCase):
         self.assertIn("或使用步行導航時傳給 Apple",
                       self.privacy)
 
-    def test_version_183(self):
-        self.assertIn('PEDESTRIAN_IPA_VERSION: "1.83"',
+    def test_version_184(self):
+        self.assertIn('PEDESTRIAN_IPA_VERSION: "1.84"',
                       self.project)
         self.assertIn("步行導航", self.project)
+
+    def test_gps_fix_gate_and_auth_recovery(self):
+        # v1.84 GPS 無法調用修復：規劃前等首筆 fix、
+        # 不靠 forCurrentLocation、授權回流、錯誤不吞、
+        # 持久化開關授權重置時啟動補請求。
+        nav = self.nav
+        self.assertIn("waitForFixThenRoute", nav)
+        self.assertIn("tryPendingRoute", nav)
+        self.assertNotIn("MKMapItem.forCurrentLocation", nav)
+        self.assertIn("addAuthorizationObserver", nav)
+        self.assertIn("addErrorObserver", nav)
+        self.assertIn("gpsNeedsSettings", nav)
+        self.assertIn("openSettingsURLString", self.content)
+        hub = (ROOT / "Sources/LocationHub.swift").read_text()
+        self.assertNotIn("requestLocation()", hub)
+        self.assertIn("errorObservers", hub)
+        for name in ("MapOverlay.swift", "SpeedFusion.swift"):
+            src = (ROOT / "Sources" / name).read_text()
+            self.assertIn("requestAuthorizationIfNeeded()", src)
 
 
 if __name__ == "__main__":

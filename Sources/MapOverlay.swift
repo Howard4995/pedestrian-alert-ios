@@ -137,6 +137,10 @@ final class MapOverlayController {
     func start() {
         running = true
         guard enabled else { return }
+        // 開關持久化 ON 但授權被重置（換版重簽/只允許
+        // 一次）時，啟動偵測是使用者手勢：補請求授權，
+        // 不讓「開關開著但 GPS 永不啟動」成為死路。
+        hub.requestAuthorizationIfNeeded()
         hub.startConsumer(.map)
         startTimer()
         evaluate()

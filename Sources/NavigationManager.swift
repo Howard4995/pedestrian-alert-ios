@@ -44,6 +44,10 @@ final class NavigationManager: NSObject, ObservableObject,
     @Published private(set) var remainingTimeSec: Double?
     @Published private(set) var statusText = ""
     @Published private(set) var rerouting = false
+    /// 定位授權/精度狀態（sheet 橫幅用）：授權變更即
+    /// 回流，不再停在舊文案讓人以為 GPS 沒調用。
+    @Published private(set) var gpsStatusText = ""
+    @Published private(set) var gpsNeedsSettings = false
     /// 語音轉彎提示（預設開，只持久化開關本身，
     /// 不存目的地/路線/座標）。
     @Published var voiceEnabled: Bool = true {
@@ -79,6 +83,11 @@ final class NavigationManager: NSObject, ObservableObject,
     private var regionCenter: CLLocationCoordinate2D?
 
     private var destinationItem: MKMapItem?
+    /// 等首筆新鮮 fix 才規劃（保留目的地，fix 到自動
+    /// 續跑；逾時明示，不靠 forCurrentLocation 硬闖）。
+    private var pendingRouteGen: Int?
+    private var pendingRouteDeadline: DispatchWorkItem?
+    private var pendingRouteExtensions = 0
     private var activeSearch: MKLocalSearch?
     private var activeDirections: MKDirections?
     private var generation = 0
@@ -128,6 +137,126 @@ final class NavigationManager: NSObject, ObservableObject,
         hub.addLocationObserver { [weak self] loc in
             self?.handleFix(loc)
         }
+        hub.addAuthorizationObserver { [weak self] _ in
+            guard let self else { return }
+            self.refreshGPSStatus()
+            if self.state == .searching {
+                self.statusText = self.hub.isAuthorized
+                    ? "輸入目的地，選建議開始步行導航"
+                    : "定位未授權，導航需要定位"
+            }
+            self.tryPendingRoute()
+        }
+        hub.addErrorObserver { [weak self] code in
+            self?.handleLocationError(code)
+        }
+    }
+
+    /// GPS 狀態文案分開：未授權等待/已拒絕（給設定
+    /// 入口）/受限制/定位服務關閉/約略定位/等待首筆。
+    func refreshGPSStatus() {
+        var text = ""
+        var needs = false
+        if !hub.locationServicesEnabled {
+            text = "系統定位服務已關閉，請到設定開啟"
+            needs = true
+        } else {
+            switch hub.authorizationStatus {
+            case .notDetermined:
+                text = "等待定位授權，請允許使用定位"
+            case .denied:
+                text = "定位已被拒絕，導航需要定位"
+                needs = true
+            case .restricted:
+                text = "定位受系統限制，無法導航"
+                needs = true
+            case .authorizedWhenInUse, .authorizedAlways:
+                if hub.accuracyAuthorization != .fullAccuracy {
+                    text = "目前是約略定位，導航需要精確位置"
+                    needs = true
+                } else if let fix = latestFix,
+                          isFresh(fix, within: 30),
+                          fix.horizontalAccuracy >= 0,
+                          fix.horizontalAccuracy <= 65 {
+                    text = ""
+                } else {
+                    text = "GPS 定位中，等待可用位置…"
+                }
+            @unknown default:
+                text = "定位狀態未知"
+                needs = true
+            }
+        }
+        if text != gpsStatusText { gpsStatusText = text }
+        if needs != gpsNeedsSettings {
+            gpsNeedsSettings = needs
+        }
+    }
+
+    private func handleLocationError(_ code: CLError.Code) {
+        guard sessionActive else { return }
+        if code == .denied {
+            refreshGPSStatus()
+            if gpsStatusText.isEmpty {
+                gpsStatusText = "定位不可用，請檢查定位設定"
+                gpsNeedsSettings = true
+            }
+        } else if latestFix == nil {
+            gpsStatusText = "GPS 訊號不足，定位中…"
+        }
+    }
+
+    /// 有新鮮且精度可用 fix 才規劃；否則保留目的地
+    /// 等待，20 秒逾時明示失敗（不吞、不假裝）。
+    private func tryPendingRoute() {
+        guard let gen = pendingRouteGen,
+              generation == gen else { return }
+        refreshGPSStatus()
+        guard hub.isAuthorized,
+              hub.accuracyAuthorization == .fullAccuracy,
+              let fix = latestFix, isFresh(fix, within: 30),
+              fix.horizontalAccuracy >= 0,
+              fix.horizontalAccuracy <= 65 else { return }
+        pendingRouteGen = nil
+        pendingRouteDeadline?.cancel()
+        pendingRouteDeadline = nil
+        planRoute(gen: gen, isReroute: false)
+    }
+
+    private func waitForFixThenRoute(gen: Int) {
+        if pendingRouteGen != gen {
+            pendingRouteExtensions = 0
+        }
+        pendingRouteGen = gen
+        state = .routing
+        statusText = "等待 GPS 定位…"
+        refreshGPSStatus()
+        pendingRouteDeadline?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.pendingRouteGen == gen,
+                      self.generation == gen else { return }
+                self.refreshGPSStatus()
+                // 使用者在授權窗/系統設定處理中：不判逾時，
+                // 回來後再給 20 秒（目的地保留）。
+                if (self.hub.authorizationRequestPending
+                    || self.gpsNeedsSettings),
+                   self.pendingRouteExtensions < 6 {
+                    self.pendingRouteExtensions += 1
+                    self.waitForFixThenRoute(gen: gen)
+                    return
+                }
+                self.pendingRouteGen = nil
+                self.refreshGPSStatus()
+                self.fail(self.gpsStatusText.isEmpty
+                    ? "GPS 定位逾時，請到戶外空曠處再試"
+                    : self.gpsStatusText)
+            }
+        }
+        pendingRouteDeadline = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 20, execute: work)
+        tryPendingRoute()
     }
 
     // MARK: - 搜尋 session（使用者手勢開啟 sheet）
@@ -140,7 +269,8 @@ final class NavigationManager: NSObject, ObservableObject,
         hub.requestAuthorizationIfNeeded()
         sessionActive = true
         hub.startConsumer(.navigation)
-        if state == .idle {
+        refreshGPSStatus()
+        if state == .idle || isFailed {
             state = .searching
             statusText = hub.isAuthorized
                 ? "輸入目的地，選建議開始步行導航"
@@ -265,7 +395,7 @@ final class NavigationManager: NSObject, ObservableObject,
             self?.activeSearch?.cancel()
             self?.fail("搜尋逾時，請檢查網路後再試")
         }
-        search.start { [weak self] response, _ in
+        search.start { [weak self] response, error in
             Task { @MainActor [weak self] in
                 guard let self, self.generation == gen else {
                     return
@@ -273,12 +403,16 @@ final class NavigationManager: NSObject, ObservableObject,
                 self.deadlineWork?.cancel()
                 self.activeSearch = nil
                 guard let item = response?.mapItems.first else {
-                    self.fail("找不到目的地，請換個關鍵字")
+                    self.fail(error == nil
+                        ? "找不到目的地，請換個關鍵字"
+                        : "搜尋失敗，請檢查網路後再試")
                     return
                 }
                 self.destinationItem = item
                 self.destinationName = item.name ?? fallbackName
-                self.planRoute(gen: gen, isReroute: false)
+                // 不等 fix 就規劃是 v1.83「GPS 無法調用」
+                // 主因：先等首筆新鮮 fix 再送路線請求。
+                self.waitForFixThenRoute(gen: gen)
             }
         }
     }
@@ -290,12 +424,19 @@ final class NavigationManager: NSObject, ObservableObject,
             statusText = "規劃步行路線中…"
         }
         let request = MKDirections.Request()
-        if let fix = latestFix, isFresh(fix, within: 30) {
-            request.source = MKMapItem(placemark: MKPlacemark(
-                coordinate: fix.coordinate))
-        } else {
-            request.source = MKMapItem.forCurrentLocation()
+        guard let fix = latestFix, isFresh(fix, within: 30),
+              fix.horizontalAccuracy >= 0,
+              fix.horizontalAccuracy <= 65 else {
+            if isReroute {
+                rerouting = false
+                statusText = "GPS 訊號不足，沿用原路線"
+            } else {
+                waitForFixThenRoute(gen: gen)
+            }
+            return
         }
+        request.source = MKMapItem(placemark: MKPlacemark(
+            coordinate: fix.coordinate))
         request.destination = destinationItem
         request.transportType = .walking
         request.requestsAlternateRoutes = false
@@ -312,7 +453,7 @@ final class NavigationManager: NSObject, ObservableObject,
                 self.fail("路線規劃逾時，請檢查網路後再試")
             }
         }
-        directions.calculate { [weak self] response, _ in
+        directions.calculate { [weak self] response, error in
             Task { @MainActor [weak self] in
                 guard let self, self.generation == gen else {
                     return
@@ -326,6 +467,10 @@ final class NavigationManager: NSObject, ObservableObject,
                         self.rerouting = false
                         self.statusText =
                             "重新規劃失敗，沿用原路線"
+                    } else if let mk = error as? MKError,
+                              mk.code == .loadingThrottled
+                                || mk.code == .serverFailure {
+                        self.fail("路線服務忙碌或網路問題，請稍後再試")
                     } else {
                         self.fail("無法規劃步行路線"
                                   + "（可能太遠或無步行路徑）")
@@ -441,6 +586,9 @@ final class NavigationManager: NSObject, ObservableObject,
     /// 取消在途搜尋/路線/deadline 並 generation++，
     /// 所有遲到 callback 以 generation 不符丟棄。
     private func cancelInFlight() {
+        pendingRouteGen = nil
+        pendingRouteDeadline?.cancel()
+        pendingRouteDeadline = nil
         generation += 1
         deadlineWork?.cancel()
         deadlineWork = nil
@@ -515,6 +663,10 @@ final class NavigationManager: NSObject, ObservableObject,
     private func handleFix(_ loc: CLLocation) {
         guard sessionActive else { return }
         latestFix = loc
+        if !gpsStatusText.isEmpty || pendingRouteGen != nil {
+            refreshGPSStatus()
+        }
+        tryPendingRoute()
         // 搜尋偏置區域（移動 >1km 才更新，避免連打）。
         if searchSessionOpen {
             let moved = regionCenter.map {

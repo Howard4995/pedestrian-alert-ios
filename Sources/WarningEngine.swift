@@ -2921,7 +2921,10 @@ final class WarningEngine: ObservableObject {
                         return
                     }
                     guard AVCaptureDevice.authorizationStatus(for: .video)
-                            != .notDetermined else { return }
+                            != .notDetermined,
+                          !self.locationHub
+                            .authorizationRequestPending
+                    else { return }
                     if self.inactiveGraceWork == nil {
                         // inactive 走寬限（截圖/短暫中斷不立即停）；
                         // 無寬限排程者（授權剛決定等）在此補排，
@@ -3260,6 +3263,9 @@ final class WarningEngine: ObservableObject {
         guard isRunning else { return }
         guard AVCaptureDevice.authorizationStatus(for: .video)
             != .notDetermined else { return }
+        // 定位授權對話框同理：彈窗 inactive 不誤殺偵測。
+        guard !locationHub.authorizationRequestPending
+        else { return }
         if pipBackgroundContinuationEligible { return }
         scheduleInactiveGrace(
             seconds: Self.inactiveGraceSeconds)
@@ -3295,6 +3301,7 @@ final class WarningEngine: ObservableObject {
                       UIApplication.shared.applicationState != .active,
                       AVCaptureDevice.authorizationStatus(for: .video)
                         != .notDetermined,
+                      !self.locationHub.authorizationRequestPending,
                       !self.pipBackgroundContinuationEligible
                 else { return }
                 self.suspendForBackground()
