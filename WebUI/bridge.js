@@ -3513,7 +3513,13 @@ drawObstacle2D(x, y, o, isTarget);
     if (pendingAckSeq <= lastAckSentSeq) return;
     if (document.visibilityState !== "visible") return;
     if (paintAckChains.length >= PAINT_ACK_MAX_CHAINS) return;
-    if (paintAckScheduled() && !force) return;
+    /* v1.89 Howard：正常路徑也允許三條平行鏈（上限
+       PAINT_ACK_MAX_CHAINS=3）。舊單鏈 guard 使雙 rAF
+       串行：一輪約 66ms、上屏量化卡在約 15Hz，雲端
+       32fps 也只 ack 15 次/秒。三鏈各自雙 rAF 才 ack、
+       seq 去重（同 seq 只送一次、原生亦要求 seq 遞增），
+       displayHz 不灌水；rAF 真凍結時三鏈全停、ack 照常
+       停擺，原生凍結判死不變。force 參數保留相容呼叫點。 */
     var chain = { done: false, stage: 0, epoch: ackEpoch,
                   ackSeq: 0, ackGen: null, ackRender: null,
                   watchdog: null };

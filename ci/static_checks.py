@@ -3380,8 +3380,8 @@ def check_map_version_contract() -> None:
     if not hub:
         err("Sources/LocationHub.swift missing")
     # CI 注入值明確斷言 == 本版帳本版號（升版同步改此處）。
-    if 'PEDESTRIAN_IPA_VERSION: "1.88"' not in project:
-        err('project PEDESTRIAN_IPA_VERSION must be "1.88"')
+    if 'PEDESTRIAN_IPA_VERSION: "1.89"' not in project:
+        err('project PEDESTRIAN_IPA_VERSION must be "1.89"')
     # v1.81 Howard 實機看不到地圖：muted/低 alpha 不得回歸。
     if "userInterfaceStyle: .dark" not in overlay:
         err("map snapshot must be dark style (Apple Maps dark grey roads)")
@@ -3398,6 +3398,12 @@ def check_map_version_contract() -> None:
             err(f"map snapshot failure handling missing: {needle}")
     if "snapshot, _ in" in overlay:
         err("map snapshot error must not be discarded")
+    # v1.89 Howard：paint-ack 三條平行，單鏈 guard 不得
+    # 回歸（上屏量化卡 15Hz）；上限 3 與 seq 去重保留。
+    if "paintAckScheduled() && !force" in js:
+        err("paint-ack single-chain guard regressed (display ~15Hz)")
+    if "PAINT_ACK_MAX_CHAINS = 3" not in js:
+        err("paint-ack parallel chain cap must stay 3")
     # v1.79 Howard：地圖無效能守衛凍結，不得回歸。
     for needle in ["perfTier", "perfFrozen", "noteDisplayMetrics",
                    "alarmLevelProvider", "mapAlarmUntil"]:
