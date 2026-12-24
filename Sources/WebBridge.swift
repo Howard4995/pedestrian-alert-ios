@@ -49,7 +49,9 @@ import Foundation
 ///   凍結/ready 逾時一律單調時鐘（systemUptime）+ 背景/ inactive
 ///   豁免（回前景時把背景期間從年齡扣除），牆鐘跳變與切背景不誤判。
 /// - 子資源邊界（原生強制，不靠頁面 CSP）：WKContentRuleList 封鎖
-///   一切載入，只放行載入根目錄下三檔（每檔一條規則：content
+///   一切載入，只放行載入根目錄下三檔與地圖 data:image/jpeg
+///   （resource-type image、base64 charset 鎖定；CSP img-src
+///   data: 只是第二層，rule list 不放行 CSP 無用）。每檔一條規則：content
 ///   blocker regex 不支援 alternation「|」，合併成
 ///   (index|style|bridge) 會整份編譯失敗、介面永遠載不進來）；
 ///   編譯失敗 fail-closed 不載入。
@@ -70,6 +72,40 @@ import Foundation
 /// shellSide 只本次抑制退 bundled），絕不白畫面；偵測中自動恢復
 /// 重載凍結目前生效 UI 版，不切 pending/已切槽未載入的新版。
 /// 邊界（Guideline 2.5.2）：熱更新只換顯示層資源，不含警告邏輯。
+
+/// 頂部版本號真值來源：IPA 版號讀 CI 打包注入 Info.plist
+/// 的 PedestrianIPAVersion（帳本版號，缺失/不合法誠實顯示
+/// v不明，不寫死版號冒充）；UI 版號為實際載入且 paint
+/// 確認的 WebUI seq，未 ready 誠實顯示 UI 未ready。
+/// MARKETING_VERSION 是熱更新 minShell 相容契約（殼版），
+/// 不在此顯示、不改義。
+enum AppVersionDisplay {
+    static var ipaVersionText: String {
+        guard let raw = Bundle.main.object(
+            forInfoDictionaryKey: "PedestrianIPAVersion") as? String,
+              raw.range(of: "^[0-9]+\\.[0-9]+$",
+                        options: .regularExpression) != nil
+        else { return "v不明" }
+        return "v" + raw
+    }
+
+    static func uiVersionText(_ version: String?) -> String {
+        guard let version else { return "UI 未ready" }
+        // WebUI seq 形如 2026.12.23-58 -> UI 12.23-58
+        let halves = version.split(separator: "-")
+        guard halves.count == 2,
+              Int(halves[1]) != nil else { return "UI 未ready" }
+        let dateParts = halves[0].split(separator: ".")
+        guard dateParts.count == 3,
+              dateParts.allSatisfy({ Int($0) != nil })
+        else { return "UI 未ready" }
+        return "UI \(dateParts[1]).\(dateParts[2])-\(halves[1])"
+    }
+
+    static func combinedText(uiVersion: String?) -> String {
+        "\(ipaVersionText) · \(uiVersionText(uiVersion))"
+    }
+}
 
 /// 原生 -> JS 快照（JSON schema v1）。欄位與 bridge.js render() 一一對應，
 /// 改一邊要改另一邊。頂層 hfovDeg/blindZoneM/gateReady 為 bridge.js 相容
@@ -229,6 +265,24 @@ struct WebUIPayload: Encodable {
     var walkSpeedMps: Double? = nil
     var walkSpeedSource: String = "setting"
     var effectiveWalkSpeedMps: Double = 1.4
+    /// Apple 地圖貼雷達（顯示 only）：圖走獨立 eval
+    /// setMapImage，不塞 30Hz payload；此處只帶小欄位。
+    /// mapCorners 為 NW/NE/SE/SW 雷達座標 [x, dist] 公尺
+    /// （原生算好，座標/heading 不進 JS）；null = 不顯示
+    /// 地圖。地圖絕不進警告/綠燈/方向決策。
+    var mapSeq: Int64? = nil
+    var mapCorners: [[Double]]? = nil
+    var mapSpanM: Double? = nil
+    var mapAccuracyM: Double? = nil
+    var mapAgeMs: Int? = nil
+    var mapStatus: String = "off"
+    /// 頂部版本號同一組真值（Coordinator 蓋章：IPA 版號
+    /// 讀 Info.plist 注入鍵＋實際載入 UI seq，未 paint
+    /// 確認顯示 UI 未ready）；sheet verBox 顯示此值。
+    var versionText: String? = nil
+    /// Metal 雷達層啟用中：JS 雷達區透明＋labels-only，
+    /// 失敗/關閉即 false 回 WebGL 全渲染。
+    var metalRadar: Bool = false
     var settings: Settings
     var bev: BEV
     var obstacles: [ObstacleDTO]
@@ -253,6 +307,8 @@ extension WebUIPayload {
         case cloudUpMbps, cloudDownMbps, cpuPct
         case wakeLockHeld, geometryCalibrated, depthScaleCalibrated
         case walkSpeedMps, walkSpeedSource, effectiveWalkSpeedMps
+        case mapSeq, mapCorners, mapSpanM, mapAccuracyM
+        case mapAgeMs, mapStatus, versionText, metalRadar
         case settings, bev, obstacles, sideWalls
     }
     /// Optional 欄位輸出明確 null（合成 Encodable 會省略 key）：
@@ -320,6 +376,14 @@ extension WebUIPayload {
         try c.encode(walkSpeedSource, forKey: .walkSpeedSource)
         try c.encode(effectiveWalkSpeedMps,
                      forKey: .effectiveWalkSpeedMps)
+        try c.encode(mapSeq, forKey: .mapSeq)
+        try c.encode(mapCorners, forKey: .mapCorners)
+        try c.encode(mapSpanM, forKey: .mapSpanM)
+        try c.encode(mapAccuracyM, forKey: .mapAccuracyM)
+        try c.encode(mapAgeMs, forKey: .mapAgeMs)
+        try c.encode(mapStatus, forKey: .mapStatus)
+        try c.encode(versionText, forKey: .versionText)
+        try c.encode(metalRadar, forKey: .metalRadar)
         try c.encode(settings, forKey: .settings)
         try c.encode(bev, forKey: .bev)
         try c.encode(obstacles, forKey: .obstacles)
@@ -432,6 +496,65 @@ extension WarningEngine {
         cpuCache = (now, cpuSec, pct)
         return pct
     }
+    /// 地面可見區多邊形環（[lat, dist] 公尺，左緣近→遠＋
+    /// 右緣遠→近）：payload bev.visiblePolygon 與 Metal
+    /// 雷達可見亮區/斜紋/近盲區共用同一生產者，兩邊同源
+    /// 不漂移。Geometry.visibleLatRangeM 含 tiltBias/roll，
+    /// 逐列 0.2m 保守內縮（向中心縮 max(0.05m, 寬 3%)，
+    /// 同 bridge.js 保守重建）。幾何設定鏡像
+    /// WarningEngine.geometrySnapshot（private，直向
+    /// 720×1280 假設）；引擎若改傳校準紀錄/FOV 知識，
+    /// 此處須同步，否則多邊形與 blindZoneM 基準漂移——
+    /// JS 另以 blindZoneM 交叉驗證前緣，Metal 端同樣
+    /// 交叉驗證，不符整區不宣稱（fail-closed）。
+    /// 閘門關/未運行/列數不足回 nil，不宣稱覆蓋；中段列
+    /// 算不出即截斷，不跨缺口橋接假可見區。
+    func visiblePolygonForDisplay() -> [[Double]]? {
+        guard isRunning, state.gateReady else { return nil }
+        func fin3(_ x: Double) -> Double {
+            x.isFinite ? (x * 1000).rounded() / 1000 : 0
+        }
+        var geo = GroundGeometry(config: GeometryConfig(
+            phoneHeightM: phoneHeightM,
+            longEdgeFovDeg: longEdgeFovDeg,
+            tiltBiasDeg: tiltBiasDeg,
+            calibrated: geometryCalibrated,
+            calibration: geometryCalibrationRecord,
+            fovKnowledge: currentFovKnowledge))
+        geo.streamWidth = 720
+        geo.streamHeight = 1280
+        var left: [[Double]] = []
+        var right: [[Double]] = []
+        var d = 0.2
+        while d <= 8.0 + 0.001 {
+            let dist = min(d, 8.0)
+            guard let range = geo.visibleLatRangeM(
+                atForwardM: dist, tiltDeg: tiltDeg,
+                rollDeg: rollDeg) else {
+                if left.isEmpty { d += 0.2; continue }  // 近盲區
+                break                                   // 中段缺口截斷
+            }
+            let inset = max(0.05, (range.right - range.left) * 0.03)
+            guard range.right - range.left > inset * 2 else {
+                if left.isEmpty { d += 0.2; continue }
+                break
+            }
+            left.append([fin3(range.left + inset), fin3(dist)])
+            right.append([fin3(range.right - inset), fin3(dist)])
+            d += 0.2
+        }
+        guard left.count >= 2 else { return nil }
+        // JS schema 要求每點 lat ∈ [-20,20]、dist ∈ [0,20]：
+        // 超出就整區不宣稱（回 nil 走保守重建），不可讓一個
+        // 多邊形點把整包快照打回 invalid、ack 永不到達而
+        // 介面被誤判死亡重載迴圈；也不夾值假造覆蓋範圍。
+        let ring = left + right.reversed()
+        guard ring.allSatisfy({
+            $0[0] >= -20 && $0[0] <= 20 && $0[1] >= 0 && $0[1] <= 20
+        }) else { return nil }
+        return ring
+    }
+
     /// 組 bridge 快照（主執行緒）。
     func webPayload() -> WebUIPayload {
         func levelName(_ l: WarningLevel) -> String {
@@ -537,58 +660,28 @@ extension WarningEngine {
                     srcText: trunc(o.srcText, 100),
                     color: color(obstacleLevel))
             }
-        // bev.visiblePolygon（第5輪整合D）：Geometry
-        // .visibleLatRangeM 含 tiltBias/roll，逐列 0.2m 保守內縮
-        // （向中心縮 max(0.05m, 寬 3%)，同 bridge.js 保守重建）。
-        // 幾何設定鏡像 WarningEngine.geometrySnapshot（private，
-        // 直向 720×1280 假設）；引擎若改傳校準紀錄/FOV 知識，
-        // 此處須同步，否則多邊形與 blindZoneM 基準漂移——JS 另以
-        // blindZoneM 交叉驗證前緣，不符整區不宣稱（fail-closed）。
-        // 閘門關/未運行/列數不足回 nil，不宣稱覆蓋；中段列算不出
-        // 即截斷，不跨缺口橋接假可見區。
-        let visiblePolygon: [[Double]]? = {
-            guard isRunning, state.gateReady else { return nil }
-            var geo = GroundGeometry(config: GeometryConfig(
-                phoneHeightM: phoneHeightM,
-                longEdgeFovDeg: longEdgeFovDeg,
-                tiltBiasDeg: tiltBiasDeg,
-                calibrated: geometryCalibrated,
-                calibration: geometryCalibrationRecord,
-                fovKnowledge: currentFovKnowledge))
-            geo.streamWidth = 720
-            geo.streamHeight = 1280
-            var left: [[Double]] = []
-            var right: [[Double]] = []
-            var d = 0.2
-            while d <= 8.0 + 0.001 {
-                let dist = min(d, 8.0)
-                guard let range = geo.visibleLatRangeM(
-                    atForwardM: dist, tiltDeg: tiltDeg,
-                    rollDeg: rollDeg) else {
-                    if left.isEmpty { d += 0.2; continue }  // 近盲區
-                    break                                   // 中段缺口截斷
-                }
-                let inset = max(0.05, (range.right - range.left) * 0.03)
-                guard range.right - range.left > inset * 2 else {
-                    if left.isEmpty { d += 0.2; continue }
-                    break
-                }
-                left.append([fin(range.left + inset, 3), fin(dist, 3)])
-                right.append([fin(range.right - inset, 3), fin(dist, 3)])
-                d += 0.2
-            }
-            guard left.count >= 2 else { return nil }
-            // JS schema 要求每點 lat ∈ [-20,20]、dist ∈ [0,20]：
-            // 超出就整區不宣稱（回 nil 走保守重建），不可讓一個
-            // 多邊形點把整包快照打回 invalid、ack 永不到達而
-            // 介面被誤判死亡重載迴圈；也不夾值假造覆蓋範圍。
-            let ring = left + right.reversed()
-            guard ring.allSatisfy({
-                $0[0] >= -20 && $0[0] <= 20 && $0[1] >= 0 && $0[1] <= 20
-            }) else { return nil }
-            return ring
-        }()
+        // bev.visiblePolygon：與 Metal 雷達共用
+        // visiblePolygonForDisplay() 同一生產者（見該函式
+        // 註解），payload 與原生亮區/斜紋同源不漂移。
+        let visiblePolygon = visiblePolygonForDisplay()
         let cloudSnap = CloudGaussianClient.shared.snapshot()
+        // 地圖欄位消毒：四角須 4×2 有限值且在合理範圍，
+        // 任一異常整組不顯示地圖（不整包打回警告畫面）。
+        let mapFields = mapOverlay.fields()
+        let mapCorners: [[Double]]? = {
+            guard let corners = mapFields.corners,
+                  corners.count == 4,
+                  corners.allSatisfy({
+                      $0.count == 2
+                          && $0.allSatisfy {
+                              $0.isFinite && abs($0) <= 30
+                          }
+                  }) else { return nil }
+            return corners.map {
+                [clampFin($0[0], -30, 30, 3),
+                 clampFin($0[1], -30, 30, 3)]
+            }
+        }()
         return WebUIPayload(
             // JS schema 上限 86400000：超齡狀態夾上限仍是 stale，
             // 不可因年齡欄位本身超限整包被打回、ack 停擺。
@@ -658,6 +751,16 @@ extension WarningEngine {
             walkSpeedSource: displayWalkSpeed.source,
             effectiveWalkSpeedMps: clampFin(
                 effectiveWalkSpeed, 0.6, 2.6, 2),
+            mapSeq: mapCorners == nil ? nil : mapFields.seq,
+            mapCorners: mapCorners,
+            mapSpanM: mapCorners == nil
+                ? nil : clampOpt(mapFields.spanM, 5, 60, 2),
+            mapAccuracyM: clampOpt(mapFields.accuracyM, 0, 999, 1),
+            mapAgeMs: mapFields.ageMs.map {
+                min(max($0, 0), 86_400_000)
+            },
+            mapStatus: trunc(mapFields.status, 100),
+            metalRadar: metalRadarEnabled && !metalRadarFailed,
             settings: .init(phoneHeightM: clampFin(phoneHeightM, 0.8, 1.4, 3),
                             longEdgeFovDeg: clampFin(longEdgeFovDeg, 40, 85, 2),
                             depthScale: clampFin(depthScale, 0.5, 2.0, 3),
@@ -740,11 +843,13 @@ struct WebUIView: UIViewRepresentable {
         webView.allowsBackForwardNavigationGestures = false
         webView.allowsLinkPreview = false
         webView.isFindInteractionEnabled = false
-        // 不透明：凍結畫面不可透出底層；死亡時另由 ContentView
-        // 不透明全屏備援（原生 banner + 啟動/停止/靜音/重載按鈕）
-        // 完整覆蓋 WebView，凍結的綠色 clear 看不到也點不到。
-        webView.isOpaque = true
-        webView.backgroundColor = UIColor(red: 0.04, green: 0.055, blue: 0.075, alpha: 1)
+        // Metal 啟用才透明（雷達層在 WebView 之下，WebUI
+        // 雷達區透明才看得到）；Metal 關閉/失敗恢復不透明，
+        // 不讓下層氛圍底透出與 CSS canvas 混色（updateUIView
+        // 隨開關/失敗旗標同步，見 applyMetalOpacity）。
+        // 凍結/死亡由 ContentView 不透明全屏備援完整覆蓋，
+        // 凍結的綠色 clear 看不到也點不到。
+        applyMetalOpacity(webView)
         webView.scrollView.isScrollEnabled = false
         webView.scrollView.bounces = false
         // safe area 由 CSS env() 處理（ContentView 全螢幕鋪滿）：
@@ -765,7 +870,24 @@ struct WebUIView: UIViewRepresentable {
         return webView
     }
 
+    /// Metal 啟用中 WebView 透明露出原生雷達層；關閉或
+    /// 失敗回 WebGL 時恢復不透明＋CSS canvas 同色底
+    /// （#F6F6F4，style.css --canvas），不殘留透明讓
+    /// 下層氛圍底透出。isOpaque 切換只影響合成，頁面
+    /// 背景由 bridge.js metal-radar class 同步。
+    @MainActor
+    private func applyMetalOpacity(_ webView: WKWebView) {
+        let metalOn = engine.metalRadarEnabled
+            && !engine.metalRadarFailed
+        webView.isOpaque = !metalOn
+        let bg: UIColor = metalOn ? .clear : UIColor(
+            red: 0.965, green: 0.965, blue: 0.957, alpha: 1)
+        webView.backgroundColor = bg
+        webView.scrollView.backgroundColor = bg
+    }
+
     func updateUIView(_ uiView: WKWebView, context: Context) {
+        applyMetalOpacity(uiView)
         // 回呼每次 update 刷新（token 不變，.id 重建才換）：
         // makeUIView 捕捉的舊回呼在 SwiftUI 重建狀態儲存後
         // 可能寫進已失效的位置，備援遮罩永遠不出現/不消失。
@@ -814,6 +936,13 @@ struct WebUIView: UIViewRepresentable {
         private var lastSentAt: TimeInterval = -.infinity
         private var lastSentCloudGridSeq: Int64?
         private var lastSentCloudGridAt: TimeInterval = -.infinity
+        // 地圖圖獨立 eval 通道狀態：JS reload/ready 後清
+        // lastSentMapSeq 並重送 current（紋理隨頁面消失）。
+        private var lastSentMapSeq: Int64?
+        private var mapResendNeeded = true
+        private var mapSendFailureStreak = 0
+        private var mapSendDisabled = false
+        private var lastMapStatusWasOff = true
         // v1.70 latest-only mailbox：eval 滿時只 latch 補送旗標，
         // drain 時重組最新 payload，不排隊舊包（danger 不丟、
         // 也不無界累積）。
@@ -1084,6 +1213,11 @@ struct WebUIView: UIViewRepresentable {
                 self.lastSentLevel = nil
                 self.lastSentSettingsOpen = nil
                 self.lastSentIsRunning = nil
+                self.lastSentMapSeq = nil
+                self.mapResendNeeded = true
+                // reload/ready 重置地圖停送狀態可恢復。
+                self.mapSendFailureStreak = 0
+                self.mapSendDisabled = false
                 // 不在此解除備援/確認健康：先推首幀快照，JS
                 // render 成功且雙 rAF paint-ack 回來才算就緒
                 // （onAck 首筆確認）。ack 逾時走凍結恢復，
@@ -1810,7 +1944,9 @@ struct WebUIView: UIViewRepresentable {
         }
 
         /// 編譯並掛上子資源封鎖規則：block 全部，僅 ignore-previous
-        /// 放行根目錄下 index.html/style.css/bridge.js（恰好三檔）。
+        /// 放行根目錄下 index.html/style.css/bridge.js（恰好三檔）
+        /// 與地圖快照 data:image/jpeg;base64（image 資源、charset
+        /// 鎖定，不放行其他 data: 類型）。
         /// allow regex 同時涵蓋 standardized 與 resolvingSymlinks
         /// 兩種根路徑寫法（/var vs /private/var）：只放行字面寫法時
         /// WebKit 正規化後的 style.css/bridge.js 請求會被自己擋下。
@@ -1986,8 +2122,19 @@ struct WebUIView: UIViewRepresentable {
                     ["trigger": ["url-filter": suffix],
                      "action": ["type": "block"]])
             }
+            // 地圖圖 data URI 放行（置於 query/fragment block
+            // 之後，ignore-previous 蓋過先前全部 block）：
+            // 只准 image 資源 + jpeg + base64 charset。
+            let mapDataPattern =
+                "^data:image/jpeg;base64,[A-Za-z0-9+/=]+$"
+            ruleObjects.append(
+                ["trigger": ["url-filter": mapDataPattern,
+                             "url-filter-is-case-sensitive": true,
+                             "resource-type": ["image"]]
+                    as [String: Any],
+                 "action": ["type": "ignore-previous-rules"]])
             WebDiagnostics.shared.log(
-                "contentRule patterns=\(rootFragments.count * 3)x ^file://<root變體>/檔名$ 綁 root（含 /private 與 percent 變體）+ block query/fragment root=\(root.absoluteString)")
+                "contentRule patterns=\(rootFragments.count * 3)x ^file://<root變體>/檔名$ 綁 root（含 /private 與 percent 變體）+ block query/fragment + allow data:image/jpeg;base64 image root=\(root.absoluteString)")
             // 實際 fragments 逐條記（log 單行截 400 字，合併
             // 一行會被截掉後段變體，真機回報看不到全貌）。
             for (index, fragment) in rootFragments.enumerated() {
@@ -2025,6 +2172,26 @@ struct WebUIView: UIViewRepresentable {
             if let selfCheckFailedFile {
                 WebDiagnostics.shared.setContentRuleError(
                     "runtime self-check 失敗 file=\(selfCheckFailedFile) url=\(root.appending(path: selfCheckFailedFile).absoluteString) 無 allow pattern 命中")
+                completion(false)
+                return
+            }
+            // data URI pattern 自檢：須全字串命中合法地圖圖
+            // URI 且不命中其他 data 類型，否則地圖永遠載不
+            // 進來或放行過寬，在此 fail-closed。
+            let mapSample = "data:image/jpeg;base64,/9j/4AAQ"
+            let mapBadSample = "data:text/html;base64,PHNjcmlwdD4="
+            func fullMatch(_ pattern: String, _ text: String)
+                -> Bool {
+                guard let regex = try? NSRegularExpression(
+                        pattern: pattern) else { return false }
+                let range = NSRange(text.startIndex..., in: text)
+                return regex.firstMatch(in: text, range: range)?
+                    .range == range
+            }
+            guard fullMatch(mapDataPattern, mapSample),
+                  !fullMatch(mapDataPattern, mapBadSample) else {
+                WebDiagnostics.shared.setContentRuleError(
+                    "runtime self-check 失敗 map data URI pattern")
                 completion(false)
                 return
             }
@@ -2410,6 +2577,9 @@ struct WebUIView: UIViewRepresentable {
             // （webPayload 含障礙 DTO/多邊形/cloud snapshot 上鎖）。
             // 同 MainActor 同步執行、無 await，判定值與 payload 同源。
             let now = nowUptime()
+            // 地圖圖獨立 eval：eval slot 空且非報警才送，
+            // 不擋 danger 快照（danger cap 2 保留格）。
+            maybeSendMapImage()
             let force = force || pendingPushForce
             let danger = engine.state.level == .danger
             let transition = engine.webSettingsOpen != lastSentSettingsOpen
@@ -2446,6 +2616,20 @@ struct WebUIView: UIViewRepresentable {
             }
             pendingPush = false; pendingPushForce = false
             var payload = engine.webPayload()
+            // 地圖開關關->開可恢復停送狀態；停送期間狀態
+            // 誠實明示，不假裝顯示中。
+            let mapOff = payload.mapStatus == "off"
+            if lastMapStatusWasOff, !mapOff {
+                mapSendFailureStreak = 0
+                mapSendDisabled = false
+            }
+            lastMapStatusWasOff = mapOff
+            if mapSendDisabled, !mapOff {
+                payload.mapStatus =
+                    "雷達地圖：圖傳送失敗已停送（重開開關恢復）"
+                payload.mapSeq = nil
+                payload.mapCorners = nil
+            }
             // 指紋不含 seq/tsMs/stateAgeMs，否則每包都不同、去重失效。
             // 心跳重送時帶的是當下重算的 stateAgeMs，JS 靠它判 stale。
             var fingerprintPayload = payload
@@ -2457,6 +2641,20 @@ struct WebUIView: UIViewRepresentable {
             // 去重失效、靜止畫面也 10Hz 重送；depthFresh 翻轉
             // 仍改指紋即時推送，圖齡顯示靠 0.25 秒心跳更新。
             fingerprintPayload.depthAgeMs = nil
+            // mapAgeMs 每包遞增不入指紋（同 depthAgeMs）；
+            // mapSeq/corners/status 變化仍觸發推送。
+            fingerprintPayload.mapAgeMs = nil
+            fingerprintPayload.versionText = nil
+            if let a = fingerprintPayload.mapAccuracyM {
+                fingerprintPayload.mapAccuracyM = a.rounded()
+            }
+            // corners 量化 0.05m 入指紋：GPS/heading 抖動
+            // 不 30Hz 全量重送，捲動達 5cm 才觸發。
+            if let corners = fingerprintPayload.mapCorners {
+                fingerprintPayload.mapCorners = corners.map {
+                    $0.map { ($0 / 0.05).rounded() * 0.05 }
+                }
+            }
             fingerprintPayload.displayHz = nil
             fingerprintPayload.ackP95Ms = nil
             fingerprintPayload.cloudUpMbps = nil
@@ -2554,6 +2752,15 @@ struct WebUIView: UIViewRepresentable {
                 payload.ackP95Ms = sorted[min(sorted.count - 1,
                     Int(Double(sorted.count) * 0.95))]
             }
+            // 版本真值蓋章：paint 確認後才帶實際 UI seq，
+            // 未確認誠實 UI 未ready（頂部膠囊同源）。
+            payload.versionText = AppVersionDisplay.combinedText(
+                uiVersion: paintConfirmedGeneration == loadGeneration
+                    ? loadedVersion : nil)
+            // 地圖效能守衛量測回饋（只犧牲地圖，不進警告）。
+            engine.mapOverlay.noteDisplayMetrics(
+                hz: payload.displayHz, ackP95Ms: payload.ackP95Ms,
+                cloudAgeMs: payload.cloudAgeMs)
             dispatchTimes[seq] = ackNow
             if dispatchTimes.count > 60 {
                 dispatchTimes = dispatchTimes.filter { $0.key > seq - 60 }
@@ -2642,6 +2849,62 @@ struct WebUIView: UIViewRepresentable {
                         }
                     } else {
                         self.evalFailures = 0
+                    }
+                }
+            }
+        }
+
+        /// 地圖圖獨立 eval 傳輸（不塞 30Hz payload）：
+        /// JPEG base64 硬上限 150KB（JS 端再驗），報警中
+        /// （caution/danger）延後，eval slot 空才送不擋
+        /// 警告快照。失敗清 pending seq 強制重產、保留舊
+        /// 圖，不把地圖失敗升級成 bridge 死亡；連續失敗
+        /// 3 次停送（舊 UI 無 setMapImage 時不空轉產圖，
+        /// minShell 0.1.2 另防地圖 UI 包落舊殼）。
+        private func maybeSendMapImage() {
+            guard jsReady, let webView, !mapSendDisabled,
+                  evalPending.isEmpty,
+                  UIApplication.shared.applicationState != .background,
+                  engine.state.level != .caution,
+                  engine.state.level != .danger,
+                  let image = engine.mapOverlay.imageToSend(
+                      lastSentSeq: lastSentMapSeq,
+                      resendCurrent: mapResendNeeded),
+                  image.base64.count <= 204_800
+            else { return }
+            evalCounter += 1
+            let evalID = evalCounter
+            let generation = loadGeneration
+            evalPending[evalID] = nowUptime()
+            webView.evaluateJavaScript(
+                "(function(){if(!window.PedestrianUI"
+                + "||typeof window.PedestrianUI.setMapImage"
+                + "!==\"function\")"
+                + "{throw new Error(\"setMapImage missing\")};"
+                + "window.PedestrianUI.setMapImage(\(image.seq),"
+                + "\"\(image.base64)\")})()")
+            { [weak self] _, error in
+                MainActor.assumeIsolated {
+                    guard let self, !self.detached,
+                          self.loadGeneration == generation
+                    else { return }
+                    self.evalPending[evalID] = nil
+                    if error != nil {
+                        self.mapSendFailureStreak += 1
+                        if self.mapSendFailureStreak >= 3 {
+                            self.mapSendDisabled = true
+                        }
+                        self.engine.mapOverlay
+                            .markImageSendFailed(seq: image.seq)
+                    } else {
+                        self.mapSendFailureStreak = 0
+                        self.lastSentMapSeq = image.seq
+                        self.mapResendNeeded = false
+                        self.engine.mapOverlay
+                            .markImageSent(seq: image.seq)
+                    }
+                    if self.pendingPush, self.jsReady {
+                        self.pushSnapshot()
                     }
                 }
             }
@@ -2996,6 +3259,7 @@ private final class WebMessageGate: NSObject, WKScriptMessageHandler {
     private static let knownTypes: Set<String> = [
         "ready", "ack", "start", "stop", "toggleMute",
         "settingsOpen", "settingsClose", "settings", "clearSettings",
+        "bevRect",
     ]
 
     init(target: WebMessageHandler) {
@@ -3098,6 +3362,9 @@ private final class WebMessageGate: NSObject, WKScriptMessageHandler {
                 }
                 return
             }
+        case "bevRect":
+            guard consumeBucket("bevRect", capacity: 10,
+                                refillPerSecond: 5) else { return }
         case "settings":
             if !consumeBucket("settings", capacity: 20, refillPerSecond: 20) {
                 // 超額不直接丟棄最終值：保留最新一筆延遲轉交，

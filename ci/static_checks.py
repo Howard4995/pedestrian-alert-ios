@@ -782,7 +782,7 @@ def workflow_required_errors(yml: str) -> list:
 CRITICAL_FRAMEWORKS = ["AVFoundation", "AVKit",
                        "CoreLocation", "CoreML",
                        "Vision", "CoreMotion", "CoreHaptics",
-                       "WebKit"]
+                       "WebKit", "MapKit", "Metal", "MetalKit"]
 
 
 def critical_framework_errors(yml: str) -> list:
@@ -1413,8 +1413,20 @@ def check_privacy_and_icon():
         d = plistlib.loads(p.read_bytes())
         if d.get("NSPrivacyTracking") is not False:
             err("PrivacyInfo NSPrivacyTracking must be false")
-        if d.get("NSPrivacyCollectedDataTypes"):
-            err("PrivacyInfo collected data types must be empty")
+        # 精確位置：雷達地圖開啟時傳 Apple 載圖磚（顯示
+        # only、不追蹤、不連結身分），恰此一類。
+        collected = d.get("NSPrivacyCollectedDataTypes") or []
+        expected_collected = [{
+            "NSPrivacyCollectedDataType":
+                "NSPrivacyCollectedDataTypePreciseLocation",
+            "NSPrivacyCollectedDataTypeLinked": False,
+            "NSPrivacyCollectedDataTypeTracking": False,
+            "NSPrivacyCollectedDataTypePurposes": [
+                "NSPrivacyCollectedDataTypePurpose"
+                "AppFunctionality"]}]
+        if collected != expected_collected:
+            err(f"PrivacyInfo collected data types={collected} "
+                f"!= {expected_collected}")
         accessed = {
             e.get("NSPrivacyAccessedAPIType"): sorted(
                 e.get("NSPrivacyAccessedAPITypeReasons") or [])
@@ -3308,6 +3320,84 @@ def check_corridor_60cm_contract() -> None:
             "必須普遍引用半寬常數")
 
 
+def check_map_version_contract() -> None:
+    """Apple 地圖貼雷達 + 頂部版本號契約（顯示 only）。
+
+    地圖絕不進警告/綠燈/方向決策、座標不進 JS/log/雲、
+    開關預設關、版號讀注入真值不寫死；任一漂移在此吵。
+    """
+    hub = read("Sources/LocationHub.swift")
+    overlay = read("Sources/MapOverlay.swift")
+    fusion = read("Sources/SpeedFusion.swift")
+    engine = read("Sources/WarningEngine.swift")
+    bridge = read("Sources/WebBridge.swift")
+    content = read("App/ContentView.swift")
+    js = read("WebUI/bridge.js")
+    html = read("WebUI/index.html")
+    project = read("project.yml")
+    info = read("App/Info.plist")
+    workflow = read(".github/workflows/ios.yml")
+    verify = read("ci/verify_ipa.py")
+    for needle, text, label in [
+            ("MKMapSnapshotter", overlay, "snapshotter"),
+            (".mutedStandard", overlay, "muted map type"),
+            (".excludingAll", overlay, "POI off"),
+            ("showsTraffic = false", overlay, "traffic off"),
+            ("radarMapEnabled: Bool = false", engine,
+             "map toggle default off"),
+            ("setMapImage", bridge, "native map eval"),
+            ("setMapImage", js, "JS map entry"),
+            ("img-src data:", html, "CSP img-src data"),
+            ("connect-src 'none'", html, "CSP connect none"),
+            ("Apple 地圖", js, "Apple attribution label"),
+            ("地圖僅供參考，障礙以點雲警告為準", js,
+             "map reference-only label"),
+            ("PedestrianIPAVersion", project,
+             "project IPA version injection"),
+            ("PedestrianIPAVersion", info,
+             "Info.plist IPA version key"),
+            ("PEDESTRIAN_IPA_VERSION", project,
+             "project IPA version setting"),
+            ("PedestrianIPAVersion", verify,
+             "verify_ipa version check"),
+            ("MapKit.framework", project, "MapKit dependency"),
+            ("傳給 Apple 載入地圖圖磚", project,
+             "location disclosure project"),
+            ("傳給 Apple 載入地圖圖磚", info,
+             "location disclosure Info.plist"),
+            ("CFBundleDisplayName: 走路別撞牆", project,
+             "display name project"),
+            ("<string>走路別撞牆</string>", info,
+             "display name Info.plist"),
+            ("MetalRadarView", content, "Metal radar layer"),
+            ("metalRadarEnabled", engine, "Metal radar toggle"),
+            ("bevRect", js, "bev rect report"),
+            ("topVersionCapsule", content, "top version capsule"),
+            ("allowsHitTesting(false)", content,
+             "capsule hit testing off")]:
+        if needle not in text:
+            err(f"map/version contract missing {label}: {needle}")
+    if not hub:
+        err("Sources/LocationHub.swift missing")
+    # CI 注入值明確斷言 == 本版帳本版號（升版同步改此處）。
+    if 'PEDESTRIAN_IPA_VERSION: "1.78"' not in project:
+        err('project PEDESTRIAN_IPA_VERSION must be "1.78"')
+    if "CLLocationManager()" in fusion:
+        err("SpeedFusion must use LocationHub, not own "
+            "CLLocationManager")
+    for field in ["mapSeq", "mapCorners", "mapSpanM",
+                  "mapAccuracyM", "mapAgeMs", "mapStatus",
+                  "versionText"]:
+        if field not in bridge or f"p.{field}" not in js:
+            err(f"map payload field {field} not in Swift+JS")
+    # 顯示用版號不可寫死字面（註解歷史版號不在引號內）。
+    for rel in ["App/ContentView.swift", "Sources/WebBridge.swift",
+                "Sources/MapOverlay.swift", "WebUI/bridge.js",
+                "WebUI/index.html"]:
+        if re.search(r'"v1\.\d+"', read(rel)):
+            err(f"{rel} hardcodes display version literal")
+
+
 def main() -> int:
     check_workflow()
     check_project()
@@ -3325,6 +3415,7 @@ def main() -> int:
     check_unknown_wall_contract()
     check_tracking_filter_contract()
     check_corridor_60cm_contract()
+    check_map_version_contract()
     for w in warnings:
         print(f"::warning::static checks: {w}")
     for e in errors:

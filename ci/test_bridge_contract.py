@@ -66,6 +66,7 @@ INDEX_HTML = ROOT / "WebUI" / "index.html"
 EXPECTED_TYPES = {
     "ready", "ack", "start", "stop", "toggleMute",
     "settingsOpen", "settingsClose", "settings", "clearSettings",
+    "bevRect",
 }
 EXPECTED_SETTING_KEYS = {
     "phoneHeightM", "longEdgeFovDeg", "depthScale", "walkSpeed",
@@ -504,14 +505,18 @@ class BridgeContractTest(unittest.TestCase):
         self.assertEqual(len(re.findall(r"\.postMessage\(", self.js)), 1,
                          "bridge.js postMessage 不只一處，繞過 send() 的"
                          "訊息 type 抽取器看不到")
-        # 原生→JS 入口：Swift evaluate 的 PedestrianUI.render ==
-        # JS 唯一 window.* 指派 window.PedestrianUI = { render: render }
+        # 原生→JS 入口：Swift evaluate 的 PedestrianUI.render /
+        # setMapImage（地圖圖獨立 eval）== JS 唯一 window.*
+        # 指派 window.PedestrianUI = { render, setMapImage }
         self.assertIn("window.PedestrianUI.render", self.bridge_swift)
+        self.assertIn("window.PedestrianUI.setMapImage",
+                      self.bridge_swift)
         window_assigns = re.findall(r"\bwindow\.(\w+) =", self.js)
         self.assertEqual(window_assigns, ["PedestrianUI"],
                          "bridge.js window.* 指派應只有 PedestrianUI")
         self.assertRegex(self.js,
-                         r"window\.PedestrianUI = \{\s*render: render\s*\}")
+                         r"window\.PedestrianUI = \{\s*render: render,"
+                         r"\s*setMapImage: setMapImage\s*\}")
         # index.html 只載定版兩檔（熱更新三檔契約的 HTML 側）
         self.assertEqual(self.html.scripts, ["bridge.js"])
         self.assertEqual(self.html.stylesheets, ["style.css"])

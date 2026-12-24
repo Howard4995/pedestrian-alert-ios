@@ -12,7 +12,7 @@ import CoreMotion
 /// 低估/凍結/室內失效只會回到設定步速，永不壓低警告。
 /// 靜止只作顯示，不抑制任何警告（對向接近靠實測 closing）。
 @MainActor
-final class SpeedFusionProvider: NSObject, CLLocationManagerDelegate {
+final class SpeedFusionProvider {
     struct Estimate {
         var speedMps: Double          // 融合量測速度（可為 0）
         var warningSpeedMps: Double   // 峰值保持＋不確定加成（警告用）
@@ -24,7 +24,7 @@ final class SpeedFusionProvider: NSObject, CLLocationManagerDelegate {
     var onEstimate: ((Estimate?) -> Void)?
     var onStatus: ((String) -> Void)?
 
-    private var locationManager: CLLocationManager?
+    private let hub: LocationHub
     private let pedometer = CMPedometer()
     private var running = false
     private var generation = 0
@@ -44,30 +44,34 @@ final class SpeedFusionProvider: NSObject, CLLocationManagerDelegate {
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
     var authorizationStatus: CLAuthorizationStatus {
-        locationManager?.authorizationStatus ?? .notDetermined
+        hub.authorizationStatus
+    }
+
+    /// 定位來源改共用 LocationHub（與雷達地圖同一
+    /// CLLocationManager）；融合邏輯零改動，座標不進
+    /// log/JS/雲，只取速度數值在本機計算。
+    init(hub: LocationHub) {
+        self.hub = hub
+        hub.addLocationObserver { [weak self] loc in
+            guard let self, self.running else { return }
+            self.handleGPS(
+                speed: loc.speed, speedAcc: loc.speedAccuracy,
+                hAcc: loc.horizontalAccuracy,
+                age: Date().timeIntervalSince(loc.timestamp))
+        }
+        hub.addAuthorizationObserver { [weak self] status in
+            guard let self else { return }
+            if status == .denied || status == .restricted {
+                self.onEstimate?(nil)
+            }
+            self.emitStatus()
+        }
     }
 
     /// 唯一權限請求點：使用者把開關關→開的明確手勢。
     func requestAuthorizationIfNeeded() {
-        let manager = ensureManager()
-        if manager.authorizationStatus == .notDetermined {
-            manager.requestWhenInUseAuthorization()
-        }
+        hub.requestAuthorizationIfNeeded()
         emitStatus()
-    }
-
-    private func ensureManager() -> CLLocationManager {
-        if let locationManager { return locationManager }
-        let manager = CLLocationManager()
-        manager.delegate = self
-        manager.desiredAccuracy = kCLLocationAccuracyBest
-        manager.activityType = .fitness
-        manager.distanceFilter = kCLDistanceFilterNone
-        manager.pausesLocationUpdatesAutomatically = false
-        manager.allowsBackgroundLocationUpdates = false
-        manager.showsBackgroundLocationIndicator = false
-        locationManager = manager
-        return manager
     }
 
     func start() {
@@ -79,11 +83,7 @@ final class SpeedFusionProvider: NSObject, CLLocationManagerDelegate {
         peakSpeed = 0
         lastStepCount = nil
         lastStepChangeUptime = now
-        let manager = ensureManager()
-        if manager.authorizationStatus == .authorizedWhenInUse
-            || manager.authorizationStatus == .authorizedAlways {
-            manager.startUpdatingLocation()
-        }
+        hub.startConsumer(.speed)
         if CMPedometer.isStepCountingAvailable() {
             let gen = generation
             pedometer.startUpdates(from: Date()) { [weak self] data, _ in
@@ -102,7 +102,7 @@ final class SpeedFusionProvider: NSObject, CLLocationManagerDelegate {
         guard running else { return }
         running = false
         generation += 1
-        locationManager?.stopUpdatingLocation()
+        hub.stopConsumer(.speed)
         pedometer.stopUpdates()
         vHat = nil
         peakSpeed = 0
@@ -110,48 +110,7 @@ final class SpeedFusionProvider: NSObject, CLLocationManagerDelegate {
         emitStatus()
     }
 
-    // MARK: - GPS
-
-    nonisolated func locationManager(
-        _ manager: CLLocationManager,
-        didUpdateLocations locations: [CLLocation]
-    ) {
-        guard let loc = locations.last else { return }
-        let speed = loc.speed
-        let speedAcc = loc.speedAccuracy
-        let hAcc = loc.horizontalAccuracy
-        let age = Date().timeIntervalSince(loc.timestamp)
-        Task { @MainActor [weak self] in
-            guard let self, self.running else { return }
-            self.handleGPS(speed: speed, speedAcc: speedAcc,
-                           hAcc: hAcc, age: age)
-        }
-    }
-
-    nonisolated func locationManagerDidChangeAuthorization(
-        _ manager: CLLocationManager
-    ) {
-        let status = manager.authorizationStatus
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            if self.running,
-               status == .authorizedWhenInUse
-                || status == .authorizedAlways {
-                self.locationManager?.startUpdatingLocation()
-            }
-            if status == .denied || status == .restricted {
-                self.locationManager?.stopUpdatingLocation()
-                self.onEstimate?(nil)
-            }
-            self.emitStatus()
-        }
-    }
-
-    nonisolated func locationManager(
-        _ manager: CLLocationManager, didFailWithError error: Error
-    ) {
-        // locationUnknown 為暫時性：靠新鮮度過期自然回退，不處理。
-    }
+    // MARK: - GPS（LocationHub fix）
 
     private func handleGPS(speed: Double, speedAcc: Double,
                            hAcc: Double, age: Double) {

@@ -19,8 +19,8 @@
      其餘元素只被 classList 切換，加 class 安全。
      #btnStart 的直接父層必須是 .actions（bridge 以 parentElement
      控制 inert）；.inert-target 集合語意不變。 -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'none'; font-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none'" />
-<title>行人障礙物警告</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; font-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none'" />
+<title>走路別撞牆</title>
 <link rel="stylesheet" href="style.css" />
 </head>
 <body>
@@ -39,7 +39,7 @@
        nearestCard 的 aria-label 重複，故對輔助科技隱藏。 -->
   <header class="hero inert-target">
     <div class="toolbar">
-      <h1 class="context-pill"><span class="context-glyph" aria-hidden="true">◎</span>行人障礙物警告</h1>
+      <h1 class="context-pill"><span class="context-glyph" aria-hidden="true">◎</span>走路別撞牆</h1>
     </div>
     <p class="eyebrow" aria-hidden="true">前方最近障礙物</p>
     <section class="nearest-card inert-target" id="nearestCard" aria-label="前方最近障礙物">

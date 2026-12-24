@@ -33,6 +33,8 @@
 -->
 <plist version="1.0">
 <dict>
+	<key>CFBundleDisplayName</key>
+	<string>走路別撞牆</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>UIDeviceFamily</key>
@@ -42,7 +44,9 @@
 	<key>NSCameraUsageDescription</key>
 	<string>行走時用後鏡頭偵測前方障礙物並警告；開啟 PiP 浮窗時，切到背景或鎖屏後仍可能用後鏡頭在浮窗顯示預覽並繼續偵測。影像只在本機處理，不上傳。</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>偵測期間估計你的步行速度以調整警告時機；只使用速度數值在本機計算，不儲存或上傳位置與軌跡。</string>
+	<string>偵測期間估計你的步行速度以調整警告時機；開啟雷達地圖時，位置會傳給 Apple 載入地圖圖磚並把地圖貼在雷達上，只顯示不判別障礙、不進警告決策；不儲存或上傳軌跡，停止偵測即停止定位。</string>
+	<key>PedestrianIPAVersion</key>
+	<string>$(PEDESTRIAN_IPA_VERSION)</string>
 	<key>NSMotionUsageDescription</key>
 	<string>偵測期間用步態感測估計步行速度以調整警告時機；只在本機計算，不儲存或上傳。</string>
 	<key>UIBackgroundModes</key>

@@ -76,6 +76,11 @@ final class HotUpdateSession: ObservableObject {
     /// 即清除，舊實例的 ready 不冒充新介面就緒。
     @Published private var bridgeReadyVersion: String?
     @Published private var bridgeReadySource: WebUILoader.Source?
+    /// 頂部版本膠囊 UI 行：實際載入且 paint 確認的 WebUI
+    /// seq，未 ready 誠實顯示 UI 未ready（不拿預測版冒充）。
+    var topUIVersionText: String {
+        AppVersionDisplay.uiVersionText(bridgeReadyVersion)
+    }
     private var confirmedVersion: String?
     private var requestedUIVersion: String?
     private var requestedUIKnown = false
@@ -2379,6 +2384,35 @@ struct ContentView: View {
     /// 不與右上預覽重疊）。
     @ScaledMetric(relativeTo: .caption) private var pipChipHeight: CGFloat = 44
     @ScaledMetric(relativeTo: .caption) private var pipChipWidth: CGFloat = 150
+    /// 頂部中央版本膠囊（兩行：IPA 版號＋實際載入 UI
+    /// seq；IPA 版號讀 CI 注入 Info.plist，缺失顯示
+    /// v不明不寫死）。零白維持：well 底＋ink 字。
+    private var topVersionCapsule: some View {
+        VStack(spacing: 0) {
+            Text(AppVersionDisplay.ipaVersionText)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(PedNativeTheme.ink)
+            if verticalSizeClass != .compact {
+                Text(hot.topUIVersionText)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(PedNativeTheme.ink2)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background(Capsule().fill(PedNativeTheme.well))
+        .overlay(Capsule().stroke(PedNativeTheme.hairline,
+                                  lineWidth: 1))
+        .frame(maxWidth: .infinity, maxHeight: .infinity,
+               alignment: .top)
+        .padding(.top, 4)
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(
+            "版本 \(AppVersionDisplay.ipaVersionText)，"
+            + hot.topUIVersionText)
+    }
+
     /// 熱更新狀態全在 HotUpdateSession（PedestrianApp 持有），
     /// 本檔不另存 @State 副本，避免雙份/重建遺失。
     var body: some View {
@@ -2386,6 +2420,15 @@ struct ContentView: View {
             // WebView 透明，底色在此（Native 暖白氛圍底，
             // 與 WebUI --canvas 同色系，載入不閃色）
             PedNativeAtmosphere()
+            // Metal 雷達層在 WebView 之下（WebUI 雷達區透明、
+            // 標籤 overlay 在上）；失敗/關閉即移除回 WebGL。
+            // 不攔觸控，背景不繪，PiP 不受影響。
+            if engine.metalRadarEnabled, !engine.metalRadarFailed {
+                MetalRadarView(engine: engine)
+                    .ignoresSafeArea(.container, edges: .top)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
             WebUIView(engine: engine,
                       retryToken: hot.reloadToken,
                       // JS start 與原生啟動共用成對閘門：
@@ -2434,6 +2477,14 @@ struct ContentView: View {
             }
             if sceneCoverVisible {
                 sceneCover
+            }
+            // 頂部版本號原生 overlay 中央膠囊：左 PiP pill、
+            // 右 fps+預覽不動；設定 sheet 開啟時隱藏，橫向
+            // 只顯示單行 IPA 版號。備援/遮罩時仍顯示供辨認
+            // 版號，不攔觸控。
+            if !engine.webSettingsOpen, !pipSheetOpen,
+               !diagSheetOpen {
+                topVersionCapsule
             }
             if showPiPRunningPill {
                 pipRunningPill
@@ -3141,6 +3192,8 @@ struct ContentView: View {
                 pipToggleRow
                 depthBackendRow
                 autoSpeedToggleRow
+                radarMapToggleRow
+                metalRadarToggleRow
                 cloudGaussianRow
             }
         }
@@ -3260,6 +3313,60 @@ struct ContentView: View {
             Text(engine.speedStatusText)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(PedNativeTheme.amber)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// 雷達地圖開關（原生層，預設關）：Apple 地圖快照貼
+    /// 雷達地面，只顯示不判別，絕不進警告/綠燈/方向決策；
+    /// 開啟才請求定位授權，位置傳給 Apple 載入地圖圖磚，
+    /// 不儲存軌跡，停止偵測即停止定位與產圖。
+    private var radarMapToggleRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle(isOn: Binding(get: { engine.radarMapEnabled },
+                                 set: { engine.radarMapEnabled = $0 })) {
+                Text("雷達地圖（Apple 地圖）")
+                    .font(.headline)
+                    .foregroundStyle(PedNativeTheme.ink)
+            }
+            .tint(PedNativeTheme.amber)
+            .frame(minHeight: 44)
+            Text(engine.radarMapEnabled
+                 ? "偵測期間把 Apple 地圖貼在雷達地面（GPS 中心點釘雷達原點、1 公尺對 1 公尺），只顯示不判別障礙、不進警告決策；位置會傳給 Apple 載入地圖圖磚，不儲存軌跡，精度或方向不足時不顯示或淡化，停止偵測即停止定位與產圖。"
+                 : "關閉：雷達不顯示地圖，不請求定位權限。")
+                .font(.footnote)
+                .foregroundStyle(PedNativeTheme.ink2)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(engine.mapStatusText)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(PedNativeTheme.amber)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// Metal 雷達開關（預設開）：原生 Metal 渲染雷達
+    /// 場景（地面/地圖/格線/點雲/人物），失敗自動回
+    /// WebGL；顯示 only，不進警告決策。
+    private var metalRadarToggleRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle(isOn: Binding(
+                get: { engine.metalRadarEnabled },
+                set: { engine.metalRadarEnabled = $0 })) {
+                Text("Metal 雷達渲染")
+                    .font(.headline)
+                    .foregroundStyle(PedNativeTheme.ink)
+            }
+            .tint(PedNativeTheme.amber)
+            .frame(minHeight: 44)
+            Text(engine.metalRadarFailed
+                 ? "Metal 渲染失敗，已自動回退 WebGL 雷達；重新開啟開關可再試。"
+                 : engine.metalRadarEnabled
+                 ? "雷達場景由原生 Metal 渲染（地面/地圖/格線/點雲/人物），文字標籤仍由介面層繪製；失敗自動回 WebGL。"
+                 : "關閉：雷達由 WebGL 渲染。")
+                .font(.footnote)
+                .foregroundStyle(PedNativeTheme.ink2)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -3666,6 +3773,7 @@ struct ContentView: View {
             // 解除武裝收窗（背景/鎖屏續跑中關閉即暫停）。
             pipToggleRow
             autoSpeedToggleRow
+            radarMapToggleRow
             Divider()
                 .background(PedNativeTheme.hairline)
             Text(modelText)

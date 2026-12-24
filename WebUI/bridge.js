@@ -83,6 +83,7 @@
   var bootAt = monoNow();
   var lastNearestHtml = "", lastListKey = "", lastBannerKey = "";
   var lastSpeedChipHtml = "";
+  var lastBevRectKey = "", lastBevRectSentAt = 0;
   var lastTiltHtml = null, lastFpsChipHtml = "";
 
   /* ---------- BEV 鳥瞰圖（移植網頁版 drawBev，資料來自原生） ---------- */
@@ -510,6 +511,130 @@
      WebGL 不可用時退回 drawBev2D（舊 2D 路徑），不假裝 3D。 */
   var gl3d = null, gl3dFailed = false, glProg = null, glBuf = null;
   var glPtProg = null, glPtBuf = null;
+  var glMapProg = null, glMapBuf = null;
+  /* Apple 地圖貼雷達（顯示 only，絕不進警告/綠燈/方向
+     決策）：原生 MKMapSnapshotter 北向快照經獨立 eval
+     setMapImage 送入，WebGL 地面 quad 共用雷達 MVP
+     （eye 3.6/center -2.4/fov 50），GPS 中心點釘雷達
+     原點、1 公尺對 1 公尺（可見直徑 16m 半徑 8m）。
+     座標/heading 不進 JS：payload 只帶雷達座標四角。
+     雙紋理 ping-pong 單 pass crossfade 300ms，避免
+     alpha 凹陷；紋理 640x640 上傳，記憶體只留
+     current+pending。報警中延後 decode/換圖。 */
+  var mapTex = { cur: null, prev: null, curSeq: 0, prevSeq: 0,
+                 fadeStart: 0, canvas: null, pendingCanvas: null,
+                 pendingSeq: 0, deferred: null,
+                 shownSeq: 0, shownCorners: null, failedSeq: 0 };
+  var mapAlarmUntil = 0;
+  function mapFieldsValid(p) {
+    var c = p.mapCorners;
+    return isNum(p.mapSeq) && p.mapSeq > 0 &&
+      Array.isArray(c) && c.length === 4 &&
+      c.every(function (pt) {
+        return Array.isArray(pt) && pt.length === 2 &&
+          isNum(pt[0]) && isNum(pt[1]) &&
+          Math.abs(pt[0]) <= 30 && Math.abs(pt[1]) <= 30;
+      }) &&
+      isNum(p.mapSpanM) && p.mapSpanM >= 5 && p.mapSpanM <= 60;
+  }
+  function mapAlphaBase(p, hasRing) {
+    /* GPS accuracy 分級 alpha（上限 0.45，不隱藏）：
+       <=5m 0.45、5-10 0.36、10-15 0.26、15-25 0.16、
+       >25 0.10；圖齡再乘係數，危險 x0.45 且上限 0.15，
+       未知區（無 ring）上限 0.28，效能凍結上限 0.12。 */
+    var acc = isNum(p.mapAccuracyM) ? p.mapAccuracyM : 99;
+    var a = acc <= 5 ? 0.45 : acc <= 10 ? 0.36 :
+      acc <= 15 ? 0.26 : acc <= 25 ? 0.16 : 0.10;
+    var ageMs = isNum(p.mapAgeMs) ? p.mapAgeMs : 0;
+    if (ageMs > 30000) a *= 0.45;
+    else if (ageMs > 15000)
+      a *= 1 - 0.4 * Math.min(1, (ageMs - 15000) / 15000);
+    if (!hasRing) a = Math.min(a, 0.28);
+    if (p.level === "danger") a = Math.min(a * 0.45, 0.15);
+    else if (p.level === "caution") a *= 0.75;
+    if (isNum(p.displayHz) && p.displayHz > 0 &&
+        p.displayHz < 26) a = Math.min(a, 0.12);
+    return a;
+  }
+  function setMapImage(seq, b64) {
+    /* JS 驗上限才解碼：seq 正整數、b64 長度上限
+       204800（150KB 硬上限對應）、charset 合法；
+       同 seq/舊 seq 忽略。CSP img-src data:。 */
+    if (!isNum(seq) || seq <= 0 || Math.floor(seq) !== seq)
+      return;
+    if (typeof b64 !== "string" || b64.length > 204800 ||
+        !/^[A-Za-z0-9+/=]+$/.test(b64)) return;
+    if (seq <= Math.max(mapTex.curSeq, mapTex.pendingSeq,
+        mapTex.deferred ? mapTex.deferred.seq : 0))
+      return;
+    if (performance.now() < mapAlarmUntil) {
+      mapTex.deferred = { seq: seq, b64: b64 };
+      return;
+    }
+    var img = new Image();
+    img.onload = function () {
+      /* 競態：onload 遲到時若已有更新 seq，不覆蓋。 */
+      if (seq <= Math.max(mapTex.curSeq, mapTex.pendingSeq,
+          mapTex.deferred ? mapTex.deferred.seq : 0))
+        return;
+      if (!img.naturalWidth || img.naturalWidth > 2048 ||
+          !img.naturalHeight || img.naturalHeight > 2048) {
+        mapTex.failedSeq = seq;
+        return;
+      }
+      try {
+        var cv = document.createElement("canvas");
+        cv.width = 640; cv.height = 640;
+        cv.getContext("2d").drawImage(img, 0, 0, 640, 640);
+        mapTex.pendingCanvas = cv;
+        mapTex.pendingSeq = seq;
+        if (mapTex.failedSeq === seq) mapTex.failedSeq = 0;
+      } catch (e) { mapTex.failedSeq = seq; }
+    };
+    img.onerror = function () {
+      /* 載入失敗（如 rule list/CSP 擋下）：清 pending/
+         deferred 誠實標示，不假裝顯示中；原生圖齡/
+         位移觸發重產後新 seq 可再試。 */
+      if (mapTex.pendingSeq === seq) {
+        mapTex.pendingCanvas = null;
+        mapTex.pendingSeq = 0;
+      }
+      if (mapTex.deferred && mapTex.deferred.seq === seq)
+        mapTex.deferred = null;
+      mapTex.failedSeq = seq;
+    };
+    img.src = "data:image/jpeg;base64," + b64;
+  }
+  /* 地圖固定標示（雷達左下，不被裁/遮）：狀態、GPS
+     ±Xm、「地圖僅供參考，障礙以點雲警告為準」，地圖
+     實際顯示時加「Apple 地圖」attribution。背景不用
+     白色（零白維持）。 */
+  function drawMapLabel(ctx, p, w, h, mapShowing) {
+    if (typeof p.mapStatus !== "string" ||
+        p.mapStatus === "off" || !p.mapStatus) return;
+    var lines = [p.mapStatus];
+    if (isNum(p.mapAccuracyM))
+      lines.push("GPS ±" + Math.round(p.mapAccuracyM) + "m");
+    lines.push("地圖僅供參考，障礙以點雲警告為準");
+    if (mapTex.failedSeq && isNum(p.mapSeq) &&
+        mapTex.failedSeq >= p.mapSeq)
+      lines.push("地圖圖載入失敗，等待重產");
+    if (mapShowing) lines.push("Apple 地圖");
+    ctx.font = "700 11px 'PingFang TC',sans-serif";
+    var lw = 0;
+    lines.forEach(function (t) {
+      lw = Math.max(lw, ctx.measureText(t).width);
+    });
+    lw = Math.min(lw + 14, w - 12);
+    var lh = lines.length * 15 + 8;
+    ctx.fillStyle = "rgba(233,235,238,.88)";
+    ctx.fillRect(6, h - lh - 6, lw, lh);
+    ctx.fillStyle = "rgba(35,48,62,.98)";
+    ctx.textAlign = "left"; ctx.textBaseline = "middle";
+    lines.forEach(function (t, i) {
+      ctx.fillText(t, 13, h - lh + 8 + i * 15, lw - 12);
+    });
+  }
   var cloudPtCache = { key: null, data: null, uploaded: null };
   /* v1.70 點雲重建預分配：ping-pong 兩塊 buffer 索引直寫，
      不再 pts.push 增長 + Float32Array 全複製（尖峰 11-23ms
@@ -699,6 +824,72 @@
         uComp: gl.getUniformLocation(pprog, "uComp"),
         uFade: gl.getUniformLocation(pprog, "uFade") };
       glPtBuf = gl.createBuffer(); glPtBufAlloc = false;
+      /* 地圖 quad program：雙紋理 crossfade，fragment 依
+         世界座標做走廊減半/近區低/5-8m 淡/8-9.5m radial
+         fade out/behind ego 淡化。UV NW(0,0) NE(1,0)
+         SE(1,1) SW(0,1)，UNPACK_FLIP_Y_WEBGL=false。
+         shader 失敗只停地圖，不拖垮 3D 雷達。 */
+      try {
+      var mvs = sh(gl.VERTEX_SHADER,
+        "attribute vec3 aPos; attribute vec2 aUV;" +
+        "uniform mat4 uMVP; varying vec2 vUV;" +
+        " varying vec2 vWorld;" +
+        "void main(){ vUV=aUV; vWorld=vec2(aPos.x,-aPos.z);" +
+        " gl_Position=uMVP*vec4(aPos,1.0); }");
+      var mfs = sh(gl.FRAGMENT_SHADER,
+        "precision mediump float; varying vec2 vUV;" +
+        " varying vec2 vWorld;" +
+        "uniform sampler2D uPrev; uniform sampler2D uCur;" +
+        "uniform float uFade; uniform float uAlpha;" +
+        "uniform float uCorridorHalf;" +
+        "uniform vec2 uRing[80]; uniform int uRingCount;" +
+        "void main(){" +
+        " vec4 c=mix(texture2D(uPrev,vUV)," +
+        " texture2D(uCur,vUV),uFade);" +
+        " float d=vWorld.y;" +
+        " float r=length(vWorld);" +
+        " float a=uAlpha;" +
+        /* 未知區（可見 ring 外）alpha 上限 0.28：
+           fragment point-in-polygon 判別。 */
+        " if(uRingCount>=3){" +
+        "  bool inside=false;" +
+        "  for(int i=0;i<80;i++){" +
+        "   if(i>=uRingCount) break;" +
+        "   vec2 pi=uRing[i];" +
+        "   vec2 pj=uRing[i==0?uRingCount-1:i-1];" +
+        "   if(((pi.y>vWorld.y)!=(pj.y>vWorld.y))&&" +
+        "      (vWorld.x<(pj.x-pi.x)*(vWorld.y-pi.y)" +
+        "       /(pj.y-pi.y)+pi.x)) inside=!inside;" +
+        "  }" +
+        "  if(!inside) a=min(a,0.28);" +
+        " }" +
+        " if(abs(vWorld.x)<=uCorridorHalf) a*=0.5;" +
+        " a*=0.35+0.65*smoothstep(0.0,1.2,d);" +
+        " if(d>5.0) a*=mix(1.0,0.55," +
+        " clamp((d-5.0)/3.0,0.0,1.0));" +
+        " a*=1.0-smoothstep(8.0,9.5,r);" +
+        " if(d<0.0) a*=0.4;" +
+        " gl_FragColor=vec4(c.rgb,c.a*a); }");
+      var mprog = gl.createProgram();
+      gl.attachShader(mprog, mvs); gl.attachShader(mprog, mfs);
+      gl.linkProgram(mprog);
+      if (!gl.getProgramParameter(mprog, gl.LINK_STATUS))
+        throw new Error(gl.getProgramInfoLog(mprog));
+      glMapProg = { prog: mprog,
+        aPos: gl.getAttribLocation(mprog, "aPos"),
+        aUV: gl.getAttribLocation(mprog, "aUV"),
+        uMVP: gl.getUniformLocation(mprog, "uMVP"),
+        uPrev: gl.getUniformLocation(mprog, "uPrev"),
+        uCur: gl.getUniformLocation(mprog, "uCur"),
+        uFade: gl.getUniformLocation(mprog, "uFade"),
+        uAlpha: gl.getUniformLocation(mprog, "uAlpha"),
+        uCorridorHalf: gl.getUniformLocation(
+          mprog, "uCorridorHalf"),
+        uRing: gl.getUniformLocation(mprog, "uRing"),
+        uRingCount: gl.getUniformLocation(
+          mprog, "uRingCount") };
+      glMapBuf = gl.createBuffer();
+      } catch (e) { glMapProg = null; glMapBuf = null; }
       gl3d = gl;
     } catch (e) { gl3dFailed = true; gl3d = null; }
     return gl3d;
@@ -777,15 +968,41 @@
                clamp(measured, 0.15, 4.0),
              h: 1.25, d: 0.30, safetyHalf: safetyHalf };
   }
-  function drawBev3D(p) {
-    var gl = initGL3D();
-    if (!gl) return false;
+  function drawBev3D(p, labelsOnly) {
+    /* labelsOnly：Metal 雷達層渲染場景，WebUI 只畫 2D
+       標籤 overlay（距離/圖例/地圖標示/側牆），不跑
+       WebGL 幾何與點雲重建。 */
+    var gl = labelsOnly ? null : initGL3D();
+    if (!gl && !labelsOnly) return false;
     var cv = $("bev3d");
     var s = fitCanvas(cv), w = s.w, h = s.h;
-    gl.viewport(0, 0, cv.width, cv.height);
+    if (gl) gl.viewport(0, 0, cv.width, cv.height);
     var rangeM = bevRangeOf(p);
     var corridorHalf = corridorHalfOf(p);  // 總寬 60cm 藍帶
     var ds = displayState(p);
+    /* mapShowing 以實際畫出的 quad 定義（供可見 alpha/
+       斜紋/Apple 標籤）：新圖未 ready 時續畫舊圖舊四角
+       避免消失閃爍；pending 未畫不宣稱；payload 四角
+       無效（GPS 過期/heading 失效/精度不足）不續畫。 */
+    var mapDrawCorners = null, mapDrawSeq = 0;
+    if (labelsOnly && mapFieldsValid(p)) {
+      mapDrawCorners = p.mapCorners;
+      mapDrawSeq = p.mapSeq;
+    } else if (mapFieldsValid(p) && glMapProg) {
+      if (mapTex.curSeq === p.mapSeq ||
+          (mapTex.pendingSeq === p.mapSeq &&
+           performance.now() >= mapAlarmUntil)) {
+        mapDrawCorners = p.mapCorners;
+        mapDrawSeq = p.mapSeq;
+      } else if (mapTex.shownCorners &&
+                 mapTex.shownSeq > 0 &&
+                 mapTex.shownSeq < p.mapSeq &&
+                 mapTex.curSeq === mapTex.shownSeq) {
+        mapDrawCorners = mapTex.shownCorners;
+        mapDrawSeq = mapTex.shownSeq;
+      }
+    }
+    var mapActive = !!mapDrawCorners;
     /* 相機：自己後上方，俯視前方 8m 3D 空間（Howard
        2026-12-23：雷達 8m、眼高 3.6）。眼高 4.2->3.6
        （研究：3.6 約成人身高 2.1 倍，人物/點雲高度不
@@ -804,10 +1021,15 @@
       if (!(cw > 0)) return null;
       return [(cx / cw * 0.5 + 0.5) * w, (0.5 - cy / cw * 0.5) * h];
     }
-    var g = new Geo(), lines = new Geo();
+    /* 圖層順序：底色地面 -> 地圖 quad -> 未知斜紋 ->
+       可見淡白/走廊/格線/距離圈 -> 人物/ego（寫深度
+       遮擋點雲）-> 點雲 -> 2D 標籤。透明層 depthWrite
+       關、depthTest 開。 */
+    var groundG = new Geo(), g = new Geo(), lines = new Geo();
+    var hatchG = new Geo(), solidG = new Geo();
     function rgba(hex, a) { var c = hexRGB(hex); return [c[0], c[1], c[2], a]; }
     /* 地面：淺色底大平面（未覆蓋區） */
-    g.quad([-14,0,3],[14,0,3],[14,0,-rangeM-14],[-14,0,-rangeM-14],
+    groundG.quad([-14,0,3],[14,0,3],[14,0,-rangeM-14],[-14,0,-rangeM-14],
            rgba("#D6DADE", 1));
     /* 可見地面多邊形（原生幾何）亮區 */
     var nativeVis = nativeVisiblePolygon(p, rangeM);
@@ -822,12 +1044,13 @@
       var c0 = [ring[0][0], 0.012, -ring[0][1]];
       for (var i = 1; i + 1 < ring.length; i++)
         g.tri(c0, [ring[i][0],0.012,-ring[i][1]],
-              [ring[i+1][0],0.012,-ring[i+1][1]], rgba("#F4F6F8", 1));
+              [ring[i+1][0],0.012,-ring[i+1][1]],
+              rgba("#F4F6F8", mapActive ? 0.18 : 1));
       /* 近盲區 */
       if (vis.nearD > 0.3 && vis.left && vis.right)
         g.tri([0,0.02,0], [vis.left[0].lat,0.02,-vis.left[0].dist],
               [vis.right[0].lat,0.02,-vis.right[0].dist],
-              rgba("#E8D9B0", 0.85));
+              rgba("#E8D9B0", mapActive ? 0.4 : 0.85));
     }
     /* 覆蓋上限：可見多邊形實際掃到的最遠列；走廊/格線/
        距離圈只畫到覆蓋內，不在未覆蓋暗區暗示覆蓋（8m
@@ -887,6 +1110,37 @@
         prev = pt;
       }
     });
+    /* 未知斜紋（地圖之上、只在未知區）：diagonal 線段
+       中點以 pointInPolygon 判是否在可見 ring 內；
+       無 ring 時整體未知、斜紋全覆蓋。地圖 active 才畫，
+       不改變無地圖時的既有視覺。 */
+    if (mapActive) {
+      for (var hx = -9; hx <= 9; hx += 0.45) {
+        for (var hd = -1; hd <= rangeM; hd += 0.45) {
+          var mx = hx + 0.16, md = hd + 0.16;
+          if (ring && pointInPolygon(mx, md, ring)) continue;
+          hatchG.quad([hx,0.016,-hd],[hx+0.05,0.016,-hd],
+            [hx+0.37,0.016,-hd-0.32],[hx+0.32,0.016,-hd-0.32],
+            rgba("#5A6B7A", 0.30));
+        }
+      }
+      /* GPS 精度圈 1:1 半徑畫在原點周圍：超過 8m 部分
+         裁切只標文字，不縮圈假裝精確。 */
+      if (isNum(p.mapAccuracyM) && p.mapAccuracyM > 0) {
+        var accR = p.mapAccuracyM, prevA = null;
+        for (var aa = -180; aa <= 180; aa += 6) {
+          var arad = aa * Math.PI / 180;
+          var apt = [Math.sin(arad) * accR, 0.034,
+                     -Math.cos(arad) * accR];
+          if (prevA && Math.hypot(apt[0], apt[2]) <= 9.5 &&
+              Math.hypot(prevA[0], prevA[2]) <= 9.5)
+            lines.quad([prevA[0],0.034,prevA[2]],
+              [apt[0],0.034,apt[2]],[apt[0],0.05,apt[2]],
+              [prevA[0],0.05,prevA[2]], rgba("#B4791F", 0.95));
+          prevA = apt;
+        }
+      }
+    }
     /* 雲端高斯真 3D 點雲層：柵格尺寸/cell 以 header
        為準（cloudGridW/H/cellM，舊殼缺欄退 100x100/0.1），
        x[-gw*cell/2, +gw*cell/2)、y[0, gh*cell)、row0=遠，
@@ -909,7 +1163,7 @@
       cloudPts = cloudPtCache.data;
       cloudKey = cloudPtCache.key;
     }
-    if (p.cloudGridB64) {
+    if (p.cloudGridB64 && !labelsOnly) {
       var gw = isNum(p.cloudGridW) && p.cloudGridW > 0 ?
         Math.floor(p.cloudGridW) : 100;
       var gh = isNum(p.cloudGridH) && p.cloudGridH > 0 ?
@@ -1060,13 +1314,13 @@
         /* 3D 路人模型：雙腿 + 軀幹 + 頭，高固定 1.7m，
            寬封頂 0.6m（thinBoxDims） */
         var pw = dims.w;
-        g.box(lat - pw * 0.24, 0, -centerDist, pw * 0.33, 0.8, 0.18, rgba(hex, 1));
-        g.box(lat + pw * 0.24, 0, -centerDist, pw * 0.33, 0.8, 0.18, rgba(hex, 1));
-        g.box(lat, 0.8, -centerDist, pw, 0.6, 0.24, rgba(hex, 1));
-        g.box(lat, 1.42, -centerDist, 0.26, 0.28, 0.26, rgba(hex, 1));
+        solidG.box(lat - pw * 0.24, 0, -centerDist, pw * 0.33, 0.8, 0.18, rgba(hex, 1));
+        solidG.box(lat + pw * 0.24, 0, -centerDist, pw * 0.33, 0.8, 0.18, rgba(hex, 1));
+        solidG.box(lat, 0.8, -centerDist, pw, 0.6, 0.24, rgba(hex, 1));
+        solidG.box(lat, 1.42, -centerDist, 0.26, 0.28, 0.26, rgba(hex, 1));
       } else {
         /* 三軸薄盒：實測寬 × 封頂高 × 薄深 */
-        g.box(lat, 0, -centerDist, dims.w, dims.h, dims.d, rgba(hex, 1));
+        solidG.box(lat, 0, -centerDist, dims.w, dims.h, dims.d, rgba(hex, 1));
       }
       if (o === target && p.gateReady) {
         var e = dims.w / 2 + 0.03, ez = dims.d / 2 + 0.03;
@@ -1088,12 +1342,13 @@
       var r = disc[0], col = rgba(disc[1], 1), y = disc[2];
       for (var k = 0; k < 24; k++) {
         var a0 = k / 24 * 2 * Math.PI, a1 = (k + 1) / 24 * 2 * Math.PI;
-        g.tri([0, y, 0],
+        solidG.tri([0, y, 0],
               [Math.cos(a0) * r, y, Math.sin(a0) * r],
               [Math.cos(a1) * r, y, Math.sin(a1) * r], col);
       }
     });
-    /* 渲染 */
+    /* 渲染（labelsOnly 跳過 WebGL，Metal 層負責場景） */
+    if (!labelsOnly) {
     var bg = hexRGB("#E9EBEE");
     gl.clearColor(bg[0], bg[1], bg[2], 1);
     gl.enable(gl.DEPTH_TEST);
@@ -1116,7 +1371,114 @@
       gl.vertexAttribPointer(glProg.aCol, 4, gl.FLOAT, false, stride, 24);
       gl.drawArrays(gl.TRIANGLES, 0, geo.v.length / 10);
     }
+    drawGeo(groundG);
+    /* 地圖 quad（y=0.008，depthTest 開、depthWrite 關）：
+       四角 NW/NE/SE/SW 雷達座標，UV (0,0)/(1,0)/(1,1)/
+       (0,1)，FLIP_Y=false。pending 圖在 payload seq
+       對上且非報警時上傳換圖，雙紋理 crossfade 300ms
+       （displayHz 26-28.5 取消 crossfade）。 */
+    if (mapActive && glMapProg) {
+      var nowMs = performance.now();
+      if (mapTex.pendingCanvas &&
+          mapTex.pendingSeq === p.mapSeq &&
+          nowMs >= mapAlarmUntil) {
+        var uploadTex = function (canvas) {
+          var tex = gl.createTexture();
+          gl.bindTexture(gl.TEXTURE_2D, tex);
+          gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+          gl.texParameteri(gl.TEXTURE_2D,
+            gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+          gl.texParameteri(gl.TEXTURE_2D,
+            gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+          gl.texParameteri(gl.TEXTURE_2D,
+            gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+          gl.texParameteri(gl.TEXTURE_2D,
+            gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA,
+            gl.RGBA, gl.UNSIGNED_BYTE, canvas);
+          return tex;
+        };
+        if (mapTex.prev) gl.deleteTexture(mapTex.prev);
+        mapTex.prev = mapTex.cur;
+        mapTex.prevSeq = mapTex.curSeq;
+        mapTex.cur = uploadTex(mapTex.pendingCanvas);
+        mapTex.curSeq = mapTex.pendingSeq;
+        mapTex.canvas = mapTex.pendingCanvas;
+        mapTex.pendingCanvas = null;
+        mapTex.fadeStart = nowMs;
+      }
+      if (mapTex.cur && mapTex.curSeq === mapDrawSeq) {
+        var degraded = isNum(p.displayHz) &&
+          p.displayHz >= 26 && p.displayHz < 28.5;
+        var fade = (!mapTex.prev || degraded) ? 1 :
+          Math.min(1, (nowMs - mapTex.fadeStart) / 300);
+        var mc = mapDrawCorners;
+        var mv = [];
+        /* NW,NE,SE / NW,SE,SW 兩三角 */
+        [[0,0,0],[1,1,0],[2,1,1],[0,0,0],[2,1,1],[3,0,1]]
+          .forEach(function (vtx) {
+            var pt = mc[vtx[0]];
+            mv.push(pt[0], 0.008, -pt[1], vtx[1], vtx[2]);
+          });
+        gl.useProgram(glMapProg.prog);
+        gl.uniformMatrix4fv(glMapProg.uMVP, false, mvp);
+        gl.uniform1f(glMapProg.uFade, fade);
+        gl.uniform1f(glMapProg.uAlpha,
+          mapAlphaBase(p, !!ring));
+        gl.uniform1f(glMapProg.uCorridorHalf, corridorHalf);
+        if (glMapProg.uRingCount) {
+          var ringPts = ring ? ring.slice(0, 80) : [];
+          gl.uniform1i(glMapProg.uRingCount, ringPts.length);
+          if (ringPts.length && glMapProg.uRing) {
+            var flat = [];
+            ringPts.forEach(function (pt) {
+              flat.push(pt[0], pt[1]);
+            });
+            gl.uniform2fv(glMapProg.uRing,
+                          new Float32Array(flat));
+          }
+        }
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, mapTex.prev || mapTex.cur);
+        gl.uniform1i(glMapProg.uPrev, 0);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, mapTex.cur);
+        gl.uniform1i(glMapProg.uCur, 1);
+        gl.bindBuffer(gl.ARRAY_BUFFER, glMapBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(mv),
+                      gl.DYNAMIC_DRAW);
+        gl.enableVertexAttribArray(glMapProg.aPos);
+        gl.vertexAttribPointer(glMapProg.aPos, 3, gl.FLOAT,
+                               false, 20, 0);
+        gl.enableVertexAttribArray(glMapProg.aUV);
+        gl.vertexAttribPointer(glMapProg.aUV, 2, gl.FLOAT,
+                               false, 20, 12);
+        if (glProg.aNorm >= 0)
+          gl.disableVertexAttribArray(glProg.aNorm);
+        if (glProg.aCol >= 0)
+          gl.disableVertexAttribArray(glProg.aCol);
+        gl.depthMask(false);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+        gl.depthMask(true);
+        mapTex.shownSeq = mapDrawSeq;
+        mapTex.shownCorners = mapDrawCorners;
+        gl.disableVertexAttribArray(glMapProg.aUV);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.useProgram(glProg.prog);
+        gl.uniformMatrix4fv(glProg.uMVP, false, mvp);
+        if (fade < 1 && last) {
+          requestAnimationFrame(function () {
+            if (last && performance.now() - lastBevDrawAt >= 33)
+              try { drawBev(last); } catch (e) {}
+          });
+        }
+      }
+    }
+    gl.depthMask(false);
+    drawGeo(hatchG);
     drawGeo(g);
+    gl.depthMask(true);
+    drawGeo(solidG);
     /* 雲端點雲：半透明疊加，不寫深度（避免 splat 互相
        挖洞），深度測試保留讓本地障礙物正確遮擋。 */
     if (cloudPts && cloudPts.length && glPtProg) {
@@ -1161,7 +1523,8 @@
       gl.uniformMatrix4fv(glProg.uMVP, false, mvp);
     }
     drawGeo(lines);
-    /* 2D overlay：只放文字標籤（角度/距離/圖例），幾何全在 WebGL */
+    }
+    /* 2D overlay：只放文字標籤（角度/距離/圖例），幾何全在 WebGL/Metal */
     var ctx = bctx;
     var os = fitCanvas(bev);
     ctx.setTransform(os.dpr, 0, 0, os.dpr, 0, 0);
@@ -1304,10 +1667,24 @@
       ctx.fillText(text, px + pw / 2, py + ph / 2 + 0.5);
       ctx.textAlign = "left";
     }
+    drawMapLabel(ctx, p, w, h, mapActive);
     return true;
   }
   function drawBev(p) {
     lastBevDrawAt = performance.now();
+    /* 地圖報警守衛共用入口（3D/2D fallback 同）：caution/
+       danger 期間及結束後 1s 延後 decode/換圖。 */
+    if (p.level === "caution" || p.level === "danger")
+      mapAlarmUntil = performance.now() + 1000;
+    if (mapTex.deferred &&
+        performance.now() >= mapAlarmUntil) {
+      var def = mapTex.deferred; mapTex.deferred = null;
+      setMapImage(def.seq, def.b64);
+    }
+    if (p.metalRadar) {
+      try { drawBev3D(p, true); } catch (e) { drawBev2D(p); }
+      return;
+    }
     try { if (drawBev3D(p)) return; } catch (e) { gl3dFailed = true; }
     drawBev2D(p);
   }
@@ -1341,6 +1718,41 @@
         }));
     }
     ctx.fillStyle = "#E9EBEE"; ctx.fillRect(0, 0, w, h);
+    /* 2D fallback 地圖：四角 NW/NE/SW affine 貼圖
+       （bg -> 地圖 -> 未知 overlay -> 可見/走廊），
+       無法畫時只顯示 map status，不假裝有地圖。 */
+    var mapShowing2D = false;
+    if (mapFieldsValid(p)) {
+      if (mapTex.pendingCanvas &&
+          mapTex.pendingSeq === p.mapSeq &&
+          performance.now() >= mapAlarmUntil) {
+        mapTex.canvas = mapTex.pendingCanvas;
+        mapTex.curSeq = mapTex.pendingSeq;
+        mapTex.pendingCanvas = null;
+      }
+      var corners2D = mapTex.curSeq === p.mapSeq ?
+        p.mapCorners :
+        (mapTex.shownCorners && mapTex.shownSeq > 0 &&
+         mapTex.shownSeq < p.mapSeq &&
+         mapTex.curSeq === mapTex.shownSeq ?
+         mapTex.shownCorners : null);
+      if (mapTex.canvas && corners2D) {
+        var nw = toXY(corners2D[0][0], corners2D[0][1]);
+        var ne = toXY(corners2D[1][0], corners2D[1][1]);
+        var sw = toXY(corners2D[3][0], corners2D[3][1]);
+        ctx.save();
+        ctx.globalAlpha = mapAlphaBase(p, !!visPoly);
+        ctx.transform((ne[0] - nw[0]) / 640,
+                      (ne[1] - nw[1]) / 640,
+                      (sw[0] - nw[0]) / 640,
+                      (sw[1] - nw[1]) / 640, nw[0], nw[1]);
+        ctx.drawImage(mapTex.canvas, 0, 0);
+        ctx.restore();
+        mapShowing2D = true;
+        mapTex.shownSeq = mapTex.curSeq;
+        mapTex.shownCorners = corners2D;
+      }
+    }
     ctx.fillStyle = "rgba(90,100,112,.42)";
     ctx.beginPath(); ctx.rect(0, 0, w, h);
     if (visPoly) {
@@ -1354,7 +1766,9 @@
       ctx.moveTo(visPoly[0][0], visPoly[0][1]);
       visPoly.slice(1).forEach(function (pt) { ctx.lineTo(pt[0], pt[1]); });
       ctx.closePath();
-      ctx.fillStyle = "rgba(255,255,255,.55)"; ctx.fill();
+      ctx.fillStyle = mapShowing2D ?
+        "rgba(244,246,248,.18)" : "rgba(255,255,255,.55)";
+      ctx.fill();
       ctx.strokeStyle = "rgba(90,105,120,.85)"; ctx.lineWidth = 2;
       ctx.stroke();
       /* 近盲區形狀：ego 到可見區前緣之間的扇形（roll 時不對稱） */
@@ -1598,6 +2012,15 @@ drawObstacle2D(x, y, o, isTarget);
         ctx.textAlign = "left";
       });
     }
+    if (mapShowing2D && isNum(p.mapAccuracyM) &&
+        p.mapAccuracyM > 0) {
+      ctx.beginPath();
+      ctx.arc(egoX, egoY, p.mapAccuracyM * scale, 0,
+              2 * Math.PI);
+      ctx.strokeStyle = "rgba(180,121,31,.95)";
+      ctx.lineWidth = 2; ctx.stroke();
+    }
+    drawMapLabel(ctx, p, w, h, mapShowing2D);
     /* 自己：平面原點標記（圓點，無行人圖示） */
     ctx.beginPath(); ctx.arc(egoX, egoY, 9, 0, 2 * Math.PI);
     ctx.fillStyle = "#FFFFFF"; ctx.fill();
@@ -2507,6 +2930,40 @@ drawObstacle2D(x, y, o, isTarget);
   }
 
   function renderBody(p) {
+    /* sheet verBox 顯示與頂部膠囊同一組真版號（原生
+       蓋章 versionText）；缺欄保留原文字，不假版號。 */
+    /* Metal 雷達：雷達區透明露出原生 Metal 層，並回報
+       bevWrap rect 供 Metal viewport 對齊（變化才送）。 */
+    var metalOn = p.metalRadar === true;
+    document.documentElement.classList.toggle(
+      "metal-radar", metalOn);
+    document.body.classList.toggle("metal-radar", metalOn);
+    if (metalOn) {
+      var wrapRect = $("bevWrap").getBoundingClientRect();
+      var rectKey = [wrapRect.x, wrapRect.y,
+        wrapRect.width, wrapRect.height]
+        .map(function (v) { return Math.round(v); }).join(",");
+      /* 變化即送＋每秒重送：首送若在原生 Metal 層建立前
+         被丟/節流，Metal rect 未到不畫（不退 bounds 亂對齊），
+         靠週期重送自癒，不必等版面變化。 */
+      var nowMs = performance.now();
+      if (rectKey !== lastBevRectKey ||
+          nowMs - lastBevRectSentAt >= 1000) {
+        lastBevRectKey = rectKey;
+        lastBevRectSentAt = nowMs;
+        send({ type: "bevRect", rect: [wrapRect.x, wrapRect.y,
+          wrapRect.width, wrapRect.height] });
+      }
+    } else {
+      /* 關閉即清 key：重新啟用首幀立即重送 rect。 */
+      lastBevRectKey = "";
+      lastBevRectSentAt = 0;
+    }
+    if (typeof p.versionText === "string" && p.versionText) {
+      var verEl = $("verBox");
+      if (verEl && verEl.textContent !== p.versionText)
+        verEl.textContent = p.versionText;
+    }
     /* 狀態帶 + 設定開著時的全域橫幅（同源同文案）。
        cache key 含全部顏色輸入（等級/文案/閘門/啟動/障礙最高
        等級/有效等級）：只含 level+text 時 gateReady 翻轉而文案
@@ -3252,7 +3709,8 @@ drawObstacle2D(x, y, o, isTarget);
   }, 100);
 
   window.PedestrianUI = {
-    render: render
+    render: render,
+    setMapImage: setMapImage
   };
   window.addEventListener("resize", function () {
     /* stale 中 resize/旋轉：畫布尺寸已變，舊 stale 圖被拉伸/

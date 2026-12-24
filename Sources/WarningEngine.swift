@@ -648,7 +648,32 @@ final class WarningEngine: ObservableObject {
     @Published private(set) var measuredSpeedSource: String?
     private var speedWarningMps: Double?
     private var speedEstimateUptime: TimeInterval = -1e9
-    private let speedFusion = SpeedFusionProvider()
+    private let locationHub: LocationHub
+    private let speedFusion: SpeedFusionProvider
+    /// Apple 地圖貼雷達（顯示 only，絕不進警告/綠燈/方向
+    /// 決策）：與自動步速共用 LocationHub，開關預設關。
+    let mapOverlay: MapOverlayController
+    @Published var radarMapEnabled: Bool = false {
+        didSet {
+            UserDefaults.standard.set(radarMapEnabled,
+                                      forKey: "radarMapEnabled")
+            guard radarMapEnabled != oldValue else { return }
+            mapOverlay.setEnabled(radarMapEnabled)
+        }
+    }
+    @Published private(set) var mapStatusText = "雷達地圖：關閉"
+    /// Metal 雷達層開關（預設開，失敗自動回 WebGL）：
+    /// 顯示 only，不進警告決策；關閉即 WebGL 雷達。
+    @Published var metalRadarEnabled: Bool = true {
+        didSet {
+            UserDefaults.standard.set(metalRadarEnabled,
+                                      forKey: "metalRadarEnabled")
+            if metalRadarEnabled { metalRadarFailed = false }
+        }
+    }
+    @Published var metalRadarFailed = false
+    /// JS 回報 bevWrap rect（CSS px = 點，Metal viewport 對齊）。
+    @Published var metalRadarRect: CGRect = .zero
     /// 警告用有效步速：融合只能抬升、不能壓低（fail-safe）。
     var effectiveWalkSpeed: Double {
         guard autoSpeedEnabled, let w = speedWarningMps,
@@ -1974,6 +1999,10 @@ final class WarningEngine: ObservableObject {
     nonisolated(unsafe) private var lastDetectionInterval: TimeInterval = 0
 
     init() {
+        let hub = LocationHub()
+        locationHub = hub
+        speedFusion = SpeedFusionProvider(hub: hub)
+        mapOverlay = MapOverlayController(hub: hub)
         let d = UserDefaults.standard
         // init 賦值不觸發 didSet，載入值在此驗證（P1-17）。
         phoneHeightM = Self.sanitizedSetting(
@@ -2066,6 +2095,24 @@ final class WarningEngine: ObservableObject {
             ?? .yolo26Depth
         autoSpeedEnabled = d.object(forKey: "autoSpeedEnabled")
             as? Bool ?? false
+        // 雷達地圖開關預設關：無紀錄/損壞值一律關，不請求
+        // 授權、不產圖；init 賦值不觸發 didSet，故在此同步
+        // controller（授權只准開關手勢，持久化開啟但未授權
+        // 時誠實待授權，不在啟動彈窗）。
+        radarMapEnabled = d.object(forKey: "radarMapEnabled")
+            as? Bool ?? false
+        mapOverlay.onStatus = { [weak self] text in
+            self?.mapStatusText = text
+        }
+        mapOverlay.alarmLevelProvider = { [weak self] in
+            self?.state.level ?? .notReady
+        }
+        metalRadarEnabled = d.object(forKey: "metalRadarEnabled")
+            as? Bool ?? true
+        if radarMapEnabled {
+            mapOverlay.setEnabled(true, requestAuthorization: false)
+            mapStatusText = "雷達地圖：偵測啟動後顯示（只顯示不判別）"
+        }
         speedFusion.onEstimate = { [weak self] estimate in
             guard let self else { return }
             self.measuredSpeedMps = estimate?.speedMps
@@ -2239,6 +2286,9 @@ final class WarningEngine: ObservableObject {
         // 關）didSet 不觸發，殘留 phase 在此強制清理。
         pipEnabled = false
         autoSpeedEnabled = false
+        radarMapEnabled = false
+        metalRadarEnabled = true
+        metalRadarFailed = false
         depthBackend = .yolo26Depth
         forceClearPiPState()
         // 清設定含撤銷校準宣稱：depthScale 本來就是 1.0 時
@@ -2790,6 +2840,7 @@ final class WarningEngine: ObservableObject {
                              gateReady: false, modeLabel: "啟動中")
         startMotion()
         if autoSpeedEnabled { speedFusion.start() }
+        if radarMapEnabled { mapOverlay.start() }
         // PiP 開啟時在 camera.start() 前先送多工相機啟用
         // （camera queue 串行，旗標在 startRunning 前套用，
         // 無運行中切換的串流重啟空窗）；completion 回報
@@ -3048,6 +3099,7 @@ final class WarningEngine: ObservableObject {
         // failed/dismissed 文案保留。
         guard isRunning else {
             speedFusion.stop()
+            mapOverlay.stop()
             // 未在跑重複 stop 亦清姿態：殘留樣本/tilt 不可
             // 在下次快速 start 冒充新姿態（start 另再清一次）。
             pipBackgroundContinuationActive = false
@@ -3067,6 +3119,7 @@ final class WarningEngine: ObservableObject {
         abandonInferenceForSessionChange()   // 在途推論放棄換新 queue
         pipBackgroundContinuationActive = false
         speedFusion.stop()
+        mapOverlay.stop()
         camera.stop()
         // 偵測停止即停用多工相機並 detach PiP preview：
         // camera.stop 已先排入 camera queue，旗標停用在
@@ -3273,6 +3326,9 @@ final class WarningEngine: ObservableObject {
     /// 標 failed。
     private func handleDidEnterBackground() {
         cancelInactiveGrace()   // 真背景不走寬限
+        // 地圖產圖切背景即 cancel（PiP 背景續跑亦然，
+        // 第一期 PiP 不放地圖）；回前景重新評估重產。
+        mapOverlay.setForeground(false)
         if isRunning {
             if pipBackgroundContinuationEligible {
                 pipBackgroundContinuationActive = true
@@ -4046,6 +4102,9 @@ final class WarningEngine: ObservableObject {
     /// - 未偵測：收窗/解除武裝，偵測維持暫停不自動恢復；
     ///   failed/dismissed 文案保留給使用者看，不在此洗掉。
     func handleReturnToForeground() {
+        if UIApplication.shared.applicationState == .active {
+            mapOverlay.setForeground(true)
+        }
         // 只在真正 active 才取消寬限；willEnterForeground
         // 當下仍 inactive，取消了又卡 inactive 會無到期停。
         if UIApplication.shared.applicationState == .active {

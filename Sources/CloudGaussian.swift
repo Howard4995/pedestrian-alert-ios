@@ -98,6 +98,27 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     private var encodeErrors = 0
     private var firstH264At: TimeInterval = 0
     private var lastAckAt: TimeInterval = 0
+    // v1.78 JPEG latch 連線內自動恢復（Howard 規格）：
+    // latch 後 15 秒首次探測、失敗退避 30→60 秒封頂；
+    // 探測送一幀 H.264 keyframe 開 4 秒窗等該 seq 的
+    // ack，期間 JPEG 照常送。以下欄位 queue 保護
+    // （probeSeqExcludedFromFps 除外，lock 保護）。
+    private static let probeFirstDelay: TimeInterval = 15
+    private static let probeMaxDelay: TimeInterval = 60
+    private static let probeWindow: TimeInterval = 4
+    private var probeBackoff: TimeInterval = 15
+    private var probeWork: DispatchWorkItem?
+    private var probeDeadlineWork: DispatchWorkItem?
+    private var probeNextAt: TimeInterval = 0
+    private var probeDue = false       // 到時，下一幀 submit 探測
+    private var probeEncoding = false  // 探測幀編碼中
+    private var probeSeq: UInt64 = 0   // 探測幀 seq，0=未等 ack
+    private var probeGeneration: UInt64 = 0
+    private var probeBaseReason: String?
+    private var lastSubmitUptime: TimeInterval = 0
+    // 探測幀回來的柵格不計 cloud fps（lock 保護，seq
+    // 全域單調遞增不重用，保留舊值不會誤排除正常幀）。
+    private var probeSeqExcludedFromFps: UInt64 = 0
     private var ageEMAms: Double = 0
     // v1.73 雲端幀數網頁熱更新可調（Howard）：設定頁滑桿
     // 經 settings 通道寫入並持久化，預設 30，範圍 10-30
@@ -416,25 +437,223 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     // 以下四欄重試 H.264，不再黏死 JPEG（舊版只有 receive
     // failure 清 latch，disconnect/send-error 後重連仍
     // JPEG，且 firstH264At 未清會在重連瞬間誤觸無回應
-    // latch）。queue 內呼叫。
+    // latch）。v1.78 另取消連線內探測計時/退避歸零。
+    // queue 內呼叫。
     private func resetH264RetryState() {
+        cancelProbeTimers()
         jpegLatch = false
         encodeErrors = 0
         firstH264At = 0
         lastAckAt = 0
-        lock.lock(); snap.latchReason = nil; lock.unlock()
+        probeBackoff = Self.probeFirstDelay
+        probeBaseReason = nil
+        lock.lock()
+        snap.latchReason = nil
+        snap.codec = "jpeg"
+        lock.unlock()
+    }
+
+    /// VT session 統一失效（v1.78）：disconnect／
+    /// send-error／receive-failure／新連線／探測前都走
+    /// 這裡，消除「編碼失敗」黏死路徑；縮放 pool 一併
+    /// 丟棄重建。queue 內呼叫。
+    private func invalidateVTSession() {
+        if let vt = vtSession {
+            VTCompressionSessionInvalidate(vt)
+            vtSession = nil
+        }
+        scaledPool = nil
+    }
+
+    private var probeActive: Bool {
+        probeEncoding || probeSeq != 0
+    }
+
+    private func snapConnected() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return snap.connected
+    }
+
+    /// 取消探測計時並使未完成的探測回呼失效（generation
+    /// 遞增，舊 VT callback/deadline 整包丟棄）。queue 內。
+    private func cancelProbeTimers() {
+        probeWork?.cancel(); probeWork = nil
+        probeDeadlineWork?.cancel(); probeDeadlineWork = nil
+        probeNextAt = 0
+        probeDue = false
+        probeEncoding = false
+        probeSeq = 0
+        probeGeneration &+= 1
+    }
+
+    private func scheduleProbe(after delay: TimeInterval) {
+        probeWork?.cancel()
+        probeNextAt = ProcessInfo.processInfo.systemUptime + delay
+        let gen = probeGeneration
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, gen == self.probeGeneration
+            else { return }
+            self.probeTimerFired()
+        }
+        probeWork = work
+        queue.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// 探測到時：只在已連線且正在偵測（submit 2 秒內
+    /// 有幀）時武裝 probeDue，實際探測幀由下一幀
+    /// submit 帶出（JPEG 同幀照送）。條件不合即取消
+    /// 本輪計時，submit 路徑會在條件恢復時重新武裝
+    /// （probeNextAt=0），停偵測期間不送任何探測幀。
+    private func probeTimerFired() {
+        probeWork = nil
+        probeNextAt = 0
+        let now = ProcessInfo.processInfo.systemUptime
+        guard jpegLatch, enabled, task != nil,
+              uplinkCodec == "h264", snapConnected(),
+              now - lastSubmitUptime <= 2 else {
+            probeDue = false
+            return
+        }
+        probeDue = true
+    }
+
+    /// 探測 deadline（編碼 watchdog 與送出後 4 秒 ack
+    /// 窗共用）：逾期未成功即探測失敗、退避下一輪。
+    private func armProbeDeadline(gen: UInt64) {
+        probeDeadlineWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, gen == self.probeGeneration,
+                  self.probeActive else { return }
+            self.failProbe()
+        }
+        probeDeadlineWork = work
+        queue.asyncAfter(deadline: .now() + Self.probeWindow,
+                         execute: work)
+    }
+
+    /// 探測失敗（窗內無 ack／編碼失敗／伺服器拒絕）：
+    /// 留在 JPEG，reason 保留原文字＋「探測失敗」，
+    /// 退避加倍 30→60 秒封頂排下一輪，不連續轟炸。
+    private func failProbe() {
+        guard jpegLatch else { cancelProbeTimers(); return }
+        cancelProbeTimers()
+        invalidateVTSession()
+        needKeyframe = true
+        probeBackoff = min(Self.probeMaxDelay, probeBackoff * 2)
+        let base = probeBaseReason ?? "未知"
+        lock.lock()
+        snap.latchReason = "\(base)·探測失敗"
+        snap.codec = "jpeg"
+        lock.unlock()
+        setStatus("雲端 H.264 探測失敗，維持 JPEG"
+            + "（\(Int(probeBackoff))秒後再探測）")
+        scheduleProbe(after: probeBackoff)
+    }
+
+    /// 清 latch 回 H.264（探測成功／config_ack 協商）：
+    /// 退避歸零、膠囊顯示 h264。firstH264At 歸零重起
+    /// 2.5 秒無回應窗（門檻不放寬），lastAckAt 刷新為
+    /// 成功證據。queue 內呼叫。
+    private func clearLatchForH264(status: String?) {
+        // 探測幀還在編碼就清 latch（config_ack）：該
+        // keyframe 不會送出，下一幀 H.264 必須強制 IDR，
+        // 不可送參照未送出 keyframe 的 P 幀。
+        if probeEncoding { needKeyframe = true }
+        cancelProbeTimers()
+        jpegLatch = false
+        encodeErrors = 0
+        firstH264At = 0
+        lastAckAt = ProcessInfo.processInfo.systemUptime
+        probeBackoff = Self.probeFirstDelay
+        probeBaseReason = nil
+        lock.lock()
+        snap.latchReason = nil
+        snap.codec = "h264"
+        lock.unlock()
+        if let status { setStatus(status) }
+    }
+
+    /// 探測成功：只認探測 seq 本身的 ack/柵格（呼叫端
+    /// exact 比對，後續 JPEG 的累計 ack 不算證明 H.264
+    /// 已解碼）；停偵測（submit 逾 2 秒）不收成功，
+    /// 留 deadline 失敗排程、計時到時再取消。
+    private func probeSucceeded() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard jpegLatch, probeSeq != 0, enabled, task != nil,
+              now - lastSubmitUptime <= 2 else { return }
+        clearLatchForH264(status: "雲端 H.264 探測成功，已恢復")
     }
 
     /// latch 到 JPEG 並留下可分辨原因：reason 短詞進
     /// snapshot（handleResult 每幀 status 保留，不被
-    /// 「雲端連線」蓋掉），status 為完整文案。queue 內呼叫。
+    /// 「雲端連線」蓋掉），status 為完整文案。首次
+    /// latch 起 15 秒探測計時；已 latch 時重複 latch
+    /// 只更新原因，不重置計時/退避（伺服器連發
+    /// fallback 不得把探測無限往後推）。queue 內呼叫。
     private func latchJPEG(reason: String, status: String) {
+        let wasLatched = jpegLatch
         jpegLatch = true
+        probeBaseReason = reason
         lock.lock()
         snap.latchReason = reason
-        snap.codec = "jpeg"
+        snap.codec = probeActive ? "jpeg·探測中" : "jpeg"
         lock.unlock()
         setStatus(status)
+        if !wasLatched {
+            probeBackoff = Self.probeFirstDelay
+            scheduleProbe(after: probeBackoff)
+        }
+    }
+
+    /// 送一幀 H.264 keyframe 探測（submit 內、該幀
+    /// JPEG 已送出後呼叫，JPEG/警告路徑不中斷、不等
+    /// 探測結果）。探測前 invalidate 舊 VT 並重建，
+    /// 強制 keyframe，annexB 帶 SPS/PPS；編碼非同步，
+    /// 不佔 submitBusy mailbox。探測 seq 在編碼完成
+    /// 送出時才配號（與 JPEG 共用單調 seq、線序
+    /// 嚴格遞增），送出後開 4 秒窗等該 seq 的 ack。
+    /// queue 內呼叫。
+    private func startProbe(buffer: CVPixelBuffer,
+                            meta: [String: Any],
+                            w: Int, h: Int, captureMs: Int64) {
+        probeDue = false
+        probeEncoding = true
+        probeGeneration &+= 1
+        let gen = probeGeneration
+        lock.lock(); snap.codec = "jpeg·探測中"; lock.unlock()
+        setStatus("雲端 JPEG·H.264 探測中")
+        invalidateVTSession()
+        guard makeVTSession(w: w, h: h), let vt = vtSession
+        else { failProbe(); return }
+        guard let scaled = scaledNV12(buffer, w: w, h: h)
+        else { failProbe(); return }
+        needKeyframe = false
+        var probeMeta = meta
+        probeMeta["codec"] = "h264"
+        probeMeta["keyframe"] = true
+        let pending = PendingMeta(probeMeta, 0, task: task,
+                                  isProbe: true,
+                                  probeGeneration: gen)
+        let pendingRef = Unmanaged.passRetained(pending)
+        let frameProps: [CFString: Any] = [
+            kVTEncodeFrameOptionKey_ForceKeyFrame: true]
+        let st = VTCompressionSessionEncodeFrame(
+            vt, imageBuffer: scaled,
+            presentationTimeStamp: CMTime(
+                value: captureMs, timescale: 1000),
+            duration: CMTime(value: 1, timescale: 30),
+            frameProperties: frameProps as CFDictionary,
+            sourceFrameRefcon: pendingRef.toOpaque(),
+            infoFlagsOut: nil)
+        if st != noErr {
+            pendingRef.release()
+            encodeErrors += 1
+            failProbe()
+            return
+        }
+        // 編碼 watchdog 4 秒；送出時 armProbeDeadline
+        // 重起，ack 窗恆為送出後完整 4 秒。
+        armProbeDeadline(gen: gen)
     }
 
     /// task 指派統一入口（queue 內呼叫）：同步 lock 保護
@@ -454,10 +673,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             self?.ackedSeq = self?.sentSeq ?? 0
             self?.needKeyframe = true
             self?.resetH264RetryState()
-            if let vt = self?.vtSession {
-                VTCompressionSessionInvalidate(vt)
-                self?.vtSession = nil
-            }
+            self?.invalidateVTSession()
             self?.nextSlotUptime = 0
             self?.setStatus(status, connected: false)
         }
@@ -494,7 +710,10 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         t.maximumMessageSize = 4 * 1024 * 1024
         // v1.74 每條新連線重試 H.264：清上一條連線的
         // latch/編碼錯誤/無回應計時，信用對帳歸零。
+        // v1.78 新連線一併 invalidate VT，首幀 keyframe
+        // 以新 session 帶 SPS/PPS，不沿用舊編碼狀態。
         resetH264RetryState()
+        invalidateVTSession()
         inFlight = 0
         ackedSeq = sentSeq
         needKeyframe = true
@@ -541,6 +760,9 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                     self.ackedSeq = self.sentSeq
                     self.needKeyframe = true
                     self.resetH264RetryState()
+                    // v1.78 receive-failure 統一 invalidate
+                    // VT（舊版不清，重連編碼可能連續失敗）。
+                    self.invalidateVTSession()
                     self.reconnectAt =
                         ProcessInfo.processInfo.systemUptime + 2
                     self.setStatus("雲端斷線（本地）", connected: false)
@@ -566,9 +788,19 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                 // 任何 ack 都刷新 lastAckAt（防 watchdog 鎖死）
                 self.lastAckAt =
                     ProcessInfo.processInfo.systemUptime
-                if let n = obj["seq"] as? NSNumber,
-                   n.uint64Value > self.ackedSeq {
-                    self.ackedSeq = n.uint64Value
+                var ackSeq: UInt64? = nil
+                if let n = obj["seq"] as? NSNumber {
+                    ackSeq = n.uint64Value
+                    if n.uint64Value > self.ackedSeq {
+                        self.ackedSeq = n.uint64Value
+                    }
+                }
+                // v1.78 探測成功只認探測 seq 本身的 ack：
+                // 後續 JPEG 的累計 ack（seq 更大）不能證明
+                // H.264 探測幀已解碼，不算成功。
+                if let ackSeq, self.probeSeq != 0,
+                   ackSeq == self.probeSeq {
+                    self.probeSucceeded()
                 }
             case "pli":
                 self.needKeyframe = true
@@ -582,23 +814,20 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                     // v1.74 伺服器確認 H.264：清 latch 重試。
                     // firstH264At 一併歸零重起 2.5s 無回應窗，
                     // 否則舊時間戳下一幀瞬間再 latch；
-                    // lastAckAt 刷新為協商成功證據。
+                    // lastAckAt 刷新為協商成功證據。v1.78
+                    // 同時取消探測計時、退避歸零。
                     let wasLatched = self.jpegLatch
-                    self.jpegLatch = false
-                    self.encodeErrors = 0
-                    self.firstH264At = 0
-                    self.lastAckAt =
-                        ProcessInfo.processInfo.systemUptime
-                    self.lock.lock()
-                    self.snap.latchReason = nil
-                    self.lock.unlock()
-                    if wasLatched {
-                        self.setStatus("雲端 H.264 已協商，重試中")
-                    }
+                    self.clearLatchForH264(
+                        status: wasLatched
+                            ? "雲端 H.264 已協商，重試中" : nil)
+                } else if self.probeActive {
+                    // 探測中被拒：本輪探測失敗，退避下一輪。
+                    self.probeBaseReason = "伺服器不支援"
+                    self.failProbe()
                 } else {
                     self.latchJPEG(
                         reason: "伺服器不支援",
-                        status: "雲端伺服器不支援 H.264，已切 JPEG（重連重試）")
+                        status: "雲端伺服器不支援 H.264，已切 JPEG（自動探測H.264）")
                 }
             case "net_stats":
                 // v1.75 server 統計上下行（Howard），顯示以
@@ -613,9 +842,15 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                     self.lock.unlock()
                 }
             case "fallback":
-                self.latchJPEG(
-                    reason: "伺服器要求",
-                    status: "雲端伺服器要求切 JPEG（重連重試 H.264）")
+                if self.probeActive {
+                    // 探測中被拒：本輪探測失敗，退避下一輪。
+                    self.probeBaseReason = "伺服器要求"
+                    self.failProbe()
+                } else {
+                    self.latchJPEG(
+                        reason: "伺服器要求",
+                        status: "雲端伺服器要求切 JPEG（自動探測H.264）")
+                }
             default:
                 break
             }
@@ -711,6 +946,12 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                 self.ackedSeq = resultSeq
                 self.lastAckAt = ProcessInfo.processInfo.systemUptime
             }
+            // v1.78 探測幀本身的柵格回來＝H.264 已解碼
+            // 處理，與該 seq 的 ack 同等成功證據（exact
+            // 比對，後續 JPEG 柵格不算）。
+            if self.probeSeq != 0, resultSeq == self.probeSeq {
+                self.probeSucceeded()
+            }
             let age = Double(max(0, nowMs - captureMs))
             self.ageEMAms = self.ageEMAms == 0 ? age
                 : self.ageEMAms * 0.8 + age * 0.2
@@ -738,12 +979,19 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         snap.connected = true
         // v1.74 latch 原因每幀保留在 status，不被「雲端
         // 連線」蓋掉（舊版原因文案一幀就消失、無從分辨）。
+        // v1.78 探測中 status 與膠囊 codec 同步標示。
         snap.status = snap.synthetic ? "雲端合成深度（驗證）"
             : snap.latchReason.map {
-                "雲端連線·JPEG（\($0)，重連重試H.264）"
+                snap.codec == "jpeg·探測中"
+                    ? "雲端連線·JPEG·探測中（\($0)）"
+                    : "雲端連線·JPEG（\($0)，自動探測H.264）"
               } ?? "雲端連線"
         lastGridUptime = ProcessInfo.processInfo.systemUptime
-        recvTimes.append(lastGridUptime)
+        // v1.78 探測幀柵格不計 cloud fps（不灌水）；
+        // 柵格本身仍進警告/顯示，健康判定照常。
+        if resultSeq != probeSeqExcludedFromFps {
+            recvTimes.append(lastGridUptime)
+        }
         lock.unlock()
         // v1.70 到達觸發顯示推送（timer 30Hz 採樣平均加
         // 16.7ms 相位延遲且會跳幀）；lock 外 post 不阻塞
@@ -797,9 +1045,17 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         // v1.74 編碼所屬連線：VT callback 非同步，舊連線
         // 編碼結果/錯誤不得送進或 latch 新連線。
         var task: URLSessionWebSocketTask?
+        // v1.78 探測幀：不佔 submitBusy、seq 送出時配號、
+        // generation 對不上（已取消/逾時）整包丟棄。
+        var isProbe: Bool
+        var probeGeneration: UInt64
         init(_ m: [String: Any], _ s: UInt64,
-             task: URLSessionWebSocketTask?) {
+             task: URLSessionWebSocketTask?,
+             isProbe: Bool = false,
+             probeGeneration: UInt64 = 0) {
             meta = m; seq = s; self.task = task
+            self.isProbe = isProbe
+            self.probeGeneration = probeGeneration
         }
     }
 
@@ -879,6 +1135,43 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         func release() {
             lock.lock(); submitBusy = false; lock.unlock()
         }
+        // v1.78 探測幀回呼：不碰 submitBusy（JPEG mailbox
+        // 不受探測影響）；舊連線/已取消/已逾時的探測
+        // 結果整包丟棄，不送舊幀、不改新狀態。
+        if pending.isProbe {
+            guard task === pending.task,
+                  pending.probeGeneration == probeGeneration,
+                  probeEncoding else { return }
+            guard status == noErr, let sampleBuffer,
+                  let au = Self.annexB(sampleBuffer),
+                  au.keyframe else {
+                // 編碼失敗或非 keyframe（無 SPS/PPS）：
+                // 本輪探測失敗，留 JPEG 退避下一輪。
+                needKeyframe = true
+                encodeErrors += 1
+                failProbe()
+                return
+            }
+            encodeErrors = 0
+            probeEncoding = false
+            // 送出時配號：與 JPEG 共用單調 seq，線序
+            // 嚴格遞增，伺服器不會因舊 seq 丟探測幀。
+            seq += 1
+            let assignedSeq = seq
+            probeSeq = assignedSeq
+            lock.lock()
+            probeSeqExcludedFromFps = assignedSeq
+            lock.unlock()
+            var meta = pending.meta
+            meta["seq"] = assignedSeq
+            meta["codec"] = "h264"
+            meta["keyframe"] = true
+            sendFrame(meta: meta, payload: au.data,
+                      seq: assignedSeq)
+            // 4 秒 ack 窗自送出起算（覆蓋編碼 watchdog）。
+            armProbeDeadline(gen: pending.probeGeneration)
+            return
+        }
         // v1.74 舊連線編碼回呼整包丟棄（不計 encodeErrors、
         // 不 latch 新連線、不把舊幀送進新連線）。
         guard task === pending.task else { release(); return }
@@ -888,7 +1181,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             encodeErrors += 1
             if encodeErrors >= 3 {
                 latchJPEG(reason: "編碼失敗",
-                          status: "雲端 H.264 編碼失敗，已切 JPEG（重連重試）")
+                          status: "雲端 H.264 編碼失敗，已切 JPEG（自動探測H.264）")
             }
             release(); return
         }
@@ -985,8 +1278,10 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                     self.needKeyframe = true
                     // v1.74 send-error 重置 latch 四欄：舊版
                     // 不清 latch/firstH264At，重連後黏 JPEG
-                    // 或瞬間誤觸無回應 latch。
+                    // 或瞬間誤觸無回應 latch。v1.78 一併
+                    // invalidate VT、取消探測計時。
                     self.resetH264RetryState()
+                    self.invalidateVTSession()
                     self.reconnectAt =
                         ProcessInfo.processInfo.systemUptime + 2
                     self.setStatus("雲端斷線（本地）",
@@ -1023,7 +1318,26 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                 self.submitBusy = false
                 self.lock.unlock()
             }
+            // v1.78 偵測中證據：探測計時/成功只認 submit
+            // 2 秒內有幀；停偵測即無 submit，探測不跑。
+            // 停偵測逾 2 秒後恢復：已武裝的 probeDue 一併
+            // 取消，改由下方重新武裝退避，不立即探測。
+            let submitNow =
+                ProcessInfo.processInfo.systemUptime
+            if self.probeDue,
+               submitNow - self.lastSubmitUptime > 2 {
+                self.probeDue = false
+            }
+            self.lastSubmitUptime = submitNow
             self.ensureConnected()
+            // v1.78 探測計時曾因停偵測/未連線/手動 JPEG
+            // 被取消（probeNextAt=0）時，偵測恢復後以
+            // 目前退避重新武裝，不疊加、不立即轟炸。
+            if self.jpegLatch, !self.probeDue,
+               !self.probeActive, self.probeNextAt == 0,
+               self.task != nil, self.uplinkCodec == "h264" {
+                self.scheduleProbe(after: self.probeBackoff)
+            }
             guard self.task != nil, self.inFlight < 8 else {
                 release(); return
             }
@@ -1082,7 +1396,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                now - self.firstH264At > 2.5,
                self.lastAckAt < self.firstH264At {
                 self.latchJPEG(reason: "無回應2.5s",
-                               status: "雲端 H.264 無回應，已切 JPEG（重連重試）")
+                               status: "雲端 H.264 無回應，已切 JPEG（自動探測H.264）")
             }
             if useH264 && !self.jpegLatch {
                 // 信用窗已在 slot 前把關（v1.73，窗 12）。
@@ -1093,14 +1407,14 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                       let vt = self.vtSession else {
                     self.latchJPEG(
                         reason: "編碼器建立失敗",
-                        status: "雲端 H.264 編碼器建立失敗，已切 JPEG（重連重試）")
+                        status: "雲端 H.264 編碼器建立失敗，已切 JPEG（自動探測H.264）")
                     release(); return
                 }
                 guard let scaled = self.scaledNV12(buffer, w: w, h: h)
                 else {
                     self.latchJPEG(
                         reason: "縮放失敗",
-                        status: "雲端 H.264 縮放失敗，已切 JPEG（重連重試）")
+                        status: "雲端 H.264 縮放失敗，已切 JPEG（自動探測H.264）")
                     release(); return
                 }
                 if self.firstH264At == 0 { self.firstH264At = now }
@@ -1130,7 +1444,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                     if self.encodeErrors >= 3 {
                         self.latchJPEG(
                             reason: "編碼失敗",
-                            status: "雲端 H.264 編碼失敗，已切 JPEG（重連重試）")
+                            status: "雲端 H.264 編碼失敗，已切 JPEG（自動探測H.264）")
                     }
                     release()
                 }
@@ -1138,7 +1452,11 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                 return
             }
             meta["codec"] = "jpeg"
-            self.lock.lock(); self.snap.codec = "jpeg"
+            // v1.78 膠囊誠實：探測進行中顯示 jpeg·探測中，
+            // 不被每幀 JPEG 蓋回 jpeg；成功才顯示 h264。
+            self.lock.lock()
+            self.snap.codec = self.probeActive
+                ? "jpeg·探測中" : "jpeg"
             self.lock.unlock()
             let img = CIImage(cvPixelBuffer: buffer)
                 .transformed(by: CGAffineTransform(
@@ -1150,6 +1468,17 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             else { release(); return }
             self.sendFrame(meta: meta, payload: jpeg, seq: seq)
             release()
+            // v1.78 探測到時：JPEG 已照常送出後才另編一幀
+            // H.264 keyframe 探測（只在已連線且偵測中，
+            // 本路徑即 submit 幀內），不中斷 JPEG/警告。
+            if self.jpegLatch, self.probeDue,
+               !self.probeActive,
+               self.uplinkCodec == "h264",
+               self.snapConnected() {
+                self.startProbe(buffer: buffer, meta: meta,
+                                w: w, h: h,
+                                captureMs: captureMs)
+            }
         }
     }
 }

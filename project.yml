@@ -21,7 +21,8 @@ settings:
     # 勿直接升 6.0。全檔只能定義一次；CI 以 -showBuildSettings 斷言實際值 5.0，
     # ci/static_checks.py 亦斷言單一來源。
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.1.1"        # 全檔只能定義一次（CI 斷言單一來源並與 Info.plist 比對）
+    PEDESTRIAN_IPA_VERSION: "1.78"  # IPA帳本版號注入Info.plist（gh無workflow scope，版號放project設定，升版同步改）
+    MARKETING_VERSION: "0.1.2"        # 全檔只能定義一次（CI 斷言單一來源並與 Info.plist 比對）
     CURRENT_PROJECT_VERSION: "1"        # 本機預設；CI 以 run_number*100+run_attempt 注入（rerun 不撞號），勿靠改這裡升版
     TARGETED_DEVICE_FAMILY: "1"        # iPhone only；project 層與 target 層（下方 settings.base）須各明示一處、值皆 "1"：只寫 project 層時交付 IPA 實測 UIDeviceFamily=[1,2] 被 target 預設蓋掉（A6），ci/static_checks.py 斷言恰兩處
     ENABLE_PREVIEWS: NO
@@ -86,6 +87,9 @@ targets:
       - sdk: CoreGraphics.framework
       - sdk: CoreHaptics.framework     # 方向性震動
       - sdk: CoreLocation.framework    # GPS 步速（自動步速開關，預設關）
+      - sdk: Metal.framework           # 原生 Metal 雷達渲染
+      - sdk: MetalKit.framework        # MTKView 雷達層
+      - sdk: MapKit.framework          # Apple 地圖快照貼雷達（顯示 only，開關預設關）
       - sdk: CoreML.framework          # YOLO26n / depth 模型
       - sdk: CoreMedia.framework       # CMSampleBuffer 時間戳
       - sdk: CoreMotion.framework      # 陀螺儀傾角/側傾
@@ -101,10 +105,14 @@ targets:
     info:
       path: App/Generated-Info.plist
       properties:
-        CFBundleDisplayName: 行人障礙警告
+        CFBundleDisplayName: 走路別撞牆
         CFBundleIdentifier: $(PRODUCT_BUNDLE_IDENTIFIER)
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)   # CI 注入 build number（github.run_number）
+        # IPA 帳本版號（頂部版本膠囊真值）：CI 打包以
+        # PEDESTRIAN_IPA_VERSION 注入，缺失顯示 v不明不寫死。
+        # MARKETING_VERSION 為熱更新 minShell 契約，不改義。
+        PedestrianIPAVersion: $(PEDESTRIAN_IPA_VERSION)
         LSRequiresIPhoneOS: true   # 安裝鍵明示（CI bundle/IPA 斷言恰 true；須與 App/Info.plist 片段一致）
         # iPhone only 明示（A6）：與 TARGETED_DEVICE_FAMILY "1"
         # （project/target 兩層）及 App/Info.plist 片段逐值一致，
@@ -121,7 +129,7 @@ targets:
         # 開啟時背景/鎖屏浮窗預覽續跑；須與 App/Info.plist
         # 片段逐值一致（CI 斷言）。
         NSCameraUsageDescription: 行走時用後鏡頭偵測前方障礙物並警告；開啟 PiP 浮窗時，切到背景或鎖屏後仍可能用後鏡頭在浮窗顯示預覽並繼續偵測。影像只在本機處理，不上傳。
-        NSLocationWhenInUseUsageDescription: 偵測期間估計你的步行速度以調整警告時機；只使用速度數值在本機計算，不儲存或上傳位置與軌跡。
+        NSLocationWhenInUseUsageDescription: 偵測期間估計你的步行速度以調整警告時機；開啟雷達地圖時，位置會傳給 Apple 載入地圖圖磚並把地圖貼在雷達上，只顯示不判別障礙、不進警告決策；不儲存或上傳軌跡，停止偵測即停止定位。
         NSMotionUsageDescription: 偵測期間用步態感測估計步行速度以調整警告時機；只在本機計算，不儲存或上傳。
         # audio 供背景/浮窗期間警告音與暫停提示音播放（非
         # 錄音/音樂，PiP 關閉仍宣告，聲震依通道開關/靜音/

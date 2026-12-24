@@ -1,0 +1,182 @@
+import Foundation
+import CoreLocation
+
+/// 共用定位中樞（v1.78）：自動步速與雷達地圖共用同一個
+/// CLLocationManager，避免兩個 manager 各自請求授權/搶
+/// heading。consumer 以 refcount 概念登記（speed/map 各
+/// 一個布林），任一 consumer 需要才啟動定位更新，全部
+/// 停止才停；heading 只在地圖 consumer 啟用時更新。
+///
+/// 授權邊界：requestAuthorizationIfNeeded 只准由使用者
+/// 開關手勢呼叫（WarningEngine 的 autoSpeedEnabled /
+/// radarMapEnabled didSet），init/start 不自行彈授權窗。
+/// 座標只經 callback 交給同程序 consumer：不進 JS、
+/// 不進 log、不上雲（地圖 consumer 只把座標用於本機
+/// MKMapSnapshotter 產圖與 EN 捲動計算，見 MapOverlay）。
+@MainActor
+final class LocationHub: NSObject, CLLocationManagerDelegate {
+    enum Consumer {
+        case speed
+        case map
+    }
+
+    private var locationManager: CLLocationManager?
+    private var speedActive = false
+    private var mapActive = false
+
+    private var locationObservers: [(CLLocation) -> Void] = []
+    private var headingObservers:
+        [(trueHeading: Double, accuracy: Double) -> Void] = []
+    private var authorizationObservers:
+        [(CLAuthorizationStatus) -> Void] = []
+
+    var authorizationStatus: CLAuthorizationStatus {
+        // ensureManager 取系統真值（建立 manager 不彈窗），
+        // 不以 nil 冒充 notDetermined。
+        ensureManager().authorizationStatus
+    }
+
+    /// 精確/約略定位：reducedAccuracy 時地圖無法對齊，
+    /// MapOverlay 據此不產圖並明示（不請求暫時精確定位）。
+    var accuracyAuthorization: CLAccuracyAuthorization {
+        ensureManager().accuracyAuthorization
+    }
+
+    var isAuthorized: Bool {
+        authorizationStatus == .authorizedWhenInUse
+            || authorizationStatus == .authorizedAlways
+    }
+
+    func addLocationObserver(_ observer: @escaping (CLLocation) -> Void) {
+        locationObservers.append(observer)
+    }
+
+    func addHeadingObserver(
+        _ observer: @escaping (_ trueHeading: Double,
+                               _ accuracy: Double) -> Void) {
+        headingObservers.append(observer)
+    }
+
+    func addAuthorizationObserver(
+        _ observer: @escaping (CLAuthorizationStatus) -> Void) {
+        authorizationObservers.append(observer)
+    }
+
+    /// 唯一權限請求點：使用者把開關關→開的明確手勢。
+    /// denied/restricted 不重複彈窗（系統也不會再彈），
+    /// 狀態文案由 consumer 誠實顯示。
+    func requestAuthorizationIfNeeded() {
+        let manager = ensureManager()
+        if manager.authorizationStatus == .notDetermined {
+            manager.requestWhenInUseAuthorization()
+        }
+        notifyAuthorization()
+    }
+
+    func startConsumer(_ consumer: Consumer) {
+        switch consumer {
+        case .speed: speedActive = true
+        case .map: mapActive = true
+        }
+        updateManagerState()
+    }
+
+    func stopConsumer(_ consumer: Consumer) {
+        switch consumer {
+        case .speed: speedActive = false
+        case .map: mapActive = false
+        }
+        updateManagerState()
+    }
+
+    private func ensureManager() -> CLLocationManager {
+        if let locationManager { return locationManager }
+        let manager = CLLocationManager()
+        manager.delegate = self
+        manager.desiredAccuracy = kCLLocationAccuracyBest
+        manager.activityType = .fitness
+        manager.distanceFilter = kCLDistanceFilterNone
+        manager.headingFilter = 1
+        manager.pausesLocationUpdatesAutomatically = false
+        manager.allowsBackgroundLocationUpdates = false
+        manager.showsBackgroundLocationIndicator = false
+        locationManager = manager
+        return manager
+    }
+
+    private func updateManagerState() {
+        guard speedActive || mapActive else {
+            locationManager?.stopUpdatingLocation()
+            locationManager?.stopUpdatingHeading()
+            return
+        }
+        let manager = ensureManager()
+        if isAuthorized {
+            manager.startUpdatingLocation()
+            if mapActive, CLLocationManager.headingAvailable() {
+                manager.startUpdatingHeading()
+            } else {
+                manager.stopUpdatingHeading()
+            }
+        } else {
+            manager.stopUpdatingLocation()
+            manager.stopUpdatingHeading()
+        }
+    }
+
+    private func notifyAuthorization() {
+        let status = authorizationStatus
+        for observer in authorizationObservers { observer(status) }
+    }
+
+    // MARK: - CLLocationManagerDelegate
+
+    nonisolated func locationManager(
+        _ manager: CLLocationManager,
+        didUpdateLocations locations: [CLLocation]
+    ) {
+        guard let loc = locations.last else { return }
+        Task { @MainActor [weak self] in
+            guard let self, self.speedActive || self.mapActive
+            else { return }
+            for observer in self.locationObservers { observer(loc) }
+        }
+    }
+
+    nonisolated func locationManager(
+        _ manager: CLLocationManager,
+        didUpdateHeading newHeading: CLHeading
+    ) {
+        let trueHeading = newHeading.trueHeading
+        let accuracy = newHeading.headingAccuracy
+        Task { @MainActor [weak self] in
+            guard let self, self.mapActive else { return }
+            for observer in self.headingObservers {
+                observer(trueHeading, accuracy)
+            }
+        }
+    }
+
+    nonisolated func locationManagerDidChangeAuthorization(
+        _ manager: CLLocationManager
+    ) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.updateManagerState()
+            self.notifyAuthorization()
+        }
+    }
+
+    /// 不彈系統 heading 校準畫面（定案）：方向不足就
+    /// 不顯示地圖，不打斷使用者。
+    nonisolated func locationManagerShouldDisplayHeadingCalibration(
+        _ manager: CLLocationManager
+    ) -> Bool { false }
+
+    nonisolated func locationManager(
+        _ manager: CLLocationManager, didFailWithError error: Error
+    ) {
+        // locationUnknown 為暫時性：consumer 靠新鮮度過期
+        // 自然回退/明示，不在此處理、不寫 log（座標不進 log）。
+    }
+}

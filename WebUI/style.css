@@ -983,3 +983,10 @@ summary{ cursor:pointer; min-height:48px; display:flex; align-items:center;
 
 /* 預覽開啟時 hero/banner 右側讓位，預覽不蓋警告文字 */
 .wrap.preview-on .hero,.wrap.preview-on .banner{ padding-right:118px; }
+
+/* Metal 雷達層：雷達區透明露出原生 Metal 場景，
+   標籤 overlay 與其餘 UI 不變；關閉/失敗即移除 class
+   回 WebGL 不透明渲染。 */
+html.metal-radar, body.metal-radar{ background:transparent; }
+body.metal-radar .bev-wrap{ background:transparent; }
+body.metal-radar canvas.bev3d{ visibility:hidden; }

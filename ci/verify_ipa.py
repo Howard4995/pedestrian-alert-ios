@@ -178,10 +178,16 @@ def mlmodelc_errors(infos: dict, base: str, weight_min: int) -> list:
 
 
 def main() -> int:
-    if len(sys.argv) != 3:
-        print("usage: verify_ipa.py <ipa> <AppName.app>")
+    if len(sys.argv) not in (3, 4):
+        print("usage: verify_ipa.py <ipa> <AppName.app> "
+              "[expected-ipa-version]")
         return 2
     ipa, app = Path(sys.argv[1]), sys.argv[2]
+    # 頂部版本膠囊真值：CI 注入 Info.plist 的帳本版號，
+    # workflow 傳預期值斷言注入值 == 帳本（tag 同步由
+    # static_checks 斷言 workflow env）。
+    expected_ipa_version = sys.argv[3] if len(sys.argv) == 4 \
+        else None
     errors = []
     if not ipa.is_file():
         print(f"::error::IPA not found: {ipa}")
@@ -272,6 +278,7 @@ def main() -> int:
         # project.yml 被改或生成漂移，contains 會放行。
         equals = [
             ("CFBundleIdentifier", "com.howard.pedestrian"),
+            ("CFBundleDisplayName", "走路別撞牆"),
             ("CFBundleExecutable", app.removesuffix(".app")),
             ("CFBundlePackageType", "APPL"),
             ("CFBundleInfoDictionaryVersion", "6.0"),
@@ -302,6 +309,16 @@ def main() -> int:
         if not short or not all(p.isdigit() for p in short.split(".")):
             errors.append(
                 f"CFBundleShortVersionString={short!r} malformed")
+        ipa_version = str(plist.get("PedestrianIPAVersion") or "")
+        if not re.fullmatch(r"\d+\.\d+", ipa_version):
+            errors.append(
+                f"PedestrianIPAVersion={ipa_version!r} malformed "
+                "(CI must inject ledger version)")
+        elif expected_ipa_version is not None \
+                and ipa_version != expected_ipa_version:
+            errors.append(
+                f"PedestrianIPAVersion={ipa_version!r}, "
+                f"expected {expected_ipa_version!r}")
         if "UILaunchScreen" not in plist:
             errors.append("UILaunchScreen missing (launch/install key)")
         scene = plist.get("UIApplicationSceneManifest") or {}

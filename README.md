@@ -1,4 +1,4 @@
-# 行人障礙物警告 — 原生核心 + 網頁介面層
+# 走路別撞牆 — 原生核心 + 網頁介面層
 
 > 狀態（2026-12-20）：**已有 CI unsigned IPA 經 Howard 自簽安裝真機的紀錄，
 > PiP 基本浮起經 Howard 真機回報正常**（見下）；但其後模型介面驗證
@@ -32,7 +32,7 @@
 > **未完成捲尺校準前永不給綠色 clear**（幾何與深度尺度任一未校準即恆降級；
 > 且校準宣稱入口尚無 UI/捲尺流程接線，見「已知限制」）。
 >
-> 釘版一覽（升版須同步程式/CI/文件）：App 版本 `MARKETING_VERSION 0.1.1`
+> 釘版一覽（升版須同步程式/CI/文件）：App 版本 `MARKETING_VERSION 0.1.2`
 > （`project.yml` 單一來源，CI 斷言與 Info.plist 一致；本機 build 預設 1，
 > CI build number = `run_number*100 + run_attempt`）、Bundle ID
 > `com.howard.pedestrian`、Deployment Target / MinimumOSVersion iOS 18.0、
@@ -54,7 +54,7 @@ pedestrian-native/
 ├── Models/                    內建 CoreML 模型（隨 repo 提交、CI 逐檔驗雜湊）
 ├── ci/                        模型轉換/驗證腳本、icon、privacy manifest、佔位 ExportOptions
 ├── hotupdate/                 熱更新打包工具 + 發版/金鑰文件（已接通本機、未部署，見下）
-├── hotupdate-dist/            熱更新通道（已部署公開 dist repo）：根 manifest.json + 三檔，packs/2026.12.20-37/ 為目前 dist 存檔；三檔與現行 WebUI 同步
+├── hotupdate-dist/            熱更新通道（已部署公開 dist repo）：根 manifest.json + 三檔，packs/2026.12.20-37/ 為目前 dist 存檔；三檔與現行 WebUI（2026.12.23-58）未同步，待以 minShell 0.1.2 repack/re-sign
 ├── App/
 │   ├── PedestrianApp.swift    @main 入口
 │   ├── ContentView.swift      WKWebView 宿主 + 載入失敗原生備援
@@ -64,7 +64,7 @@ pedestrian-native/
 │   ├── index.html             狀態帶 / BEV / 巨字 / 三按鈕 / 設定 sheet（CSP 鎖遠端）
 │   ├── style.css              原型 CSS 原樣
 │   ├── bridge.js              只顯示 WarningState 快照、回傳按鈕/設定事件，無警告邏輯
-│   └── version.json           bundle 版號標記 2026.12.20-36（dash 格式、seq≥1；首包 2026.12.20-1 為歷史、目前 dist 2026.12.20-37 勝出）
+│   └── version.json           bundle 版號標記 2026.12.23-58（dash 格式、seq≥1；dist 2026.12.20-37 未同步、不勝出 bundled）
 └── Sources/
     ├── CameraSession.swift    AVCaptureSession（1280×720）+ 影格輸出；PiP 開啟且支援多工相機時背景續跑，否則切背景停相機降級暫停
     ├── PiPController.swift    PiP 視訊預覽浮窗+警告橫幅（編入正式 build，運行時開關預設關；收起即暫停偵測）
@@ -108,10 +108,11 @@ pedestrian-native/
   退 bundled。App 呼叫端已接線（啟動試啟動檢查、偵測閘門、
   停止後切槽、UI ready 後健康確認與專屬文案，見
   `hotupdate/README.md` §5.9），但未部署、試啟動接線未真機驗證。
-  內建版標記 `WebUI/version.json` = `2026.12.20-36`
-  （dash 格式、seq≥1），首包 `2026.12.20-1` 為歷史，目前 dist
-  `2026.12.20-37`（`parameters {}`、minShell 0.1.1）三檔與現行
-  WebUI 同步，dist 根與 packs 存檔已跑 `verify-dist`。殼內重播下限
+  內建版標記 `WebUI/version.json` = `2026.12.23-58`
+  （dash 格式、seq≥1），目前 dist `2026.12.20-37`
+  （`parameters {}`、minShell 0.1.1）三檔與現行 WebUI
+  未同步、不勝出 bundled，待以新版號＋minShell 0.1.2
+  repack/re-sign 後同步（static_checks 對此誠實紅燈）。殼內重播下限
   `minimumPackVersion = "2026.12.20-1"`。包內容恰 WebUI 三檔
   （不齊 pack/verify 硬擋）+ 白名單參數（整組取代；包絡
   vehicle 0.45–0.70 / person 0.35–0.60 / dangerTtc 1.5–2.2 /

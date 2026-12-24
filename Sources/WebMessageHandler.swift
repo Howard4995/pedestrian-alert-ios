@@ -250,6 +250,22 @@ final class WebMessageHandler: NSObject, WKScriptMessageHandler {
             pendingSettingsSince = nil
             settingsFlushWork?.cancel(); settingsFlushWork = nil
             engine.clearSettings()
+        case "bevRect":
+            // Metal 雷達 viewport 對齊：rect=[x,y,w,h] 點座標，
+            // 夾合理範圍，畸形忽略不影響警告。
+            if let rect = body["rect"] as? [Any], rect.count == 4 {
+                let values = rect.compactMap {
+                    ($0 as? NSNumber)?.doubleValue
+                }
+                if values.count == 4,
+                   values.allSatisfy({ $0.isFinite }),
+                   values[2] >= 50, values[3] >= 50,
+                   values[2] <= 2000, values[3] <= 2000 {
+                    engine.metalRadarRect = CGRect(
+                        x: values[0], y: values[1],
+                        width: values[2], height: values[3])
+                }
+            }
         default:
             break // 未知事件忽略（熱更新顯示層送新事件時舊殼不 crash）
         }
