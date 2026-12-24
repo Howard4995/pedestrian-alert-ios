@@ -36,7 +36,11 @@ final class MapOverlayController {
 
     private struct StoredImage {
         var seq: Int64
-        var base64: String
+        // v1.80 P0-2：存 JPEG Data + snapshot CGImage，
+        // base64 只在送 JS 時產生（imageToSend），Metal
+        // 直接以 CGImage 非同步建紋理，draw 幀零解碼。
+        var jpeg: Data
+        var cgImage: CGImage?
         var anchor: CLLocation
         var centerEN: (e: Double, n: Double)  // 圖中心相對錨點 EN
         var spanM: Double
@@ -70,6 +74,7 @@ final class MapOverlayController {
     private var lastCourseValidAt: TimeInterval = -.infinity
 
     private var snapshotter: MKMapSnapshotter?
+    private var snapshotDeadline: DispatchWorkItem?
     private var generation = 0
     private var lastAttemptAt: TimeInterval = -.infinity
     private var backoffUntil: TimeInterval = 0
@@ -207,32 +212,47 @@ final class MapOverlayController {
             status: status)
     }
 
-    /// 待送圖（bridge 獨立 eval 用）；JS reload 時 bridge
-    /// 清 lastSentSeq 後以 resendCurrent 取 current 重送。
+    /// 待送圖（bridge 獨立 eval 用，WebGL fallback 才送）；
+    /// base64 在此才由 JPEG Data 產生，且只在 seq 未送過
+    /// 時產生。JS reload 時 bridge 清 lastSentSeq，current
+    /// 因 seq 不同即重送；Metal 失敗轉換時 bridge 立
+    /// resendCurrent，current 同樣以未送 seq 補送，不空窗。
     func imageToSend(lastSentSeq: Int64?,
                      resendCurrent: Bool) -> ImageToSend? {
         guard enabled, running, foreground else { return nil }
         if let pending, pending.seq != lastSentSeq {
-            return ImageToSend(seq: pending.seq,
-                               base64: pending.base64)
+            return ImageToSend(
+                seq: pending.seq,
+                base64: pending.jpeg.base64EncodedString())
         }
-        if resendCurrent, let current,
-           current.seq != lastSentSeq {
-            return ImageToSend(seq: current.seq,
-                               base64: current.base64)
+        if let current, current.seq != lastSentSeq,
+           resendCurrent || pending == nil {
+            return ImageToSend(
+                seq: current.seq,
+                base64: current.jpeg.base64EncodedString())
         }
         return nil
     }
 
-    /// Metal 雷達層取目前顯示圖（JPEG Data，seq 快取由
-    /// 呼叫端把關不重複 decode）；與 fields() 同走
+    /// Metal 雷達層取目前顯示圖 CGImage（非同步建紋理，
+    /// seq 快取由呼叫端把關）；與 fields() 同走
     /// displayImage()，pending 產出即供 Metal、不等 JS
     /// ack。座標不外洩。
-    func currentImage() -> (seq: Int64, jpeg: Data)? {
+    func currentImage() -> (seq: Int64, cgImage: CGImage)? {
         guard let image = displayImage(),
-              let data = Data(base64Encoded: image.base64)
-        else { return nil }
-        return (image.seq, data)
+              let cgImage = image.cgImage else { return nil }
+        return (image.seq, cgImage)
+    }
+
+    /// v1.80 P0-1：pending→current 不靠 JS ack。Metal
+    /// 健康時 bridge 停送 JS 圖並呼叫此推進，pending 不
+    /// 卡住重產；之後 Metal 失敗，current 以未送 seq
+    /// 經 imageToSend 補送 JS（mapResendNeeded）。
+    func promotePendingWithoutAck() {
+        guard let pending else { return }
+        current = pending
+        self.pending = nil
+        evaluate()
     }
 
     func markImageSent(seq: Int64) {
@@ -243,11 +263,15 @@ final class MapOverlayController {
         }
     }
 
-    /// eval 失敗清 seq：pending 丟棄、強制下次重產，
-    /// current 舊圖保留顯示，不擋警告。
+    /// eval 失敗：pending 丟棄、強制下次重產；已推進的
+    /// current 送 JS 失敗同樣強制重產換新 seq，舊圖保留
+    /// 顯示，不擋警告。
     func markImageSendFailed(seq: Int64) {
         if pending?.seq == seq {
             pending = nil
+            forceRegen = true
+            evaluate()
+        } else if current?.seq == seq {
             forceRegen = true
             evaluate()
         }
@@ -355,12 +379,22 @@ final class MapOverlayController {
               hub.isAuthorized,
               hub.accuracyAuthorization == .fullAccuracy,
               let fix = qualifiedFix() else { return }
-        // pending 卡死防護：JS 停送時 pending 永不被 ack，
-        // 過齡/位移即清掉允許重產（Metal 顯示不凍結舊錨點）。
-        if let pending,
-           now - pending.generatedAt > 15 ||
-           fix.distance(from: pending.anchor) >= 3.0 {
-            self.pending = nil
+        // v1.80 P0-3：pending 丟棄門檻與重產脫鉤。產圖
+        // 期間位移 3–9m 的新圖先顯示（推進 current）同時
+        // 排重產，不因慢產圖完成即被清掉零顯示；位移
+        // >9m 圖已偏離雷達範圍才丟棄。過齡 pending 同樣
+        // 推進顯示並靠圖齡觸發重產，不卡死 ack。
+        if let pending {
+            let pendingDisp = fix.distance(from: pending.anchor)
+            if pendingDisp > 9.0 {
+                self.pending = nil
+                forceRegen = true
+            } else if pendingDisp >= 3.0
+                        || now - pending.generatedAt > 15 {
+                current = pending
+                self.pending = nil
+                forceRegen = true
+            }
         }
         guard pending == nil else { return }
         // 觸發：首圖 / 位移離錨點 ≥3m / 圖齡 >15s / 強制重產。
@@ -412,11 +446,31 @@ final class MapOverlayController {
         let snapshotter = MKMapSnapshotter(options: options)
         self.snapshotter = snapshotter
         let anchorCoord = fix.coordinate
+        // v1.80 P0-3：snapshotter 9s deadline。掛住（弱網
+        // 圖磚不回）即 cancel + 失敗退避，generation 遞增
+        // 使遲到 completion 被丟棄，不永久停產。
+        snapshotDeadline?.cancel()
+        let deadline = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.generation == gen,
+                      self.snapshotter != nil else { return }
+                self.generation += 1
+                self.snapshotter?.cancel()
+                self.snapshotter = nil
+                self.snapshotDeadline = nil
+                self.applyFailureBackoff()
+                self.evaluate()
+            }
+        }
+        snapshotDeadline = deadline
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 9, execute: deadline)
         let queue = DispatchQueue.global(qos: .utility)
         snapshotter.start(with: queue) { [weak self] snapshot, _ in
-            // 產圖/編碼/base64 全離主執行緒低優先級，
+            // 產圖/編碼全離主執行緒低優先級，
             // 不與報警共用 lock。
-            var result: (base64: String, centerEN: (Double, Double),
+            var result: (jpeg: Data, cgImage: CGImage?,
+                         centerEN: (Double, Double),
                          spanM: Double)?
             if let snapshot {
                 result = Self.encode(snapshot: snapshot,
@@ -426,6 +480,8 @@ final class MapOverlayController {
                 guard let self, self.generation == gen else {
                     return
                 }
+                self.snapshotDeadline?.cancel()
+                self.snapshotDeadline = nil
                 self.snapshotter = nil
                 guard self.enabled, self.running,
                       self.foreground else { return }
@@ -434,18 +490,14 @@ final class MapOverlayController {
                     self.nextSeq += 1
                     self.pending = StoredImage(
                         seq: self.nextSeq,
-                        base64: result.base64,
+                        jpeg: result.jpeg,
+                        cgImage: result.cgImage,
                         anchor: fix,
                         centerEN: result.centerEN,
                         spanM: result.spanM,
                         generatedAt: self.now)
                 } else {
-                    // 失敗退避 5/15/30s，舊圖保留，永不擋警告。
-                    let backoffs: [TimeInterval] = [5, 15, 30]
-                    let idx = min(self.failureStreak,
-                                  backoffs.count - 1)
-                    self.backoffUntil = self.now + backoffs[idx]
-                    self.failureStreak += 1
+                    self.applyFailureBackoff()
                 }
                 self.evaluate()
             }
@@ -458,8 +510,8 @@ final class MapOverlayController {
     private nonisolated static func encode(
         snapshot: MKMapSnapshotter.Snapshot,
         anchor: CLLocationCoordinate2D
-    ) -> (base64: String, centerEN: (Double, Double),
-          spanM: Double)? {
+    ) -> (jpeg: Data, cgImage: CGImage?,
+          centerEN: (Double, Double), spanM: Double)? {
         let size = snapshot.image.size
         guard size.width > 0, size.height > 0 else { return nil }
         // 實際 span：錨點東/西各 10m 座標的像素距反推。
@@ -491,7 +543,7 @@ final class MapOverlayController {
             if let data = image.jpegData(
                 compressionQuality: CGFloat(quality)),
                data.count <= maxBytes {
-                return (data.base64EncodedString(), centerEN, spanM)
+                return (data, image.cgImage, centerEN, spanM)
             }
         }
         // 仍超限：縮到 768/512px 再編（顯示 quad 不變，
@@ -508,7 +560,7 @@ final class MapOverlayController {
             }
             if let data = image.jpegData(compressionQuality: 0.6),
                data.count <= maxBytes {
-                return (data.base64EncodedString(), centerEN, spanM)
+                return (data, image.cgImage, centerEN, spanM)
             }
         }
         return nil
@@ -524,8 +576,19 @@ final class MapOverlayController {
         lastCourseValidAt = -.infinity
     }
 
+    /// 失敗退避 5/15/30s（產圖失敗與 deadline 共用），
+    /// 舊圖保留，永不擋警告。
+    private func applyFailureBackoff() {
+        let backoffs: [TimeInterval] = [5, 15, 30]
+        let idx = min(failureStreak, backoffs.count - 1)
+        backoffUntil = now + backoffs[idx]
+        failureStreak += 1
+    }
+
     private func cancelInFlight() {
         generation += 1
+        snapshotDeadline?.cancel()
+        snapshotDeadline = nil
         snapshotter?.cancel()
         snapshotter = nil
     }

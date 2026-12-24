@@ -3379,8 +3379,8 @@ def check_map_version_contract() -> None:
     if not hub:
         err("Sources/LocationHub.swift missing")
     # CI 注入值明確斷言 == 本版帳本版號（升版同步改此處）。
-    if 'PEDESTRIAN_IPA_VERSION: "1.79"' not in project:
-        err('project PEDESTRIAN_IPA_VERSION must be "1.79"')
+    if 'PEDESTRIAN_IPA_VERSION: "1.80"' not in project:
+        err('project PEDESTRIAN_IPA_VERSION must be "1.80"')
     # v1.79 Howard：地圖無效能守衛凍結，不得回歸。
     for needle in ["perfTier", "perfFrozen", "noteDisplayMetrics",
                    "alarmLevelProvider", "mapAlarmUntil"]:

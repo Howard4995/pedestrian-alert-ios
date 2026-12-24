@@ -502,6 +502,88 @@
     }
     return inside;
   }
+  /* v1.80 P0-4：配對列 ring（左近→遠＋右遠→近）摺成
+     80 個 0.1m 距離 bin 的保守左右邊界（bin 內左界取
+     L(dist) 最大、右界取 R(dist) 最小，端點與列 dist
+     處評估，再內縮 0.5mm；bin 未完全落在 [near,far]
+     內即空區間），fragment 以 dist 直接索引 O(1) 判
+     未知區，不再逐像素跑最多 80 邊 PIP。bin 判 inside
+     必為真 inside，邊界只往更未知偏，alpha 上限 0.28
+     語意不變。與 MetalRadar.ringBins 同演算法，
+     ci/test_map_ring_bins.py 逐像素比對原 PIP 驗證。
+     無 ring 回 null；形狀不符回全空 bin（整區未知）。 */
+  function ringBins(ring) {
+    if (!ring) return null;
+    /* 形狀不符：全空 bin（整區未知），不回 null 讓
+       alpha 上限被跳過。 */
+    function emptyBins() {
+      var f = [];
+      for (var k = 0; k < 80; k++) f.push(1e9, -1e9);
+      return f;
+    }
+    if (ring.length < 4 || ring.length % 2 !== 0)
+      return emptyBins();
+    var rows = ring.length / 2;
+    var dists = [], lefts = [], rights = [];
+    for (var i = 0; i < rows; i++) {
+      var lp = ring[i], rp = ring[ring.length - 1 - i];
+      if (!lp || !rp || lp.length !== 2 || rp.length !== 2 ||
+          !isNum(lp[0]) || !isNum(lp[1]) ||
+          !isNum(rp[0]) || !isNum(rp[1]) ||
+          Math.abs(rp[1] - lp[1]) > 0.01 || !(lp[0] < rp[0]) ||
+          (dists.length && !(lp[1] > dists[dists.length - 1])))
+        return emptyBins();
+      dists.push(lp[1]); lefts.push(lp[0]); rights.push(rp[0]);
+    }
+    function interp(values, d) {
+      if (d <= dists[0]) return values[0];
+      if (d >= dists[rows - 1]) return values[rows - 1];
+      var lo = 0, hi = rows - 1;
+      while (hi - lo > 1) {
+        var mid = (lo + hi) >> 1;
+        if (dists[mid] <= d) lo = mid; else hi = mid;
+      }
+      var t = (d - dists[lo]) / (dists[hi] - dists[lo]);
+      return values[lo] + t * (values[hi] - values[lo]);
+    }
+    var flat = [];
+    for (var b = 0; b < 80; b++) {
+      var d0 = b * 0.1, d1 = d0 + 0.1;
+      if (!(d0 >= dists[0] && d1 <= dists[rows - 1])) {
+        flat.push(1e9, -1e9);
+        continue;
+      }
+      var samples = [d0, d1];
+      dists.forEach(function (d) {
+        if (d > d0 && d < d1) samples.push(d);
+      });
+      var l = -Infinity, r = Infinity;
+      samples.forEach(function (d) {
+        l = Math.max(l, interp(lefts, d));
+        r = Math.min(r, interp(rights, d));
+      });
+      l += 0.0005; r -= 0.0005;
+      if (l < r) flat.push(l, r); else flat.push(1e9, -1e9);
+    }
+    return flat;
+  }
+  /* bin 邊界編進 80x1 RGBA8 紋理供 fragment 取樣
+     （WebGL1 fragment 動態索引 uniform 陣列不可靠，
+     紋理取樣 O(1) 且相容）：R=左界、G=右界，範圍
+     [-8,8]m、步階 16/255≈6.3cm，左界無條件進位、
+     右界無條件捨去，量化只往更未知偏。 */
+  function encodeRingBins(flat) {
+    var px = new Uint8Array(80 * 4);
+    for (var b = 0; b < 80; b++) {
+      var l = flat[b * 2], r = flat[b * 2 + 1];
+      px[b * 4] = Math.max(0, Math.min(255,
+        Math.ceil((l + 8) / 16 * 255)));
+      px[b * 4 + 1] = Math.max(0, Math.min(255,
+        Math.floor((r + 8) / 16 * 255)));
+      px[b * 4 + 3] = 255;
+    }
+    return px;
+  }
 
   /* ---------- 真 3D 空間雷達（WebGL 透視投影） ----------
      不是 2D 等角假象：障礙物正方體建在 3D 座標
@@ -511,7 +593,7 @@
      WebGL 不可用時退回 drawBev2D（舊 2D 路徑），不假裝 3D。 */
   var gl3d = null, gl3dFailed = false, glProg = null, glBuf = null;
   var glPtProg = null, glPtBuf = null;
-  var glMapProg = null, glMapBuf = null;
+  var glMapProg = null, glMapBuf = null, glMapBinTex = null;
   /* Apple 地圖貼雷達（顯示 only，絕不進警告/綠燈/方向
      決策）：原生 MKMapSnapshotter 北向快照經獨立 eval
      setMapImage 送入，WebGL 地面 quad 共用雷達 MVP
@@ -829,24 +911,26 @@
         "uniform sampler2D uPrev; uniform sampler2D uCur;" +
         "uniform float uFade; uniform float uAlpha;" +
         "uniform float uCorridorHalf;" +
-        "uniform vec2 uRing[80]; uniform int uRingCount;" +
+        "uniform sampler2D uRingBins; uniform int uHasRing;" +
         "void main(){" +
         " vec4 c=mix(texture2D(uPrev,vUV)," +
         " texture2D(uCur,vUV),uFade);" +
         " float d=vWorld.y;" +
         " float r=length(vWorld);" +
         " float a=uAlpha;" +
-        /* 未知區（可見 ring 外）alpha 上限 0.28：
-           fragment point-in-polygon 判別。 */
-        " if(uRingCount>=3){" +
+        /* 未知區（可見 ring 外）alpha 上限 0.28。v1.80
+           P0-4：uRingBins 為 80x1 bin 邊界紋理（R=左界
+           G=右界，[-8,8]m 保守量化），dist 直接取樣
+           O(1) 判 inside，不再逐像素 PIP；邊界只往更
+           未知偏。 */
+        " if(uHasRing==1){" +
         "  bool inside=false;" +
-        "  for(int i=0;i<80;i++){" +
-        "   if(i>=uRingCount) break;" +
-        "   vec2 pi=uRing[i];" +
-        "   vec2 pj=uRing[i==0?uRingCount-1:i-1];" +
-        "   if(((pi.y>vWorld.y)!=(pj.y>vWorld.y))&&" +
-        "      (vWorld.x<(pj.x-pi.x)*(vWorld.y-pi.y)" +
-        "       /(pj.y-pi.y)+pi.x)) inside=!inside;" +
+        "  if(d>=0.0&&d<8.0){" +
+        "   vec4 enc=texture2D(uRingBins," +
+        "vec2((floor(d*10.0)+0.5)/80.0,0.5));" +
+        "   float bl=enc.r*16.0-8.0;" +
+        "   float br=enc.g*16.0-8.0;" +
+        "   inside=vWorld.x>bl&&vWorld.x<br;" +
         "  }" +
         "  if(!inside) a=min(a,0.28);" +
         " }" +
@@ -872,10 +956,10 @@
         uAlpha: gl.getUniformLocation(mprog, "uAlpha"),
         uCorridorHalf: gl.getUniformLocation(
           mprog, "uCorridorHalf"),
-        uRing: gl.getUniformLocation(mprog, "uRing"),
-        uRingCount: gl.getUniformLocation(
-          mprog, "uRingCount") };
+        uRingBins: gl.getUniformLocation(mprog, "uRingBins"),
+        uHasRing: gl.getUniformLocation(mprog, "uHasRing") };
       glMapBuf = gl.createBuffer();
+      glMapBinTex = gl.createTexture();
       } catch (e) { glMapProg = null; glMapBuf = null; }
       gl3d = gl;
     } catch (e) { gl3dFailed = true; gl3d = null; }
@@ -1408,16 +1492,24 @@
         gl.uniform1f(glMapProg.uAlpha,
           mapAlphaBase(p, !!ring));
         gl.uniform1f(glMapProg.uCorridorHalf, corridorHalf);
-        if (glMapProg.uRingCount) {
-          var ringPts = ring ? ring.slice(0, 80) : [];
-          gl.uniform1i(glMapProg.uRingCount, ringPts.length);
-          if (ringPts.length && glMapProg.uRing) {
-            var flat = [];
-            ringPts.forEach(function (pt) {
-              flat.push(pt[0], pt[1]);
-            });
-            gl.uniform2fv(glMapProg.uRing,
-                          new Float32Array(flat));
+        if (glMapProg.uHasRing) {
+          var bins = ringBins(ring);
+          gl.uniform1i(glMapProg.uHasRing, bins ? 1 : 0);
+          if (bins && glMapProg.uRingBins && glMapBinTex) {
+            gl.activeTexture(gl.TEXTURE2);
+            gl.bindTexture(gl.TEXTURE_2D, glMapBinTex);
+            gl.texParameteri(gl.TEXTURE_2D,
+              gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D,
+              gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D,
+              gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+            gl.texParameteri(gl.TEXTURE_2D,
+              gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 80, 1,
+              0, gl.RGBA, gl.UNSIGNED_BYTE,
+              encodeRingBins(bins));
+            gl.uniform1i(glMapProg.uRingBins, 2);
           }
         }
         gl.activeTexture(gl.TEXTURE0);

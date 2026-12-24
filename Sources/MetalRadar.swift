@@ -11,8 +11,8 @@ import simd
 /// bevWrap rect 供 Metal viewport/scissor 對齊版面（變化即送
 /// ＋每秒重送；rect 未到不畫、不退 bounds 亂對齊）。
 /// 覆蓋範圍（對齊 bridge.js drawBev3D WebGL 圖層順序）：
-/// 地面、Apple 地圖 quad（雙紋理 crossfade，未知區 fragment
-/// point-in-polygon alpha 上限 0.28）、未知斜紋（地圖顯示中
+/// 地面、Apple 地圖 quad（雙紋理 crossfade，未知區以
+/// 距離 bin 邊界 O(1) 判別 alpha 上限 0.28）、未知斜紋（地圖顯示中
 /// 才畫，同 WebGL）、可見多邊形亮區/近盲區（原生
 /// visiblePolygonForDisplay 與 payload 同源，Metal 端再以
 /// blindZoneM/roll/hfov 交叉驗證，不符整區不宣稱）、走廊/
@@ -100,7 +100,7 @@ private struct MapVertex {
 
 private struct Uniforms {
     var mvp: simd_float4x4
-    var params: SIMD4<Float>   // alpha, corridorHalf, fade, ringCount
+    var params: SIMD4<Float>   // alpha, corridorHalf, fade, hasRing
     var rect: SIMD4<Float>     // originX, originY, width, height (px)
     var misc: SIMD4<Float>     // viewportHeightPx, radiusPx, 0, 0
 }
@@ -133,9 +133,16 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
     private var mapCurTex: MTLTexture?
     private var mapPrevTex: MTLTexture?
     private var mapFadeStart: TimeInterval = 0
-    /// 紋理載入失敗的 seq：同 seq 不重試（避免每幀重複
-    /// base64/JPEG decode），新 seq（重產）才再試。
+    /// 紋理載入失敗的 seq：同 seq 不重試，新 seq
+    /// （重產）才再試。
     private var mapFailedSeq: Int64 = 0
+    /// v1.80 P0-2：非同步建紋理中的 seq；completion 只
+    /// 接受仍為最新請求者，舊 seq 競態完成直接丟棄。
+    private var mapLoadingSeq: Int64 = 0
+    /// 目前紋理對應的 fields（四角/alpha 輸入）：新圖
+    /// 非同步建紋理期間以舊 fields+舊紋理照畫，不空窗、
+    /// 不拿新四角貼舊圖錯位。
+    private var mapShownFields: MapOverlayController.Fields?
     private var textureLoader: MTKTextureLoader?
 
     init(engine: WarningEngine) {
@@ -295,8 +302,19 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
         let mapFields = engine.mapOverlay.fields()
         updateMapTexture(engine: engine, fields: mapFields)
         updateCloudPoints()
-        let mapDrawn = mapFields.corners?.count == 4
-            && mapCurTex != nil && mapCurSeq == mapFields.seq
+        // 新 seq 紋理未就緒：沿用舊 seq 的 fields+紋理
+        // 照畫（地圖仍可顯示時）；fields 無 seq（關閉/
+        // heading 過期/GPS 不合格）即不畫，不留舊圖。
+        let shownFields: MapOverlayController.Fields? =
+            mapCurSeq == mapFields.seq ? mapFields
+            : (mapFields.seq != nil
+               && mapShownFields?.seq == mapCurSeq
+               ? mapShownFields : nil)
+        if mapCurSeq == mapFields.seq, mapFields.seq != nil {
+            mapShownFields = mapFields
+        }
+        let mapDrawn = shownFields?.corners?.count == 4
+            && mapCurTex != nil
         let scene = buildScene(engine: engine, ring: ring,
                                mapActive: mapDrawn,
                                fields: mapFields)
@@ -320,17 +338,18 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
         var ok = drawColor(encoder, vertices: groundVertices(),
                            uniforms: &uniforms, depthWrite: true)
         // 地圖 quad（透明、不寫深度；未知區 alpha 上限
-        // 在 shader 以 ring point-in-polygon 執行）
-        if mapDrawn, let corners = mapFields.corners,
+        // 在 shader 以 ring 距離 bin 邊界執行）
+        if mapDrawn, let corners = shownFields?.corners,
            let curTex = mapCurTex {
             let fade = mapPrevTex == nil ? Float(1) : Float(min(
                 1, (now - mapFadeStart) / 0.3))
             uniforms.params = SIMD4(
-                mapAlpha(fields: mapFields,
+                mapAlpha(fields: shownFields ?? mapFields,
                          hasRing: ring != nil),
-                0.3, fade, Float(min(ring?.count ?? 0, 80)))
+                0.3, fade, ring != nil ? 1 : 0)
             ok = drawMap(encoder, corners: corners,
-                         uniforms: &uniforms, ring: ring,
+                         uniforms: &uniforms,
+                         bins: Self.ringBins(ring: ring),
                          prev: mapPrevTex ?? curTex,
                          cur: curTex) && ok
             uniforms.params = SIMD4(1, 0.3, 1, 0)
@@ -428,7 +447,7 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
     private func drawMap(
         _ encoder: MTLRenderCommandEncoder,
         corners: [[Double]], uniforms: inout Uniforms,
-        ring: [[Double]]?, prev: MTLTexture, cur: MTLTexture
+        bins: [SIMD2<Float>]?, prev: MTLTexture, cur: MTLTexture
     ) -> Bool {
         guard let mapPipeline, corners.count == 4,
               corners.allSatisfy({ $0.count == 2 })
@@ -444,13 +463,13 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
         guard let buffer = makeVertexBuffer(vertices) else {
             return false
         }
-        // ring 點陣供 fragment 未知區判別；無 ring 綁
-        // dummy 單點、ringCount=0（shader 不讀）。
-        let ringPts: [SIMD2<Float>] = (ring ?? [])
-            .prefix(80)
-            .map { SIMD2(Float($0[0]), Float($0[1])) }
+        // v1.80 P0-4：ring 預先摺成 80 個 0.1m 距離 bin
+        // 的左右邊界區間，fragment 以 dist 直接索引 O(1)
+        // 判未知區，不再逐像素跑最多 80 邊 PIP。無 ring
+        // 綁 dummy 單點、params.w=0（shader 不讀，alpha
+        // 已由 mapAlpha 上限 0.28）。
         let ringBuffer = makeVertexBuffer(
-            ringPts.isEmpty ? [SIMD2<Float>(0, 0)] : ringPts)
+            bins ?? [SIMD2<Float>(0, 0)])
         guard let ringBuffer else { return false }
         encoder.setRenderPipelineState(mapPipeline)
         if let depthNoWriteState {
@@ -472,28 +491,117 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
 
     // MARK: - 資料更新
 
+    /// v1.80 P0-2：snapshot CGImage 非同步建紋理
+    /// （MTKTextureLoader completion），draw 幀零解碼、
+    /// 零同步上傳；新圖紋理未就緒前以 mapShownFields
+    /// 舊四角+舊紋理照畫不空窗。seq 競態：completion
+    /// 時 seq 已
+    /// 不是最新請求（有更新圖）即丟棄舊紋理。
     private func updateMapTexture(
         engine: WarningEngine, fields: MapOverlayController.Fields
     ) {
         guard let seq = fields.seq, seq != mapCurSeq,
-              seq != mapFailedSeq else { return }
-        // 任一環節失敗記 seq，同 seq 不重試（新圖重產
-        // 換 seq 才再試），不每幀重複 decode。
+              seq != mapFailedSeq, seq != mapLoadingSeq
+        else { return }
         guard let image = engine.mapOverlay.currentImage(),
               image.seq == seq,
-              let uiImage = UIImage(data: image.jpeg),
-              let cgImage = uiImage.cgImage,
-              let loader = textureLoader,
-              let texture = try? loader.newTexture(
-                cgImage: cgImage,
-                options: [.SRGB: false]) else {
+              let loader = textureLoader else {
             mapFailedSeq = seq
             return
         }
-        mapPrevTex = mapCurTex
-        mapCurTex = texture
-        mapCurSeq = seq
-        mapFadeStart = ProcessInfo.processInfo.systemUptime
+        mapLoadingSeq = seq
+        loader.newTexture(cgImage: image.cgImage,
+                          options: [.SRGB: false]) {
+            [weak self] texture, _ in
+            // completion 佇列未定，跳回 MainActor 再碰狀態
+            // （不可 assumeIsolated，非主執行緒會 trap）。
+            Task { @MainActor [weak self] in
+                guard let self, self.mapLoadingSeq == seq
+                else { return }
+                self.mapLoadingSeq = 0
+                guard let texture else {
+                    // 失敗記 seq，同 seq 不重試（新圖重產
+                    // 換 seq 才再試）。
+                    self.mapFailedSeq = seq
+                    return
+                }
+                self.mapPrevTex = self.mapCurTex
+                self.mapCurTex = texture
+                self.mapCurSeq = seq
+                self.mapFadeStart =
+                    ProcessInfo.processInfo.systemUptime
+            }
+        }
+    }
+
+    /// v1.80 P0-4：配對列 ring（左近→遠＋右遠→近）摺成
+    /// 80 個 0.1m 距離 bin 的保守左右邊界：bin 內左界
+    /// 取 L(dist) 最大值、右界取 R(dist) 最小值（端點與
+    /// 列 dist 處評估，L/R 分段線性極值必在該處），再
+    /// 內縮 0.5mm；bin 未完全落在 [near, far] 內即空
+    /// 區間。bin 判 inside 必為真 inside，邊界只往更
+    /// 未知偏（alpha 上限 0.28 語意不變）。與 bridge.js
+    /// ringBins 同演算法，ci/test_map_ring_bins.py 逐
+    /// 像素比對原 PIP 驗證。無 ring 回 nil；形狀不符
+    /// 回全空 bin（整區未知，不宣稱可見）。
+    static func ringBins(ring: [[Double]]?) -> [SIMD2<Float>]? {
+        guard let ring else { return nil }
+        // 形狀不符：全空 bin（整區未知），不回 nil 讓
+        // shader 在 hasRing=1 時讀 dummy buffer 越界。
+        guard ring.count >= 4, ring.count % 2 == 0 else {
+            return [SIMD2<Float>](
+                repeating: SIMD2(1e9, -1e9), count: 80)
+        }
+        let rows = ring.count / 2
+        var dists: [Double] = []
+        var lefts: [Double] = []
+        var rights: [Double] = []
+        for i in 0..<rows {
+            let lp = ring[i], rp = ring[ring.count - 1 - i]
+            guard lp.count == 2, rp.count == 2,
+                  lp.allSatisfy({ $0.isFinite }),
+                  rp.allSatisfy({ $0.isFinite }),
+                  abs(rp[1] - lp[1]) <= 0.01, lp[0] < rp[0],
+                  dists.last.map({ lp[1] > $0 }) ?? true
+            else {
+                return [SIMD2<Float>](
+                    repeating: SIMD2(1e9, -1e9), count: 80)
+            }
+            dists.append(lp[1]); lefts.append(lp[0])
+            rights.append(rp[0])
+        }
+        func interp(_ values: [Double], _ d: Double) -> Double {
+            if d <= dists[0] { return values[0] }
+            if d >= dists[rows - 1] { return values[rows - 1] }
+            var lo = 0, hi = rows - 1
+            while hi - lo > 1 {
+                let mid = (lo + hi) / 2
+                if dists[mid] <= d { lo = mid } else { hi = mid }
+            }
+            let t = (d - dists[lo]) / (dists[hi] - dists[lo])
+            return values[lo] + t * (values[hi] - values[lo])
+        }
+        let empty = SIMD2<Float>(1e9, -1e9)
+        var bins: [SIMD2<Float>] = []
+        bins.reserveCapacity(80)
+        for b in 0..<80 {
+            let d0 = Double(b) * 0.1, d1 = d0 + 0.1
+            guard d0 >= dists[0], d1 <= dists[rows - 1] else {
+                bins.append(empty)
+                continue
+            }
+            var samples = [d0, d1]
+            for d in dists where d > d0 && d < d1 {
+                samples.append(d)
+            }
+            let l = samples.map { interp(lefts, $0) }.max()!
+                + 0.0005
+            let r = samples.map { interp(rights, $0) }.min()!
+                - 0.0005
+            bins.append(l < r
+                ? SIMD2(Float(l), Float(r)) : empty)
+        }
+        return bins
     }
 
     private func updateCloudPoints() {
@@ -1111,20 +1219,16 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
         float d = in.world.y;
         float r = length(in.world);
         float a = u.params.x;
-        // 未知區（可見 ring 外）alpha 上限 0.28，同 WebGL
-        // map shader 的 fragment point-in-polygon。
-        int ringCount = int(u.params.w);
-        if (ringCount >= 3) {
+        // 未知區（可見 ring 外）alpha 上限 0.28。v1.80
+        // P0-4：ring buffer 為 80 個 0.1m 距離 bin 的
+        // 保守左右邊界，dist 直接索引 O(1) 判 inside，
+        // 不再逐像素 PIP；邊界只往更未知偏。
+        if (u.params.w > 0.5) {
             bool inside = false;
-            for (int i = 0; i < ringCount; i++) {
-                float2 pi = ring[i];
-                float2 pj = ring[i == 0 ? ringCount - 1 : i - 1];
-                if (((pi.y > in.world.y) != (pj.y > in.world.y))
-                    && (in.world.x < (pj.x - pi.x)
-                        * (in.world.y - pi.y) / (pj.y - pi.y)
-                        + pi.x)) {
-                    inside = !inside;
-                }
+            if (d >= 0.0 && d < 8.0) {
+                float2 bin = ring[int(d * 10.0)];
+                inside = in.world.x > bin.x
+                    && in.world.x < bin.y;
             }
             if (!inside) a = min(a, 0.28);
         }

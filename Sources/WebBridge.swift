@@ -940,6 +940,9 @@ struct WebUIView: UIViewRepresentable {
         // lastSentMapSeq 並重送 current（紋理隨頁面消失）。
         private var lastSentMapSeq: Int64?
         private var mapResendNeeded = true
+        // v1.80 P0-1：Metal 健康狀態追蹤，健康→失敗轉換
+        // 時立 mapResendNeeded 補送 current 給 JS。
+        private var lastMetalHealthy: Bool?
         private var mapSendFailureStreak = 0
         private var mapSendDisabled = false
         private var lastMapStatusWasOff = true
@@ -2857,7 +2860,26 @@ struct WebUIView: UIViewRepresentable {
         /// 圖，不把地圖失敗升級成 bridge 死亡；連續失敗
         /// 3 次停送（舊 UI 無 setMapImage 時不空轉產圖，
         /// minShell 0.1.2 另防地圖 UI 包落舊殼）。
+        /// v1.80 P0-1：Metal 健康（啟用且未失敗，與 payload
+        /// metalRadar/JS labelsOnly 同源）時停送 JS 圖，
+        /// 不白付 eval+JS 解碼、不佔警告 eval slot；pending
+        /// 免 ack 推進 current。Metal 失敗/關閉轉換當下立
+        /// mapResendNeeded 並解除停送，current 以未送 seq
+        /// 補送 JS，fallback 不空窗。
         private func maybeSendMapImage() {
+            let metalHealthy = engine.metalRadarEnabled
+                && !engine.metalRadarFailed
+            if metalHealthy {
+                lastMetalHealthy = true
+                engine.mapOverlay.promotePendingWithoutAck()
+                return
+            }
+            if lastMetalHealthy == true {
+                mapResendNeeded = true
+                mapSendDisabled = false
+                mapSendFailureStreak = 0
+            }
+            lastMetalHealthy = false
             guard jsReady, let webView, !mapSendDisabled,
                   evalPending.isEmpty,
                   UIApplication.shared.applicationState != .background,
