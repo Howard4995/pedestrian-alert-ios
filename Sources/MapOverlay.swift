@@ -529,7 +529,7 @@ final class MapOverlayController {
         options.scale = 2
         options.mapType = .mutedStandard
         options.pointOfInterestFilter = .excludingAll
-        options.showsTraffic = false
+        // snapshot Options 無 showsTraffic（交通層不進快照）
         options.traitCollection = UITraitCollection(
             userInterfaceStyle: .light)
         let snapshotter = MKMapSnapshotter(options: options)
@@ -579,7 +579,7 @@ final class MapOverlayController {
     /// 校準）＋ JPEG 編碼（q0.72，硬上限 150KB，超限降
     /// 品質/尺寸重編，仍超限回 nil 走退避）。
     private nonisolated static func encode(
-        snapshot: MKMapSnapshot,
+        snapshot: MKMapSnapshotter.Snapshot,
         anchor: CLLocationCoordinate2D
     ) -> (base64: String, centerEN: (Double, Double),
           spanM: Double)? {

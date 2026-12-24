@@ -3342,7 +3342,6 @@ def check_map_version_contract() -> None:
             ("MKMapSnapshotter", overlay, "snapshotter"),
             (".mutedStandard", overlay, "muted map type"),
             (".excludingAll", overlay, "POI off"),
-            ("showsTraffic = false", overlay, "traffic off"),
             ("radarMapEnabled: Bool = false", engine,
              "map toggle default off"),
             ("setMapImage", bridge, "native map eval"),

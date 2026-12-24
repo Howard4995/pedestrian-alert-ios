@@ -26,7 +26,7 @@ final class LocationHub: NSObject, CLLocationManagerDelegate {
 
     private var locationObservers: [(CLLocation) -> Void] = []
     private var headingObservers:
-        [(trueHeading: Double, accuracy: Double) -> Void] = []
+        [((_ trueHeading: Double, _ accuracy: Double) -> Void)] = []
     private var authorizationObservers:
         [(CLAuthorizationStatus) -> Void] = []
 
