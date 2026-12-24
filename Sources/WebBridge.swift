@@ -242,6 +242,9 @@ struct WebUIPayload: Encodable {
     var cloudAgeMs: Int? = nil
     var cloudStatus: String? = nil
     var cloudCodec: String? = nil
+    /// 名稱沿用舊協定；實為 render=ok paint-ack 到達 Hz
+    /// （含心跳 ack、受推送率封頂），非 compositor 上屏
+    /// fps，膠囊誠實標 ackHz，不冒充顯示幀率。
     var displayHz: Double? = nil
     var ackP95Ms: Double? = nil
     var cloudUpMbps: Double? = nil
@@ -730,12 +733,18 @@ extension WarningEngine {
             depthFresh: depthFresh,
             depthAgeMs: depthAgeMs.map { min(max($0, 0), 86_400_000) },
             depthFps: clampFin(depthFpsNow(), 0, 240, 1),
-            cloudGridB64: cloudSnap.gridB64,
-            cloudHeightB64: cloudSnap.heightB64,
-            cloudGridW: cloudSnap.gridB64 == nil ? nil : cloudSnap.gridW,
-            cloudGridH: cloudSnap.gridB64 == nil ? nil : cloudSnap.gridH,
-            cloudCellM: cloudSnap.gridB64 == nil ? nil : cloudSnap.cellM,
-            cloudGridSeq: cloudSnap.gridB64 == nil ? nil : cloudSnap.gridSeq,
+            // v1.91 二進位砍法：柵格 raw Data 存放；Metal
+            // 健康時 JS labelsOnly 不解碼，完全不 base64；
+            // WebGL fallback 才在組包當下 base64。seq/尺寸
+            // 照送（去重/新幀判定），cleared 只看 raw 有無。
+            cloudGridB64: (metalRadarEnabled && !metalRadarFailed)
+                ? nil : cloudSnap.gridData?.base64EncodedString(),
+            cloudHeightB64: (metalRadarEnabled && !metalRadarFailed)
+                ? nil : cloudSnap.heightData?.base64EncodedString(),
+            cloudGridW: cloudSnap.gridData == nil ? nil : cloudSnap.gridW,
+            cloudGridH: cloudSnap.gridData == nil ? nil : cloudSnap.gridH,
+            cloudCellM: cloudSnap.gridData == nil ? nil : cloudSnap.cellM,
+            cloudGridSeq: cloudSnap.gridData == nil ? nil : cloudSnap.gridSeq,
             cloudFps: clampFin(cloudSnap.recvFps, 0, 240, 1),
             cloudAgeMs: cloudSnap.ageMs,
             cloudStatus: cloudSnap.status,
@@ -743,7 +752,7 @@ extension WarningEngine {
             cloudUpMbps: clampFin(cloudSnap.upMbps, 0, 1000, 2),
             cloudDownMbps: clampFin(cloudSnap.downMbps, 0, 1000, 2),
             cpuPct: clampOpt(Self.cpuUsagePct(), 0, 400, 0),
-            cloudGridCleared: cloudSnap.gridB64 == nil,
+            cloudGridCleared: cloudSnap.gridData == nil,
             wakeLockHeld: wakeLockHeld,
             geometryCalibrated: geometryCalibrated,
             // 深度校準送有效值（綁模型版本），非原始宣稱旗標：
@@ -945,6 +954,17 @@ struct WebUIView: UIViewRepresentable {
         // v1.80 P0-1：Metal 健康狀態追蹤，健康→失敗轉換
         // 時立 mapResendNeeded 補送 current 給 JS。
         private var lastMetalHealthy: Bool?
+        // 雲端柵格比照地圖 P0 模式：Metal 健康時不送 JS
+        // 柵格 base64（JS labelsOnly 不解碼，白付 encode/
+        // eval 傳輸）；健康→失敗/關閉轉換立 resend 旗標，
+        // 下一可送 tick 立即補送當前柵格（繞去重/delta
+        // strip，mailbox 滿則 latch 待 drain，不空窗）。
+        // lastSeen = 已觀察幀（Metal 健康期判新幀/immediate
+        // 用，不冒充已送 JS）；lastSentCloudGridSeq 只記
+        // 真正送達 JS 的幀，fallback delta 判定不被污染。
+        private var lastGridMetalHealthy: Bool?
+        private var cloudGridResendNeeded = false
+        private var lastSeenCloudGridSeq: Int64?
         private var mapSendFailureStreak = 0
         private var mapSendDisabled = false
         private var lastMapStatusWasOff = true
@@ -1240,8 +1260,9 @@ struct WebUIView: UIViewRepresentable {
                 else { return }
                 self.lastAckSeq = ackSeq
                 let now = self.nowUptime()
-                self.ackTimes.append(now)
-                self.ackTimes.removeAll { now - $0 > 2 }
+                // ackTimes 只在下方 render=ok 後記錄：
+                // displayHz=ok paint-ack Hz，非 ok 存活 ack
+                // 不灌水（ackLatencies 仍計全部合法 ack）。
                 if let sent = self.dispatchTimes[ackSeq] {
                     self.ackLatenciesMs.append((now - sent) * 1000)
                     if self.ackLatenciesMs.count > 300 {
@@ -1290,6 +1311,8 @@ struct WebUIView: UIViewRepresentable {
                     return
                 }
                 self.consecutiveRenderFailureAcks = 0
+                self.ackTimes.append(now)
+                self.ackTimes.removeAll { now - $0 > 2 }
                 if info.safetyRelevant {
                     // P0 心跳不得續綠窗：錨點未前進（同擷取幀
                     // 的心跳重送或內容變化）不動 deadline/
@@ -2582,8 +2605,18 @@ struct WebUIView: UIViewRepresentable {
             // （webPayload 含障礙 DTO/多邊形/cloud snapshot 上鎖）。
             // 同 MainActor 同步執行、無 await，判定值與 payload 同源。
             let now = nowUptime()
+            // Metal 健康訊號與 payload.metalRadar/地圖 P0
+            // 同源（啟用且未失敗）。健康→失敗/關閉轉換立
+            // 柵格補送旗標；旗標在真正送出前不清除，被
+            // mailbox/節流擋下也保留待 drain 補送。
+            let metalHealthy = engine.metalRadarEnabled
+                && !engine.metalRadarFailed
+            if lastGridMetalHealthy == true, !metalHealthy {
+                cloudGridResendNeeded = true
+            }
+            lastGridMetalHealthy = metalHealthy
             // 地圖圖獨立 eval：eval slot 空才送（v1.79
-            // 報警不擋地圖；danger cap 2 保留格不擋）。
+            // 報警不擋地圖；danger cap 3 保留格不擋）。
             maybeSendMapImage()
             let force = force || pendingPushForce
             let danger = engine.state.level == .danger
@@ -2593,12 +2626,16 @@ struct WebUIView: UIViewRepresentable {
                 || (engine.state.level == .caution
                     && lastSentLevel != "caution")
             // 新雲端幀繞過 28ms 節流（mailbox cap 仍把關）：
-            // timer/到達通知相位錯開時不延遲一格。
+            // timer/到達通知相位錯開時不延遲一格。Metal
+            // 健康期柵格不送 JS，以 lastSeen 判新幀，否則
+            // lastSent 不前進會恆判新幀、30Hz 無謂 immediate。
+            let gridSeqBaseline = metalHealthy
+                ? lastSeenCloudGridSeq : lastSentCloudGridSeq
             let newGridPending = CloudGaussianClient.shared
-                .displayGridSeq().map { $0 != lastSentCloudGridSeq }
+                .displayGridSeq().map { $0 != gridSeqBaseline }
                 ?? false
             let immediate = force || danger || transition
-                || newGridPending
+                || newGridPending || cloudGridResendNeeded
             // inactive（來電/控制中心）期間只送 danger/force，
             // 一般快照等回 active 的 force 同步，不餵 eval 佇列。
             if suspendedAt != nil, !immediate { return }
@@ -2612,11 +2649,12 @@ struct WebUIView: UIViewRepresentable {
                now - lastSentAt < 0.1 {
                 pendingPush = true; pendingPushForce = force; return
             }
-            // latest-only mailbox：一般 cap 2、immediate cap 3
-            // （danger 保留格、硬上限 3，不再無界）。滿時 latch，
-            // eval completion drain 重組最新狀態補送。
-            // v1.72 止血：eval cap 1（danger 2），舊包不排隊
-            if evalPending.count >= (danger ? 2 : 1) {
+            // latest-only mailbox：eval cap 一般 2、danger 3
+            // （danger 保留格、硬上限 3，不再無界；cap 1
+            // 時單包 eval 延遲即擋住下一幀，改 2 容一包在途
+            // + 一包最新）。滿時 latch，eval completion
+            // drain 重組最新狀態補送，舊包不排隊。
+            if evalPending.count >= (danger ? 3 : 2) {
                 pendingPush = true; pendingPushForce = force; return
             }
             pendingPush = false; pendingPushForce = false
@@ -2699,11 +2737,28 @@ struct WebUIView: UIViewRepresentable {
                 (fingerprintPayload.sideWalls.right.confidence * 10)
                     .rounded() / 10
             let encoder = JSONEncoder()
+            // payloadEncode 量測全段：指紋 encode+String
+            // 轉換起，至 payload encode+String 轉換+safeJSON
+            // 跳脫+eval 字串組裝止（含其間去重/遙測組包），
+            // 不再只量 encoder.encode 一段而低估主執行緒
+            // 成本。early-return 由 defer 收尾記錄該 tick
+            // 已付的指紋成本；正常送出在組裝完顯式 stop，
+            // 不含 evaluateJavaScript IPC 本身。
+            let perfToken = PerfSignpost.start("payloadEncode")
+            var perfStopped = false
+            defer {
+                if !perfStopped {
+                    PerfSignpost.stop("payloadEncode", perfToken)
+                }
+            }
             // 手寫 encode 固定順序，輸出確定性，不需 sortedKeys
             // 逐物件排序（障礙最多 64 個）。
             // 新雲端幀指紋必然不同，跳過指紋 encode 用哨兵值。
-            let isNewGrid = payload.cloudGridB64 != nil
-                && payload.cloudGridSeq != lastSentCloudGridSeq
+            // Metal 健康期以 lastSeen 判新幀（柵格不送 JS，
+            // lastSent 不前進，否則同幀恆判新、去重失效）。
+            let gridSeqObserved = payload.cloudGridSeq
+            let isNewGrid = payload.cloudGridSeq != nil
+                && payload.cloudGridSeq != gridSeqBaseline
             let fingerprint: String
             if isNewGrid {
                 fingerprint = "live:\(seq + 1)"
@@ -2713,7 +2768,9 @@ struct WebUIView: UIViewRepresentable {
                 else { return }
                 fingerprint = fp
             }
-            if !force {
+            // 柵格補送不被去重困住：Metal 轉換當下即使
+            // 內容與已 ack 相同也必送一包帶全柵格。
+            if !force, !cloudGridResendNeeded {
                 // 已 ack 且內容相同：心跳間隔前不重送（danger
                 // 亦然，畫面已確認 paint 該 danger）。心跳
                 // 0.25 秒遠密於 paint 寬限 1.6 秒，雙 rAF/IPC
@@ -2737,9 +2794,22 @@ struct WebUIView: UIViewRepresentable {
             // v1.70 顯示柵格 30Hz（Howard）：距上次送柵格
             // <28ms 才 strip（danger 繞過節流時的頻率上限，
             // 約 35Hz），JS 沿用快取點雲；警告走原生全速柵格。
-            if !force, payload.cloudGridB64 != nil,
+            // 補送包繞過 delta/danger strip，必帶全柵格。
+            if !force, !cloudGridResendNeeded,
+               payload.cloudGridB64 != nil,
                payload.cloudGridSeq == lastSentCloudGridSeq
                 || (danger && now - lastSentCloudGridAt < 0.028) {
+                payload.cloudGridB64 = nil
+                payload.cloudHeightB64 = nil
+            }
+            // Metal 健康：JS labelsOnly 不解碼柵格，停送
+            // base64（約 107KB/包的 encode+eval 傳輸全省），
+            // 只留 seq/尺寸/cell 與 cleared=false，JS 保留
+            // 快取不誤清；警告判定走原生柵格，不受影響。
+            // lastSent 不前進，失敗/關閉轉換靠 resend 旗標
+            // 立即補送當前幀（上方 immediate/去重/delta
+            // 三處皆已放行）。
+            if metalHealthy, payload.cloudGridB64 != nil {
                 payload.cloudGridB64 = nil
                 payload.cloudHeightB64 = nil
             }
@@ -2749,6 +2819,9 @@ struct WebUIView: UIViewRepresentable {
             let ackNow = nowUptime()
             ackTimes.removeAll { ackNow - $0 > 2 }
             payload.perfLine = PerfSignpost.capsuleLine()
+            // displayHz 實為 render=ok paint-ack 到達 Hz
+            // （近 2 秒窗，含心跳、受推送率封頂），非真實
+            // 繪製/上屏 fps；膠囊標 ackHz 誠實呈現。
             payload.displayHz = ackTimes.count >= 2
                 ? Double(ackTimes.count - 1) / max(0.001,
                     (ackTimes.last ?? ackNow) - (ackTimes.first ?? ackNow))
@@ -2769,19 +2842,44 @@ struct WebUIView: UIViewRepresentable {
             }
             payload.gen = loadGeneration
             payload.tsMs = Int64(Date().timeIntervalSince1970 * 1000)
-            guard let data = try? PerfSignpost.measure("payloadEncode") { try encoder.encode(payload) },
-                  let json = String(data: data, encoding: .utf8) else { return }
+            // encode+String 轉換+跳脫+eval 字串組裝全在
+            // payloadEncode 量測段內（見上方 start）。
+            guard let data = try? encoder.encode(payload),
+                  let json = String(data: data, encoding: .utf8)
+            else { return }
+            // U+2028/U+2029 在 JSON 字串內合法、JS 字面值需跳脫。
+            let safeJSON = (json.contains("\u{2028}")
+                || json.contains("\u{2029}"))
+                ? json.replacingOccurrences(
+                    of: "\u{2028}", with: "\\u2028")
+                    .replacingOccurrences(
+                        of: "\u{2029}", with: "\\u2029")
+                : json
+            let evalScript = "(function(){if(!window.PedestrianUI"
+                + "||typeof window.PedestrianUI.render!==\"function\")"
+                + "{throw new Error(\"PedestrianUI missing\")};"
+                + "window.PedestrianUI.render(\(safeJSON))})()"
+            PerfSignpost.stop("payloadEncode", perfToken)
+            perfStopped = true
             lastPayloadJSON = fingerprint
             lastSentLevel = payload.level
             lastSentSettingsOpen = payload.settingsOpen
             lastSentIsRunning = payload.isRunning
             lastSentAt = now
+            if let gridSeqObserved {
+                lastSeenCloudGridSeq = gridSeqObserved
+            }
             if payload.cloudGridB64 != nil {
+                // 真正帶柵格送 JS 才前進 lastSent 並解除
+                // 補送旗標；Metal 健康期 strip 的包不算送達。
                 lastSentCloudGridSeq = payload.cloudGridSeq
                 lastSentCloudGridAt = now
+                cloudGridResendNeeded = false
             } else if payload.cloudGridCleared == true {
                 lastSentCloudGridSeq = nil
+                lastSeenCloudGridSeq = nil
                 lastSentCloudGridAt = -.infinity
+                cloudGridResendNeeded = false
             }
             pendingFingerprints[seq] = fingerprint
             if pendingFingerprints.count > 60 {
@@ -2803,14 +2901,6 @@ struct WebUIView: UIViewRepresentable {
                 pendingSnapshotInfo = pendingSnapshotInfo
                     .filter { $0.key > seq - 60 }
             }
-            // U+2028/U+2029 在 JSON 字串內合法、JS 字面值需跳脫。
-            let safeJSON = (json.contains("\u{2028}")
-                || json.contains("\u{2029}"))
-                ? json.replacingOccurrences(
-                    of: "\u{2028}", with: "\\u2028")
-                    .replacingOccurrences(
-                        of: "\u{2029}", with: "\\u2029")
-                : json
             // 逐包追蹤（P0-1/P1 eval generation）：每包獨立 ID +
             // 載入世代；回呼只清自己那包，舊世代回呼不碰新頁面計數，
             // 後續推送不覆寫最舊未回呼時刻，凍結門檻不被餵飽。
@@ -2819,11 +2909,7 @@ struct WebUIView: UIViewRepresentable {
             let evalID = evalCounter
             let generation = loadGeneration
             evalPending[evalID] = nowUptime()
-            webView.evaluateJavaScript(
-                "(function(){if(!window.PedestrianUI"
-                + "||typeof window.PedestrianUI.render!==\"function\")"
-                + "{throw new Error(\"PedestrianUI missing\")};"
-                + "window.PedestrianUI.render(\(safeJSON))})()")
+            webView.evaluateJavaScript(evalScript)
             { [weak self] _, error in
                 MainActor.assumeIsolated {
                     guard let self, !self.detached,

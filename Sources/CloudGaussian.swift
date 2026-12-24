@@ -27,8 +27,15 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         var status = "雲端關閉"
         var recvFps: Double = 0
         var ageMs: Int? = nil
-        var gridB64: String? = nil   // 100x100 bytes base64
-        var heightB64: String? = nil // proto2 高度柵格
+        // v1.91 二進位砍法：顯示柵格全程 raw Data，
+        // 不再每幀 base64 編碼（舊 gridB64/heightB64）。
+        // WKJSScriptingBuffer 為 iOS 27 API，部署目標
+        // iOS 18 / CI Xcode 16.4 不可用；Metal 健康時
+        // WebBridge 不送 JS 柵格，WebGL fallback 才在
+        // 送出當下 base64（見 WebBridge.webPayload）。
+        // MetalRadar 直接讀 Data，不再 base64 解回。
+        var gridData: Data? = nil    // 顯示柵格 raw bytes
+        var heightData: Data? = nil  // proto2 高度柵格 raw
         var gridW = 100              // header grid_w，不寫死
         var gridH = 100              // header grid_h
         var cellM: Double = 0.1      // header cell_m
@@ -73,7 +80,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         lock.unlock()
     }
     private var lastGridUptime: TimeInterval = 0
-    // 警告用原始距離柵格（lock 保護）：與顯示 base64 同源
+    // 警告用原始距離柵格（lock 保護）：與顯示柵格同源
     // 同幀，不另解碼。captureMs 為手機時鐘幀齡基準。
     private var warnGrid: Data? = nil
     private var warnHeight: Data? = nil
@@ -391,7 +398,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     /// 只上鎖讀兩欄，不組 snapshot。
     func displayGridSeq() -> Int64? {
         lock.lock(); defer { lock.unlock() }
-        return snap.gridB64 == nil ? nil : snap.gridSeq
+        return snap.gridData == nil ? nil : snap.gridSeq
     }
 
     func snapshot() -> Snapshot {
@@ -417,9 +424,9 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
             s.ageMs = Int(max(0, nowMs - warnCaptureMs))
         }
-        if s.gridB64 != nil, now - lastGridUptime > 0.8 {
-            s.gridB64 = nil            // stale 移除，不冒充新鮮
-            s.heightB64 = nil
+        if s.gridData != nil, now - lastGridUptime > 0.8 {
+            s.gridData = nil           // stale 移除，不冒充新鮮
+            s.heightData = nil
             s.ageMs = nil
             if s.connected { s.status = "雲端無新資料（本地）" }
         }
@@ -627,6 +634,12 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         invalidateVTSession()
         guard makeVTSession(w: w, h: h), let vt = vtSession
         else { failProbe(); return }
+        // v1.91 vtEncode 區間擴大：涵蓋 scaledNV12 縮放
+        // + VT 同步提交（舊版只量提交、漏縮放）。非同步
+        // callback（annexB+sendFrame）另計 vtCallback，
+        // 不假裝同步區間涵蓋硬體編碼本身。
+        let _perf = PerfSignpost.start("vtEncode")
+        defer { PerfSignpost.stop("vtEncode", _perf) }
         guard let scaled = scaledNV12(buffer, w: w, h: h)
         else { failProbe(); return }
         needKeyframe = false
@@ -639,15 +652,14 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         let pendingRef = Unmanaged.passRetained(pending)
         let frameProps: [CFString: Any] = [
             kVTEncodeFrameOptionKey_ForceKeyFrame: true]
-        let st = PerfSignpost.measure("vtEncode") {
-            VTCompressionSessionEncodeFrame(
+        let st = VTCompressionSessionEncodeFrame(
             vt, imageBuffer: scaled,
             presentationTimeStamp: CMTime(
                 value: captureMs, timescale: 1000),
             duration: CMTime(value: 1, timescale: 30),
             frameProperties: frameProps as CFDictionary,
             sourceFrameRefcon: pendingRef.toOpaque(),
-            infoFlagsOut: nil) }
+            infoFlagsOut: nil)
         if st != noErr {
             pendingRef.release()
             encodeErrors += 1
@@ -940,9 +952,8 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         let displayGrid = Data(grid.suffix(keepRows * gw))
         let displayHeight = height.map {
             Data($0.suffix(keepRows * gw)) }
-        // base64 在 lock 外編碼，主執行緒 snapshot 不等鎖
-        let gridB64 = displayGrid.base64EncodedString()
-        let heightB64 = displayHeight?.base64EncodedString()
+        // v1.91：不再 base64 編碼顯示柵格（raw Data 直存
+        // snapshot）；警告 fullGrid 同源全尺寸不變。
         let fullGrid = Data(grid)
         let fullHeight = height.map { Data($0) }
         queue.async { [weak self] in
@@ -967,8 +978,8 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         guard currentTaskID == ObjectIdentifier(t) else {
             lock.unlock(); return
         }
-        snap.gridB64 = gridB64
-        snap.heightB64 = heightB64
+        snap.gridData = displayGrid
+        snap.heightData = displayHeight
         snap.gridW = gw
         snap.gridH = keepRows
         snap.cellM = effCell
@@ -1137,6 +1148,11 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     private func handleEncoded(_ pending: PendingMeta,
                                status: OSStatus,
                                sampleBuffer: CMSampleBuffer?) {
+        // v1.91 vtCallback：VT 非同步 callback 本體
+        // （annexB 拆包 + sendFrame 組裝/送出）獨立計，
+        // 與 vtEncode（縮放+同步提交）分開，不混算。
+        let _perf = PerfSignpost.start("vtCallback")
+        defer { PerfSignpost.stop("vtCallback", _perf) }
         func release() {
             lock.lock(); submitBusy = false; lock.unlock()
         }
@@ -1406,6 +1422,11 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             if useH264 && !self.jpegLatch {
                 // 信用窗已在 slot 前把關（v1.73，窗 12）。
                 meta["codec"] = "h264"
+                // v1.91 vtEncode 區間擴大：makeVTSession（首幀）
+                // + scaledNV12 + VT 同步提交全涵蓋；callback
+                // 另計 vtCallback（handleEncoded）。
+                let _perf = PerfSignpost.start("vtEncode")
+                defer { PerfSignpost.stop("vtEncode", _perf) }
                 // v1.74 VT/縮放失敗不再靜默 latch：原因分開
                 // 標示（舊版 :909 無文案，黏 JPEG 無從分辨）。
                 guard self.makeVTSession(w: w, h: h),
@@ -1433,15 +1454,14 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                 }
                 let pending = PendingMeta(meta, seq, task: self.task)
                 let pendingRef = Unmanaged.passRetained(pending)
-                let st = PerfSignpost.measure("vtEncode") {
-                    VTCompressionSessionEncodeFrame(
+                let st = VTCompressionSessionEncodeFrame(
                     vt, imageBuffer: scaled,
                     presentationTimeStamp: CMTime(
                         value: captureMs, timescale: 1000),
                     duration: CMTime(value: 1, timescale: 30),
                     frameProperties: frameProps as CFDictionary?,
                     sourceFrameRefcon: pendingRef.toOpaque(),
-                    infoFlagsOut: nil) }
+                    infoFlagsOut: nil)
                 if st != noErr {
                     // callback 不會來，手動釋放 pending
                     pendingRef.release()

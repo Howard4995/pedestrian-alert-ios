@@ -48,6 +48,7 @@ struct MetalRadarView: UIViewRepresentable {
         let view = MTKView()
         view.isUserInteractionEnabled = false
         view.backgroundColor = .clear
+        Self.capDrawableScale(view)
         if let device = MTLCreateSystemDefaultDevice() {
             view.device = device
             view.colorPixelFormat = .bgra8Unorm
@@ -75,7 +76,24 @@ struct MetalRadarView: UIViewRepresentable {
     }
 
     func updateUIView(_ view: MTKView, context: Context) {
+        Self.capDrawableScale(view)
         context.coordinator.engine = engine
+    }
+
+    /// drawable 解析度上限 @2x：@3x 裝置像素量降約 55%
+    /// （(2/3)^2），fragment 成本同比例降。scaleX/scaleY
+    /// 由 drawableSize/bounds 推導，rectPx/圓角半徑/點
+    /// 大小皆隨 drawable 等比，幾何/原點/距離比例不變，
+    /// 只是雷達層以 @2x 渲染後放大顯示（標籤仍 WebUI
+    /// 原生解析度）。@1x/@2x 裝置不動。
+    static func capDrawableScale(_ view: MTKView) {
+        let native = view.traitCollection.displayScale > 0
+            ? view.traitCollection.displayScale
+            : UIScreen.main.scale
+        let capped = min(max(native, 1), 2)
+        if abs(view.contentScaleFactor - capped) > 0.01 {
+            view.contentScaleFactor = capped
+        }
     }
 }
 
@@ -105,6 +123,96 @@ private struct Uniforms {
     var misc: SIMD4<Float>     // viewportHeightPx, radiusPx, 0, 0
 }
 
+/// MTLBuffer 重用池：每幀 5–7 個頂點 buffer 改 checkout
+/// 既有容量（best-fit，容量以 2 的冪成長）寫入重用，
+/// command buffer completion 後才 recycle——GPU 仍在讀
+/// 的 buffer 絕不被下一幀覆寫（無 triple-buffer 猜測）。
+/// 點雲另有三槽輪替：新 seq 只寫 inFlight==0 的槽，
+/// 每幀繪製 retain、completion release，全忙時保留
+/// dirty 下幀再上傳、續畫舊槽，不撕裂、不掉點雲。
+/// completion 在 Metal 佇列回呼，故以 NSLock 保護，
+/// @unchecked Sendable；checkout/acquire 只在 MainActor。
+private final class MetalBufferPool: @unchecked Sendable {
+    private let lock = NSLock()
+    private var free: [MTLBuffer] = []
+    private var cloudSlots: [MTLBuffer?] = [nil, nil, nil]
+    private var cloudInFlight: [Int] = [0, 0, 0]
+
+    private func grownCapacity(_ byteCount: Int) -> Int {
+        var cap = 256
+        while cap < byteCount { cap <<= 1 }
+        return cap
+    }
+
+    func checkout(device: MTLDevice, byteCount: Int)
+        -> MTLBuffer? {
+        lock.lock()
+        var best: Int?
+        for i in free.indices where free[i].length >= byteCount {
+            if best == nil
+                || free[i].length < free[best!].length {
+                best = i
+            }
+        }
+        if let best {
+            let buffer = free.remove(at: best)
+            lock.unlock()
+            return buffer
+        }
+        lock.unlock()
+        return device.makeBuffer(
+            length: grownCapacity(byteCount),
+            options: .storageModeShared)
+    }
+
+    func recycle(_ buffers: [MTLBuffer]) {
+        lock.lock()
+        for buffer in buffers where free.count < 24 {
+            free.append(buffer)
+        }
+        lock.unlock()
+    }
+
+    /// 取一空閒點雲槽（容量不足才成長重建該槽）；
+    /// 三槽全被 in-flight 幀占用回 nil，呼叫端保留
+    /// dirty 下幀重試。取得後由呼叫端在 MainActor
+    /// 寫入、繪製前 retainCloudSlot。
+    func acquireCloudSlot(device: MTLDevice, byteCount: Int)
+        -> (index: Int, buffer: MTLBuffer)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let index = cloudInFlight.firstIndex(of: 0)
+        else { return nil }
+        if let existing = cloudSlots[index],
+           existing.length >= byteCount {
+            return (index, existing)
+        }
+        guard let buffer = device.makeBuffer(
+            length: grownCapacity(byteCount),
+            options: .storageModeShared) else { return nil }
+        cloudSlots[index] = buffer
+        return (index, buffer)
+    }
+
+    func cloudBuffer(_ index: Int) -> MTLBuffer? {
+        lock.lock()
+        defer { lock.unlock() }
+        return cloudSlots[index]
+    }
+
+    func retainCloudSlot(_ index: Int) {
+        lock.lock()
+        cloudInFlight[index] += 1
+        lock.unlock()
+    }
+
+    func releaseCloudSlot(_ index: Int) {
+        lock.lock()
+        cloudInFlight[index] = max(0, cloudInFlight[index] - 1)
+        lock.unlock()
+    }
+}
+
 @MainActor
 final class MetalRadarRenderer: NSObject, MTKViewDelegate {
     weak var engine: WarningEngine?
@@ -128,7 +236,44 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
 
     private var cloudSeq: Int64 = -1
     private var cloudPoints: [PointVertex] = []
-    private var cloudBuffer: MTLBuffer?
+    /// 點雲三槽輪替狀態：dirty=新 seq 待上傳至空閒槽，
+    /// slot/drawCount=目前可畫的槽與點數（上傳失敗/
+    /// 全忙時續畫舊槽舊點數，不空窗）。
+    private var cloudDirty = false
+    private var cloudSlot: Int?
+    private var cloudDrawCount = 0
+    private let bufferPool = MetalBufferPool()
+    /// 靜態幾何常駐 buffer（建一次、永不改寫，多幀
+    /// 並發讀安全）：地面兩色、距離圈 1–8m、ego。
+    private var groundMapBuffer:
+        (buffer: MTLBuffer, count: Int)?
+    private var groundPlainBuffer:
+        (buffer: MTLBuffer, count: Int)?
+    private var ringBuffers:
+        [(buffer: MTLBuffer, count: Int)?] =
+        Array(repeating: nil, count: 8)
+    private var egoBuffer: (buffer: MTLBuffer, count: Int)?
+    /// key 快取（輸入未變跳過重算，key 全為精確值比較，
+    /// 不量化、不改幾何）：斜紋/bins/overlay 基底以
+    /// ring（＋mapActive）為 key，格線以 coverM，
+    /// GPS 圈以 accuracyM（＋mapActive）。
+    private var hatchCacheValid = false
+    private var hatchCacheRing: [[Double]]?
+    private var hatchCache: [ColorVertex] = []
+    private var binsCacheValid = false
+    private var binsCacheRing: [[Double]]?
+    private var binsCache: [SIMD2<Float>]?
+    private var overlayBaseCacheValid = false
+    private var overlayBaseCacheRing: [[Double]]?
+    private var overlayBaseCacheMapActive = false
+    private var overlayBaseCache: [ColorVertex] = []
+    private var gridCacheValid = false
+    private var gridCacheCoverM: Float = 0
+    private var gridCache: [ColorVertex] = []
+    private var gpsCacheValid = false
+    private var gpsCacheMapActive = false
+    private var gpsCacheAcc: Double?
+    private var gpsCache: [ColorVertex] = []
     private var mapCurSeq: Int64 = 0
     private var mapCurTex: MTLTexture?
     private var mapPrevTex: MTLTexture?
@@ -176,6 +321,7 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
             noWriteDesc.isDepthWriteEnabled = false
             depthNoWriteState = device.makeDepthStencilState(
                 descriptor: noWriteDesc)
+            ensureStaticBuffers()
             if queue == nil || colorPipeline == nil
                 || pointPipeline == nil || mapPipeline == nil {
                 fail()
@@ -228,7 +374,12 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
     nonisolated func mtkView(
         _ view: MTKView, drawableSizeWillChange size: CGSize
     ) {
-        _ = MainActor.assumeIsolated {}
+        // 換螢幕/系統重設 scale 時重套 @2x 上限；已在
+        // 上限時 capDrawableScale 不寫入，不觸發 resize
+        // 迴圈。
+        MainActor.assumeIsolated {
+            MetalRadarView.capDrawableScale(view)
+        }
     }
 
     nonisolated func draw(in view: MTKView) {
@@ -236,8 +387,6 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
     }
 
     private func drawMain(in view: MTKView) {
-        let _perf = PerfSignpost.start("metalDraw")
-        defer { PerfSignpost.stop("metalDraw", _perf) }
         let now = ProcessInfo.processInfo.systemUptime
         // 停繪間隔（背景/sheet 遮住 display link 暫停）：
         // 恢復首幀重置失敗時鐘，不拿遮住期間誤殺。
@@ -281,6 +430,12 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
             checkFailure()
             return
         }
+        // metalDraw 樣本只記真正 encode 的幀：ineligible/
+        // 被遮/rect 未到/drawable 未就緒的 early-return
+        // 不記錄，避免近零樣本稀釋 p95（量測語意：雷達
+        // 實際繪製 CPU 成本）。
+        let _perf = PerfSignpost.start("metalDraw")
+        defer { PerfSignpost.stop("metalDraw", _perf) }
         // 過熱不降速（Howard）：顯示層保持 30fps，
         // 不依 thermalState 調 preferredFramesPerSecond。
 
@@ -358,11 +513,22 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
             x: Int(rectPx.x), y: Int(rectPx.y),
             width: Int(rectPx.z), height: Int(rectPx.w)))
 
-        // 地面（不透明、寫深度）
-        var ok = drawColor(
-            encoder,
-            vertices: groundVertices(mapActive: mapDrawn),
-                           uniforms: &uniforms, depthWrite: true)
+        // 本幀 checkout 的池 buffer，completion 後回收。
+        var frameBuffers: [MTLBuffer] = []
+        frameBuffers.reserveCapacity(7)
+        var drawnCloudSlot: Int?
+        ensureStaticBuffers()
+        // 地面（不透明、寫深度；常駐靜態 buffer）
+        var ok = true
+        if let ground = mapDrawn ? groundMapBuffer
+            : groundPlainBuffer {
+            ok = drawColorBuffer(
+                encoder, buffer: ground.buffer,
+                count: ground.count, uniforms: &uniforms,
+                depthWrite: true)
+        } else {
+            ok = false
+        }
         // 地圖 quad（透明、不寫深度；未知區 alpha 上限
         // 在 shader 以 ring 距離 bin 邊界執行）
         if mapDrawn, let corners = shownFields?.corners,
@@ -375,31 +541,66 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
                 0.3, fade, ring != nil ? 1 : 0)
             ok = drawMap(encoder, corners: corners,
                          uniforms: &uniforms,
-                         bins: Self.ringBins(ring: ring),
+                         bins: cachedRingBins(ring: ring),
                          prev: mapPrevTex ?? curTex,
-                         cur: curTex) && ok
+                         cur: curTex,
+                         frameBuffers: &frameBuffers) && ok
             uniforms.params = SIMD4(1, 0.3, 1, 0)
         }
         // 未知斜紋（地圖之上、只在未知區；同 WebGL，
-        // 地圖未顯示時不畫，靠無亮區/無格線標未知）
+        // 地圖未顯示時不畫，靠無亮區/無格線標未知；
+        // ring 未變用快取頂點，不重跑 PIP）
         if mapDrawn {
             ok = drawColor(encoder,
-                           vertices: hatchVertices(ring: ring),
+                           vertices: cachedHatch(ring: ring),
                            uniforms: &uniforms,
-                           depthWrite: false) && ok
+                           depthWrite: false,
+                           frameBuffers: &frameBuffers) && ok
         }
         // 可見亮區/近盲區/走廊/色帶/人物不確定帶（透明）
         ok = drawColor(encoder, vertices: scene.overlay,
-                       uniforms: &uniforms, depthWrite: false) && ok
-        // 人物/ego（不透明、寫深度遮擋點雲）
+                       uniforms: &uniforms, depthWrite: false,
+                       frameBuffers: &frameBuffers) && ok
+        // 人物（不透明、寫深度遮擋點雲）
         ok = drawColor(encoder, vertices: scene.solid,
-                       uniforms: &uniforms, depthWrite: true) && ok
-        // 雲端點雲（透明、不寫深度；buffer 依 seq 快取）
-        if !cloudPoints.isEmpty, let pointPipeline {
-            if cloudBuffer == nil {
-                cloudBuffer = makeVertexBuffer(cloudPoints)
+                       uniforms: &uniforms, depthWrite: true,
+                       frameBuffers: &frameBuffers) && ok
+        // ego（常駐靜態 buffer，序同原 solid 尾端）
+        if let egoBuffer {
+            ok = drawColorBuffer(
+                encoder, buffer: egoBuffer.buffer,
+                count: egoBuffer.count, uniforms: &uniforms,
+                depthWrite: true) && ok
+        } else {
+            ok = false
+        }
+        // 雲端點雲（透明、不寫深度；三槽輪替重用，
+        // 新 seq 只寫空閒槽，全忙保留 dirty 下幀再傳、
+        // 本幀續畫舊槽，不覆寫 GPU 讀取中的 buffer）
+        if let pointPipeline {
+            if cloudDirty {
+                if cloudPoints.isEmpty {
+                    cloudDrawCount = 0
+                    cloudDirty = false
+                } else if let device,
+                          let acquired = bufferPool
+                            .acquireCloudSlot(
+                                device: device,
+                                byteCount: cloudPoints.count
+                                    * MemoryLayout<PointVertex>
+                                        .stride) {
+                    cloudPoints.withUnsafeBytes { raw in
+                        acquired.buffer.contents().copyMemory(
+                            from: raw.baseAddress!,
+                            byteCount: raw.count)
+                    }
+                    cloudSlot = acquired.index
+                    cloudDrawCount = cloudPoints.count
+                    cloudDirty = false
+                }
             }
-            if let buffer = cloudBuffer {
+            if cloudDrawCount > 0, let slot = cloudSlot,
+               let buffer = bufferPool.cloudBuffer(slot) {
                 encoder.setRenderPipelineState(pointPipeline)
                 if let depthNoWriteState {
                     encoder.setDepthStencilState(depthNoWriteState)
@@ -413,15 +614,43 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
                     length: MemoryLayout<Uniforms>.stride, index: 1)
                 encoder.drawPrimitives(
                     type: .point, vertexStart: 0,
-                    vertexCount: cloudPoints.count)
+                    vertexCount: cloudDrawCount)
+                bufferPool.retainCloudSlot(slot)
+                drawnCloudSlot = slot
+            }
+        }
+        // 格線/距離圈/GPS 精度圈（透明，最上層同 WebGL
+        // lines；序 grid→rings→GPS 同原單一 buffer，
+        // 距離圈常駐靜態 buffer 只畫到 coverM 內）
+        ok = drawColor(encoder, vertices: scene.grid,
+                       uniforms: &uniforms, depthWrite: false,
+                       frameBuffers: &frameBuffers) && ok
+        for d in 1...8 where Float(d) <= scene.coverM {
+            if let ringBuffer = ringBuffers[d - 1] {
+                ok = drawColorBuffer(
+                    encoder, buffer: ringBuffer.buffer,
+                    count: ringBuffer.count,
+                    uniforms: &uniforms,
+                    depthWrite: false) && ok
             } else {
                 ok = false
             }
         }
-        // 格線/距離圈/GPS 精度圈（透明，最上層同 WebGL lines）
-        ok = drawColor(encoder, vertices: scene.lines,
-                       uniforms: &uniforms, depthWrite: false) && ok
+        ok = drawColor(encoder, vertices: scene.gps,
+                       uniforms: &uniforms, depthWrite: false,
+                       frameBuffers: &frameBuffers) && ok
         encoder.endEncoding()
+        // 池 buffer/點雲槽在 GPU 完成後才回收/釋放，
+        // 下一幀 checkout 絕不拿到仍在被讀的 buffer。
+        let pool = bufferPool
+        let buffersToRecycle = frameBuffers
+        let cloudSlotToRelease = drawnCloudSlot
+        commandBuffer.addCompletedHandler { _ in
+            pool.recycle(buffersToRecycle)
+            if let cloudSlotToRelease {
+                pool.releaseCloudSlot(cloudSlotToRelease)
+            }
+        }
         commandBuffer.present(drawable)
         commandBuffer.commit()
         if ok {
@@ -432,27 +661,59 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
     }
 
     /// 頂點 MTLBuffer（setVertexBytes 上限 4KB 不可用於
-    /// 場景幾何）。shared storage、每幀新建由 Metal
-    /// allocator 回收；點雲 buffer 另依 seq 快取。
-    private func makeVertexBuffer<T>(_ vertices: [T]) -> MTLBuffer? {
+    /// 場景幾何）：向池 checkout 既有容量寫入重用，
+    /// 本幀 buffer 登記 frameBuffers，completion 回收。
+    private func pooledBuffer<T>(
+        _ vertices: [T], frameBuffers: inout [MTLBuffer]
+    ) -> MTLBuffer? {
         guard let device, !vertices.isEmpty else { return nil }
-        return vertices.withUnsafeBytes { raw in
+        guard let buffer = bufferPool.checkout(
+            device: device,
+            byteCount: vertices.count
+                * MemoryLayout<T>.stride) else { return nil }
+        vertices.withUnsafeBytes { raw in
+            buffer.contents().copyMemory(
+                from: raw.baseAddress!, byteCount: raw.count)
+        }
+        frameBuffers.append(buffer)
+        return buffer
+    }
+
+    /// 靜態幾何常駐 buffer：建一次、永不改寫。
+    private func makeStaticBuffer<T>(_ vertices: [T])
+        -> (buffer: MTLBuffer, count: Int)? {
+        guard let device, !vertices.isEmpty else { return nil }
+        let buffer = vertices.withUnsafeBytes { raw in
             device.makeBuffer(bytes: raw.baseAddress!,
                               length: raw.count,
                               options: .storageModeShared)
         }
+        guard let buffer else { return nil }
+        return (buffer, vertices.count)
     }
 
     @discardableResult
     private func drawColor(
         _ encoder: MTLRenderCommandEncoder,
         vertices: [ColorVertex], uniforms: inout Uniforms,
-        depthWrite: Bool
+        depthWrite: Bool, frameBuffers: inout [MTLBuffer]
     ) -> Bool {
         guard !vertices.isEmpty else { return true }
-        guard let colorPipeline,
-              let buffer = makeVertexBuffer(vertices)
+        guard let buffer = pooledBuffer(
+            vertices, frameBuffers: &frameBuffers)
         else { return false }
+        return drawColorBuffer(
+            encoder, buffer: buffer, count: vertices.count,
+            uniforms: &uniforms, depthWrite: depthWrite)
+    }
+
+    @discardableResult
+    private func drawColorBuffer(
+        _ encoder: MTLRenderCommandEncoder,
+        buffer: MTLBuffer, count: Int,
+        uniforms: inout Uniforms, depthWrite: Bool
+    ) -> Bool {
+        guard let colorPipeline, count > 0 else { return false }
         encoder.setRenderPipelineState(colorPipeline)
         if let state = depthWrite ? depthWriteState
             : depthNoWriteState {
@@ -465,7 +726,7 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
         encoder.setFragmentBytes(
             &uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0,
-                               vertexCount: vertices.count)
+                               vertexCount: count)
         return true
     }
 
@@ -473,7 +734,8 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
     private func drawMap(
         _ encoder: MTLRenderCommandEncoder,
         corners: [[Double]], uniforms: inout Uniforms,
-        bins: [SIMD2<Float>]?, prev: MTLTexture, cur: MTLTexture
+        bins: [SIMD2<Float>]?, prev: MTLTexture, cur: MTLTexture,
+        frameBuffers: inout [MTLBuffer]
     ) -> Bool {
         guard let mapPipeline, corners.count == 4,
               corners.allSatisfy({ $0.count == 2 })
@@ -486,16 +748,19 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
                                 Float(-corners[i][1])),
                 uv: SIMD2(uv[i].0, uv[i].1))
         }
-        guard let buffer = makeVertexBuffer(vertices) else {
+        guard let buffer = pooledBuffer(
+            vertices, frameBuffers: &frameBuffers) else {
             return false
         }
         // v1.80 P0-4：ring 預先摺成 80 個 0.1m 距離 bin
         // 的左右邊界區間，fragment 以 dist 直接索引 O(1)
         // 判未知區，不再逐像素跑最多 80 邊 PIP。無 ring
         // 綁 dummy 單點、params.w=0（shader 不讀，alpha
-        // 已由 mapAlpha 上限 0.28）。
-        let ringBuffer = makeVertexBuffer(
-            bins ?? [SIMD2<Float>(0, 0)])
+        // 已由 mapAlpha 上限 0.28）。bins 本身以 ring
+        // 為 key 快取（cachedRingBins），buffer 走池。
+        let ringBuffer = pooledBuffer(
+            bins ?? [SIMD2<Float>(0, 0)],
+            frameBuffers: &frameBuffers)
         guard let ringBuffer else { return false }
         encoder.setRenderPipelineState(mapPipeline)
         if let depthNoWriteState {
@@ -513,6 +778,19 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
         encoder.drawPrimitives(type: .triangle, vertexStart: 0,
                                vertexCount: vertices.count)
         return true
+    }
+
+    /// ring bins 快取：ring 精確未變不重摺 80 bin。
+    private func cachedRingBins(ring: [[Double]]?)
+        -> [SIMD2<Float>]? {
+        if binsCacheValid, binsCacheRing == ring {
+            return binsCache
+        }
+        let bins = Self.ringBins(ring: ring)
+        binsCacheValid = true
+        binsCacheRing = ring
+        binsCache = bins
+        return bins
     }
 
     // MARK: - 資料更新
@@ -637,29 +915,34 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
 
     private func updateCloudPoints() {
         let snap = CloudGaussianClient.shared.snapshot()
-        guard snap.gridB64 != nil, snap.gridSeq != cloudSeq else {
-            if snap.gridB64 == nil {
+        guard snap.gridData != nil, snap.gridSeq != cloudSeq else {
+            if snap.gridData == nil {
                 cloudPoints = []
-                cloudBuffer = nil
+                cloudDrawCount = 0
+                cloudDirty = false
+                cloudSlot = nil
             }
             return
         }
         cloudSeq = snap.gridSeq
-        cloudBuffer = nil
-        guard let gridB64 = snap.gridB64,
-              let gridData = Data(base64Encoded: gridB64) else {
+        // v1.91 二進位砍法：直接讀 raw Data，不再 base64 解回。
+        guard let gridData = snap.gridData else {
             cloudPoints = []
+            cloudDrawCount = 0
+            cloudDirty = false
+            cloudSlot = nil
             return
         }
-        let heightData = snap.heightB64.flatMap {
-            Data(base64Encoded: $0)
-        }
+        let heightData = snap.heightData
         let gw = max(snap.gridW, 1), gh = max(snap.gridH, 1)
         let cell = snap.cellM > 0 ? snap.cellM : 0.1
         let grid = [UInt8](gridData)
         let heights = heightData.map { [UInt8]($0) } ?? []
         guard grid.count == gw * gh else {
             cloudPoints = []
+            cloudDrawCount = 0
+            cloudDirty = false
+            cloudSlot = nil
             return
         }
         var points: [PointVertex] = []
@@ -693,6 +976,9 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
             }
         }
         cloudPoints = points
+        // 上傳延到繪製時取空閒槽（見 drawMain 點雲段）；
+        // 舊槽續畫至新槽就緒，不空窗。
+        cloudDirty = true
     }
 
     /// 地圖 alpha（鏡像 bridge.js mapAlphaBase）：GPS
@@ -804,6 +1090,20 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
         return v
     }
 
+    /// 斜紋快取：ring 精確未變不重跑逐格 PIP
+    /// （41×21 格 × ring 邊）；ring 變才重建。
+    private func cachedHatch(ring: [[Double]]?)
+        -> [ColorVertex] {
+        if hatchCacheValid, hatchCacheRing == ring {
+            return hatchCache
+        }
+        let vertices = hatchVertices(ring: ring)
+        hatchCacheValid = true
+        hatchCacheRing = ring
+        hatchCache = vertices
+        return vertices
+    }
+
     /// 綠色 clear 資格（鏡像 bridge.js greenPrerequisites
     /// ＋ obstacleMaxLevel，gen 欄原生無對應不驗）：任一
     /// 前置不成立不給綠，人物維持灰色，不假安全。
@@ -850,33 +1150,96 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
         return v
     }
 
-    private struct Scene {
-        var overlay: [ColorVertex] = []
-        var lines: [ColorVertex] = []
-        var solid: [ColorVertex] = []
+    /// 距離圈 d 公尺（1–8）靜態幾何：座標只依 d，
+    /// 建一次常駐 buffer，繪製時只畫 d <= coverM 者
+    /// （同原「只到 coverM」語意，座標逐點不變）。
+    private func ringVertices(d: Int) -> [ColorVertex] {
+        var v: [ColorVertex] = []
+        var prev: SIMD3<Float>?
+        var a = -70.0
+        while a <= 70 {
+            let rad = Float(a * .pi / 180)
+            let pt = SIMD3(sin(rad) * Float(d), 0.03,
+                           -cos(rad) * Float(d))
+            if let prev {
+                quad(&v, prev, pt,
+                     SIMD3(pt.x, 0.045, pt.z),
+                     SIMD3(prev.x, 0.045, prev.z),
+                     color: Self.hex(0x5A6B7A, 0.9))
+            }
+            prev = pt
+            a += 5
+        }
+        return v
     }
 
-    /// 場景幾何（鏡像 drawBev3D 的 g/lines/solidG）：
-    /// overlay=可見亮區/近盲區/走廊/色帶/人物不確定帶，
-    /// lines=格線/距離圈/GPS 精度圈，solid=人物/ego。
-    /// 無 ring 時走廊/格線/距離圈全不畫（未知不暗示覆蓋），
-    /// coverM = ring 實際掃到最遠列。
-    private func buildScene(
-        engine: WarningEngine, ring: [[Double]]?,
-        mapActive: Bool, fields: MapOverlayController.Fields
-    ) -> Scene {
-        var scene = Scene()
-        let rangeM: Float = 8
+    /// ego 平面原點圓點靜態幾何（外圈 #E9EBEE 零白，
+    /// WebGL 為白）：座標固定，建一次常駐 buffer。
+    private func egoVertices() -> [ColorVertex] {
+        var v: [ColorVertex] = []
+        for (r, hex, y) in [(Float(0.22), UInt32(0xE9EBEE),
+                             Float(0.04)),
+                            (Float(0.15), UInt32(0x2B2F36),
+                             Float(0.05))] {
+            for k in 0..<24 {
+                let a0 = Float(k) / 24 * 2 * .pi
+                let a1 = Float(k + 1) / 24 * 2 * .pi
+                tri(&v, SIMD3(0, y, 0),
+                    SIMD3(cos(a0) * r, y, sin(a0) * r),
+                    SIMD3(cos(a1) * r, y, sin(a1) * r),
+                    color: Self.hex(hex, 1))
+            }
+        }
+        return v
+    }
+
+    /// 靜態 buffer 冪等建立（attach 時建、繪製時補建
+    /// 失敗者；已建者不重建、不改寫）。
+    private func ensureStaticBuffers() {
+        if groundMapBuffer == nil {
+            groundMapBuffer = makeStaticBuffer(
+                groundVertices(mapActive: true))
+        }
+        if groundPlainBuffer == nil {
+            groundPlainBuffer = makeStaticBuffer(
+                groundVertices(mapActive: false))
+        }
+        if egoBuffer == nil {
+            egoBuffer = makeStaticBuffer(egoVertices())
+        }
+        for d in 1...8 where ringBuffers[d - 1] == nil {
+            ringBuffers[d - 1] = makeStaticBuffer(
+                ringVertices(d: d))
+        }
+    }
+
+    private struct Scene {
+        var overlay: [ColorVertex] = []
+        var solid: [ColorVertex] = []
+        var grid: [ColorVertex] = []
+        var gps: [ColorVertex] = []
         var coverM: Float = 0
+    }
+
+    /// overlay 基底（可見亮區/近盲區/走廊/色帶）：只依
+    /// ring＋mapActive，精確未變跳過重算（人物不確定
+    /// 帶另每幀 append 至副本，COW 不污染快取）。
+    private func cachedOverlayBase(
+        ring: [[Double]]?, mapActive: Bool, coverM: Float
+    ) -> [ColorVertex] {
+        if overlayBaseCacheValid,
+           overlayBaseCacheRing == ring,
+           overlayBaseCacheMapActive == mapActive {
+            return overlayBaseCache
+        }
+        var v: [ColorVertex] = []
         if let ring {
-            coverM = Float(min(
-                ring.map { $0[1] }.max() ?? 0, Double(rangeM)))
             // 可見亮區（fan 三角化，同 WebGL）
             let c0 = SIMD3(Float(ring[0][0]), 0.012,
                            Float(-ring[0][1]))
             let bright = Self.hex(0xF4F6F8, mapActive ? 0.0 : 1)
             for i in 1..<(ring.count - 1) {
-                tri(&scene.overlay, c0,
+                tri(&v, c0,
                     SIMD3(Float(ring[i][0]), 0.012,
                           Float(-ring[i][1])),
                     SIMD3(Float(ring[i + 1][0]), 0.012,
@@ -886,7 +1249,7 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
             // 近盲區扇形
             let nearD = ring[0][1]
             if nearD > 0.3 {
-                tri(&scene.overlay, SIMD3(0, 0.02, 0),
+                tri(&v, SIMD3(0, 0.02, 0),
                     SIMD3(Float(ring[0][0]), 0.02,
                           Float(-ring[0][1])),
                     SIMD3(Float(ring[ring.count - 1][0]), 0.02,
@@ -895,7 +1258,7 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
                                     mapActive ? 0.4 : 0.85))
             }
             // 走廊藍帶 ±0.3m（總寬 60cm，只到 coverM）
-            quad(&scene.overlay, [-0.3, 0.025, 0], [0.3, 0.025, 0],
+            quad(&v, [-0.3, 0.025, 0], [0.3, 0.025, 0],
                  [0.3, 0.025, -coverM], [-0.3, 0.025, -coverM],
                  color: Self.hex(0x9CC4E8,
                                  mapActive ? 0.25 : 0.55))
@@ -904,60 +1267,71 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
             while bd < coverM {
                 if Int((bd * 2).rounded()) % 2 == 1 {
                     let far = min(coverM, bd + 0.5)
-                    quad(&scene.overlay,
+                    quad(&v,
                          [-2.5, 0.028, -bd], [2.5, 0.028, -bd],
                          [2.5, 0.028, -far], [-2.5, 0.028, -far],
-                         color: Self.hex(0xC9D4DE, mapActive ? 0.0 : 0.35))
+                         color: Self.hex(0xC9D4DE,
+                                         mapActive ? 0.0 : 0.35))
                 }
                 bd += 0.5
             }
-            // 縱/橫格線
-            var gx: Float = -2
-            while gx <= 2.001 {
-                let major = abs(gx.truncatingRemainder(
-                    dividingBy: 1)) < 0.01
-                quad(&scene.lines,
-                     [gx - 0.008, 0.032, 0], [gx + 0.008, 0.032, 0],
-                     [gx + 0.008, 0.032, -coverM],
-                     [gx - 0.008, 0.032, -coverM],
-                     color: Self.hex(major ? 0x7E8FA0 : 0xA9B8C6,
-                                     major ? 0.75 : 0.45))
-                gx += 0.5
-            }
-            var gd: Float = 0.5
-            while gd <= coverM + 0.001 {
-                let major = abs(gd.truncatingRemainder(
-                    dividingBy: 1)) < 0.01
-                quad(&scene.lines,
-                     [-2.5, 0.032, -gd - 0.008],
-                     [2.5, 0.032, -gd - 0.008],
-                     [2.5, 0.032, -gd + 0.008],
-                     [-2.5, 0.032, -gd + 0.008],
-                     color: Self.hex(major ? 0x64798C : 0xA9B8C6,
-                                     major ? 0.9 : 0.45))
-                gd += 0.5
-            }
-            // 距離圈 1–8m（只到 coverM）
-            for d in 1...8 where Float(d) <= coverM {
-                var prev: SIMD3<Float>?
-                var a = -70.0
-                while a <= 70 {
-                    let rad = Float(a * .pi / 180)
-                    let pt = SIMD3(sin(rad) * Float(d), 0.03,
-                                   -cos(rad) * Float(d))
-                    if let prev {
-                        quad(&scene.lines, prev, pt,
-                             SIMD3(pt.x, 0.045, pt.z),
-                             SIMD3(prev.x, 0.045, prev.z),
-                             color: Self.hex(0x5A6B7A, 0.9))
-                    }
-                    prev = pt
-                    a += 5
-                }
-            }
         }
-        // GPS 精度圈 1:1（地圖顯示中才畫，同 WebGL）
-        if mapActive, let acc = fields.accuracyM, acc > 0 {
+        overlayBaseCacheValid = true
+        overlayBaseCacheRing = ring
+        overlayBaseCacheMapActive = mapActive
+        overlayBaseCache = v
+        return v
+    }
+
+    /// 縱/橫格線：只依 coverM，精確未變跳過重算。
+    private func cachedGridLines(coverM: Float)
+        -> [ColorVertex] {
+        if gridCacheValid, gridCacheCoverM == coverM {
+            return gridCache
+        }
+        var v: [ColorVertex] = []
+        var gx: Float = -2
+        while gx <= 2.001 {
+            let major = abs(gx.truncatingRemainder(
+                dividingBy: 1)) < 0.01
+            quad(&v,
+                 [gx - 0.008, 0.032, 0], [gx + 0.008, 0.032, 0],
+                 [gx + 0.008, 0.032, -coverM],
+                 [gx - 0.008, 0.032, -coverM],
+                 color: Self.hex(major ? 0x7E8FA0 : 0xA9B8C6,
+                                 major ? 0.75 : 0.45))
+            gx += 0.5
+        }
+        var gd: Float = 0.5
+        while gd <= coverM + 0.001 {
+            let major = abs(gd.truncatingRemainder(
+                dividingBy: 1)) < 0.01
+            quad(&v,
+                 [-2.5, 0.032, -gd - 0.008],
+                 [2.5, 0.032, -gd - 0.008],
+                 [2.5, 0.032, -gd + 0.008],
+                 [-2.5, 0.032, -gd + 0.008],
+                 color: Self.hex(major ? 0x64798C : 0xA9B8C6,
+                                 major ? 0.9 : 0.45))
+            gd += 0.5
+        }
+        gridCacheValid = true
+        gridCacheCoverM = coverM
+        gridCache = v
+        return v
+    }
+
+    /// GPS 精度圈 1:1（地圖顯示中才畫，同 WebGL）：
+    /// 只依 mapActive＋accuracyM，精確未變跳過重算。
+    private func cachedGpsCircle(
+        mapActive: Bool, acc: Double?
+    ) -> [ColorVertex] {
+        if gpsCacheValid, gpsCacheMapActive == mapActive,
+           gpsCacheAcc == acc {
+            return gpsCache
+        }
+        var v: [ColorVertex] = []
+        if mapActive, let acc, acc > 0 {
             var prev: SIMD3<Float>?
             var a = -180.0
             while a <= 180 {
@@ -966,7 +1340,7 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
                                -cos(rad) * Float(acc))
                 if let prev, hypot(pt.x, pt.z) <= 9.5,
                    hypot(prev.x, prev.z) <= 9.5 {
-                    quad(&scene.lines, prev, pt,
+                    quad(&v, prev, pt,
                          SIMD3(pt.x, 0.05, pt.z),
                          SIMD3(prev.x, 0.05, prev.z),
                          color: Self.hex(0xB4791F, 0.95))
@@ -975,6 +1349,38 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
                 a += 6
             }
         }
+        gpsCacheValid = true
+        gpsCacheMapActive = mapActive
+        gpsCacheAcc = acc
+        gpsCache = v
+        return v
+    }
+
+    /// 場景幾何（鏡像 drawBev3D 的 g/lines/solidG）：
+    /// overlay=可見亮區/近盲區/走廊/色帶/人物不確定帶，
+    /// grid=格線（距離圈為常駐靜態 buffer、GPS 圈另
+    /// 快取，繪製序 grid→rings→GPS 同原 lines），
+    /// solid=人物（ego 為常駐靜態 buffer）。
+    /// 無 ring 時走廊/格線/距離圈全不畫（未知不暗示覆蓋），
+    /// coverM = ring 實際掃到最遠列。未變部分（overlay
+    /// 基底/格線/GPS 圈）以精確 key 快取跳過重算；
+    /// 人物與 greenClear 每幀照算（警告相關不快取）。
+    private func buildScene(
+        engine: WarningEngine, ring: [[Double]]?,
+        mapActive: Bool, fields: MapOverlayController.Fields
+    ) -> Scene {
+        var scene = Scene()
+        let rangeM: Float = 8
+        if let ring {
+            scene.coverM = Float(min(
+                ring.map { $0[1] }.max() ?? 0, Double(rangeM)))
+            scene.grid = cachedGridLines(coverM: scene.coverM)
+        }
+        scene.overlay = cachedOverlayBase(
+            ring: ring, mapActive: mapActive,
+            coverM: scene.coverM)
+        scene.gps = cachedGpsCircle(
+            mapActive: mapActive, acc: fields.accuracyM)
         // 人物（只畫 person，同 WebGL；距離未知放 8m
         // 邊緣標未知，2D 標籤由 WebUI overlay 顯示）
         if engine.isRunning {
@@ -1045,18 +1451,6 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
                     box(&scene.solid, cx: cx, y0: 1.42, cz: cz,
                         w: 0.26, h: 0.28, d: 0.26, color: color)
                 }
-            }
-        }
-        // ego 平面原點圓點（外圈 #E9EBEE 零白，WebGL 為白）
-        for (r, hex, y) in [(Float(0.22), UInt32(0xE9EBEE), Float(0.04)),
-                            (Float(0.15), UInt32(0x2B2F36), Float(0.05))] {
-            for k in 0..<24 {
-                let a0 = Float(k) / 24 * 2 * .pi
-                let a1 = Float(k + 1) / 24 * 2 * .pi
-                tri(&scene.solid, SIMD3(0, y, 0),
-                    SIMD3(cos(a0) * r, y, sin(a0) * r),
-                    SIMD3(cos(a1) * r, y, sin(a1) * r),
-                    color: Self.hex(hex, 1))
             }
         }
         return scene

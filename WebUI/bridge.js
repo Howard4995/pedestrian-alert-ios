@@ -85,6 +85,9 @@
   var lastSpeedChipHtml = "";
   var lastBevRectKey = "", lastBevRectSentAt = 0;
   var lastTiltHtml = null, lastFpsChipHtml = "";
+  /* cloudAge 獨立 span 的 DOM guard：量化後文字不變
+     不寫 DOM（age 不進 fpsHtml，避免每包改主文字）。 */
+  var lastCloudAgeText = null;
 
   /* ---------- BEV 鳥瞰圖（移植網頁版 drawBev，資料來自原生） ---------- */
   var BEV_RANGE = 8;
@@ -2965,6 +2968,7 @@ drawObstacle2D(x, y, o, isTarget);
       var staleSpeed = $("speedChip");
       lastSpeedChipHtml = "";
       lastFpsChipHtml = ""; lastTiltHtml = null;
+      lastCloudAgeText = "";
       var staleFps = $("fpsChip");
       if (staleFps) {
         if (staleFps.firstChild)
@@ -3160,27 +3164,42 @@ drawObstacle2D(x, y, o, isTarget);
         jsP95 = sortedJs[Math.min(sortedJs.length - 1,
           Math.floor(sortedJs.length * 0.95))];
       }
-      /* v1.73 膠囊縮短防截斷（Howard）：短標籤一行塞滿 */
-      var fpsHtml = "偵" + detTxt + " 深" + depTxt +
-        (p.cloudStatus && p.cloudStatus !== "雲端關閉"
-          ? " 雲" + (isNum(p.cloudFps) ? Math.round(p.cloudFps) : "—") +
+      /* 膠囊三行固定排版、不折行壓雷達：CSS max-width
+         58vw + pre-line 時長行（perfLine/網路行）會軟
+         折行增高、壓住雷達。JS 以 CSSOM 設 whiteSpace
+         pre（只認 \n）+ maxWidth 放寬至螢幕寬，膠囊
+         高度恆等於行數（<=3 行），寬度依內容左展。
+         displayHz 實為 ok paint-ack 到達 Hz，標 ackHz
+         不冒充上屏 fps；ackP95 標 p95 避免混淆。 */
+      if (fpsChip.style.whiteSpace !== "pre") {
+        fpsChip.style.whiteSpace = "pre";
+        fpsChip.style.maxWidth = "calc(100vw - 16px)";
+      }
+      var cloudOn = p.cloudStatus &&
+        p.cloudStatus !== "雲端關閉";
+      var line1 = "偵" + detTxt + " 深" + depTxt +
+        (cloudOn
+          ? " 雲" + (isNum(p.cloudFps) ?
+              Math.round(p.cloudFps) : "—") +
             (p.cloudCodec ? p.cloudCodec : "")
           : "") +
         (isNum(p.displayHz)
-          ? " 上" + Math.round(p.displayHz) : "") +
-        (p.cloudStatus && p.cloudStatus !== "雲端關閉" &&
-          isNum(p.cloudUpMbps) && isNum(p.cloudDownMbps)
-          ? "\n↑" + p.cloudUpMbps.toFixed(1) +
-            " ↓" + p.cloudDownMbps.toFixed(1) + "M"
-          : "\n") +
-        (isNum(p.cpuPct) ? " CPU" + Math.round(p.cpuPct) + "%" : "") +
-        (isNum(p.ackP95Ms)
-          ? " ack" + Math.round(p.ackP95Ms) : "") +
-        (jsP95 != null ? " JS" + Math.round(jsP95) : "") +
-        (p.cloudStatus && p.cloudStatus !== "雲端關閉" &&
-          isNum(p.cloudAgeMs)
-          ? " (" + p.cloudAgeMs + "ms)" : "") +
-        (p.perfLine ? "\n" + p.perfLine : "");
+          ? " ackHz" + Math.round(p.displayHz) : "");
+      var line2Parts = [];
+      if (cloudOn && isNum(p.cloudUpMbps) &&
+          isNum(p.cloudDownMbps))
+        line2Parts.push("↑" + p.cloudUpMbps.toFixed(1) +
+          " ↓" + p.cloudDownMbps.toFixed(1) + "M");
+      if (isNum(p.cpuPct))
+        line2Parts.push("CPU" + Math.round(p.cpuPct) + "%");
+      if (isNum(p.ackP95Ms))
+        line2Parts.push("p95 " + Math.round(p.ackP95Ms));
+      if (jsP95 != null)
+        line2Parts.push("JS" + Math.round(jsP95));
+      var fpsLines = [line1];
+      if (line2Parts.length) fpsLines.push(line2Parts.join(" "));
+      if (p.perfLine) fpsLines.push(p.perfLine);
+      var fpsHtml = fpsLines.join("\n");
       var ageEl = $("cloudAge");
       if (fpsHtml !== lastFpsChipHtml) {
         lastFpsChipHtml = fpsHtml;
@@ -3192,8 +3211,17 @@ drawObstacle2D(x, y, o, isTarget);
         fpsChip.setAttribute("aria-label",
           "偵測 " + detTxt + " fps，深度 " + depTxt + " fps");
       }
-      if (ageEl && ageEl.textContent !== "")
-        ageEl.textContent = "";
+      /* cloudAge guard 恢復：age 量化 100ms 後只寫獨立
+         span，量化文字不變不碰 DOM；age 不再進 fpsHtml，
+         主文字/aria 不被每包 age 變化觸發重寫。停滯時
+         age 每 100ms 進一格，仍看得出雲端停滯。 */
+      var ageText = cloudOn && isNum(p.cloudAgeMs)
+        ? " (" + Math.round(p.cloudAgeMs / 100) * 100 + "ms)"
+        : "";
+      if (ageText !== lastCloudAgeText) {
+        lastCloudAgeText = ageText;
+        if (ageEl) ageEl.textContent = ageText;
+      }
     }
 
     drawBev(p);

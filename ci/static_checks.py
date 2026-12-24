@@ -3380,8 +3380,8 @@ def check_map_version_contract() -> None:
     if not hub:
         err("Sources/LocationHub.swift missing")
     # CI 注入值明確斷言 == 本版帳本版號（升版同步改此處）。
-    if 'PEDESTRIAN_IPA_VERSION: "1.90"' not in project:
-        err('project PEDESTRIAN_IPA_VERSION must be "1.90"')
+    if 'PEDESTRIAN_IPA_VERSION: "1.91"' not in project:
+        err('project PEDESTRIAN_IPA_VERSION must be "1.91"')
     # v1.81 Howard 實機看不到地圖：muted/低 alpha 不得回歸。
     if "userInterfaceStyle: .dark" not in overlay:
         err("map snapshot must be dark style (Apple Maps dark grey roads)")
@@ -3417,6 +3417,20 @@ def check_map_version_contract() -> None:
             err(f"perf signpost call missing: {needle} in {path}")
     if "p.perfLine" not in js:
         err("perfLine capsule display missing")
+    # v1.91 三刀+signpost 修復不得回歸：二進位柵格
+    # （raw Data、Metal 健康不 base64）、vtCallback、
+    # eval cap 2/3、drawable @2x 上限。
+    cloud = read("Sources/CloudGaussian.swift")
+    metal = read("Sources/MetalRadar.swift")
+    if "var gridData: Data?" not in cloud or \
+            "snap.gridB64" in metal or "snap.gridB64" in bridge:
+        err("v1.91 binary grid (gridData) regressed")
+    if 'PerfSignpost.start("vtCallback")' not in cloud:
+        err("vtCallback signpost missing")
+    if "evalPending.count >= (danger ? 3 : 2)" not in bridge:
+        err("eval cap must stay 2 (danger 3)")
+    if "capDrawableScale" not in metal:
+        err("drawable @2x cap missing")
     # v1.79 Howard：地圖無效能守衛凍結，不得回歸。
     for needle in ["perfTier", "perfFrozen", "noteDisplayMetrics",
                    "alarmLevelProvider", "mapAlarmUntil"]:
