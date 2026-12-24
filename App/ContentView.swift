@@ -3543,33 +3543,6 @@ struct ContentView: View {
                         .pedNativeCapsule(fill: PedNativeTheme.danger)
                         .accessibilityLabel("緊急停止偵測")
                     }
-                    if !manager.gpsStatusText.isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(manager.gpsStatusText)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(PedNativeTheme.danger)
-                                .fixedSize(horizontal: false,
-                                           vertical: true)
-                            if manager.gpsNeedsSettings {
-                                Button {
-                                    if let url = URL(string:
-                                        UIApplication
-                                            .openSettingsURLString) {
-                                        UIApplication.shared
-                                            .open(url)
-                                    }
-                                } label: {
-                                    Text("開啟系統設定")
-                                        .font(.headline)
-                                        .frame(maxWidth: .infinity,
-                                               minHeight: 44)
-                                }
-                                .foregroundStyle(.white)
-                                .pedNativeCapsule(
-                                    fill: PedNativeTheme.amber)
-                            }
-                        }
-                    }
                 }
                 .padding(20)
             }
@@ -4475,6 +4448,33 @@ private struct NavigationSearchSheet: View {
                         .pedNativeCapsule(
                             fill: PedNativeTheme.danger)
                         .accessibilityLabel("緊急停止偵測")
+                    }
+                    if !manager.gpsStatusText.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(manager.gpsStatusText)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(PedNativeTheme.danger)
+                                .fixedSize(horizontal: false,
+                                           vertical: true)
+                            if manager.gpsNeedsSettings {
+                                Button {
+                                    if let url = URL(string:
+                                        UIApplication
+                                            .openSettingsURLString) {
+                                        UIApplication.shared
+                                            .open(url)
+                                    }
+                                } label: {
+                                    Text("開啟系統設定")
+                                        .font(.headline)
+                                        .frame(maxWidth: .infinity,
+                                               minHeight: 44)
+                                }
+                                .foregroundStyle(.white)
+                                .pedNativeCapsule(
+                                    fill: PedNativeTheme.amber)
+                            }
+                        }
                     }
                     TextField("目的地（地點或地址）",
                               text: $query)
