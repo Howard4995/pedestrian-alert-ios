@@ -551,7 +551,7 @@
       a *= 1 - 0.4 * Math.min(1, (ageMs - 15000) / 15000);
     if (!hasRing) a = Math.min(a, 0.28);
     if (p.level === "danger") a = Math.min(a * 0.45, 0.15);
-    else if (p.level === "caution") a *= 0.75;
+    else if (p.level === "caution") a = Math.min(a * 0.75, 0.15);
     if (isNum(p.displayHz) && p.displayHz > 0 &&
         p.displayHz < 26) a = Math.min(a, 0.12);
     return a;

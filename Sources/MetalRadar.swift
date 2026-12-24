@@ -576,7 +576,7 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
         if !hasRing { a = min(a, 0.28) }
         switch engine.state.level {
         case .danger: a = min(a * 0.45, 0.15)
-        case .caution: a *= 0.75
+        case .caution: a = min(a * 0.75, 0.15)
         default: break
         }
         if fields.perfFrozen { a = min(a, 0.12) }
@@ -1083,7 +1083,7 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
         constant Uniforms& u [[buffer(1)]]) {
         if (outsideRounded(in.position.xy, u)) discard_fragment();
         float d = length(pointCoord - float2(0.5));
-        float a = in.color.a * smoothstep(0.5, 0.22, d);
+        float a = in.color.a * (1.0 - smoothstep(0.22, 0.5, d));
         if (a < 0.01) discard_fragment();
         return float4(in.color.rgb, a);
     }

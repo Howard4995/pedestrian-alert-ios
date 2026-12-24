@@ -2840,7 +2840,7 @@ final class WarningEngine: ObservableObject {
                              gateReady: false, modeLabel: "啟動中")
         startMotion()
         if autoSpeedEnabled { speedFusion.start() }
-        if radarMapEnabled { mapOverlay.start() }
+        mapOverlay.start()  // 無條件立 running，偵測中首次開地圖才啟動
         // PiP 開啟時在 camera.start() 前先送多工相機啟用
         // （camera queue 串行，旗標在 startRunning 前套用，
         // 無運行中切換的串流重啟空窗）；completion 回報

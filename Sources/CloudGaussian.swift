@@ -558,7 +558,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         // 探測幀還在編碼就清 latch（config_ack）：該
         // keyframe 不會送出，下一幀 H.264 必須強制 IDR，
         // 不可送參照未送出 keyframe 的 P 幀。
-        if probeEncoding { needKeyframe = true }
+        if probeEncoding || probeSeq != 0 { needKeyframe = true }
         cancelProbeTimers()
         jpegLatch = false
         encodeErrors = 0

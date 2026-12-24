@@ -408,10 +408,18 @@ final class MapOverlayController {
         updatePerfTier()
         setStatus(currentStatusText())
         guard enabled, running, foreground,
-              snapshotter == nil, pending == nil,
+              snapshotter == nil,
               hub.isAuthorized,
               hub.accuracyAuthorization == .fullAccuracy,
               let fix = qualifiedFix() else { return }
+        // pending 卡死防護：JS 停送時 pending 永不被 ack，
+        // 過齡/位移即清掉允許重產（Metal 顯示不凍結舊錨點）。
+        if let pending,
+           now - pending.generatedAt > 15 ||
+           fix.distance(from: pending.anchor) >= 3.0 {
+            self.pending = nil
+        }
+        guard pending == nil else { return }
         // 觸發：首圖 / 位移離錨點 ≥3m / 圖齡 >15s / 強制重產。
         let anchor = current?.anchor
         let displaced = anchor.map {
