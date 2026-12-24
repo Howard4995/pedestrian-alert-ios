@@ -2104,9 +2104,6 @@ final class WarningEngine: ObservableObject {
         mapOverlay.onStatus = { [weak self] text in
             self?.mapStatusText = text
         }
-        mapOverlay.alarmLevelProvider = { [weak self] in
-            self?.state.level ?? .notReady
-        }
         metalRadarEnabled = d.object(forKey: "metalRadarEnabled")
             as? Bool ?? true
         if radarMapEnabled {

@@ -3379,8 +3379,15 @@ def check_map_version_contract() -> None:
     if not hub:
         err("Sources/LocationHub.swift missing")
     # CI 注入值明確斷言 == 本版帳本版號（升版同步改此處）。
-    if 'PEDESTRIAN_IPA_VERSION: "1.78"' not in project:
-        err('project PEDESTRIAN_IPA_VERSION must be "1.78"')
+    if 'PEDESTRIAN_IPA_VERSION: "1.79"' not in project:
+        err('project PEDESTRIAN_IPA_VERSION must be "1.79"')
+    # v1.79 Howard：地圖無效能守衛凍結，不得回歸。
+    for needle in ["perfTier", "perfFrozen", "noteDisplayMetrics",
+                   "alarmLevelProvider", "mapAlarmUntil"]:
+        if needle in read("Sources/MapOverlay.swift") or \
+                needle in read("Sources/MetalRadar.swift") or \
+                needle in js or needle in bridge:
+            err(f"map perf-guard freeze regressed: {needle}")
     if "CLLocationManager()" in fusion:
         err("SpeedFusion must use LocationHub, not own "
             "CLLocationManager")

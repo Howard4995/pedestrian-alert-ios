@@ -27,10 +27,6 @@ final class MapOverlayController {
         var accuracyM: Double?
         var ageMs: Int?
         var status: String
-        /// 效能守衛凍結中：顯示層地圖 alpha 上限 0.12
-        /// （JS displayHz<26 同義，原生以 perfTier 為準，
-        /// Metal 不必再猜 displayHz）。
-        var perfFrozen: Bool = false
     }
 
     struct ImageToSend {
@@ -48,9 +44,6 @@ final class MapOverlayController {
     }
 
     var onStatus: ((String) -> Void)?
-    /// 警告等級提供者（引擎 state.level）：報警中禁產圖/
-    /// 編碼/傳送/換圖，只犧牲地圖、永不降警告/點雲/雲端。
-    var alarmLevelProvider: (() -> WarningLevel)?
 
     private let hub: LocationHub
     private(set) var enabled = false
@@ -59,7 +52,7 @@ final class MapOverlayController {
 
     private var latestFix: CLLocation?
     private var current: StoredImage?    // 已送 JS 顯示中
-    private var pending: StoredImage?    // 已產圖待送（報警延後）
+    private var pending: StoredImage?    // 已產圖待送 JS
     private var nextSeq: Int64 = 0
 
     // Heading：trueHeading 為主（accuracy 0–25° 採用，圓形
@@ -83,23 +76,9 @@ final class MapOverlayController {
     private var failureStreak = 0
     private var forceRegen = false
 
-    // 效能守衛（只犧牲地圖）：display fps（bridge ack Hz，
-    // 30 目標）≥28.5 產圖間隔 5s；26–28.5 改 10s（JS 取消
-    // crossfade）；<26 持續 2s 或 ack p95>50ms 凍結產圖換圖
-    // （JS 地圖淡至 0.12）；恢復 fps≥29 持續 5s 才升一級。
-    // thermal serious/critical 停產圖，Low Power 間隔 ≥15s，
-    // 雲端 frame age p95>800ms 延後產圖。
-    private enum PerfTier { case normal, degraded, frozen }
-    private var perfTier: PerfTier = .normal
-    private var displayHz: Double?
-    private var ackP95Ms: Double?
-    private var metricsAt: TimeInterval = -.infinity
-    private var lowFpsSince: TimeInterval?
-    private var recoverSince: TimeInterval?
-    private var cloudAgeSamples: [Int] = []
-
-    private var alarmActive = false
-    private var alarmEndedAt: TimeInterval = -.infinity
+    // v1.79（Howard）：無效能守衛凍結——fps/ack/報警/過熱/
+    // 雲端幀齡都不擋產圖、傳送、換圖，地圖照常顯示。
+    // 只保留產圖最小間隔 5s 與失敗退避，避免連打 snapshotter。
 
     private var timer: Timer?
     private var statusText = "雷達地圖：關閉"
@@ -143,7 +122,6 @@ final class MapOverlayController {
             pending = nil
             latestFix = nil
             resetHeading()
-            resetMetrics()
             setStatus("雷達地圖：關閉")
         }
     }
@@ -167,7 +145,6 @@ final class MapOverlayController {
         pending = nil
         latestFix = nil
         resetHeading()
-        resetMetrics()
         evaluate()
     }
 
@@ -182,39 +159,13 @@ final class MapOverlayController {
         }
     }
 
-    /// bridge 量測回饋（display ack Hz / ack p95 / 雲端圖齡）：
-    /// 只供地圖效能守衛，不進警告判定。
-    func noteDisplayMetrics(hz: Double?, ackP95Ms: Double?,
-                            cloudAgeMs: Int?) {
-        if let hz, hz.isFinite, hz > 0 { displayHz = hz }
-        if let ackP95Ms, ackP95Ms.isFinite { self.ackP95Ms = ackP95Ms }
-        if displayHz != nil || ackP95Ms != nil { metricsAt = now }
-        if let cloudAgeMs {
-            cloudAgeSamples.append(cloudAgeMs)
-            if cloudAgeSamples.count > 60 {
-                cloudAgeSamples.removeFirst(
-                    cloudAgeSamples.count - 60)
-            }
-        } else {
-            // 雲端無圖齡 = unknown，清 samples 不拿舊 p95 延後。
-            cloudAgeSamples = []
-        }
-    }
-
     // MARK: - payload / 傳輸
 
     /// 目前可顯示圖：pending 產出即供顯示（Metal 不等 JS
     /// eval ack 才換圖，與 JS 傳輸解耦；JS 仍走
     /// imageToSend/markImageSent 供 WebGL fallback）。
-    /// 報警中/結束後 1s 內與效能凍結時不換新圖，續用
-    /// current（同 JS 延後換圖守衛，只犧牲地圖新鮮度）。
     private func displayImage() -> StoredImage? {
-        if let pending, !alarmActive,
-           now - alarmEndedAt >= 1.0,
-           perfTier != .frozen {
-            return pending
-        }
-        return current
+        return pending ?? current
     }
 
     /// heading 過期：最後有效 heading 年齡 >5s 且 course
@@ -233,7 +184,6 @@ final class MapOverlayController {
                           accuracyM: nil, ageMs: nil, status: "off")
         }
         let status = currentStatusText()
-        let frozen = perfTier == .frozen
         guard running, foreground,
               hub.accuracyAuthorization == .fullAccuracy,
               let image = displayImage(),
@@ -245,8 +195,7 @@ final class MapOverlayController {
               let heading = headingDeg else {
             return Fields(seq: nil, corners: nil, spanM: nil,
                           accuracyM: latestFixAccuracy(),
-                          ageMs: currentAgeMs(), status: status,
-                          perfFrozen: frozen)
+                          ageMs: currentAgeMs(), status: status)
         }
         return Fields(
             seq: image.seq,
@@ -255,18 +204,14 @@ final class MapOverlayController {
             spanM: image.spanM,
             accuracyM: latestFixAccuracy(),
             ageMs: max(0, Int((now - image.generatedAt) * 1000)),
-            status: status,
-            perfFrozen: frozen)
+            status: status)
     }
 
-    /// 待送圖（bridge 獨立 eval 用）：報警中及結束後 1s
-    /// 延後送圖；JS reload 時 bridge 清 lastSentSeq 後以
-    /// resendCurrent 取 current 重送。
+    /// 待送圖（bridge 獨立 eval 用）；JS reload 時 bridge
+    /// 清 lastSentSeq 後以 resendCurrent 取 current 重送。
     func imageToSend(lastSentSeq: Int64?,
                      resendCurrent: Bool) -> ImageToSend? {
-        guard enabled, running, foreground, !alarmActive,
-              perfTier != .frozen,
-              now - alarmEndedAt >= 1.0 else { return nil }
+        guard enabled, running, foreground else { return nil }
         if let pending, pending.seq != lastSentSeq {
             return ImageToSend(seq: pending.seq,
                                base64: pending.base64)
@@ -282,7 +227,7 @@ final class MapOverlayController {
     /// Metal 雷達層取目前顯示圖（JPEG Data，seq 快取由
     /// 呼叫端把關不重複 decode）；與 fields() 同走
     /// displayImage()，pending 產出即供 Metal、不等 JS
-    /// ack（報警/凍結延後換圖規則同 fields）。座標不外洩。
+    /// ack。座標不外洩。
     func currentImage() -> (seq: Int64, jpeg: Data)? {
         guard let image = displayImage(),
               let data = Data(base64Encoded: image.base64)
@@ -404,8 +349,6 @@ final class MapOverlayController {
             headingVec = nil
             headingSource = nil
         }
-        updateAlarmState()
-        updatePerfTier()
         setStatus(currentStatusText())
         guard enabled, running, foreground,
               snapshotter == nil,
@@ -429,16 +372,7 @@ final class MapOverlayController {
             ?? false
         guard current == nil || displaced || aged || forceRegen
         else { return }
-        // 效能守衛：只犧牲地圖。
-        guard perfTier != .frozen,
-              ProcessInfo.processInfo.thermalState != .serious,
-              ProcessInfo.processInfo.thermalState != .critical,
-              !alarmActive, now - alarmEndedAt >= 1.5,
-              cloudAgeP95Ms() <= 800 else { return }
-        var interval: TimeInterval = perfTier == .degraded ? 10 : 5
-        if ProcessInfo.processInfo.isLowPowerModeEnabled {
-            interval = max(interval, 15)
-        }
+        let interval: TimeInterval = 5
         guard now - lastAttemptAt >= interval,
               now >= backoffUntil else { return }
         generate(anchor: fix)
@@ -452,71 +386,6 @@ final class MapOverlayController {
               Date().timeIntervalSince(fix.timestamp) >= -1
         else { return nil }
         return fix
-    }
-
-    private func updateAlarmState() {
-        let level = alarmLevelProvider?() ?? .notReady
-        let active = level == .caution || level == .danger
-        if !alarmActive, active {
-            // 報警開始即 cancel 在途產圖，不與報警搶資源。
-            cancelInFlight()
-        }
-        if alarmActive, !active { alarmEndedAt = now }
-        alarmActive = active
-    }
-
-    private func updatePerfTier() {
-        let t = now
-        // metrics 過期 >3s = unknown：清量測與守衛等級，
-        // 不拿舊 fps 永久凍結地圖（警告本就不受影響）。
-        if t - metricsAt > 3, displayHz != nil || ackP95Ms != nil {
-            displayHz = nil
-            ackP95Ms = nil
-            perfTier = .normal
-            lowFpsSince = nil
-            recoverSince = nil
-        }
-        let p95Bad = (ackP95Ms ?? 0) > 50
-        if p95Bad {
-            perfTier = .frozen
-            recoverSince = nil
-            return
-        }
-        guard let hz = displayHz else { return }
-        if hz < 26 {
-            if lowFpsSince == nil { lowFpsSince = t }
-            if let since = lowFpsSince, t - since >= 2 {
-                perfTier = .frozen
-            }
-            recoverSince = nil
-        } else {
-            lowFpsSince = nil
-            if perfTier == .frozen || perfTier == .degraded {
-                if hz >= 29 {
-                    if recoverSince == nil { recoverSince = t }
-                    if let since = recoverSince, t - since >= 5 {
-                        // 恢復持續 5s 才升一級。
-                        perfTier = perfTier == .frozen
-                            ? .degraded : .normal
-                        recoverSince = nil
-                    }
-                } else {
-                    recoverSince = nil
-                    if perfTier != .frozen, hz < 28.5 {
-                        perfTier = .degraded
-                    }
-                }
-            } else if hz < 28.5 {
-                perfTier = .degraded
-            }
-        }
-    }
-
-    private func cloudAgeP95Ms() -> Int {
-        guard cloudAgeSamples.count >= 10 else { return 0 }
-        let sorted = cloudAgeSamples.sorted()
-        return sorted[min(sorted.count - 1,
-                          Int(Double(sorted.count) * 0.95))]
     }
 
     private func generate(anchor fix: CLLocation) {
@@ -655,18 +524,6 @@ final class MapOverlayController {
         lastCourseValidAt = -.infinity
     }
 
-    private func resetMetrics() {
-        displayHz = nil
-        ackP95Ms = nil
-        metricsAt = -.infinity
-        perfTier = .normal
-        lowFpsSince = nil
-        recoverSince = nil
-        cloudAgeSamples = []
-        alarmActive = false
-        alarmEndedAt = -.infinity
-    }
-
     private func cancelInFlight() {
         generation += 1
         snapshotter?.cancel()
@@ -758,13 +615,6 @@ final class MapOverlayController {
             return current == nil
                 ? "雷達地圖：GPS 精度不足，不產圖"
                 : "雷達地圖：GPS 精度不足，不顯示地圖"
-        }
-        if perfTier == .frozen {
-            return "雷達地圖：效能守衛凍結產圖（警告優先）"
-        }
-        let thermal = ProcessInfo.processInfo.thermalState
-        if thermal == .serious || thermal == .critical {
-            return "雷達地圖：裝置過熱，暫停產圖"
         }
         if displayImage() == nil {
             return snapshotter != nil

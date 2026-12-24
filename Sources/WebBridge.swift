@@ -2577,8 +2577,8 @@ struct WebUIView: UIViewRepresentable {
             // （webPayload 含障礙 DTO/多邊形/cloud snapshot 上鎖）。
             // 同 MainActor 同步執行、無 await，判定值與 payload 同源。
             let now = nowUptime()
-            // 地圖圖獨立 eval：eval slot 空且非報警才送，
-            // 不擋 danger 快照（danger cap 2 保留格）。
+            // 地圖圖獨立 eval：eval slot 空才送（v1.79
+            // 報警不擋地圖；danger cap 2 保留格不擋）。
             maybeSendMapImage()
             let force = force || pendingPushForce
             let danger = engine.state.level == .danger
@@ -2757,10 +2757,6 @@ struct WebUIView: UIViewRepresentable {
             payload.versionText = AppVersionDisplay.combinedText(
                 uiVersion: paintConfirmedGeneration == loadGeneration
                     ? loadedVersion : nil)
-            // 地圖效能守衛量測回饋（只犧牲地圖，不進警告）。
-            engine.mapOverlay.noteDisplayMetrics(
-                hz: payload.displayHz, ackP95Ms: payload.ackP95Ms,
-                cloudAgeMs: payload.cloudAgeMs)
             dispatchTimes[seq] = ackNow
             if dispatchTimes.count > 60 {
                 dispatchTimes = dispatchTimes.filter { $0.key > seq - 60 }
@@ -2856,7 +2852,7 @@ struct WebUIView: UIViewRepresentable {
 
         /// 地圖圖獨立 eval 傳輸（不塞 30Hz payload）：
         /// JPEG base64 硬上限 150KB（JS 端再驗），報警中
-        /// （caution/danger）延後，eval slot 空才送不擋
+        /// 照送（v1.79），eval slot 空才送不擋
         /// 警告快照。失敗清 pending seq 強制重產、保留舊
         /// 圖，不把地圖失敗升級成 bridge 死亡；連續失敗
         /// 3 次停送（舊 UI 無 setMapImage 時不空轉產圖，
@@ -2865,8 +2861,6 @@ struct WebUIView: UIViewRepresentable {
             guard jsReady, let webView, !mapSendDisabled,
                   evalPending.isEmpty,
                   UIApplication.shared.applicationState != .background,
-                  engine.state.level != .caution,
-                  engine.state.level != .danger,
                   let image = engine.mapOverlay.imageToSend(
                       lastSentSeq: lastSentMapSeq,
                       resendCurrent: mapResendNeeded),

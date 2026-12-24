@@ -60,7 +60,7 @@ def good_plist(**overrides):
         "CFBundlePackageType": "APPL",
         "CFBundleInfoDictionaryVersion": "6.0",
         "CFBundleDisplayName": "走路別撞牆",
-        "PedestrianIPAVersion": "1.78",
+        "PedestrianIPAVersion": "1.79",
         "CFBundleVersion": "12301",
         "CFBundleShortVersionString": "0.1.0",
         "MinimumOSVersion": "18.0",

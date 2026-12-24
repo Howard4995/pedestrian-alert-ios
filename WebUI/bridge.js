@@ -520,12 +520,11 @@
      座標/heading 不進 JS：payload 只帶雷達座標四角。
      雙紋理 ping-pong 單 pass crossfade 300ms，避免
      alpha 凹陷；紋理 640x640 上傳，記憶體只留
-     current+pending。報警中延後 decode/換圖。 */
+     current+pending。 */
   var mapTex = { cur: null, prev: null, curSeq: 0, prevSeq: 0,
                  fadeStart: 0, canvas: null, pendingCanvas: null,
-                 pendingSeq: 0, deferred: null,
+                 pendingSeq: 0,
                  shownSeq: 0, shownCorners: null, failedSeq: 0 };
-  var mapAlarmUntil = 0;
   function mapFieldsValid(p) {
     var c = p.mapCorners;
     return isNum(p.mapSeq) && p.mapSeq > 0 &&
@@ -540,8 +539,8 @@
   function mapAlphaBase(p, hasRing) {
     /* GPS accuracy 分級 alpha（上限 0.45，不隱藏）：
        <=5m 0.45、5-10 0.36、10-15 0.26、15-25 0.16、
-       >25 0.10；圖齡再乘係數，危險 x0.45 且上限 0.15，
-       未知區（無 ring）上限 0.28，效能凍結上限 0.12。 */
+       >25 0.10；圖齡再乘係數，未知區（無 ring）上限
+       0.28。報警不壓 alpha（v1.79）。 */
     var acc = isNum(p.mapAccuracyM) ? p.mapAccuracyM : 99;
     var a = acc <= 5 ? 0.45 : acc <= 10 ? 0.36 :
       acc <= 15 ? 0.26 : acc <= 25 ? 0.16 : 0.10;
@@ -550,10 +549,6 @@
     else if (ageMs > 15000)
       a *= 1 - 0.4 * Math.min(1, (ageMs - 15000) / 15000);
     if (!hasRing) a = Math.min(a, 0.28);
-    if (p.level === "danger") a = Math.min(a * 0.45, 0.15);
-    else if (p.level === "caution") a = Math.min(a * 0.75, 0.15);
-    if (isNum(p.displayHz) && p.displayHz > 0 &&
-        p.displayHz < 26) a = Math.min(a, 0.12);
     return a;
   }
   function setMapImage(seq, b64) {
@@ -564,18 +559,12 @@
       return;
     if (typeof b64 !== "string" || b64.length > 204800 ||
         !/^[A-Za-z0-9+/=]+$/.test(b64)) return;
-    if (seq <= Math.max(mapTex.curSeq, mapTex.pendingSeq,
-        mapTex.deferred ? mapTex.deferred.seq : 0))
+    if (seq <= Math.max(mapTex.curSeq, mapTex.pendingSeq))
       return;
-    if (performance.now() < mapAlarmUntil) {
-      mapTex.deferred = { seq: seq, b64: b64 };
-      return;
-    }
     var img = new Image();
     img.onload = function () {
       /* 競態：onload 遲到時若已有更新 seq，不覆蓋。 */
-      if (seq <= Math.max(mapTex.curSeq, mapTex.pendingSeq,
-          mapTex.deferred ? mapTex.deferred.seq : 0))
+      if (seq <= Math.max(mapTex.curSeq, mapTex.pendingSeq))
         return;
       if (!img.naturalWidth || img.naturalWidth > 2048 ||
           !img.naturalHeight || img.naturalHeight > 2048) {
@@ -592,15 +581,13 @@
       } catch (e) { mapTex.failedSeq = seq; }
     };
     img.onerror = function () {
-      /* 載入失敗（如 rule list/CSP 擋下）：清 pending/
-         deferred 誠實標示，不假裝顯示中；原生圖齡/
+      /* 載入失敗（如 rule list/CSP 擋下）：清 pending
+         誠實標示，不假裝顯示中；原生圖齡/
          位移觸發重產後新 seq 可再試。 */
       if (mapTex.pendingSeq === seq) {
         mapTex.pendingCanvas = null;
         mapTex.pendingSeq = 0;
       }
-      if (mapTex.deferred && mapTex.deferred.seq === seq)
-        mapTex.deferred = null;
       mapTex.failedSeq = seq;
     };
     img.src = "data:image/jpeg;base64," + b64;
@@ -990,8 +977,7 @@
       mapDrawSeq = p.mapSeq;
     } else if (mapFieldsValid(p) && glMapProg) {
       if (mapTex.curSeq === p.mapSeq ||
-          (mapTex.pendingSeq === p.mapSeq &&
-           performance.now() >= mapAlarmUntil)) {
+          mapTex.pendingSeq === p.mapSeq) {
         mapDrawCorners = p.mapCorners;
         mapDrawSeq = p.mapSeq;
       } else if (mapTex.shownCorners &&
@@ -1375,13 +1361,11 @@
     /* 地圖 quad（y=0.008，depthTest 開、depthWrite 關）：
        四角 NW/NE/SE/SW 雷達座標，UV (0,0)/(1,0)/(1,1)/
        (0,1)，FLIP_Y=false。pending 圖在 payload seq
-       對上且非報警時上傳換圖，雙紋理 crossfade 300ms
-       （displayHz 26-28.5 取消 crossfade）。 */
+       對上時上傳換圖，雙紋理 crossfade 300ms。 */
     if (mapActive && glMapProg) {
       var nowMs = performance.now();
       if (mapTex.pendingCanvas &&
-          mapTex.pendingSeq === p.mapSeq &&
-          nowMs >= mapAlarmUntil) {
+          mapTex.pendingSeq === p.mapSeq) {
         var uploadTex = function (canvas) {
           var tex = gl.createTexture();
           gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -1408,9 +1392,7 @@
         mapTex.fadeStart = nowMs;
       }
       if (mapTex.cur && mapTex.curSeq === mapDrawSeq) {
-        var degraded = isNum(p.displayHz) &&
-          p.displayHz >= 26 && p.displayHz < 28.5;
-        var fade = (!mapTex.prev || degraded) ? 1 :
+        var fade = !mapTex.prev ? 1 :
           Math.min(1, (nowMs - mapTex.fadeStart) / 300);
         var mc = mapDrawCorners;
         var mv = [];
@@ -1672,15 +1654,6 @@
   }
   function drawBev(p) {
     lastBevDrawAt = performance.now();
-    /* 地圖報警守衛共用入口（3D/2D fallback 同）：caution/
-       danger 期間及結束後 1s 延後 decode/換圖。 */
-    if (p.level === "caution" || p.level === "danger")
-      mapAlarmUntil = performance.now() + 1000;
-    if (mapTex.deferred &&
-        performance.now() >= mapAlarmUntil) {
-      var def = mapTex.deferred; mapTex.deferred = null;
-      setMapImage(def.seq, def.b64);
-    }
     if (p.metalRadar) {
       try { drawBev3D(p, true); } catch (e) { drawBev2D(p); }
       return;
@@ -1724,8 +1697,7 @@
     var mapShowing2D = false;
     if (mapFieldsValid(p)) {
       if (mapTex.pendingCanvas &&
-          mapTex.pendingSeq === p.mapSeq &&
-          performance.now() >= mapAlarmUntil) {
+          mapTex.pendingSeq === p.mapSeq) {
         mapTex.canvas = mapTex.pendingCanvas;
         mapTex.curSeq = mapTex.pendingSeq;
         mapTex.pendingCanvas = null;

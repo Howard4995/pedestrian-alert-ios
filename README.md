@@ -54,7 +54,7 @@ pedestrian-native/
 ├── Models/                    內建 CoreML 模型（隨 repo 提交、CI 逐檔驗雜湊）
 ├── ci/                        模型轉換/驗證腳本、icon、privacy manifest、佔位 ExportOptions
 ├── hotupdate/                 熱更新打包工具 + 發版/金鑰文件（已接通本機、未部署，見下）
-├── hotupdate-dist/            熱更新通道（已部署公開 dist repo）：根 manifest.json + 三檔，packs/2026.12.20-37/ 為目前 dist 存檔；三檔與現行 WebUI（2026.12.23-58）未同步，待以 minShell 0.1.2 repack/re-sign
+├── hotupdate-dist/            熱更新通道（已部署公開 dist repo）：根 manifest.json + 三檔，packs/2026.12.20-37/ 為目前 dist 存檔；三檔與現行 WebUI（2026.12.24-59）未同步，待以 minShell 0.1.2 repack/re-sign
 ├── App/
 │   ├── PedestrianApp.swift    @main 入口
 │   ├── ContentView.swift      WKWebView 宿主 + 載入失敗原生備援
@@ -64,7 +64,7 @@ pedestrian-native/
 │   ├── index.html             狀態帶 / BEV / 巨字 / 三按鈕 / 設定 sheet（CSP 鎖遠端）
 │   ├── style.css              原型 CSS 原樣
 │   ├── bridge.js              只顯示 WarningState 快照、回傳按鈕/設定事件，無警告邏輯
-│   └── version.json           bundle 版號標記 2026.12.23-58（dash 格式、seq≥1；dist 2026.12.20-37 未同步、不勝出 bundled）
+│   └── version.json           bundle 版號標記 2026.12.24-59（dash 格式、seq≥1；dist 2026.12.20-37 未同步、不勝出 bundled）
 └── Sources/
     ├── CameraSession.swift    AVCaptureSession（1280×720）+ 影格輸出；PiP 開啟且支援多工相機時背景續跑，否則切背景停相機降級暫停
     ├── PiPController.swift    PiP 視訊預覽浮窗+警告橫幅（編入正式 build，運行時開關預設關；收起即暫停偵測）
@@ -108,7 +108,7 @@ pedestrian-native/
   退 bundled。App 呼叫端已接線（啟動試啟動檢查、偵測閘門、
   停止後切槽、UI ready 後健康確認與專屬文案，見
   `hotupdate/README.md` §5.9），但未部署、試啟動接線未真機驗證。
-  內建版標記 `WebUI/version.json` = `2026.12.23-58`
+  內建版標記 `WebUI/version.json` = `2026.12.24-59`
   （dash 格式、seq≥1），目前 dist `2026.12.20-37`
   （`parameters {}`、minShell 0.1.1）三檔與現行 WebUI
   未同步、不勝出 bundled，待以新版號＋minShell 0.1.2

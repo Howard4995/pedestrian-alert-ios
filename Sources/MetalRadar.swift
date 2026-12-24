@@ -326,7 +326,7 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
             let fade = mapPrevTex == nil ? Float(1) : Float(min(
                 1, (now - mapFadeStart) / 0.3))
             uniforms.params = SIMD4(
-                mapAlpha(fields: mapFields, engine: engine,
+                mapAlpha(fields: mapFields,
                          hasRing: ring != nil),
                 0.3, fade, Float(min(ring?.count ?? 0, 80)))
             ok = drawMap(encoder, corners: corners,
@@ -558,12 +558,11 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
 
     /// 地圖 alpha（鏡像 bridge.js mapAlphaBase）：GPS
     /// accuracy 分級、圖齡衰減、未知區（無 ring）上限
-    /// 0.28、danger 上限 0.15、caution ×0.75、效能凍結
-    /// 上限 0.12（原生 perfTier，原生 Fields.perfFrozen）。
+    /// 0.28。報警不壓 alpha（v1.79 Howard 不要守衛設計）。
     /// ring 內/外逐 fragment 的 0.28 上限在 map shader。
     private func mapAlpha(
         fields: MapOverlayController.Fields,
-        engine: WarningEngine, hasRing: Bool
+        hasRing: Bool
     ) -> Float {
         let acc = fields.accuracyM ?? 99
         var a: Double = acc <= 5 ? 0.45 : acc <= 10 ? 0.36
@@ -574,12 +573,6 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
             a *= 1 - 0.4 * min(1, (ageMs - 15000) / 15000)
         }
         if !hasRing { a = min(a, 0.28) }
-        switch engine.state.level {
-        case .danger: a = min(a * 0.45, 0.15)
-        case .caution: a = min(a * 0.75, 0.15)
-        default: break
-        }
-        if fields.perfFrozen { a = min(a, 0.12) }
         return Float(a)
     }
 
