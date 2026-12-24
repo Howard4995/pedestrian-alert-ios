@@ -2361,6 +2361,8 @@ struct ContentView: View {
     /// 未偵測時原生狀態條的「診斷 log」sheet（介面正常時
     /// 亦可開，不必等備援/遮罩畫面才看得到 log）。
     @State private var diagSheetOpen = false
+    /// 步行導航搜尋 sheet（原生層，目的地不儲存）。
+    @State private var navSheetOpen = false
     /// 回前景宣讀用：記住最近非 idle phase（active/failed/
     /// dismissed），PedestrianApp 可能先於本檔收窗把 phase
     /// 洗回 idle，宣讀仍能講浮窗結果。
@@ -2468,6 +2470,17 @@ struct ContentView: View {
                 // 備援/遮罩蓋住時，VoiceOver 不可再讀到下層可能過期
                 // 的網頁狀態（視覺遮住但輔助科技仍宣讀綠色同樣是假安全）。
                 .accessibilityHidden(webUILoadFailed || sceneCoverVisible)
+            // 步行導航原生層：入口 pill（右下，控制列上方）
+            // 或導航膠囊（箭頭/距轉彎/指令/剩餘/結束一鍵）。
+            // 不遮頂部警告橫幅與底部停止鈕；備援/遮罩時
+            // 不顯示（下層已蓋，導航語音仍受警告優先閘）。
+            if !webUILoadFailed, !sceneCoverVisible,
+               scenePhase == .active {
+                NavigationOverlayView(
+                    manager: engine.navigation,
+                    sheetStopVisible: showSheetStopPill,
+                    onOpenSearch: { navSheetOpen = true })
+            }
             if showSheetStopPill {
                 sheetStopPill
             }
@@ -2522,6 +2535,14 @@ struct ContentView: View {
                         || scenePhase != .active)
         .sheet(isPresented: $pipSheetOpen) {
             pipControlSheet
+        }
+        .sheet(isPresented: $navSheetOpen,
+               onDismiss: {
+                   engine.navigation.endSearchSession()
+               }) {
+            NavigationSearchSheet(
+                manager: engine.navigation,
+                isPresented: $navSheetOpen)
         }
         .sheet(isPresented: $diagSheetOpen) {
             // 既有診斷面板（死因/ready/ack/log/複製/分享）
@@ -4244,5 +4265,301 @@ private struct PiPAnchorHost: UIViewRepresentable {
             .scaledFont(for: .systemFont(ofSize: 12, weight: .bold))
         label.adjustsFontSizeToFitWidth = true
         label.minimumScaleFactor = 0.75
+    }
+}
+
+// MARK: - 步行導航原生 UI（v1.83，只提示不判別障礙）
+
+/// 導航入口 pill / 導航膠囊：控制列上方，不遮頂部
+/// 警告橫幅與底部停止鈕。結束一鍵可達；語音開關在
+/// 膠囊與搜尋 sheet 皆可切。目的地不儲存。
+@MainActor
+private struct NavigationOverlayView: View {
+    @ObservedObject var manager: NavigationManager
+    var sheetStopVisible: Bool
+    var onOpenSearch: () -> Void
+
+    var body: some View {
+        VStack {
+            Spacer()
+            if manager.isActive {
+                capsule
+            } else {
+                HStack {
+                    Spacer()
+                    Button(action: onOpenSearch) {
+                        HStack(spacing: 6) {
+                            Image(systemName:
+                                "location.north.line.fill")
+                            Text(entryText)
+                                .font(.system(size: 16,
+                                              weight: .semibold))
+                        }
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 48)
+                    }
+                    .foregroundStyle(PedNativeTheme.ink)
+                    .pedNativeCapsule(
+                        fill: PedNativeTheme.glassOverWeb)
+                    .accessibilityLabel("步行導航，開啟搜尋目的地")
+                    .accessibilityHint(
+                        "請先停下再操作；導航只提示方向，"
+                        + "障礙警告永遠優先")
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, sheetStopVisible ? 196 : 132)
+    }
+
+    private var entryText: String {
+        if case .failed = manager.state {
+            return "導航失敗 · 重試"
+        }
+        return "導航"
+    }
+
+    private var capsule: some View {
+        HStack(spacing: 12) {
+            Text(manager.arrowText)
+                .font(.system(size: 34, weight: .bold))
+                .foregroundStyle(PedNativeTheme.ink)
+                .frame(minWidth: 44)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(headlineText)
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(PedNativeTheme.ink)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(detailText)
+                    .font(.footnote)
+                    .foregroundStyle(PedNativeTheme.ink2)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            VStack(spacing: 6) {
+                Button {
+                    manager.voiceEnabled.toggle()
+                } label: {
+                    Image(systemName: manager.voiceEnabled
+                          ? "speaker.wave.2.fill"
+                          : "speaker.slash.fill")
+                        .frame(minWidth: 44, minHeight: 36)
+                }
+                .foregroundStyle(PedNativeTheme.ink)
+                .accessibilityLabel(manager.voiceEnabled
+                    ? "導航語音開，點按關閉"
+                    : "導航語音關，點按開啟")
+                Button {
+                    manager.endNavigation()
+                } label: {
+                    Text("結束")
+                        .font(.system(size: 16, weight: .semibold))
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 40)
+                }
+                .foregroundStyle(.white)
+                .pedNativeCapsule(fill: PedNativeTheme.danger)
+                .accessibilityLabel("結束導航")
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .pedNativeGlass(radius: 24, overWeb: true)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(
+            "步行導航，\(headlineText)，\(detailText)")
+    }
+
+    private var headlineText: String {
+        switch manager.state {
+        case .routing:
+            return manager.destinationName.isEmpty
+                ? "規劃步行路線中…"
+                : "規劃到\(manager.destinationName)的路線中…"
+        case .arrived:
+            return manager.instructionText
+        default:
+            if let dist = manager.distanceToTurnM {
+                return "\(NavigationManager.distanceText(dist))"
+                    + " · \(manager.instructionText)"
+            }
+            return manager.instructionText
+        }
+    }
+
+    private var detailText: String {
+        var parts: [String] = []
+        if !manager.destinationName.isEmpty,
+           manager.state == .navigating {
+            parts.append("往\(manager.destinationName)")
+        }
+        if !manager.remainingText.isEmpty {
+            parts.append(manager.remainingText)
+        }
+        if !manager.statusText.isEmpty {
+            parts.append(manager.statusText)
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// 搜尋 sheet：輸入＋建議＋開始。開啟即請求定位
+/// （使用者手勢）；選建議或按搜尋開始即規劃，成功
+/// 自動收 sheet 露出膠囊。目的地不儲存。
+@MainActor
+private struct NavigationSearchSheet: View {
+    @ObservedObject var manager: NavigationManager
+    @Binding var isPresented: Bool
+    @State private var query = ""
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("請先停下再操作。導航只提示方向，"
+                         + "不判別障礙；障礙警告聲震永遠優先，"
+                         + "警告中導航語音會被丟棄不補播。")
+                        .font(.footnote)
+                        .foregroundStyle(PedNativeTheme.ink2)
+                        .fixedSize(horizontal: false,
+                                   vertical: true)
+                    TextField("目的地（地點或地址）",
+                              text: $query)
+                        .font(.system(size: 17))
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 50)
+                        .background(PedNativeTheme.well)
+                        .clipShape(RoundedRectangle(
+                            cornerRadius: 14,
+                            style: .continuous))
+                        .submitLabel(.search)
+                        .onSubmit {
+                            manager.searchAndStart(query: query)
+                        }
+                        .onChange(of: query) { _, newValue in
+                            manager.updateQuery(newValue)
+                        }
+                        .accessibilityLabel("目的地搜尋欄")
+                    if manager.state == .routing
+                        || manager.state == .searching
+                            && !manager.statusText.isEmpty {
+                        Text(manager.statusText)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(PedNativeTheme.amber)
+                            .fixedSize(horizontal: false,
+                                       vertical: true)
+                    }
+                    if case .failed(let message) = manager.state {
+                        Text(message)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(PedNativeTheme.danger)
+                            .fixedSize(horizontal: false,
+                                       vertical: true)
+                    }
+                    ForEach(manager.suggestions) { suggestion in
+                        Button {
+                            manager.selectSuggestion(
+                                id: suggestion.id)
+                        } label: {
+                            VStack(alignment: .leading,
+                                   spacing: 2) {
+                                Text(suggestion.title)
+                                    .font(.system(size: 17,
+                                                  weight: .semibold))
+                                    .foregroundStyle(
+                                        PedNativeTheme.ink)
+                                    .multilineTextAlignment(
+                                        .leading)
+                                if !suggestion.subtitle.isEmpty {
+                                    Text(suggestion.subtitle)
+                                        .font(.footnote)
+                                        .foregroundStyle(
+                                            PedNativeTheme.ink2)
+                                        .multilineTextAlignment(
+                                            .leading)
+                                }
+                            }
+                            .frame(maxWidth: .infinity,
+                                   minHeight: 48,
+                                   alignment: .leading)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 6)
+                        }
+                        .background(PedNativeTheme.well)
+                        .clipShape(RoundedRectangle(
+                            cornerRadius: 14,
+                            style: .continuous))
+                        .accessibilityLabel(
+                            "導航到\(suggestion.title)，"
+                            + suggestion.subtitle)
+                    }
+                    Button {
+                        manager.searchAndStart(query: query)
+                    } label: {
+                        Text("搜尋並開始導航")
+                            .font(.system(size: 17,
+                                          weight: .semibold))
+                            .frame(maxWidth: .infinity,
+                                   minHeight: 50)
+                    }
+                    .foregroundStyle(PedNativeTheme.ink)
+                    .pedNativeCapsule(fill: PedNativeTheme.glow)
+                    .disabled(query.trimmingCharacters(
+                        in: .whitespacesAndNewlines).isEmpty)
+                    Toggle(isOn: Binding(
+                        get: { manager.voiceEnabled },
+                        set: { manager.voiceEnabled = $0 })) {
+                        Text("語音轉彎提示")
+                            .font(.headline)
+                            .foregroundStyle(PedNativeTheme.ink)
+                    }
+                    .tint(PedNativeTheme.amber)
+                    .frame(minHeight: 44)
+                    if manager.isActive {
+                        Button {
+                            manager.endNavigation()
+                            isPresented = false
+                        } label: {
+                            Text("結束導航")
+                                .font(.headline)
+                                .frame(maxWidth: .infinity,
+                                       minHeight: 50)
+                        }
+                        .foregroundStyle(.white)
+                        .pedNativeCapsule(
+                            fill: PedNativeTheme.danger)
+                    }
+                    Text("目的地與路線只留記憶體，不儲存、"
+                         + "不進警告決策；搜尋與路線請求會"
+                         + "送給 Apple。結束導航即清除。")
+                        .font(.footnote)
+                        .foregroundStyle(PedNativeTheme.ink2)
+                        .fixedSize(horizontal: false,
+                                   vertical: true)
+                }
+                .padding(20)
+            }
+            .background { PedNativeAtmosphere() }
+            .navigationTitle("步行導航")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { isPresented = false }
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .preferredColorScheme(.light)
+        .tint(PedNativeTheme.amber)
+        .onAppear { manager.beginSearchSession() }
+        .onChange(of: manager.state) { _, newState in
+            if newState == .navigating {
+                isPresented = false
+            }
+        }
     }
 }

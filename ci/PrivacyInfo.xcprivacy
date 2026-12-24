@@ -5,7 +5,9 @@
   內容須與程式實際行為一致，改行為先改這裡：
   - 不追蹤；精確位置僅在使用者開啟雷達地圖（預設關）時
     傳給 Apple 載入地圖圖磚、把地圖貼雷達顯示，只顯示
-    不判別、不儲存軌跡（見 NSLocationWhenInUseUsageDescription）；
+    不判別、不儲存軌跡；使用者使用步行導航時位置與搜尋
+    字詞傳給 Apple 搜尋/規劃路線，目的地與路線只留
+    記憶體不儲存（見 NSLocationWhenInUseUsageDescription）；
     影像只在本機處理、不上傳（見 NSCameraUsageDescription）。
   - Required-reason API 兩類，皆為程式現行實際使用：
     * UserDefaults（WarningEngine 設定、HotUpdate A/B 槽指標）→ CA92.1

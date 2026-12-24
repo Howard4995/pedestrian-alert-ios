@@ -653,6 +653,10 @@ final class WarningEngine: ObservableObject {
     /// Apple 地圖貼雷達（顯示 only，絕不進警告/綠燈/方向
     /// 決策）：與自動步速共用 LocationHub，開關預設關。
     let mapOverlay: MapOverlayController
+    /// 步行導航（v1.83，只提示不判別）：與地圖/步速共用
+    /// LocationHub；警告邏輯零改，導航語音播前查本引擎
+    /// 警告等級（caution/danger 中丟棄不補播）。
+    let navigation: NavigationManager
     @Published var radarMapEnabled: Bool = false {
         didSet {
             UserDefaults.standard.set(radarMapEnabled,
@@ -2003,6 +2007,7 @@ final class WarningEngine: ObservableObject {
         locationHub = hub
         speedFusion = SpeedFusionProvider(hub: hub)
         mapOverlay = MapOverlayController(hub: hub)
+        navigation = NavigationManager(hub: hub)
         let d = UserDefaults.standard
         // init 賦值不觸發 didSet，載入值在此驗證（P1-17）。
         phoneHeightM = Self.sanitizedSetting(
@@ -2165,6 +2170,11 @@ final class WarningEngine: ObservableObject {
         }
         // 截圖：系統截圖 UI 會使 App inactive，延長寬限，
         // 不因截圖停偵測（真背景仍立即 suspend）。
+        // 導航語音警告優先閘：caution/danger 中丟棄不補播。
+        navigation.warningActiveProvider = { [weak self] in
+            guard let self else { return true }
+            return self.state.level >= .caution
+        }
         _ = center.addObserver(
             forName: UIApplication.userDidTakeScreenshotNotification,
             object: nil, queue: .main) { [weak self] _ in

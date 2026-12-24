@@ -3,9 +3,9 @@ import CoreLocation
 
 /// 共用定位中樞（v1.78）：自動步速與雷達地圖共用同一個
 /// CLLocationManager，避免兩個 manager 各自請求授權/搶
-/// heading。consumer 以 refcount 概念登記（speed/map 各
+/// heading。consumer 以 refcount 概念登記（speed/map/navigation 各
 /// 一個布林），任一 consumer 需要才啟動定位更新，全部
-/// 停止才停；heading 只在地圖 consumer 啟用時更新。
+/// 停止才停；heading 在地圖/導航 consumer 啟用時更新。
 ///
 /// 授權邊界：requestAuthorizationIfNeeded 只准由使用者
 /// 開關手勢呼叫（WarningEngine 的 autoSpeedEnabled /
@@ -18,11 +18,13 @@ final class LocationHub: NSObject, CLLocationManagerDelegate {
     enum Consumer {
         case speed
         case map
+        case navigation
     }
 
     private var locationManager: CLLocationManager?
     private var speedActive = false
     private var mapActive = false
+    private var navigationActive = false
 
     private var locationObservers: [(CLLocation) -> Void] = []
     private var headingObservers:
@@ -77,6 +79,7 @@ final class LocationHub: NSObject, CLLocationManagerDelegate {
         switch consumer {
         case .speed: speedActive = true
         case .map: mapActive = true
+        case .navigation: navigationActive = true
         }
         updateManagerState()
     }
@@ -85,6 +88,7 @@ final class LocationHub: NSObject, CLLocationManagerDelegate {
         switch consumer {
         case .speed: speedActive = false
         case .map: mapActive = false
+        case .navigation: navigationActive = false
         }
         updateManagerState()
     }
@@ -105,7 +109,7 @@ final class LocationHub: NSObject, CLLocationManagerDelegate {
     }
 
     private func updateManagerState() {
-        guard speedActive || mapActive else {
+        guard speedActive || mapActive || navigationActive else {
             locationManager?.stopUpdatingLocation()
             locationManager?.stopUpdatingHeading()
             return
@@ -113,7 +117,7 @@ final class LocationHub: NSObject, CLLocationManagerDelegate {
         let manager = ensureManager()
         if isAuthorized {
             manager.startUpdatingLocation()
-            if mapActive, CLLocationManager.headingAvailable() {
+            if mapActive || navigationActive, CLLocationManager.headingAvailable() {
                 manager.startUpdatingHeading()
             } else {
                 manager.stopUpdatingHeading()
@@ -137,7 +141,7 @@ final class LocationHub: NSObject, CLLocationManagerDelegate {
     ) {
         guard let loc = locations.last else { return }
         Task { @MainActor [weak self] in
-            guard let self, self.speedActive || self.mapActive
+            guard let self, self.speedActive || self.mapActive || self.navigationActive
             else { return }
             for observer in self.locationObservers { observer(loc) }
         }
@@ -150,7 +154,7 @@ final class LocationHub: NSObject, CLLocationManagerDelegate {
         let trueHeading = newHeading.trueHeading
         let accuracy = newHeading.headingAccuracy
         Task { @MainActor [weak self] in
-            guard let self, self.mapActive else { return }
+            guard let self, self.mapActive || self.navigationActive else { return }
             for observer in self.headingObservers {
                 observer(trueHeading, accuracy)
             }
