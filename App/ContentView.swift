@@ -2491,9 +2491,17 @@ struct ContentView: View {
             if sceneCoverVisible {
                 sceneCover
             }
-            // v1.85 Howard：綠色版本膠囊在這一頁（偵測頁）
-            // 刪除不顯示；版本仍在設定/診斷頁與未偵測
-            // 狀態條 versionIdentityText。
+            // 頂部版本號原生 overlay 中央膠囊：左 PiP pill、
+            // 右 fps+預覽不動；設定 sheet 開啟時隱藏，橫向
+            // 只顯示單行 IPA 版號。備援/遮罩時仍顯示供辨認
+            // 版號，不攔觸控。
+            // v1.86 Howard：綠色版本膠囊只在偵測中那一頁
+            // 刪除不顯示（engine.isRunning 為偵測中）；
+            // 未偵測主頁恢復顯示，其餘條件同 v1.84。
+            if !engine.isRunning, !engine.webSettingsOpen,
+               !pipSheetOpen, !diagSheetOpen {
+                topVersionCapsule
+            }
             if showPiPRunningPill {
                 pipRunningPill
             }
