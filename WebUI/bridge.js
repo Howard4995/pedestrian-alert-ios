@@ -619,20 +619,18 @@
       isNum(p.mapSpanM) && p.mapSpanM >= 5 && p.mapSpanM <= 60;
   }
   function mapAlphaBase(p, hasRing) {
-    /* GPS accuracy 分級 alpha（v1.81 上調：舊分級
-       ±14m=0.26，muted 地圖與地面同色系實機看不到；
-       改 standard 地圖＋上調，仍隨精度單調下降）：
-       <=5m 0.75、5-10 0.65、10-15 0.55、15-25 0.42、
-       >25 0.30；圖齡再乘係數，未知區（無 ring）上限
-       0.40。報警不壓 alpha（v1.79）。 */
+    /* GPS accuracy 分級 alpha（v1.82 Howard：太淡，
+       前面確實有路）：地圖近乎不透明當地面，精度只
+       小幅分級＋文字標示，不再用淡化表不確定：
+       <=5m 0.97、5-10 0.95、10-15 0.93、15-25 0.88、
+       >25 0.82；未知區（無 ring）上限 0.88。
+       報警不壓 alpha（v1.79）。 */
     var acc = isNum(p.mapAccuracyM) ? p.mapAccuracyM : 99;
-    var a = acc <= 5 ? 0.75 : acc <= 10 ? 0.65 :
-      acc <= 15 ? 0.55 : acc <= 25 ? 0.42 : 0.30;
+    var a = acc <= 5 ? 0.97 : acc <= 10 ? 0.95 :
+      acc <= 15 ? 0.93 : acc <= 25 ? 0.88 : 0.82;
     var ageMs = isNum(p.mapAgeMs) ? p.mapAgeMs : 0;
-    if (ageMs > 30000) a *= 0.6;
-    else if (ageMs > 15000)
-      a *= 1 - 0.25 * Math.min(1, (ageMs - 15000) / 15000);
-    if (!hasRing) a = Math.min(a, 0.40);
+    if (ageMs > 30000) a *= 0.85;
+    if (!hasRing) a = Math.min(a, 0.88);
     return a;
   }
   function setMapImage(seq, b64) {
@@ -934,16 +932,14 @@
         "   float br=enc.g*16.0-8.0;" +
         "   inside=vWorld.x>bl&&vWorld.x<br;" +
         "  }" +
-        "  if(!inside) a=min(a,0.40);" +
+        "  if(!inside) a=min(a,0.88);" +
         " }" +
-        /* v1.81 衰減放寬＋不乘紋理 alpha（同 Metal） */
-        " if(abs(vWorld.x)<=uCorridorHalf) a*=0.75;" +
-        " a*=0.65+0.35*smoothstep(0.0,1.2,d);" +
-        " if(d>5.0) a*=mix(1.0,0.75," +
-        " clamp((d-5.0)/3.0,0.0,1.0));" +
+        /* v1.82 衰減全刪＋飽和增強＋不乘紋理 alpha */
         " a*=1.0-smoothstep(8.0,9.5,r);" +
-        " if(d<0.0) a*=0.6;" +
-        " gl_FragColor=vec4(c.rgb,a); }");
+        " float luma=dot(c.rgb,vec3(0.299,0.587,0.114));" +
+        " vec3 boosted=clamp(" +
+        " mix(vec3(luma),c.rgb,1.25),0.0,1.0);" +
+        " gl_FragColor=vec4(boosted,a); }");
       var mprog = gl.createProgram();
       gl.attachShader(mprog, mvs); gl.attachShader(mprog, mfs);
       gl.linkProgram(mprog);
@@ -1103,7 +1099,7 @@
     function rgba(hex, a) { var c = hexRGB(hex); return [c[0], c[1], c[2], a]; }
     /* 地面：淺色底大平面（未覆蓋區） */
     groundG.quad([-14,0,3],[14,0,3],[14,0,-rangeM-14],[-14,0,-rangeM-14],
-           rgba("#D6DADE", 1));
+           rgba(mapActive ? "#2D333F" : "#D6DADE", 1));
     /* 可見地面多邊形（原生幾何）亮區 */
     var nativeVis = nativeVisiblePolygon(p, rangeM);
     var vis = nativeVis && !nativeVis.invalid ? nativeVis :
@@ -1118,7 +1114,7 @@
       for (var i = 1; i + 1 < ring.length; i++)
         g.tri(c0, [ring[i][0],0.012,-ring[i][1]],
               [ring[i+1][0],0.012,-ring[i+1][1]],
-              rgba("#F4F6F8", mapActive ? 0.06 : 1));
+              rgba("#F4F6F8", mapActive ? 0.0 : 1));
       /* 近盲區 */
       if (vis.nearD > 0.3 && vis.left && vis.right)
         g.tri([0,0.02,0], [vis.left[0].lat,0.02,-vis.left[0].dist],
@@ -1139,7 +1135,7 @@
     /* 通道帶 */
     if (ring) g.quad([-corridorHalf,0.025,0],[corridorHalf,0.025,0],
       [corridorHalf,0.025,-coverM],[-corridorHalf,0.025,-coverM],
-      rgba("#9CC4E8", mapActive ? 0.35 : 0.55));
+      rgba("#9CC4E8", mapActive ? 0.25 : 0.55));
     /* 地面比例網格（v1.60）：0.5m 交替色帶 + 縱線每
        0.5m（x -2..2）+ 橫線每 0.5m，1m 主線加深。
        距離一眼可讀：數格子即公尺，不靠猜透視。 */
@@ -1149,7 +1145,7 @@
         g.quad([-2.5, 0.028, -bd], [2.5, 0.028, -bd],
                [2.5, 0.028, -Math.min(coverM, bd + 0.5)],
                [-2.5, 0.028, -Math.min(coverM, bd + 0.5)],
-               rgba("#C9D4DE", mapActive ? 0.15 : 0.35));
+               rgba("#C9D4DE", mapActive ? 0.0 : 0.35));
       }
       for (var gx = -2; gx <= 2.001; gx += 0.5) {
         var majorX = Math.abs(gx % 1) < 0.01;
@@ -1194,7 +1190,7 @@
           if (ring && pointInPolygon(mx, md, ring)) continue;
           hatchG.quad([hx,0.016,-hd],[hx+0.05,0.016,-hd],
             [hx+0.37,0.016,-hd-0.32],[hx+0.32,0.016,-hd-0.32],
-            rgba("#5A6B7A", 0.18));
+            rgba("#5A6B7A", 0.12));
         }
       }
       /* GPS 精度圈 1:1 半徑畫在原點周圍：超過 8m 部分
@@ -1642,9 +1638,11 @@
             "px 'PingFang TC',sans-serif";
           ctx.textAlign = "center";
           ctx.lineWidth = 3;
-          ctx.strokeStyle = "rgba(255,255,255,.9)";
+          ctx.strokeStyle = mapActive ?
+            "rgba(20,26,34,.9)" : "rgba(255,255,255,.9)";
           ctx.strokeText(d + "m", pt[0], pt[1]);
-          ctx.fillStyle = "rgba(35,48,62,.98)";
+          ctx.fillStyle = mapActive ?
+            "rgba(242,245,248,.98)" : "rgba(35,48,62,.98)";
           ctx.fillText(d + "m", pt[0], pt[1]);
           ctx.textAlign = "left";
         });
@@ -1652,12 +1650,15 @@
       if (ring && vis.nearD > 0.3 && isNum(p.blindZoneM)) {
         var bp = project(0.55, 0, -Math.max(0.4, vis.nearD));
         if (bp) { ctx.font = "700 11.5px 'PingFang TC',sans-serif";
-          ctx.fillStyle = "rgba(124,85,20,.95)"; ctx.textAlign = "center";
+          ctx.fillStyle = mapActive ?
+            "rgba(255,196,86,.98)" : "rgba(124,85,20,.95)";
+          ctx.textAlign = "center";
           ctx.fillText("近盲區約 " + p.blindZoneM.toFixed(1) + "m",
                        bp[0], bp[1]); ctx.textAlign = "left"; }
       }
     } else {
-      ctx.fillStyle = "rgba(60,70,80,.95)";
+      ctx.fillStyle = mapActive ?
+        "rgba(242,245,248,.95)" : "rgba(60,70,80,.95)";
       ctx.font = "700 13px 'PingFang TC',sans-serif";
       ctx.textAlign = "center";
       ctx.fillText("未偵測 · 前方未知", w / 2, 24);
@@ -1668,18 +1669,18 @@
       if (!pt) return;
       ctx.textAlign = "center";
       if (o.dist == null) {
-        ctx.fillStyle = "#333"; ctx.font = "700 13px sans-serif";
+        ctx.fillStyle = mapActive ? "#F2F5F8" : "#333"; ctx.font = "700 13px sans-serif";
         ctx.fillText("距離未知", pt[0], pt[1] - 14);
       } else if (o.dist > rangeM) {
-        ctx.fillStyle = "#333"; ctx.font = "700 11px sans-serif";
+        ctx.fillStyle = mapActive ? "#F2F5F8" : "#333"; ctx.font = "700 11px sans-serif";
         ctx.fillText(">" + rangeM + "m ↑", pt[0], pt[1] - 14);
       }
       if (o.lat == null && o.dist != null) {
-        ctx.fillStyle = "#333"; ctx.font = "700 11px sans-serif";
+        ctx.fillStyle = mapActive ? "#F2F5F8" : "#333"; ctx.font = "700 11px sans-serif";
         ctx.fillText("左右未知", pt[0], pt[1] + 16);
       }
       if (o.depthUnknown) {
-        ctx.fillStyle = "#111113"; ctx.font = "700 13px sans-serif";
+        ctx.fillStyle = mapActive ? "#F2F5F8" : "#111113"; ctx.font = "700 13px sans-serif";
         ctx.fillText("?", pt[0], pt[1] + 16);
       }
       ctx.textAlign = "left";
@@ -1704,7 +1705,8 @@
         var bPt = project(latW, 0.03, -Math.min(rangeM, 3.2));
         if (!aPt || !bPt) return;
         var att3 = sideWallAttitude(p);
-        ctx.strokeStyle = "rgba(43,94,140,.95)";
+        ctx.strokeStyle = mapActive ?
+          "rgba(147,197,253,.95)" : "rgba(43,94,140,.95)";
         ctx.lineWidth = 2;
         ctx.setLineDash(att3.dashed ? [6, 5] : []);
         ctx.beginPath(); ctx.moveTo(aPt[0], aPt[1]);
@@ -1714,7 +1716,8 @@
         if (midPt) {
           ctx.font = "700 11.5px 'PingFang TC',sans-serif";
           ctx.textAlign = cfg[1] < 0 ? "right" : "left";
-          ctx.fillStyle = "rgba(43,94,140,.98)";
+          ctx.fillStyle = mapActive ?
+            "rgba(147,197,253,.98)" : "rgba(43,94,140,.98)";
           ctx.fillText(cfg[2] + " " + sd.distanceM.toFixed(1) + "m 參考",
                        midPt[0] + (cfg[1] < 0 ? -4 : 4), midPt[1]);
           if (att3.note) {
@@ -1834,7 +1837,7 @@
       visPoly.slice(1).forEach(function (pt) { ctx.lineTo(pt[0], pt[1]); });
       ctx.closePath();
       ctx.fillStyle = mapShowing2D ?
-        "rgba(244,246,248,.06)" : "rgba(255,255,255,.55)";
+        "rgba(244,246,248,0)" : "rgba(255,255,255,.55)";
       ctx.fill();
       ctx.strokeStyle = "rgba(90,105,120,.85)"; ctx.lineWidth = 2;
       ctx.stroke();
@@ -2009,7 +2012,7 @@
         var a2 = clamp((o.bearing || 0) * Math.PI / 180, -1.05, 1.05);
         x = egoX + Math.sin(a2) * (R - 14); y = egoY - Math.cos(a2) * (R - 14);
         drawObstacle2D(x, y, o, isTarget);
-        ctx.fillStyle = "#333"; ctx.font = "700 15px sans-serif"; ctx.textAlign = "center";
+        ctx.fillStyle = mapActive ? "#F2F5F8" : "#333"; ctx.font = "700 15px sans-serif"; ctx.textAlign = "center";
         ctx.textBaseline = "middle"; ctx.fillText("距離未知", x, y + 28);
         ctx.textAlign = "left";
       } else if (o.dist > rangeM) {
@@ -2030,7 +2033,7 @@ drawObstacle2D(x, y, o, isTarget);
       }
       if (o.lat == null && o.dist != null) { ctx.fillStyle="#333"; ctx.font="700 11px sans-serif"; ctx.textAlign="center"; ctx.fillText("左右未知", x, Math.min(h-8,y+34)); ctx.textAlign="left"; }
       if (o.depthUnknown) {
-        ctx.fillStyle = "#111113";
+        ctx.fillStyle = mapActive ? "#F2F5F8" : "#111113";
         ctx.font = "700 13px sans-serif"; ctx.textAlign = "center";
         ctx.textBaseline = "middle"; ctx.fillText("?", x, y + 0.5);
         ctx.textAlign = "left";
@@ -2061,14 +2064,16 @@ drawObstacle2D(x, y, o, isTarget);
         if (!sd || !sd.hasWall || !isNum(sd.distanceM)) return;
         var xw = egoX + cfg[1] * clamp(sd.distanceM, 0.1, 3.4) * scale;
         var att2 = sideWallAttitude(p);
-        ctx.strokeStyle = "rgba(43,94,140,.95)"; ctx.lineWidth = 2;
+        ctx.strokeStyle = mapActive ?
+          "rgba(147,197,253,.95)" : "rgba(43,94,140,.95)"; ctx.lineWidth = 2;
         ctx.setLineDash(att2.dashed ? [6, 5] : []);
         ctx.beginPath(); ctx.moveTo(xw, egoY - 0.2 * scale);
         ctx.lineTo(xw, egoY - Math.min(rangeM, 3.2) * scale); ctx.stroke();
         ctx.setLineDash([]);
         ctx.font = "700 11.5px 'PingFang TC',sans-serif";
         ctx.textAlign = cfg[1] < 0 ? "right" : "left";
-        ctx.fillStyle = "rgba(43,94,140,.98)";
+        ctx.fillStyle = mapActive ?
+            "rgba(147,197,253,.98)" : "rgba(43,94,140,.98)";
         ctx.fillText(cfg[2] + " " + sd.distanceM.toFixed(1) + "m 參考",
                      xw + (cfg[1] < 0 ? -4 : 4), egoY - 1.6 * scale);
         if (att2.note) {

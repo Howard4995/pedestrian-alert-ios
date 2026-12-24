@@ -6,7 +6,8 @@ import UIKit
 /// Apple 地圖貼雷達（顯示 only，絕不進警告/綠燈/方向決策）：
 /// MKMapSnapshotter 北向俯視快照（20×20m、512pt×2=1024px、
 /// standard（v1.81：muted 與雷達地面同色系、alpha 下
-/// 不可見，Howard 實機回報）、POI 全關、鎖 light）→ JPEG
+/// 不可見，Howard 實機回報）、POI 全關、鎖 dark：
+/// Howard 2026-12-24 路面調成 Apple Maps 深灰色）→ JPEG
 /// 經獨立 eval 送 JS，WebGL 地面 quad 與點雲共用雷達 MVP
 /// （eye 3.6 / center -2.4 / fov 50，見 bridge.js）。
 /// GPS 中心點釘雷達原點 (0,0)，地圖 1 公尺＝雷達 1 公尺，
@@ -450,10 +451,13 @@ final class MapOverlayController {
         config.pointOfInterestFilter = .excludingAll
         options.preferredConfiguration = config
         // traitCollection 合併而非取代（保留 options 原有
-        // traits 如 displayScale），只鎖 light。
+        // traits 如 displayScale），鎖 dark（Howard：
+        // 路面調成 Apple Maps 地圖的深灰色；深色地圖
+        // 道路深灰、建築藍灰、路名淺字，與雷達淺灰底
+        // 對比最大）。
         options.traitCollection = UITraitCollection(traitsFrom: [
             options.traitCollection,
-            UITraitCollection(userInterfaceStyle: .light)])
+            UITraitCollection(userInterfaceStyle: .dark)])
         let snapshotter = MKMapSnapshotter(options: options)
         self.snapshotter = snapshotter
         let anchorCoord = fix.coordinate

@@ -335,7 +335,9 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
             width: Int(rectPx.z), height: Int(rectPx.w)))
 
         // 地面（不透明、寫深度）
-        var ok = drawColor(encoder, vertices: groundVertices(),
+        var ok = drawColor(
+            encoder,
+            vertices: groundVertices(mapActive: mapDrawn),
                            uniforms: &uniforms, depthWrite: true)
         // 地圖 quad（透明、不寫深度；未知區 alpha 上限
         // 在 shader 以 ring 距離 bin 邊界執行）
@@ -678,18 +680,15 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
         hasRing: Bool
     ) -> Float {
         let acc = fields.accuracyM ?? 99
-        // v1.81（Howard 實機看不到）：舊分級 ±14m=0.26，
-        // muted 地圖與地面同色系合成後只差 1–9 level。
-        // 上調並改 standard 地圖；仍隨精度單調下降，
-        // 不暗示精確對齊（GPS ±Xm 標示照舊）。
-        var a: Double = acc <= 5 ? 0.75 : acc <= 10 ? 0.65
-            : acc <= 15 ? 0.55 : acc <= 25 ? 0.42 : 0.30
+        // v1.82（Howard 實機：太淡，前面確實有路）：
+        // 地圖近乎不透明當地面，道路/路名要一眼可見；
+        // 精度只做小幅分級＋文字標示，不再用淡化表
+        // 不確定（淡化已被實機否決兩次）。
+        var a: Double = acc <= 5 ? 0.97 : acc <= 10 ? 0.95
+            : acc <= 15 ? 0.93 : acc <= 25 ? 0.88 : 0.82
         let ageMs = Double(fields.ageMs ?? 0)
-        if ageMs > 30000 { a *= 0.6 }
-        else if ageMs > 15000 {
-            a *= 1 - 0.25 * min(1, (ageMs - 15000) / 15000)
-        }
-        if !hasRing { a = min(a, 0.40) }
+        if ageMs > 30000 { a *= 0.85 }
+        if !hasRing { a = min(a, 0.88) }
         return Float(a)
     }
 
@@ -757,7 +756,7 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
         ring: [[Double]]?
     ) -> [ColorVertex] {
         var v: [ColorVertex] = []
-        let color = Self.hex(0x5A6B7A, 0.18)
+        let color = Self.hex(0x5A6B7A, 0.12)
         var hx = -9.0
         while hx <= 9 {
             var hd = -1.0
@@ -814,10 +813,14 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
 
     // MARK: - 幾何
 
-    private func groundVertices() -> [ColorVertex] {
+    private func groundVertices(mapActive: Bool)
+        -> [ColorVertex] {
         var v: [ColorVertex] = []
+        // 地圖 active 時地面底色同 Apple Maps 深色路面
+        // 深灰（Howard 2026-12-24），地圖邊緣外不跳色。
         quad(&v, [-14, 0, 3], [14, 0, 3], [14, 0, -22],
-             [-14, 0, -22], color: Self.hex(0xD6DADE, 1))
+             [-14, 0, -22],
+             color: Self.hex(mapActive ? 0x2D333F : 0xD6DADE, 1))
         return v
     }
 
@@ -845,7 +848,7 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
             // 可見亮區（fan 三角化，同 WebGL）
             let c0 = SIMD3(Float(ring[0][0]), 0.012,
                            Float(-ring[0][1]))
-            let bright = Self.hex(0xF4F6F8, mapActive ? 0.06 : 1)
+            let bright = Self.hex(0xF4F6F8, mapActive ? 0.0 : 1)
             for i in 1..<(ring.count - 1) {
                 tri(&scene.overlay, c0,
                     SIMD3(Float(ring[i][0]), 0.012,
@@ -869,7 +872,7 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
             quad(&scene.overlay, [-0.3, 0.025, 0], [0.3, 0.025, 0],
                  [0.3, 0.025, -coverM], [-0.3, 0.025, -coverM],
                  color: Self.hex(0x9CC4E8,
-                                 mapActive ? 0.35 : 0.55))
+                                 mapActive ? 0.25 : 0.55))
             // 0.5m 交替色帶
             var bd: Float = 0
             while bd < coverM {
@@ -878,7 +881,7 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
                     quad(&scene.overlay,
                          [-2.5, 0.028, -bd], [2.5, 0.028, -bd],
                          [2.5, 0.028, -far], [-2.5, 0.028, -far],
-                         color: Self.hex(0xC9D4DE, mapActive ? 0.15 : 0.35))
+                         color: Self.hex(0xC9D4DE, mapActive ? 0.0 : 0.35))
                 }
                 bd += 0.5
             }
@@ -1240,20 +1243,20 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
                 inside = in.world.x > bin.x
                     && in.world.x < bin.y;
             }
-            if (!inside) a = min(a, 0.40);
+            if (!inside) a = min(a, 0.88);
         }
-        // v1.81 衰減放寬（舊疊加把對比保留率壓到
-        // 0.03–0.21，實機看不到地圖）。
-        if (abs(in.world.x) <= u.params.y) a *= 0.75;
-        a *= 0.65 + 0.35 * smoothstep(0.0, 1.2, d);
-        if (d > 5.0) {
-            a *= mix(1.0, 0.75, clamp((d - 5.0) / 3.0, 0.0, 1.0));
-        }
+        // v1.82：走廊/近/遠/身後衰減全刪（Howard：
+        // 太淡）。只留半徑 8–9.5m 邊緣淡出。
         a *= 1.0 - smoothstep(8.0, 9.5, r);
-        if (d < 0.0) a *= 0.6;
         // 不乘紋理 alpha：snapshot alpha 不可信任，
         // 異常即整圖消失（v1.81，encode 亦已 opaque 化）。
-        return float4(c.rgb, a);
+        // 飽和/對比增強：standard 淺色地圖在雷達上
+        // 道路邊界與路名要跳出來（顯示 only，不改
+        // 幾何/判別，地圖仍只顯示不判別）。
+        float luma = dot(c.rgb, float3(0.299, 0.587, 0.114));
+        float3 boosted = clamp(
+            mix(float3(luma), c.rgb, 1.25), 0.0, 1.0);
+        return float4(boosted, a);
     }
     """
 }
