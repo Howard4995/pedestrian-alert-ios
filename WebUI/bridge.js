@@ -679,10 +679,25 @@
      實際顯示時加「Apple 地圖」attribution。背景不用
      白色（零白維持）。 */
   /* v1.85 Howard：雷達向下擴張不是放大。投影以參考高
-     href=min(h, w*1.04) 錨定頂部：原點/使用者/公尺標籤
+     href=min(h, w*0.97) 錨定頂部：原點/使用者/公尺標籤
      位置與比例不隨擴張改變，擴張區只延續地面/地圖背景。
-     Metal 同公式（Sources/MetalRadar.swift）。 */
-  function radarRefH(w, h) { return Math.min(h, w * 1.04); }
+     Metal 同公式（Sources/MetalRadar.swift）。
+     v1.87 修正：0.97 為 Howard 真機 v1.84 截圖實量
+     （雷達高363pt/寬374pt）；v1.85 誤用 1.04 使原點
+     下移約21pt，Howard 實機指出後改回上版位置。
+     上方也擴張（橫幅佔位移除、雷達向上長高）後，
+     top offset E=h-1.173w 把原點錨在距雷達底固定
+     位置：h 變大多少、E 就變大多少，原點絕對位置、
+     視角高度、距離比例全不變，多的高度只在上方
+     露出更遠地面/地圖。橫向（h<=1.15w）不擴張，
+     href=h、E=0，投影與 v1.84 完全一致。 */
+  function radarRefH(w, h) {
+    // 直向畫布恆 0.97w：小螢幕/hero 高度變化不漂移
+    return h > w ? w * 0.97 : h;
+  }
+  function radarTopOffset(w, h) {
+    return h > w ? Math.max(0, h - w * 1.173) : 0;
+  }
   function drawMapLabel(ctx, p, w, h, mapShowing) {
     if (typeof p.mapStatus !== "string" ||
         p.mapStatus === "off" || !p.mapStatus) return;
@@ -899,7 +914,7 @@
         uFade: gl.getUniformLocation(pprog, "uFade") };
       glPtBuf = gl.createBuffer(); glPtBufAlloc = false;
       /* 地圖 quad program：雙紋理 crossfade，fragment 依
-         世界座標做走廊減半/近區低/5-8m 淡/8-9.5m radial
+         世界座標做走廊減半/近區低/5-8m 淡/11-12.5m radial
          fade out/behind ego 淡化。UV NW(0,0) NE(1,0)
          SE(1,1) SW(0,1)，UNPACK_FLIP_Y_WEBGL=false。
          shader 失敗只停地圖，不拖垮 3D 雷達。 */
@@ -940,7 +955,7 @@
         "  if(!inside) a=min(a,0.88);" +
         " }" +
         /* v1.82 衰減全刪＋飽和增強＋不乘紋理 alpha */
-        " a*=1.0-smoothstep(8.0,9.5,r);" +
+        " a*=1.0-smoothstep(11.0,12.5,r);" +
         " float luma=dot(c.rgb,vec3(0.299,0.587,0.114));" +
         " vec3 boosted=clamp(" +
         " mix(vec3(luma),c.rgb,1.25),0.0,1.0);" +
@@ -1089,13 +1104,15 @@
     var mvp = matMul(
       matPerspective(50 * Math.PI / 180, w / Math.max(1, href), 0.1, 60),
       matLookAt(eye, center, [0, 1, 0]));
-    /* 頂部錨定：clipY' = a*clipY + (1-a)*clipW，
-       a=href/h。href 內像素位置不變，下方擴張區由
-       地面/地圖幾何自然延續（不拉伸、不放大）。 */
+    /* 錨定：clipY' = a*clipY + (1-a-2E/h)*clipW，
+       a=href/h、E=上方擴張量。原點/公尺像素位置不變，
+       上下擴張區由地面/地圖幾何自然延續（不拉伸）。 */
     var anchorA = href / Math.max(1, h);
+    var anchorB = 1 - anchorA
+      - 2 * radarTopOffset(w, h) / Math.max(1, h);
     for (var mc = 0; mc < 4; mc++)
       mvp[mc * 4 + 1] = anchorA * mvp[mc * 4 + 1] +
-        (1 - anchorA) * mvp[mc * 4 + 3];
+        anchorB * mvp[mc * 4 + 3];
     function project(x, y, z) {
       var cx = mvp[0]*x + mvp[4]*y + mvp[8]*z + mvp[12];
       var cy = mvp[1]*x + mvp[5]*y + mvp[9]*z + mvp[13];
@@ -1111,7 +1128,7 @@
     var hatchG = new Geo(), solidG = new Geo();
     function rgba(hex, a) { var c = hexRGB(hex); return [c[0], c[1], c[2], a]; }
     /* 地面：淺色底大平面（未覆蓋區） */
-    groundG.quad([-14,0,3],[14,0,3],[14,0,-rangeM-14],[-14,0,-rangeM-14],
+    groundG.quad([-14,0,3],[14,0,3],[80,0,-120],[-80,0,-120],
            rgba(mapActive ? "#2D333F" : "#D6DADE", 1));
     /* 可見地面多邊形（原生幾何）亮區 */
     var nativeVis = nativeVisiblePolygon(p, rangeM);
@@ -1780,7 +1797,7 @@
     var rangeM = bevRangeOf(p);
     var corridorHalf = corridorHalfOf(p);  // 總寬 60cm 藍帶
     var href = radarRefH(w, h);
-    var egoX = w / 2, egoY = href - 30;
+    var egoX = w / 2, egoY = radarTopOffset(w, h) + href - 30;
     var scale = Math.min(w / 7.6, Math.max(0, href - 56) / (rangeM + 0.6));
     if (!(scale > 0) || !isFinite(scale)) scale = 0.01;
     var R = rangeM * scale;

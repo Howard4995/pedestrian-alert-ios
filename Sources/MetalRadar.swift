@@ -288,21 +288,32 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
             Float(rect.minX * scaleX), Float(rect.minY * scaleY),
             Float(rect.width * scaleX), Float(rect.height * scaleY))
         // v1.85 Howard：雷達向下擴張不是放大。投影以
-        // 參考高 href=min(h, w*1.04) 錨定頂部（同
+        // 參考高 href=min(h, w*0.97) 錨定頂部（同
         // bridge.js radarRefH）：原點/使用者/公尺位置
-        // 不變，擴張區只延續地面/地圖背景。
-        let href = min(rect.height, rect.width * 1.04)
+        // 不變，擴張區只延續地面/地圖背景。0.97 為
+        // Howard 真機 v1.84 實量（高363/寬374pt）；
+        // v1.85 誤用 1.04 使原點下移約21pt，v1.87 改回。
+        // 上方也擴張後 top offset E=h-1.173w 錨定原點
+        // 絕對位置（同 bridge.js radarTopOffset）：位置/
+        // 視角高度/距離比例不變，多的高度只在上方露出
+        // 更遠地面/地圖。橫向 href=h、E=0 同 v1.84。
+        let expanded = rect.height > rect.width
+        let href = expanded ? rect.width * 0.97 : rect.height
+        let topOffset = expanded
+            ? max(0, rect.height - rect.width * 1.173) : 0
         let anchorA = Float(href / max(rect.height, 1))
+        let anchorB = 1 - anchorA
+            - Float(2 * topOffset / max(rect.height, 1))
         let aspect = Float(rect.width / max(href, 1))
         var mvp = Self.perspective(
             fovY: 50 * .pi / 180, aspect: aspect, near: 0.1, far: 60)
             * Self.lookAt(eye: SIMD3(0, 3.6, 3.2),
                           center: SIMD3(0, 0, -2.4),
                           up: SIMD3(0, 1, 0))
-        // clipY' = a*clipY + (1-a)*clipW（頂部錨定）
+        // clipY' = a*clipY + (1-a-2E/h)*clipW（原點錨定）
         for c in 0..<4 {
             mvp[c][1] = anchorA * mvp[c][1]
-                + (1 - anchorA) * mvp[c][3]
+                + anchorB * mvp[c][3]
         }
         var uniforms = Uniforms(
             mvp: mvp, params: SIMD4(1, 0.3, 1, 0), rect: rectPx,
@@ -829,8 +840,10 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
         var v: [ColorVertex] = []
         // 地圖 active 時地面底色同 Apple Maps 深色路面
         // 深灰（Howard 2026-12-24），地圖邊緣外不跳色。
-        quad(&v, [-14, 0, 3], [14, 0, 3], [14, 0, -22],
-             [-14, 0, -22],
+        // 遠邊延到 -120m：上方擴張區地面延續填滿，
+        // 不留 clear 色橫帶（v1.87 驗證 P1）。
+        quad(&v, [-14, 0, 3], [14, 0, 3], [80, 0, -120],
+             [-80, 0, -120],
              color: Self.hex(mapActive ? 0x2D333F : 0xD6DADE, 1))
         return v
     }
@@ -1257,8 +1270,8 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
             if (!inside) a = min(a, 0.88);
         }
         // v1.82：走廊/近/遠/身後衰減全刪（Howard：
-        // 太淡）。只留半徑 8–9.5m 邊緣淡出。
-        a *= 1.0 - smoothstep(8.0, 9.5, r);
+        // 太淡）。只留半徑 11–12.5m 邊緣淡出（v1.87 上方擴張）。
+        a *= 1.0 - smoothstep(11.0, 12.5, r);
         // 不乘紋理 alpha：snapshot alpha 不可信任，
         // 異常即整圖消失（v1.81，encode 亦已 opaque 化）。
         // 飽和/對比增強：standard 淺色地圖在雷達上

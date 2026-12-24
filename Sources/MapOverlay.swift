@@ -4,7 +4,7 @@ import MapKit
 import UIKit
 
 /// Apple 地圖貼雷達（顯示 only，絕不進警告/綠燈/方向決策）：
-/// MKMapSnapshotter 北向俯視快照（20×20m、512pt×2=1024px、
+/// MKMapSnapshotter 北向俯視快照（26×26m、640pt×2=1280px、
 /// standard（v1.81：muted 與雷達地面同色系、alpha 下
 /// 不可見，Howard 實機回報）、POI 全關、鎖 dark：
 /// Howard 2026-12-24 路面調成 Apple Maps 深灰色）→ JPEG
@@ -437,12 +437,15 @@ final class MapOverlayController {
         let center = MKMapPoint(fix.coordinate)
         let pointsPerMeter = MKMapPointsPerMeterAtLatitude(
             fix.coordinate.latitude)
-        let sidePoints = 20.0 * pointsPerMeter
+        // v1.87 上方擴張地圖：span 20→26m，地圖往上
+        // 延續更遠（1m=1m 不變，corners 由 spanM 反推）；
+        // size 同步放大維持 px/m 與路名字級。
+        let sidePoints = 26.0 * pointsPerMeter
         options.mapRect = MKMapRect(
             x: center.x - sidePoints / 2,
             y: center.y - sidePoints / 2,
             width: sidePoints, height: sidePoints)
-        options.size = CGSize(width: 512, height: 512)
+        options.size = CGSize(width: 640, height: 640)
         options.scale = 2
         // Apple 文檔：preferredConfiguration 為現行配置
         // API（mapType/showsBuildings/pointOfInterestFilter

@@ -2475,6 +2475,7 @@ struct ContentView: View {
             // 不遮頂部警告橫幅與底部停止鈕；備援/遮罩時
             // 不顯示（下層已蓋，導航語音仍受警告優先閘）。
             if !webUILoadFailed, !sceneCoverVisible,
+               !engine.webSettingsOpen,
                scenePhase == .active {
                 NavigationOverlayView(
                     manager: engine.navigation,
@@ -4299,11 +4300,11 @@ private struct NavigationOverlayView: View {
         VStack {
             Spacer()
             if manager.isActive {
-                HStack {
-                    Spacer()
-                    capsule
-                        .frame(maxWidth: 210)
-                }
+                // v1.87 Howard：走路提示膠囊大小跟上個版本
+                // （v1.84 全寬）一樣，撤掉 v1.85 的 210pt
+                // 縮寬（文字被截斷）；位置仍在擴張區，改坐
+                // 在左下 GPS 小提示上方，不蓋住它。
+                capsule
             } else {
                 HStack {
                     Spacer()
@@ -4329,11 +4330,15 @@ private struct NavigationOverlayView: View {
             }
         }
         .padding(.horizontal, 12)
-        // v1.85 Howard：走路提示往下移入雷達擴張區底部
-        // （控制列上方、GPS 提示右側靠右）；距離數字
-        // 本身不變。sheet 緊急停止鈕在左下時再上移避開。
+        // v1.85 Howard：走路提示往下移入雷達擴張區底部；
+        // v1.87 恢復 v1.84 全寬後改坐左下 GPS 小提示
+        // 上方（84+76），不蓋 GPS（5 行亦然）；距離數字本身不變。
+        // sheet 緊急停止鈕在左下時再上移避開。未導航的
+        // 「導航」入口 pill 維持原位（右下、控制列上方）。
         .padding(.bottom, sheetStopVisible ? 196
-            : (verticalSizeClass == .compact ? 124 : 84))
+            : (manager.isActive
+                ? (verticalSizeClass == .compact ? 124 : 160)
+                : (verticalSizeClass == .compact ? 124 : 84)))
     }
 
     private var entryText: String {

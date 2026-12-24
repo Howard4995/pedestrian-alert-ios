@@ -203,10 +203,12 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
   border:1.5px solid var(--rim);
   box-shadow:var(--shadow-panel);
   backdrop-filter:blur(16px); -webkit-backdrop-filter:blur(16px); }
-/* v1.85 Howard：紅色警告橫幅刪掉不顯示。保留等高透明佔位，
-   雷達頂部/原點螢幕位置不動，只向下擴張（警告邏輯/聲音/
-   震動/VO 播報不變，hero 主標題保留） */
-.banner.show{ display:flex; visibility:hidden; height:52px; min-height:52px; }
+/* v1.85 Howard：紅色警告橫幅刪掉不顯示（警告邏輯/聲音/
+   震動/VO 播報不變，hero 主標題保留）。v1.87 上方也
+   擴張：佔位一併移除，雷達向上長高、地圖往上延續；
+   原點絕對位置由投影 top offset 錨定不動（bridge.js
+   radarTopOffset / MetalRadar 同公式），距離比例不變。 */
+.banner.show{ display:none; }
 .banner.red{ color:var(--danger-ink); background:var(--danger-bg);
   border-color:var(--danger-border); }
 .banner.slate{ color:var(--ink-2); background:var(--glass-panel);
