@@ -585,11 +585,6 @@ final class MapOverlayController {
           spanM: Double)? {
         let size = snapshot.image.size
         guard size.width > 0, size.height > 0 else { return nil }
-        // 圖中心座標相對錨點 EN（snapshot 中心像素對應座標）：
-        // 錨點釘原點，中心偏差照實進四角，不假裝對齊。
-        let centerCoord = snapshot.coordinate(
-            for: CGPoint(x: size.width / 2, y: size.height / 2))
-        let centerEN = enOffset(from: anchor, to: centerCoord)
         // 實際 span：錨點東/西各 10m 座標的像素距反推。
         let pointsPerMeter = MKMapPointsPerMeterAtLatitude(
             anchor.latitude)
@@ -605,6 +600,12 @@ final class MapOverlayController {
         let pxPerMeter = abs(pxEast - pxWest) / 20
         guard pxPerMeter > 1 else { return nil }
         let spanM = Double(size.width) / Double(pxPerMeter)
+        // 圖中心相對錨點 EN：Snapshot 無 coordinate(for:)，
+        // 以錨點像素 point(for:) 反推（中心偏差照實進四角）。
+        let anchorPx = snapshot.point(for: anchor)
+        let centerEN = (
+            Double(size.width / 2 - anchorPx.x) / Double(pxPerMeter),
+            Double(anchorPx.y - size.height / 2) / Double(pxPerMeter))
         guard spanM >= 10, spanM <= 40 else { return nil }
 
         let maxBytes = 150 * 1024
