@@ -1673,8 +1673,8 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
             if (!inside) a = min(a, 0.88);
         }
         // v1.82：走廊/近/遠/身後衰減全刪（Howard：
-        // 太淡）。只留半徑 11–12.5m 邊緣淡出（v1.87 上方擴張）。
-        a *= 1.0 - smoothstep(11.0, 12.5, r);
+        // 太淡）。只留半徑 14–15.5m 邊緣淡出（v1.93 地圖半徑 14m）。
+        a *= 1.0 - smoothstep(14.0, 15.5, r);
         // 不乘紋理 alpha：snapshot alpha 不可信任，
         // 異常即整圖消失（v1.81，encode 亦已 opaque 化）。
         // 飽和/對比增強：standard 淺色地圖在雷達上

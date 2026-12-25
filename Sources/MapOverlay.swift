@@ -4,14 +4,14 @@ import MapKit
 import UIKit
 
 /// Apple 地圖貼雷達（顯示 only，絕不進警告/綠燈/方向決策）：
-/// MKMapSnapshotter 北向俯視快照（26×26m、640pt×2=1280px、
+/// MKMapSnapshotter 北向俯視快照（34×34m、640pt×2=1280px、
 /// standard（v1.81：muted 與雷達地面同色系、alpha 下
 /// 不可見，Howard 實機回報）、POI 全關、鎖 dark：
 /// Howard 2026-12-24 路面調成 Apple Maps 深灰色）→ JPEG
 /// 經獨立 eval 送 JS，WebGL 地面 quad 與點雲共用雷達 MVP
 /// （eye 3.6 / center -2.4 / fov 50，見 bridge.js）。
 /// GPS 中心點釘雷達原點 (0,0)，地圖 1 公尺＝雷達 1 公尺，
-/// 可見直徑 16m（半徑 8m 與雷達同尺寸），多出的 2m 邊是
+/// 可見半徑 14m（v1.93 Howard），多出的 3m 邊是
 /// 捲動餘裕。不 snap-to-road、不 Kalman 拉正、不手動校準：
 /// 之後 fix 與錨點的 EN 差只做地圖捲動（藍點留原點、地圖
 /// 在腳下移），重產圖以最新 fix 重新釘原點，GPS 跳動照實
@@ -85,8 +85,8 @@ final class MapOverlayController {
     // v1.88 Howard 真機「等待產圖」無地圖：snapshot 失敗
     // 原本把 error 丟棄、只退避，狀態永遠只寫等待產圖，
     // 無從分辨卡在哪。改為記錄失敗原因進狀態文案，並
-    // 依序降級重試產圖規格（26m/640pt → 26m/512pt →
-    // 20m/512pt，皆 1m=1m、深灰樣式不變）；成功規格
+    // 依序降級重試產圖規格（34m/640pt → 34m/512pt →
+    // 28m/512pt，皆 1m=1m、深灰樣式不變）；成功規格
     // 黏住，之後重產直接用成功的那組，不反覆撞失敗規格。
     private var snapshotVariant = 0
     private var lastFailureText: String?
@@ -460,13 +460,12 @@ final class MapOverlayController {
         let center = MKMapPoint(fix.coordinate)
         let pointsPerMeter = MKMapPointsPerMeterAtLatitude(
             fix.coordinate.latitude)
-        // v1.87 上方擴張地圖：span 20→26m，地圖往上
-        // 延續更遠（1m=1m 不變，corners 由 spanM 反推）；
-        // size 同步放大維持 px/m 與路名字級。v1.88 失敗
-        // 降級：640pt 產不出來就退 512pt、再退 span 20m
-        // （v1.86 以前實機可產的規格），先有地圖再說。
+        // v1.93 地圖半徑 14m：span 26→34m（半徑 17m，
+        // 14m 全顯示＋3m 捲動餘裕，1m=1m 不變）。
+        // size 不變最小修改；失敗降級退 512pt、再退
+        // span 28m（半徑剛好 14m），先有地圖再說。
         let variants: [(spanM: Double, sidePt: Double)] = [
-            (26, 640), (26, 512), (20, 512),
+            (34, 640), (34, 512), (28, 512),
         ]
         let variant = variants[min(snapshotVariant,
                                    variants.count - 1)]

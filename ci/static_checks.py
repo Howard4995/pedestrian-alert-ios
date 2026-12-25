@@ -3380,8 +3380,8 @@ def check_map_version_contract() -> None:
     if not hub:
         err("Sources/LocationHub.swift missing")
     # CI 注入值明確斷言 == 本版帳本版號（升版同步改此處）。
-    if 'PEDESTRIAN_IPA_VERSION: "1.92"' not in project:
-        err('project PEDESTRIAN_IPA_VERSION must be "1.92"')
+    if 'PEDESTRIAN_IPA_VERSION: "1.93"' not in project:
+        err('project PEDESTRIAN_IPA_VERSION must be "1.93"')
     # v1.81 Howard 實機看不到地圖：muted/低 alpha 不得回歸。
     if "userInterfaceStyle: .dark" not in overlay:
         err("map snapshot must be dark style (Apple Maps dark grey roads)")

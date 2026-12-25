@@ -601,7 +601,7 @@
      決策）：原生 MKMapSnapshotter 北向快照經獨立 eval
      setMapImage 送入，WebGL 地面 quad 共用雷達 MVP
      （eye 3.6/center -2.4/fov 50），GPS 中心點釘雷達
-     原點、1 公尺對 1 公尺（可見直徑 16m 半徑 8m）。
+     原點、1 公尺對 1 公尺（可見半徑 14m）。
      座標/heading 不進 JS：payload 只帶雷達座標四角。
      雙紋理 ping-pong 單 pass crossfade 300ms，避免
      alpha 凹陷；紋理 640x640 上傳，記憶體只留
@@ -617,7 +617,7 @@
       c.every(function (pt) {
         return Array.isArray(pt) && pt.length === 2 &&
           isNum(pt[0]) && isNum(pt[1]) &&
-          Math.abs(pt[0]) <= 30 && Math.abs(pt[1]) <= 30;
+          Math.abs(pt[0]) <= 40 && Math.abs(pt[1]) <= 40;
       }) &&
       isNum(p.mapSpanM) && p.mapSpanM >= 5 && p.mapSpanM <= 60;
   }
@@ -917,7 +917,7 @@
         uFade: gl.getUniformLocation(pprog, "uFade") };
       glPtBuf = gl.createBuffer(); glPtBufAlloc = false;
       /* 地圖 quad program：雙紋理 crossfade，fragment 依
-         世界座標做走廊減半/近區低/5-8m 淡/11-12.5m radial
+         世界座標做走廊減半/近區低/5-8m 淡/14-15.5m radial
          fade out/behind ego 淡化。UV NW(0,0) NE(1,0)
          SE(1,1) SW(0,1)，UNPACK_FLIP_Y_WEBGL=false。
          shader 失敗只停地圖，不拖垮 3D 雷達。 */
@@ -958,7 +958,7 @@
         "  if(!inside) a=min(a,0.88);" +
         " }" +
         /* v1.82 衰減全刪＋飽和增強＋不乘紋理 alpha */
-        " a*=1.0-smoothstep(11.0,12.5,r);" +
+        " a*=1.0-smoothstep(14.0,15.5,r);" +
         " float luma=dot(c.rgb,vec3(0.299,0.587,0.114));" +
         " vec3 boosted=clamp(" +
         " mix(vec3(luma),c.rgb,1.25),0.0,1.0);" +

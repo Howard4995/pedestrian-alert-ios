@@ -685,12 +685,12 @@ extension WarningEngine {
                   corners.allSatisfy({
                       $0.count == 2
                           && $0.allSatisfy {
-                              $0.isFinite && abs($0) <= 30
+                              $0.isFinite && abs($0) <= 40
                           }
                   }) else { return nil }
             return corners.map {
-                [clampFin($0[0], -30, 30, 3),
-                 clampFin($0[1], -30, 30, 3)]
+                [clampFin($0[0], -40, 40, 3),
+                 clampFin($0[1], -40, 40, 3)]
             }
         }()
         return WebUIPayload(
