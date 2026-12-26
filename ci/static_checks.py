@@ -3380,8 +3380,8 @@ def check_map_version_contract() -> None:
     if not hub:
         err("Sources/LocationHub.swift missing")
     # CI 注入值明確斷言 == 本版帳本版號（升版同步改此處）。
-    if 'PEDESTRIAN_IPA_VERSION: "1.96"' not in project:
-        err('project PEDESTRIAN_IPA_VERSION must be "1.96"')
+    if 'PEDESTRIAN_IPA_VERSION: "1.97"' not in project:
+        err('project PEDESTRIAN_IPA_VERSION must be "1.97"')
     # v1.96 Jupyter 安全/重連修復不得回歸：JWT URL 只存
     # Keychain + SecureField 遮罩、不進 WebView；401/403
     # 停重連、404/adapter 分類、指數退避、ping/watchdog、
@@ -3409,6 +3409,15 @@ def check_map_version_contract() -> None:
     if "SecureField(\"Jupyter proxy URL" not in content or \
             "Jupyter 模式：token 不用填" not in content:
         err("v1.96 Jupyter masking/token note missing in ContentView")
+    # v1.97 防抖競態：authBlocked 清除必須在防抖到期
+    # work 內（urlChangeWork=nil 之後），排程當下先清會
+    # 被舊連線 401/403 重設、新 URL 永不重連。
+    seg = cloud196.split("func scheduleURLChangeReconnect")[1]
+    if seg.index("authBlocked = false") < seg.index(
+            "urlChangeWork = nil"):
+        err("v1.97 authBlocked clear must defer to debounce expiry")
+    if "cloudURLIsJupyterTransport" not in content:
+        err("v1.97 token field must follow isJupyterURL transport")
     if "Security.framework" not in project:
         err("Security.framework dependency missing (Keychain)")
     # v1.81 Howard 實機看不到地圖：muted/低 alpha 不得回歸。

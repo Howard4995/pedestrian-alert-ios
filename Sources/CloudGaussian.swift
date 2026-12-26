@@ -280,13 +280,20 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
-    /// 含 "jupyter" 或 JWT 形狀（eyJ 開頭段）即視為
-    /// 機密 URL：逐字輸入/貼上途中也走 Keychain，不讓
-    /// JWT 片段落入 UserDefaults 明文。transport 判定
-    /// 仍只認 isJupyterURL（https/wss），兩者分工不同。
+    /// 含 "jupyter" 或 JWT 形狀即視為機密 URL：逐字
+    /// 輸入/貼上途中也走 Keychain，不讓 JWT 片段落入
+    /// UserDefaults 明文。eyJ 只認段首（/ . = 之後或
+    /// 字串開頭，v1.97）：任意位置含 eyJ 的一般 wss
+    /// URL 不誤判遮罩/Keychain。transport 判定仍只認
+    /// isJupyterURL（https/wss），兩者分工不同。
     static func looksLikeJupyterSecret(_ raw: String) -> Bool {
-        raw.lowercased().contains("jupyter")
-            || raw.contains("eyJ")
+        if raw.lowercased().contains("jupyter") {
+            return true
+        }
+        let s = raw.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        return s.hasPrefix("eyJ") || s.contains("/eyJ")
+            || s.contains(".eyJ") || s.contains("=eyJ")
     }
 
     private func setCachedJupyterURL(_ value: String?) {
@@ -382,18 +389,21 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     /// 停手後若現有連線/pending GET 屬於舊位址即
     /// teardown，下一幀 submit 以新位址重連；新位址的
     /// 連線已先建立（無舊連線時 submit 立即連）則不誤殺。
-    /// 新 URL 一律清 401/403 停重連與退避，給新 JWT
-    /// 乾淨的第一次機會。queue 內排程。
+    /// 清 401/403 停重連與退避延到防抖到期執行時
+    /// （v1.97）：排程當下先清，防抖 1 秒內舊連線
+    /// 401/403 會重設 authBlocked 且到期不再清，新
+    /// URL 永遠不重連；到期才清給新 JWT 乾淨第一次
+    /// 機會。queue 內排程。
     private func scheduleURLChangeReconnect() {
         queue.async { [weak self] in
             guard let self else { return }
             self.urlChangeWork?.cancel()
-            self.authBlocked = false
-            self.reconnectBackoff = 2
-            self.reconnectAt = 0
             let work = DispatchWorkItem { [weak self] in
                 guard let self else { return }
                 self.urlChangeWork = nil
+                self.authBlocked = false
+                self.reconnectBackoff = 2
+                self.reconnectAt = 0
                 let current = self.serverURL
                     .trimmingCharacters(
                         in: .whitespacesAndNewlines)

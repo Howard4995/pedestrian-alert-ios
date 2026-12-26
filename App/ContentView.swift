@@ -3423,6 +3423,13 @@ struct ContentView: View {
     private var cloudURLIsJupyter: Bool {
         CloudGaussianClient.looksLikeJupyterSecret(cloudURLText)
     }
+    /// token 欄位判定與 transport 一致（v1.97）：只認
+    /// isJupyterURL（https/wss Jupyter）才停用 token；
+    /// 僅 eyJ 形狀的 wss URL 走原版協議、token 照用，
+    /// 不因遮罩判定誤停。
+    private var cloudURLIsJupyterTransport: Bool {
+        CloudGaussianClient.isJupyterURL(cloudURLText)
+    }
     private var cloudGaussianRow: some View {
         VStack(alignment: .leading, spacing: 6) {
             Toggle(isOn: Binding(
@@ -3438,8 +3445,13 @@ struct ContentView: View {
             // 切換遮罩、存 Keychain）；原版 wss URL 維持
             // 一般欄位。改 URL 停手 1 秒自動斷舊連線重連。
             Group {
-                if cloudURLIsJupyter {
+                if cloudURLIsJupyterTransport {
                     SecureField("Jupyter proxy URL（已遮罩）",
+                                text: $cloudURLText)
+                } else if cloudURLIsJupyter {
+                    // 僅疑似 JWT（非 Jupyter transport）：
+                    // 遮罩保護不變，文案不誤稱 Jupyter。
+                    SecureField("雲端 URL（已遮罩，含疑似 JWT）",
                                 text: $cloudURLText)
                 } else {
                     TextField("wss://伺服器/ws 或 Jupyter proxy URL",
@@ -3466,12 +3478,12 @@ struct ContentView: View {
             }
             SecureField("token（可空）", text: $cloudTokenText)
                 .textFieldStyle(.roundedBorder)
-                .disabled(cloudURLIsJupyter)
-                .opacity(cloudURLIsJupyter ? 0.45 : 1)
+                .disabled(cloudURLIsJupyterTransport)
+                .opacity(cloudURLIsJupyterTransport ? 0.45 : 1)
                 .onChange(of: cloudTokenText) { _, v in
                     CloudGaussianClient.shared.token = v
                 }
-            Text(cloudURLIsJupyter
+            Text(cloudURLIsJupyterTransport
                  ? "Jupyter 模式：token 不用填（認證在 URL 的 JWT 內），此欄忽略。"
                  : "原版 wss 模式：token 可空，依伺服器設定填寫。")
                 .font(.footnote)
