@@ -899,9 +899,19 @@ final class WarningSound {
             if !categoryConfigured
                 || session.category != .playback
                 || !session.categoryOptions.contains(.mixWithOthers)
-                || !session.categoryOptions.contains(.duckOthers) {
-                try session.setCategory(.playback, mode: .default,
-                                        options: [.mixWithOthers, .duckOthers])
+                || !session.categoryOptions.contains(.duckOthers)
+                || !session.categoryOptions
+                    .contains(.allowBluetoothA2DP) {
+                // v2.02：加 allowBluetoothA2DP 明示警告音可走
+                // 藍牙 A2DP 高音質輸出；不用 allowBluetooth
+                // （HFP 通話模式：音質降通話級且可能切路由/
+                // 佔麥克風通道）。本 App 純播放無錄音，A2DP
+                // 已是 playback 預設路由，顯式宣告防 category
+                // 被外部改寫後藍牙路由遺失，自癒檢查同步涵蓋。
+                try session.setCategory(
+                    .playback, mode: .default,
+                    options: [.mixWithOthers, .duckOthers,
+                              .allowBluetoothA2DP])
                 categoryConfigured = true
             }
             try session.setActive(true)

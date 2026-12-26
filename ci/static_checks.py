@@ -3382,8 +3382,8 @@ def check_map_version_contract() -> None:
     if not hub:
         err("Sources/LocationHub.swift missing")
     # CI 注入值明確斷言 == 本版帳本版號（升版同步改此處）。
-    if 'PEDESTRIAN_IPA_VERSION: "2.01"' not in project:
-        err('project PEDESTRIAN_IPA_VERSION must be "2.01"')
+    if 'PEDESTRIAN_IPA_VERSION: "2.02"' not in project:
+        err('project PEDESTRIAN_IPA_VERSION must be "2.02"')
     # v1.96 Jupyter 安全/重連修復不得回歸：JWT URL 只存
     # Keychain + SecureField 遮罩、不進 WebView；401/403
     # 停重連、404/adapter 分類、指數退避、ping/watchdog、
@@ -3429,9 +3429,27 @@ def check_map_version_contract() -> None:
         err("v1.98 detection fixed 20fps missing")
     # v2.00 Howard：YouTube PiP 不被打斷，警告音訊須
     # mixWithOthers + duckOthers（共存 + 警告壓低其他音訊）。
-    if "[.mixWithOthers, .duckOthers]" not in read(
+    if ".mixWithOthers, .duckOthers," not in read(
             "Sources/WarningSound.swift"):
         err("v2.00 mixWithOthers+duckOthers missing")
+    # v2.02 Howard 查證：iOS 18 起手作 mixWithOthers 不夠，
+    # capture session 須開
+    # configuresApplicationAudioSessionToMixWithOthers 才不
+    # 中斷其他 App 音訊；automatically=false 保留。警告音
+    # 加 allowBluetoothA2DP（高音質），不得加 allowBluetooth
+    # （HFP 通話模式）。多工 supported/enabled 讀回診斷 log
+    # 不得移除（真機確認旗標生效）。
+    warn_src = read("Sources/WarningSound.swift")
+    if ".allowBluetoothA2DP" not in warn_src or \
+            ".allowBluetooth," in warn_src or \
+            ".allowBluetooth]" in warn_src:
+        err("v2.02 allowBluetoothA2DP (not allowBluetooth) missing")
+    cam202 = read("Sources/CameraSession.swift")
+    if "configuresApplicationAudioSessionToMixWithOthers = true" \
+            not in cam202:
+        err("v2.02 configuresApplicationAudioSessionToMixWithOthers missing")
+    if "multitasking diag supported=" not in cam202:
+        err("v2.02 multitasking readback diagnostic log missing")
     if "usesApplicationAudioSession = false" not in read(
             "Sources/NavigationManager.swift") or \
             "automaticallyConfiguresApplicationAudioSession = false" \

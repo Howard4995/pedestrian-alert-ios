@@ -538,6 +538,16 @@ final class CameraSession: NSObject {
         // session category（預設 true 可能改掉 mixWithOthers
         // 打斷 YouTube PiP）。
         session.automaticallyConfiguresApplicationAudioSession = false
+        // v2.02 Howard 查證（Apple 論壇 744216 / 實機 PR
+        // 證據 iOS 27.2.1）：iOS 18 起手作 AVAudioSession
+        // .mixWithOthers 不夠，capture session 啟動仍會中斷
+        // 其他 App 音訊（YouTube PiP），除非此旗標開啟明示
+        // 相機音訊與他人混音。預設 false，全 repo 原缺此項；
+        // 在 init、session start 前與 automatically=false
+        // 同處設定，兩者保留並存（前者不讓相機改 category，
+        // 後者明示混音意圖），WarningSound 的
+        // mixWithOthers+duckOthers 不動。
+        session.configuresApplicationAudioSessionToMixWithOthers = true
         // 觀察者在 init 就裝（不等 prepare 成功）：prepare 失敗/未組裝時
         // 的通知也要進狀態機判斷，而不是默默遺失或 latch 旗標。
         NotificationCenter.default.addObserver(
@@ -1140,6 +1150,22 @@ final class CameraSession: NSObject {
         if status.stoppedStream || status.enabled != flagBefore {
             lastMultitaskingSwitchUptime = uptimeNow()
         }
+        // v2.02 診斷：把多工相機 supported/enabled 讀回真值
+        // （status 即 refreshMultitaskingMirrorLocked 讀回，
+        // 非意圖）連同混音旗標讀回寫進既有診斷 log，真機
+        // 啟動偵測後開診斷 log 即可確認旗標是否真生效
+        // （supported 條件 iOS 18+ voip 已宣告，entitlement
+        // 非必需；supported=false 即裝置/條件不支援）。
+        // 只記 log，不進警告/雷達/偵測判定；同值重複由
+        // WebDiagnostics 去重，不刷屏。
+        let diag = "multitasking diag supported=\(status.supported)"
+            + " enabled=\(status.enabled) requested=\(enabled)"
+            + " mixConfigures="
+            + "\(session.configuresApplicationAudioSessionToMixWithOthers)"
+            + " autoConfigures="
+            + "\(session.automaticallyConfiguresApplicationAudioSession)"
+            + " flagMismatch=\(status.flagMismatch)"
+        Task { @MainActor in WebDiagnostics.shared.log(diag) }
         notifyMultitaskingStatusLocked(status)
         for completion in completions {
             DispatchQueue.main.async { completion?(status) }
