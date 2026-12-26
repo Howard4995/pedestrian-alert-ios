@@ -3016,9 +3016,14 @@ final class WarningEngine: ObservableObject {
                         let url = CloudGaussianClient.shared
                             .serverURL.trimmingCharacters(
                                 in: .whitespacesAndNewlines)
+                        // Jupyter transport 貼 https proxy
+                        // URL 合法（adapter 轉 wss channels），
+                        // 不算格式錯誤，寬限期照常。
                         let urlBad = url.isEmpty
                             || !(url.hasPrefix("ws://")
-                                 || url.hasPrefix("wss://"))
+                                 || url.hasPrefix("wss://")
+                                 || CloudGaussianClient
+                                     .isJupyterURL(url))
                         if urlBad
                             || self.cloudEverHealthyThisSession
                             || ProcessInfo.processInfo.systemUptime

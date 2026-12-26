@@ -733,7 +733,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         // Jupyter proxy URL（https/wss 皆可）走 adapter；
         // token 欄位不套用（認證在 URL 的 JWT 段）。
         // 其餘一律原版 wss 路徑，行為完全不變。
-        if urlStr.lowercased().contains("jupyter") {
+        if Self.isJupyterURL(urlStr) {
             ensureJupyterConnected(urlStr)
             return
         }
@@ -775,6 +775,19 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     }
 
     // MARK: Jupyter transport（adapter，原版 wss 並存）
+
+    /// transport 切換判定（唯一來源）：含 "jupyter" 的
+    /// http/https/ws/wss URL 走 Jupyter comm adapter，
+    /// 其餘走原版 wss。WarningEngine 的 urlBad 共用此
+    /// 判定，https Jupyter URL 不被誤判格式錯誤而提早
+    /// latch 本地深度 fallback（雲端寬限期照常）。
+    static func isJupyterURL(_ raw: String) -> Bool {
+        let s = raw.trimmingCharacters(
+            in: .whitespacesAndNewlines).lowercased()
+        return s.contains("jupyter")
+            && (s.hasPrefix("https://") || s.hasPrefix("http://")
+                || s.hasPrefix("wss://") || s.hasPrefix("ws://"))
+    }
 
     /// 貼上 URL 推導 proxy base（.../proxy）與既有 kernel_id。
     /// httpBase 供 GET /api/kernels，wsBase 供 channels wss；

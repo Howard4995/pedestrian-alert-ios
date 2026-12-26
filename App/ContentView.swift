@@ -3437,6 +3437,10 @@ struct ContentView: View {
                 .onChange(of: cloudURLText) { _, v in
                     CloudGaussianClient.shared.serverURL = v
                 }
+            Text("傳輸切換：填 wss:// 走原版協議；貼 Kaggle Jupyter proxy URL（含 session JWT，https 或 wss）自動走 Jupyter transport，幀與結果格式不變。JWT 於 session 結束即失效，屆時需重貼新 URL；URL 等同 kernel 執行權，勿外流。")
+                .font(.footnote)
+                .foregroundStyle(PedNativeTheme.ink2)
+                .fixedSize(horizontal: false, vertical: true)
             Picker("雲端深度模型", selection: $cloudModelText) {
                 Text("DA3").tag("da3")
                 Text("DepthPro2").tag("depthpro2")
