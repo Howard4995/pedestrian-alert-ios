@@ -863,9 +863,10 @@ def check_workflow():
 
 # PiP 契約（視訊通話型浮窗、運行時開關預設關、僅使用者
 # 開 PiP 且裝置支援才啟用多工相機背景續拍/偵測）：
-# 背景模式恰 [audio, voip]，順序亦算數（equals 不用 contains，
-# 多一個 location、少了 voip、或順序漂移都紅）。
-EXPECTED_BACKGROUND_MODES = ["audio", "voip"]
+# 背景模式恰 [audio, voip, location]（v2.03 location 供
+# PiP 地圖底圖背景定位，僅地圖開且偵測中啟用），順序亦
+# 算數（equals 不用 contains，漂移都紅）。
+EXPECTED_BACKGROUND_MODES = ["audio", "voip", "location"]
 # iPhone only（A6）：UIDeviceFamily 恰 [1]（1=iPhone、2=iPad），
 # project.yml info.properties 與 App/Info.plist 片段逐值一致，
 # 且 TARGETED_DEVICE_FAMILY 須 project/target 兩層各明示 "1"
@@ -908,7 +909,8 @@ def background_mode_errors(project_text: str, plist_modes) -> list:
         errs.append(
             f"App/Info.plist UIBackgroundModes={plist_modes!r}, "
             f"expected {EXPECTED_BACKGROUND_MODES!r} exactly "
-            "(audio=warning sound, voip=video-call-style PiP; "
+            "(audio=warning sound, voip=video-call-style PiP, "
+            "location=PiP map backdrop background GPS; "
             "multitasking camera only when the user enables "
             "PiP, default off, and the device supports it)")
     project_modes = _project_background_modes(project_text)
@@ -3382,8 +3384,8 @@ def check_map_version_contract() -> None:
     if not hub:
         err("Sources/LocationHub.swift missing")
     # CI 注入值明確斷言 == 本版帳本版號（升版同步改此處）。
-    if 'PEDESTRIAN_IPA_VERSION: "2.02"' not in project:
-        err('project PEDESTRIAN_IPA_VERSION must be "2.02"')
+    if 'PEDESTRIAN_IPA_VERSION: "2.03"' not in project:
+        err('project PEDESTRIAN_IPA_VERSION must be "2.03"')
     # v1.96 Jupyter 安全/重連修復不得回歸：JWT URL 只存
     # Keychain + SecureField 遮罩、不進 WebView；401/403
     # 停重連、404/adapter 分類、指數退避、ping/watchdog、
@@ -3546,6 +3548,27 @@ def check_map_version_contract() -> None:
     if 'id="fpsLine1"' not in read("WebUI/index.html") or \
             'id="fpsRest"' not in read("WebUI/index.html"):
         err("cloudAge span must stay on first capsule line")
+    # v2.03 PiP 地圖底圖 + PiP 橫幅剝「偵測中」契約：
+    # 同圖同四角進 PiP、pipActive 放行背景產圖、背景定位
+    # 僅地圖 consumer、PiP 副本剝前綴且 modeLabel 哨兵保留。
+    pip = read("Sources/PiPController.swift")
+    for needle, text, label in [
+            ("PiPMapBackdrop", pip, "PiP map backdrop type"),
+            ("updateMapBackdrop", pip, "PiP map backdrop update"),
+            ("drawMapBackdrop", pip, "PiP map backdrop draw"),
+            ("updateMapBackdrop", engine, "engine sends PiP map"),
+            ("setPiPActive", overlay, "map PiP active gate"),
+            ("displayAllowed", overlay, "map foreground-or-PiP gate"),
+            ("allowsBackgroundLocationUpdates = mapActive", hub,
+             "background GPS only while map consumer active"),
+            ('replacingOccurrences(of: "偵測中，但"', engine,
+             "PiP banner strip detecting prefix (degraded)"),
+            ('replacingOccurrences(of: "偵測中，"', engine,
+             "PiP banner strip detecting prefix"),
+            ('modeLabel: "偵測中"', engine,
+             "modeLabel sentinel retained")]:
+        if needle not in text:
+            err(f"v2.03 PiP map/banner contract missing: {label}")
     # v1.79 Howard：地圖無效能守衛凍結，不得回歸。
     for needle in ["perfTier", "perfFrozen", "noteDisplayMetrics",
                    "alarmLevelProvider", "mapAlarmUntil"]:

@@ -6,7 +6,7 @@
 
 目的：驗證器本身不 false-pass。合成 IPA 案例涵蓋歷史漏洞：
 mode==0 無執行位元、fat Mach-O、minOS 錯誤、Info.plist
-contains 蒙混（背景模式恰 [audio, voip]，多一個 location
+contains 蒙混（背景模式恰 [audio, voip, location]，多一個 fetch
 即紅）、PiP 契約 mutation（背景模式漂移、FEATURE_PIP
 閘門回歸應紅）、allowlist 外檔案、WebUI 多檔、WebUI/version.json 標記
 缺失/格式壞、hotupdate-dist seed/私鑰掃描、簽名資產混入；以及正常 IPA 必須通過（防驗證器誤殺）。
@@ -67,7 +67,7 @@ def good_plist(**overrides):
         "NSCameraUsageDescription": "camera",
         # audio 警告音 + voip 供視訊通話型 PiP 浮窗存活
         # （開關預設關、僅使用者開 PiP 且支援才啟用多工相機）
-        "UIBackgroundModes": ["audio", "voip"],
+        "UIBackgroundModes": ["audio", "voip", "location"],
         "UISupportedInterfaceOrientations":
             ["UIInterfaceOrientationPortrait"],
         "UIDeviceFamily": [1],
@@ -198,10 +198,11 @@ class VerifyIpaTests(unittest.TestCase):
         self.assertEqual(code, 1, out)
 
     def test_extra_background_mode_fails(self):
-        # contains 檢查會放行多一個 location；equals 必須擋
+        # contains 檢查會放行多一個模式；equals 必須擋
         code, out = self.run_verify(
             plist=good_plist(
-                UIBackgroundModes=["audio", "voip", "location"]))
+                UIBackgroundModes=["audio", "voip", "location",
+                                   "fetch"]))
         self.assertEqual(code, 1, out)
 
     def test_missing_voip_background_mode_fails(self):
@@ -413,7 +414,7 @@ class PipContractTests(unittest.TestCase):
     critical 連結清單都必須紅/警告。現行契約：視訊通話
     型 PiP 編入正式 build、運行時開關預設關，僅使用者
     開 PiP 且裝置支援才以變數賦值啟用多工相機背景續拍，
-    UIBackgroundModes 恰 [audio, voip]（非通話宣告 voip
+    UIBackgroundModes 恰 [audio, voip, location]（非通話宣告 voip
     上架須移除；repo 無 entitlements 時警告自簽 profile
     須含 multitasking-camera-access，不假綠）。"""
 
@@ -421,6 +422,7 @@ class PipContractTests(unittest.TestCase):
         "        UIBackgroundModes:\n"
         "          - audio\n"
         "          - voip\n"
+        "          - location\n"
         "    settings:\n")
 
     def test_real_files_pass(self):
@@ -463,21 +465,24 @@ class PipContractTests(unittest.TestCase):
                 "multitasking-camera-access", ent_warns[0])
 
     def test_background_mode_drift_fails(self):
-        good = ["audio", "voip"]
+        good = ["audio", "voip", "location"]
         self.assertEqual(static_checks.background_mode_errors(
             self.PROJECT, good), [])
-        # plist 漂移：少 voip、多 location、順序漂移、缺席
-        for modes in (["audio"], ["audio", "voip", "location"],
-                      ["voip", "audio"], [], None):
+        # plist 漂移：少 voip/location、多 fetch、順序漂移、缺席
+        for modes in (["audio"], ["audio", "voip"],
+                      ["audio", "voip", "location", "fetch"],
+                      ["voip", "audio", "location"], [], None):
             self.assertTrue(static_checks.background_mode_errors(
                 self.PROJECT, modes), modes)
-        # project.yml 漂移：少 voip、多 location、整段缺席、
+        # project.yml 漂移：少 voip/location、多 fetch、整段缺席、
         # 重複定義
         for project in (
                 self.PROJECT.replace("          - voip\n", ""),
                 self.PROJECT.replace(
-                    "          - voip\n",
-                    "          - voip\n          - location\n"),
+                    "          - location\n", ""),
+                self.PROJECT.replace(
+                    "          - location\n",
+                    "          - location\n          - fetch\n"),
                 "    settings:\n",
                 self.PROJECT + self.PROJECT):
             self.assertTrue(static_checks.background_mode_errors(

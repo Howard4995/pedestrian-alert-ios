@@ -3359,8 +3359,11 @@ final class WarningEngine: ObservableObject {
     /// 標 failed。
     private func handleDidEnterBackground() {
         cancelInactiveGrace()   // 真背景不走寬限
-        // 地圖產圖切背景即 cancel（PiP 背景續跑亦然，
-        // 第一期 PiP 不放地圖）；回前景重新評估重產。
+        // 地圖切背景：PiP 資格齊備（浮窗將顯示底圖）先
+        // 標 pipActive 保留產圖/底圖，否則 cancel（v2.03）。
+        if isRunning, pipBackgroundContinuationEligible {
+            mapOverlay.setPiPActive(true)
+        }
         mapOverlay.setForeground(false)
         if isRunning {
             if pipBackgroundContinuationEligible {
@@ -3530,6 +3533,7 @@ final class WarningEngine: ObservableObject {
     /// generation 保留供 disarmed 事件驗證（收到後只清
     /// 殘留，不重 arm——意圖已清除）。
     private func forceClearPiPState() {
+        mapOverlay.setPiPActive(false)
         cancelPiPNoStartWatchdog()
         cancelPiPAnchorRetry()
         requestPiPDisarm()
@@ -3734,6 +3738,21 @@ final class WarningEngine: ObservableObject {
         guard pipEnabled, let pip,
               pipPhase == .armed || pipPhase == .active
         else { return }
+        // v2.03 PiP 地圖底圖：與主雷達同一張圖/四角
+        // （原點/1m=1m 不變）；地圖開關關閉 fields 恆
+        // off 送 nil 無地圖。pipActive 放行背景產圖。
+        mapOverlay.setPiPActive(true)
+        let mapFields = mapOverlay.fields()
+        if let seq = mapFields.seq,
+           let corners = mapFields.corners, corners.count == 4,
+           let image = mapOverlay.currentImage(),
+           image.seq == seq {
+            pip.updateMapBackdrop(PiPMapBackdrop(
+                seq: seq, cgImage: image.cgImage,
+                corners: corners))
+        } else {
+            pip.updateMapBackdrop(nil)
+        }
         // PiP 雷達圖與橫幅同源同幀；過期/未運行 stale 灰化。
         pip.updateRadar(PiPRadarState(
             obstacles: obstacles.filter { $0.superClass != .unknown || $0.heightM != nil }.map { o in // v1.69 PiP 不畫雲端紅盒
@@ -3765,7 +3784,12 @@ final class WarningEngine: ObservableObject {
         case .clear: level = .clear
         case .degraded, .notReady: level = .degraded
         }
+        // PiP 專用副本剝除「偵測中」前綴（Howard v2.03）：
+        // 主畫面 banner 與 modeLabel 哨兵不動，降級理由
+        // 與「偵測已暫停/未就緒」誠實文案保留。
         var text = state.bannerText
+            .replacingOccurrences(of: "偵測中，但", with: "")
+            .replacingOccurrences(of: "偵測中，", with: "")
         if !degradedReasons.isEmpty, state.level >= .caution {
             // 警告橫幅本身不含降級清單，浮窗小窗須一併揭露。
             text += "（降級：" + degradedReasons.joined(separator: "、") + "）"
@@ -3957,6 +3981,9 @@ final class WarningEngine: ObservableObject {
     /// clearPendingRearm=false 只供 stopped 結算：舊窗
     /// 收起完成中、排隊補武裝意圖保留等 disarmed 重 arm。
     private func disarmPiP(clearPendingRearm: Bool = true) {
+        // 收窗排隊重武裝（clearPendingRearm=false）仍
+        // 保留底圖產圖，回前景重 arm 不空窗；其餘清。
+        if clearPendingRearm { mapOverlay.setPiPActive(false) }
         cancelPiPNoStartWatchdog()
         cancelPiPAnchorRetry()
         requestPiPDisarm()

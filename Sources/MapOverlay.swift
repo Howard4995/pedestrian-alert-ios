@@ -18,7 +18,11 @@ import UIKit
 /// 顯示。座標不進 JS（payload 只帶雷達座標四角/精度/年齡/
 /// 狀態）、不進 log、不上雲；圖只留記憶體 current+pending
 /// 兩張、不寫磁碟快取、不預抓/批量下載/抽道路幾何。
-/// PiP 第一期不放地圖（本類不接 PiPController）。
+/// v2.03 PiP 雷達同貼此底圖（引擎取 fields+currentImage
+/// 送 PiPController）：PiP 武裝/浮起期間 pipActive 放行
+/// 背景產圖與顯示（前景閘改 foreground||pipActive），
+/// GPS/heading 新鮮度門檻不變，過期照樣不顯示不假裝
+/// 對齊；JS 傳輸仍前景限定（imageToSend 不變）。
 @MainActor
 final class MapOverlayController {
     /// payload 小欄位（WebBridge 組包時讀，座標不在其中）。
@@ -55,6 +59,10 @@ final class MapOverlayController {
     private(set) var enabled = false
     private var running = false
     private var foreground = true
+    /// PiP 武裝/浮起中（引擎同步）：背景 PiP 時底圖
+    /// 繼續產圖/捲動/顯示；收窗/停偵測/關地圖即清。
+    private var pipActive = false
+    private var displayAllowed: Bool { foreground || pipActive }
 
     private var latestFix: CLLocation?
     private var current: StoredImage?    // 已送 JS 顯示中
@@ -130,6 +138,7 @@ final class MapOverlayController {
             if running { start() }
             evaluate()
         } else {
+            pipActive = false
             cancelInFlight()
             hub.stopConsumer(.map)
             stopTimer()
@@ -158,6 +167,7 @@ final class MapOverlayController {
     /// 停偵測：cancel 產圖、清圖（重啟不拿舊錨點冒充新位置）。
     func stop() {
         running = false
+        pipActive = false
         cancelInFlight()
         hub.stopConsumer(.map)
         stopTimer()
@@ -168,14 +178,29 @@ final class MapOverlayController {
         evaluate()
     }
 
-    /// 切背景 cancel 產圖（PiP 背景續跑亦然，地圖不進 PiP）；
-    /// 回前景重新評估（圖齡/位移觸發重產）。
+    /// 切背景：PiP 未武裝 cancel 產圖；PiP 武裝/浮起中
+    /// 保留產圖與底圖供 PiP 雷達（v2.03）。回前景重新
+    /// 評估（圖齡/位移觸發重產）。
     func setForeground(_ active: Bool) {
         foreground = active
         if !active {
-            cancelInFlight()
+            if !pipActive { cancelInFlight() }
         } else {
             evaluate()
+        }
+    }
+
+    /// PiP 武裝/浮起狀態同步（引擎 updatePiPWarningBanner
+    /// 送 true、disarm/forceClear 送 false）：背景 PiP
+    /// 期間放行產圖/顯示，收窗且在背景即 cancel 不留
+    /// 背景產圖。地圖開關關閉時 fields 恆 off，PiP 無圖。
+    func setPiPActive(_ active: Bool) {
+        guard active != pipActive else { return }
+        pipActive = active
+        if active {
+            evaluate()
+        } else if !foreground {
+            cancelInFlight()
         }
     }
 
@@ -204,7 +229,7 @@ final class MapOverlayController {
                           accuracyM: nil, ageMs: nil, status: "off")
         }
         let status = currentStatusText()
-        guard running, foreground,
+        guard running, displayAllowed,
               hub.accuracyAuthorization == .fullAccuracy,
               let image = displayImage(),
               let fix = latestFix,
@@ -396,7 +421,7 @@ final class MapOverlayController {
             headingSource = nil
         }
         setStatus(currentStatusText())
-        guard enabled, running, foreground,
+        guard enabled, running, displayAllowed,
               snapshotter == nil,
               hub.isAuthorized,
               hub.accuracyAuthorization == .fullAccuracy,
@@ -546,7 +571,7 @@ final class MapOverlayController {
                 self.snapshotDeadline = nil
                 self.snapshotter = nil
                 guard self.enabled, self.running,
-                      self.foreground else { return }
+                      self.displayAllowed else { return }
                 if let result {
                     self.failureStreak = 0
                     self.lastFailureText = nil

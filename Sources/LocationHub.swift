@@ -134,11 +134,20 @@ final class LocationHub: NSObject, CLLocationManagerDelegate {
 
     private func updateManagerState() {
         guard speedActive || mapActive || navigationActive else {
+            locationManager?.allowsBackgroundLocationUpdates = false
+            locationManager?.showsBackgroundLocationIndicator = false
             locationManager?.stopUpdatingLocation()
             locationManager?.stopUpdatingHeading()
             return
         }
         let manager = ensureManager()
+        // v2.03 PiP 地圖底圖：地圖 consumer 啟用（開關開
+        // 且偵測中）才允許背景定位/heading 續送，供 PiP
+        // 背景捲圖與重產；地圖關/停偵測即關。需 Info.plist
+        // UIBackgroundModes 含 location，否則設定即 crash。
+        // 背景指示器明示（WhenInUse 背景定位誠實揭露）。
+        manager.allowsBackgroundLocationUpdates = mapActive
+        manager.showsBackgroundLocationIndicator = mapActive
         if isAuthorized {
             manager.startUpdatingLocation()
             if mapActive, CLLocationManager.headingAvailable() {

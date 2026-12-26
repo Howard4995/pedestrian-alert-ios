@@ -25,7 +25,7 @@
   unix 權限、fat binary 混入 x86_64 slice 都曾是 false-pass 路徑）、
   LC_BUILD_VERSION platform=iOS/minos=18.0、具執行位元
 - Info.plist 契約用 equals 不用 contains：背景模式恰
-  [audio, voip]（audio 警告音；voip 供視訊通話型 PiP
+  [audio, voip, location]（audio 警告音；location 供 PiP 地圖底圖背景定位；voip 供視訊通話型 PiP
   浮窗（相機預覽＋警告橫幅）在背景存活；PiP 運行時開關
   預設關，僅使用者開啟 PiP 且裝置支援多工相機時才啟用
   背景續拍/偵測。非通話宣告 voip 上架審核高風險，自用
@@ -283,7 +283,7 @@ def main() -> int:
             ("CFBundlePackageType", "APPL"),
             ("CFBundleInfoDictionaryVersion", "6.0"),
             ("MinimumOSVersion", "18.0"),
-            ("UIBackgroundModes", ["audio", "voip"]),
+            ("UIBackgroundModes", ["audio", "voip", "location"]),
             ("UISupportedInterfaceOrientations",
              ["UIInterfaceOrientationPortrait"]),
             ("UIDeviceFamily", [1]),

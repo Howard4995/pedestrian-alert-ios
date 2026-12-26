@@ -129,6 +129,16 @@ struct PiPRadarObstacle: Sendable, Equatable {
     var isTarget: Bool
 }
 
+/// PiP 地圖底圖（v2.03）：與主雷達同一張 Apple Maps
+/// 快照與同一組雷達座標四角（NW/NE/SE/SW，GPS 中心釘
+/// 原點、1m=1m），只顯示不判別；地圖開關關閉或
+/// GPS/heading 不合格時引擎送 nil，PiP 無地圖。
+struct PiPMapBackdrop {
+    var seq: Int64
+    var cgImage: CGImage
+    var corners: [[Double]]
+}
+
 /// PiP 雷達圖狀態：淺色底 BEV、自己在下方、3D 正方體。
 struct PiPRadarState: Sendable, Equatable {
     var obstacles: [PiPRadarObstacle] = []
@@ -476,12 +486,20 @@ final class PiPController: NSObject {
     }
 
     private var radarState = PiPRadarState()
+    private var mapBackdrop: PiPMapBackdrop?
 
     /// 更新 PiP 雷達圖（與橫幅同源同幀由引擎呼叫）。
     func updateRadar(_ state: PiPRadarState) {
         radarState = state
         current?.callVC.applyRadar(state)
         retiring?.callVC.applyRadar(state)
+    }
+
+    /// 更新 PiP 地圖底圖（引擎與雷達同幀呼叫；nil 清除）。
+    func updateMapBackdrop(_ backdrop: PiPMapBackdrop?) {
+        mapBackdrop = backdrop
+        current?.callVC.applyMapBackdrop(backdrop)
+        retiring?.callVC.applyMapBackdrop(backdrop)
     }
 
     /// 武裝自動浮起：建立視訊通話型 controller 並開
@@ -562,6 +580,7 @@ final class PiPController: NSObject {
         callVC.applyWarning(text: warningText, level: warningLevel)
         radarState = PiPRadarState()
         callVC.applyRadar(radarState)
+        callVC.applyMapBackdrop(mapBackdrop)
 
         let source = AVPictureInPictureController.ContentSource(
             activeVideoCallSourceView: anchorView,
@@ -1385,6 +1404,7 @@ private final class PiPVideoCallViewController:
     private let previewLayer: AVCaptureVideoPreviewLayer
     private let radarView = PiPRadarView()
     private var pendingRadar = PiPRadarState()
+    private var pendingMapBackdrop: PiPMapBackdrop?
     private let bannerView = UIView()
     private let bannerLabel = UILabel()
     /// view 尚未載入時 applyWarning 先存狀態，viewDidLoad
@@ -1432,6 +1452,7 @@ private final class PiPVideoCallViewController:
             radarView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ])
         radarView.state = pendingRadar
+        radarView.mapBackdrop = pendingMapBackdrop
 
         bannerView.translatesAutoresizingMaskIntoConstraints = false
         bannerView.isUserInteractionEnabled = false
@@ -1520,6 +1541,12 @@ private final class PiPVideoCallViewController:
         guard isViewLoaded else { return }
         radarView.state = state
     }
+
+    func applyMapBackdrop(_ backdrop: PiPMapBackdrop?) {
+        pendingMapBackdrop = backdrop
+        guard isViewLoaded else { return }
+        radarView.mapBackdrop = backdrop
+    }
 }
 
 /// PiP 雷達圖（BEV）：淺色底、自己在下方、障礙物 3D 正方體
@@ -1527,6 +1554,9 @@ private final class PiPVideoCallViewController:
 /// stale/未運行時灰化並明示，不假綠、不畫殘留障礙冒充即時。
 private final class PiPRadarView: UIView {
     var state = PiPRadarState() { didSet { setNeedsDisplay() } }
+    var mapBackdrop: PiPMapBackdrop? {
+        didSet { setNeedsDisplay() }
+    }
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = UIColor(red: 0.914, green: 0.922, blue: 0.933, alpha: 1)
@@ -1549,6 +1579,11 @@ private final class PiPRadarView: UIView {
         // 淺色底
         ctx.setFillColor(UIColor(red: 0.914, green: 0.922, blue: 0.933, alpha: 1).cgColor)
         ctx.fill(bounds)
+        // 地圖底圖（v2.03）：四角雷達座標同主雷達
+        // （原點 ego、1m=1m、PiP 既有 scale 不變），
+        // 仿射貼圖後通道/距離圈/障礙物疊在其上。
+        let hasMap = drawMapBackdrop(ctx, egoX: egoX,
+                                     egoY: egoY, scale: scale)
         let live = state.isRunning && !state.stale
         // 通道帶
         ctx.setFillColor(UIColor(red: 0.43, green: 0.67, blue: 0.88, alpha: live ? 0.30 : 0.12).cgColor)
@@ -1556,24 +1591,30 @@ private final class PiPRadarView: UIView {
                         y: egoY - rangeM * scale,
                         width: GroundGeometry.corridorWidthM * scale,
                         height: rangeM * scale))
-        // 距離圈
-        ctx.setStrokeColor(UIColor(red: 0.31, green: 0.37, blue: 0.43, alpha: 0.7).cgColor)
+        // 距離圈（地圖深灰底上改淺色線/字才可讀）
+        ctx.setStrokeColor(hasMap
+            ? UIColor(white: 1, alpha: 0.45).cgColor
+            : UIColor(red: 0.31, green: 0.37, blue: 0.43, alpha: 0.7).cgColor)
         ctx.setLineWidth(1.4)
         for d in [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0] {
             ctx.addArc(center: CGPoint(x: egoX, y: egoY), radius: d * scale,
                        startAngle: .pi, endAngle: 2 * .pi, clockwise: false)
             ctx.strokePath()
             drawText("\(Int(d))m", at: CGPoint(x: egoX + 6, y: egoY - d * scale - 8),
-                     size: 13, color: UIColor(red: 0.2, green: 0.24, blue: 0.29, alpha: 0.95))
+                     size: 13, color: hasMap
+                        ? UIColor(white: 1, alpha: 0.85)
+                        : UIColor(red: 0.2, green: 0.24, blue: 0.29, alpha: 0.95))
         }
         // 角度左上角數字（橫幅下方）
         let tiltText = state.tiltDeg.map { "\(Int($0.rounded()))°" } ?? "—°"
         drawText(tiltText, at: CGPoint(x: 10, y: 48), size: 18, bold: true,
-                 color: UIColor(red: 0.1, green: 0.12, blue: 0.15, alpha: 1))
+                 color: hasMap ? .white
+                    : UIColor(red: 0.1, green: 0.12, blue: 0.15, alpha: 1))
         if !live {
             drawText(state.isRunning ? "結果已過期" : "未偵測 · 前方未知",
                      at: CGPoint(x: egoX, y: 54), size: 15, bold: true,
-                     color: UIColor(red: 0.35, green: 0.35, blue: 0.38, alpha: 1),
+                     color: hasMap ? .white
+                        : UIColor(red: 0.35, green: 0.35, blue: 0.38, alpha: 1),
                      centered: true)
         }
         // 障礙物正方體（遠先畫、目標最後）
@@ -1642,7 +1683,8 @@ private final class PiPRadarView: UIView {
                 if let dist = o.distM, o.isTarget {
                     drawText(String(format: "%.1fm", dist),
                              at: CGPoint(x: x, y: y - 58), size: 15, bold: true,
-                             color: .black, centered: true)
+                             color: hasMap ? .white : .black,
+                             centered: true)
                 }
             }
         }
@@ -1689,6 +1731,48 @@ private final class PiPRadarView: UIView {
         ctx.strokeEllipse(in: CGRect(x: egoX - 10, y: egoY - 10, width: 20, height: 20))
         ctx.setFillColor(UIColor(red: 0.12, green: 0.13, blue: 0.16, alpha: 1).cgColor)
         ctx.fillEllipse(in: CGRect(x: egoX - 6, y: egoY - 6, width: 12, height: 12))
+    }
+
+    /// 地圖底圖仿射貼圖：NW/NE/SW 三角定仿射（四角
+    /// 為旋轉正方形，SE 由仿射自然落點），影像像素
+    /// 座標 → 螢幕；裁切 bounds，alpha 同主雷達上限
+    /// 區間。回傳是否已畫（供上層標籤配色）。
+    private func drawMapBackdrop(_ ctx: CGContext,
+                                 egoX: CGFloat, egoY: CGFloat,
+                                 scale: CGFloat) -> Bool {
+        guard let backdrop = mapBackdrop,
+              backdrop.corners.count == 4,
+              backdrop.corners.allSatisfy({ $0.count == 2 })
+        else { return false }
+        func screen(_ corner: [Double]) -> CGPoint {
+            CGPoint(x: egoX + corner[0] * scale,
+                    y: egoY - corner[1] * scale)
+        }
+        let nw = screen(backdrop.corners[0])
+        let ne = screen(backdrop.corners[1])
+        let sw = screen(backdrop.corners[3])
+        let imgW = CGFloat(backdrop.cgImage.width)
+        let imgH = CGFloat(backdrop.cgImage.height)
+        guard imgW > 0, imgH > 0 else { return false }
+        ctx.saveGState()
+        ctx.clip(to: bounds)
+        ctx.concatenate(CGAffineTransform(
+            a: (ne.x - nw.x) / imgW, b: (ne.y - nw.y) / imgW,
+            c: (sw.x - nw.x) / imgH, d: (sw.y - nw.y) / imgH,
+            tx: nw.x, ty: nw.y))
+        ctx.setAlpha(0.95)
+        // CGContext.draw 影像 y 軸向上，翻轉對齊
+        // snapshot 北向上（UV v 向下）語意。
+        ctx.translateBy(x: 0, y: imgH)
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.draw(backdrop.cgImage,
+                 in: CGRect(x: 0, y: 0, width: imgW, height: imgH))
+        ctx.restoreGState()
+        drawText("Apple 地圖 · 僅供參考",
+                 at: CGPoint(x: 8, y: bounds.height - 18),
+                 size: 11,
+                 color: UIColor(white: 1, alpha: 0.75))
+        return true
     }
 
     /// 牆面薄板：寬/高 = planeExtent 實測公尺 × 雷達比例。
