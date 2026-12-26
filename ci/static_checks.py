@@ -3380,8 +3380,8 @@ def check_map_version_contract() -> None:
     if not hub:
         err("Sources/LocationHub.swift missing")
     # CI 注入值明確斷言 == 本版帳本版號（升版同步改此處）。
-    if 'PEDESTRIAN_IPA_VERSION: "1.99"' not in project:
-        err('project PEDESTRIAN_IPA_VERSION must be "1.99"')
+    if 'PEDESTRIAN_IPA_VERSION: "2.00"' not in project:
+        err('project PEDESTRIAN_IPA_VERSION must be "2.00"')
     # v1.96 Jupyter 安全/重連修復不得回歸：JWT URL 只存
     # Keychain + SecureField 遮罩、不進 WebView；401/403
     # 停重連、404/adapter 分類、指數退避、ping/watchdog、
@@ -3425,6 +3425,19 @@ def check_map_version_contract() -> None:
     # v1.98 Howard：本地偵測固定 20fps。
     if "let minInterval: TimeInterval = 1.0 / 20" not in engine:
         err("v1.98 detection fixed 20fps missing")
+    # v2.00 Howard：YouTube PiP 不被打斷，警告音訊須
+    # mixWithOthers + duckOthers（共存 + 警告壓低其他音訊）。
+    if "[.mixWithOthers, .duckOthers]" not in read(
+            "Sources/WarningSound.swift"):
+        err("v2.00 mixWithOthers+duckOthers missing")
+    if "usesApplicationAudioSession = false" not in read(
+            "Sources/NavigationManager.swift") or \
+            "automaticallyConfiguresApplicationAudioSession = false" \
+            not in read("Sources/CameraSession.swift"):
+        err("v2.00 PiP audio isolation missing")
+    # v2.00 Howard：靜音30秒鈕改停用聲音開關。
+    if "停用聲音" not in js or "靜音30秒" in read("WebUI/index.html"):
+        err("v2.00 sound toggle button missing")
     if "Security.framework" not in project:
         err("Security.framework dependency missing (Keychain)")
     # v1.81 Howard 實機看不到地圖：muted/低 alpha 不得回歸。

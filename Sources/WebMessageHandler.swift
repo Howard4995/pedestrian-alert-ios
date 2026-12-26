@@ -26,7 +26,6 @@ enum AckRenderResult: String {
 /// ```js
 /// window.webkit.messageHandlers.native.postMessage({ type: "start" });
 /// window.webkit.messageHandlers.native.postMessage({ type: "stop" });
-/// window.webkit.messageHandlers.native.postMessage({ type: "toggleMute" });
 /// window.webkit.messageHandlers.native.postMessage({ type: "settingsOpen" });
 /// window.webkit.messageHandlers.native.postMessage({ type: "settingsClose" });
 /// window.webkit.messageHandlers.native.postMessage({ type: "ready" });
@@ -39,7 +38,7 @@ enum AckRenderResult: String {
 /// ```
 ///
 /// 定版單套：handler 名只有 `native`，bridge.js 同步使用此名。
-/// 事件：ready/ack{seq,gen,render}/start/stop/toggleMute/settingsOpen/
+/// 事件：ready/ack{seq,gen,render}/start/stop/settingsOpen/
 /// settingsClose/settings{values}/clearSettings。舊別名（mute30/
 /// preview*/settingsToggle 等）一律不受理，避免雙套協定漂移。
 /// 來源檢查（P0-3）：只收主 frame、且 frame URL 恰為目前載入根目錄
@@ -58,7 +57,6 @@ enum AckRenderResult: String {
 ///                       非前景（inactive/background）一律拒，見下；
 ///                       零警告通道（雙關/靜音＋震動關）拒啟動，A8b）
 /// - stop             -> engine.stop()（未在跑則忽略）
-/// - toggleMute       -> engine.toggleMute()（靜音 30 秒，再按取消；只擋聲音不擋震動；
 ///                       震動關閉時拒靜音，避免零警告通道，A8b）
 /// - settingsOpen/Close
 ///                    -> onSettingsVisibilityChange(Bool)
@@ -212,16 +210,6 @@ final class WebMessageHandler: NSObject, WKScriptMessageHandler {
             lastControlAt["run"] = Date()
             flushPendingSettings()
             if engine.isRunning { engine.stop() }
-        case "toggleMute":
-            guard controlAllowed("toggleMute") else { return }
-            // A8b：震動關閉（偵測中另看實測就緒）時靜音即零
-            // 警告通道，拒絕進入靜音；取消靜音永遠放行。
-            guard engine.muted
-                    || (engine.isRunning
-                        ? engine.vibrationChannelReady
-                        : engine.vibrationOn)
-            else { return }
-            engine.toggleMute()
         case "settingsOpen":
             // open/close 共用節流鍵：分開計時可交替連發讓 sheet 與
             // 原生預覽壓制狀態 5Hz 閃爍（同 start/stop 共用鍵理由）。

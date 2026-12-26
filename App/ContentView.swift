@@ -4168,25 +4168,28 @@ struct ContentView: View {
                         Button {
                             if Date().timeIntervalSince(lastFallbackMuteTapAt) >= 0.5 {
                                 lastFallbackMuteTapAt = Date()
-                                engine.toggleMute()
+                                // v2.00：停用聲音開關取代靜音30秒；
+                                // 震動已關時不關聲音（零通道防護）。
+                                if engine.soundOn && !engine.vibrationOn {
+                                } else {
+                                    engine.soundOn.toggle()
+                                }
                             }
                         } label: {
-                            Text(engine.muted
-                                 ? "靜音中 \(engine.muteRemaining)秒"
-                                 : "靜音30秒")
+                            Text(engine.soundOn
+                                 ? "停用聲音" : "啟用聲音")
                                 .font(.system(size: 17, weight: .semibold))
                                 .frame(maxWidth: .infinity, minHeight: 50)
                         }
-                        .foregroundStyle(engine.muted
+                        .foregroundStyle(!engine.soundOn
                             ? PedNativeTheme.amber
                             : PedNativeTheme.ink)
                         .pedNativeCapsule(
                             fill: PedNativeTheme.glassOverWeb)
-                        .accessibilityLabel(engine.muted
-                            ? "取消靜音，剩\(engine.muteRemaining)秒"
-                            : "靜音30秒")
-                        .accessibilityHint("靜音只擋警告聲音，震動不受影響")
-                        .accessibilityAddTraits(engine.muted
+                        .accessibilityLabel(engine.soundOn
+                            ? "停用警告聲音" : "啟用警告聲音")
+                        .accessibilityHint("只擋警告聲音，震動不受影響，狀態會保存")
+                        .accessibilityAddTraits(!engine.soundOn
                             ? .isSelected : [])
                     }
               }

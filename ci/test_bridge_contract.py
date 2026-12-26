@@ -64,7 +64,7 @@ INDEX_HTML = ROOT / "WebUI" / "index.html"
 # 協定 v1 定版集合：改協定（加/改名 type 或設定鍵）必須同步改這裡，
 # 強迫改動者意識到這是跨邊界變更，不是單檔重構。
 EXPECTED_TYPES = {
-    "ready", "ack", "start", "stop", "toggleMute",
+    "ready", "ack", "start", "stop",
     "settingsOpen", "settingsClose", "settings", "clearSettings",
     "bevRect",
 }

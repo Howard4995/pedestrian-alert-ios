@@ -886,14 +886,22 @@ final class WarningSound {
         let session = AVAudioSession.sharedInstance()
         do {
             // .playback：不受側邊靜音開關影響（舊 ambient/系統音
-            // 會被靜音開關吃掉且無提示）。duckOthers：壓低音樂
-            // 讓警告突出，stop() 釋放後自動恢復。
+            // 會被靜音開關吃掉且無提示）。v2.00 Howard：
+            // mixWithOthers 讓 YouTube PiP 等其他 App 音訊不被
+            // 打斷；duckOthers 保留，警告時壓低其他音訊讓警告
+            // 突出，stop() 釋放後自動恢復。
             // v1.74 category 只設一次（media reset 後重設）；
             // setCategory 成功但 setActive 失敗時下次只重試
             // setActive。
-            if !categoryConfigured {
+            // v2.00：latch 前核對現行 category/options，被外部
+            // 路徑改掉就重設，不以不可混音 category 啟用打斷
+            // YouTube PiP 且永不自癒。
+            if !categoryConfigured
+                || session.category != .playback
+                || !session.categoryOptions.contains(.mixWithOthers)
+                || !session.categoryOptions.contains(.duckOthers) {
                 try session.setCategory(.playback, mode: .default,
-                                        options: [.duckOthers])
+                                        options: [.mixWithOthers, .duckOthers])
                 categoryConfigured = true
             }
             try session.setActive(true)

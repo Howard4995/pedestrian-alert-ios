@@ -75,7 +75,14 @@ final class NavigationManager: NSObject, ObservableObject,
 
     private let hub: LocationHub
     private let completer = MKLocalSearchCompleter()
-    private let synthesizer = AVSpeechSynthesizer()
+    /// v2.00：usesApplicationAudioSession=false，語音用系統
+    /// 獨立 session，不共用/啟用 App session 打斷 YouTube PiP
+    /// （預設 true 會在 category 未設前以 soloAmbient 啟用）。
+    private let synthesizer: AVSpeechSynthesizer = {
+        let synth = AVSpeechSynthesizer()
+        synth.usesApplicationAudioSession = false
+        return synth
+    }()
     private var completions: [MKLocalSearchCompletion] = []
     private var searchSessionOpen = false
     private var sessionActive = false

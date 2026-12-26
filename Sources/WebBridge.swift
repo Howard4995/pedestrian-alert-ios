@@ -14,7 +14,7 @@ import Foundation
 ///
 /// Bridge 協定：
 /// - JS -> 原生：webkit.messageHandlers.native.postMessage({type, ...})（單一定版）
-///   type: ready{gen} | ack{seq,gen,render} | start | stop | toggleMute |
+///   type: ready{gen} | ack{seq,gen,render} | start | stop |
 ///         settingsOpen | settingsClose | settings{values} | clearSettings
 ///   先經 WebMessageGate（本檔）：type 白名單、ack/settings/control
 ///   token-bucket 節流、未知 type 直接丟棄、ready 每載入世代只收一次
@@ -3395,7 +3395,7 @@ private final class WebMessageGate: NSObject, WKScriptMessageHandler {
     private var pendingSettingsWork: DispatchWorkItem?
 
     private static let knownTypes: Set<String> = [
-        "ready", "ack", "start", "stop", "toggleMute",
+        "ready", "ack", "start", "stop",
         "settingsOpen", "settingsClose", "settings", "clearSettings",
         "bevRect",
     ]

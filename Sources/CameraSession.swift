@@ -517,6 +517,10 @@ final class CameraSession: NSObject {
     @MainActor
     override init() {
         super.init()
+        // v2.00：純 video 無錄音，禁止相機自動改 App audio
+        // session category（預設 true 可能改掉 mixWithOthers
+        // 打斷 YouTube PiP）。
+        session.automaticallyConfiguresApplicationAudioSession = false
         // 觀察者在 init 就裝（不等 prepare 成功）：prepare 失敗/未組裝時
         // 的通知也要進狀態機判斷，而不是默默遺失或 latch 旗標。
         NotificationCenter.default.addObserver(

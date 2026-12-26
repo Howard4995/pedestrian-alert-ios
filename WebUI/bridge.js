@@ -7,7 +7,7 @@
    碰不到 safetyGate（見 HotUpdate.swift 邊界）。
    協定：
      JS -> 原生：window.webkit.messageHandlers.native.postMessage({type, ...})
-       type: ready {gen} | ack {seq, gen, render} | start | stop | toggleMute |
+       type: ready {gen} | ack {seq, gen, render} | start | stop |
              settingsOpen | settingsClose | settings {values:{...}} |
              clearSettings（單一定版，無別名）
      原生 -> JS：window.PedestrianUI.render(payload)   // 10Hz 快照，見 WebBridge.swift
@@ -2386,57 +2386,47 @@ drawObstacle2D(x, y, o, isTarget);
     setPendingRun(target);
     send({ type: target ? "start" : "stop" });
   });
-  /* 靜音鈕防連按（同主按鈕模式）：原生 toggleMute 是切換語意，快照
-     10Hz 才更新，快速連按兩下會靜音又取消、使用者以為已靜音。
-     按下即鎖定並以送出意圖顯示，等原生快照 muted 與意圖一致才
-     解鎖；鎖定期間連按忽略。原生遲遲不確認 2 秒後解鎖退回快照。 */
-  var pendingMute = null;   // { muted: bool, timer }
-  function paintMuteButton(muted, remaining, pending) {
+  /* v2.00 Howard：「靜音30秒」改停用聲音開關，取代 30 秒
+     靜音。按鈕切換 soundOn 設定（持久化），防連按鎖定等
+     原生快照 settings.soundOn 與意圖一致才解鎖。 */
+  var pendingMute = null;   // { soundOn: bool, timer }
+  function paintMuteButton(soundOn, pending) {
     var mute = $("btnMute");
-    var rem = muted ? Math.max(1, remaining || 0) : 0;
-    mute.textContent = pending ? (muted ? "靜音中…" : "取消中…") :
-      muted ? "剩" + rem + "秒" : "靜音30秒";
+    mute.textContent = pending ? "切換中…" :
+      soundOn ? "停用聲音" : "啟用聲音";
     mute.setAttribute("aria-label", pending ?
-      (muted ? "靜音送出中，等待原生確認" : "取消靜音送出中，等待原生確認") :
-      muted ? "靜音中，剩 " + rem + " 秒，點按取消靜音（只擋聲音，不擋震動）" :
-      "靜音 30 秒（只擋聲音，不擋震動）");
-    mute.className = "btn side" + (muted ? " muted" : "") +
+      "聲音開關送出中，等待原生確認" :
+      soundOn ? "停用警告聲音（只擋聲音，不擋震動，狀態會保存）" :
+      "警告聲音已停用，點按啟用");
+    mute.className = "btn side" + (soundOn ? "" : " muted") +
       (pending ? " pending" : "");
     mute.disabled = !!pending || staleShown;
     mute.setAttribute("aria-disabled", pending ? "true" : "false");
-    mute.setAttribute("aria-pressed", muted ? "true" : "false");
+    mute.setAttribute("aria-pressed", soundOn ? "false" : "true");
   }
   function clearPendingMute() {
     if (!pendingMute) return;
     clearTimeout(pendingMute.timer);
-    clearTimeout(pendingMute.retryTimer);
     pendingMute = null;
   }
   $("btnMute").addEventListener("click", function () {
     if (pendingMute || staleShown) return;
-    var target = !(last && last.muted);
-    var seqAtSend = lastSeq;
+    var target = !(last && last.settings && last.settings.soundOn);
+    if (!target && last && last.settings &&
+        !last.settings.vibrationOn) {
+      intentNotice("震動已關閉，停用聲音會變成零警告通道，已維持聲音開啟；請先開啟震動。");
+      return;
+    }
     intentNotice("");
-    pendingMute = { muted: target, retries: 0, timer: null, retryTimer: null };
-    /* toggleMute 非冪等，不可盲目重送（會切回去）。只有快照有
-       持續更新（seq 前進、非 stale）且 muted 仍非意圖值，證明
-       原生節流丟棄了第一下，才重送一次。 */
-    pendingMute.retryTimer = setTimeout(function () {
-      if (!pendingMute || pendingMute.muted !== target) return;
-      if (staleShown || lastSeq <= seqAtSend) return;
-      if (last && last.muted === target) return;
-      pendingMute.retries++;
-      intentNotice("靜音未獲原生確認，正在重送…");
-      send({ type: "toggleMute" });
-    }, 700);
+    pendingMute = { soundOn: target, timer: null };
     pendingMute.timer = setTimeout(function () {
       pendingMute = null;
-      paintMuteButton(!!(last && last.muted),
-        last ? last.muteRemaining : 0, false);
-      intentNotice("靜音未獲原生確認，請再按一次；聲音狀態以畫面為準。");
+      paintMuteButton(!!(last && last.settings &&
+        last.settings.soundOn), false);
+      intentNotice("聲音開關未獲原生確認，請再按一次；狀態以畫面為準。");
     }, 2600);
-    paintMuteButton(target, 0, true);
-    send({ type: "toggleMute" });
+    paintMuteButton(target, true);
+    queueSetting("soundOn", target, true);
   });
   var clearRetryTimer = null;
   function cancelClearRetry() {
@@ -2994,11 +2984,11 @@ drawObstacle2D(x, y, o, isTarget);
         '<div class="nearest-sub">' + esc(sub) + '</div></span>';
       paintStartButton(wasRunning, false);
       var mute = $("btnMute");
-      mute.textContent = "靜音未知";
+      mute.textContent = "聲音未知";
       mute.className = "btn side";
       mute.disabled = true;
       mute.setAttribute("aria-pressed", "false");
-      mute.setAttribute("aria-label", "靜音未知，狀態更新中斷");
+      mute.setAttribute("aria-label", "聲音狀態未知，狀態更新中斷");
       var sheetStop = $("btnSheetStop");
       /* P0 凍結/未啟動/stale 停止永遠可用（原生實際狀態未知） */
       sheetStop.textContent = "停止";
@@ -3264,8 +3254,8 @@ drawObstacle2D(x, y, o, isTarget);
        （isRunning 尚未反映剛送出的 start/stop）蓋回去。 */
     paintStartButton(pendingRun ? pendingRun.running : p.isRunning, !!pendingRun);
     /* 靜音鈕同理：意圖待確認期間以送出意圖顯示，不被在途舊快照蓋回 */
-    paintMuteButton(pendingMute ? pendingMute.muted : p.muted,
-      p.muteRemaining, !!pendingMute);
+    paintMuteButton(pendingMute ? pendingMute.soundOn :
+      p.settings.soundOn, !!pendingMute);
 
     /* v1.70 sheet 關閉時跳過整塊設定頁 DOM（約 45 個操作），
        開 sheet 時原生 force 快照補畫第一幀。 */
@@ -3781,9 +3771,9 @@ drawObstacle2D(x, y, o, isTarget);
       clearPendingRun();
       paintStartButton(p.isRunning, false);
     }
-    if (pendingMute && p.muted === pendingMute.muted) {
+    if (pendingMute && p.settings.soundOn === pendingMute.soundOn) {
       clearPendingMute();
-      paintMuteButton(p.muted, p.muteRemaining, false);
+      paintMuteButton(p.settings.soundOn, false);
     }
     scheduleStaleExpiry(p, ageAtReceipt, receivedMono);
     scheduleDepthExpiry(p);
@@ -3794,8 +3784,8 @@ drawObstacle2D(x, y, o, isTarget);
       /* boot 期間主按鈕呈現停止，首幀確認後依實際狀態重繪 */
       paintStartButton(pendingRun ? pendingRun.running : p.isRunning,
         !!pendingRun);
-      paintMuteButton(pendingMute ? pendingMute.muted : p.muted,
-        p.muteRemaining, !!pendingMute);
+      paintMuteButton(pendingMute ? pendingMute.soundOn :
+        p.settings.soundOn, !!pendingMute);
     }
     if (staleShown) {
       staleShown = false;
@@ -3807,8 +3797,8 @@ drawObstacle2D(x, y, o, isTarget);
       setControlsEnabled(true);
       paintStartButton(pendingRun ? pendingRun.running : p.isRunning,
         !!pendingRun);
-      paintMuteButton(pendingMute ? pendingMute.muted : p.muted,
-        p.muteRemaining, !!pendingMute);
+      paintMuteButton(pendingMute ? pendingMute.soundOn :
+        p.settings.soundOn, !!pendingMute);
     }
   }
   function render(p) {
