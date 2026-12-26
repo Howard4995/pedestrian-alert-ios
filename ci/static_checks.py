@@ -2933,8 +2933,8 @@ def check_pip_landscape_contract() -> None:
     for needle, msg in [
         ("preferredContentSize = CGSize(width: 640, height: 360)",
          "PiP 必須大尺寸橫式 640×360"),
-        ("bannerLabel.font = .systemFont(ofSize: 24, weight: .heavy)",
-         "PiP 上方提示必須小字 24pt"),
+        ("bannerLabel.font = .systemFont(ofSize: 23, weight: .heavy)",
+         "PiP 警告膠囊字 23pt（v2.04 示意圖）"),
         ("bannerLabel.numberOfLines = 1",
          "PiP 上方提示必須單行"),
     ]:
@@ -3384,8 +3384,8 @@ def check_map_version_contract() -> None:
     if not hub:
         err("Sources/LocationHub.swift missing")
     # CI 注入值明確斷言 == 本版帳本版號（升版同步改此處）。
-    if 'PEDESTRIAN_IPA_VERSION: "2.03"' not in project:
-        err('project PEDESTRIAN_IPA_VERSION must be "2.03"')
+    if 'PEDESTRIAN_IPA_VERSION: "2.04"' not in project:
+        err('project PEDESTRIAN_IPA_VERSION must be "2.04"')
     # v1.96 Jupyter 安全/重連修復不得回歸：JWT URL 只存
     # Keychain + SecureField 遮罩、不進 WebView；401/403
     # 停重連、404/adapter 分類、指數退避、ping/watchdog、
@@ -3569,6 +3569,20 @@ def check_map_version_contract() -> None:
              "modeLabel sentinel retained")]:
         if needle not in text:
             err(f"v2.03 PiP map/banner contract missing: {label}")
+    # v2.04 PiP 警告膠囊契約（Howard 照示意圖）：深色玻璃
+    # 浮動膠囊置中、圓形驚嘆號圖示、距離數字染等級色，
+    # 不得回歸整條黃色橫幅。
+    for needle, label in [
+            ("bannerIconView", "capsule icon view"),
+            ("bannerView.centerXAnchor", "capsule centered"),
+            ("bannerView.layer.cornerRadius = 22",
+             "capsule full-round corners"),
+            ("bannerIconView.backgroundColor = accent",
+             "capsule level accent icon")]:
+        if needle not in pip:
+            err(f"v2.04 PiP capsule contract missing: {label}")
+    if "red: 1.0, green: 0.80, blue: 0.10" in pip:
+        err("v2.04 PiP yellow banner regressed")
     # v1.79 Howard：地圖無效能守衛凍結，不得回歸。
     for needle in ["perfTier", "perfFrozen", "noteDisplayMetrics",
                    "alarmLevelProvider", "mapAlarmUntil"]:

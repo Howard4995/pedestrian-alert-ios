@@ -3790,6 +3790,12 @@ final class WarningEngine: ObservableObject {
         var text = state.bannerText
             .replacingOccurrences(of: "偵測中，但", with: "")
             .replacingOccurrences(of: "偵測中，", with: "")
+        // v2.04 膠囊示意圖距離上色：banner 本身不含距離，
+        // PiP 副本在 danger/caution 時併入既有距離區間文案
+        // （未校準只給區間/太近，不捏造精確公尺）。
+        if state.level >= .caution, !state.nearestDistance.isEmpty {
+            text += " · " + state.nearestDistance
+        }
         if !degradedReasons.isEmpty, state.level >= .caution {
             // 警告橫幅本身不含降級清單，浮窗小窗須一併揭露。
             text += "（降級：" + degradedReasons.joined(separator: "、") + "）"

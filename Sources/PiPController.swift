@@ -91,18 +91,20 @@ enum PiPControllerDisarmResult: Sendable, Equatable {
     case notArmed
 }
 
-/// PiP 警告橫幅等級（自有型別，不依賴 WarningEngine 型別，
+/// PiP 警告膠囊等級（自有型別，不依賴 WarningEngine 型別，
 /// 避免循環相依；引擎把自己的等級映射到這裡）。
+/// v2.04 Howard 指定照示意圖：深色玻璃浮動膠囊取代整條
+/// 色底橫幅，等級只染圓形驚嘆號圖示與距離數字。
 enum PiPWarningLevel: Sendable, Equatable {
-    /// 危險（紅底白字）。
+    /// 危險（紅色圖示/距離）。
     case danger
-    /// 注意（黃底黑字）。
+    /// 注意（琥珀色圖示/距離）。
     case caution
-    /// 安全/無障礙（綠底白字）——只在偵測確實運行且
+    /// 安全/無障礙（綠色圖示）——只在偵測確實運行且
     /// 判定安全時由呼叫端送出，本類別永不自行假綠；
     /// 空字串的 clear 一律拒絕並改送 degraded 過期文案。
     case clear
-    /// 降級/未知/暫停（灰底白字），含預設「等待偵測」
+    /// 降級/未知/暫停（灰色圖示），含預設「等待偵測」
     /// 與過期自降級「結果已過期」。
     case degraded
 }
@@ -1406,6 +1408,8 @@ private final class PiPVideoCallViewController:
     private var pendingRadar = PiPRadarState()
     private var pendingMapBackdrop: PiPMapBackdrop?
     private let bannerView = UIView()
+    private let bannerIconView = UIView()
+    private let bannerIconLabel = UILabel()
     private let bannerLabel = UILabel()
     /// view 尚未載入時 applyWarning 先存狀態，viewDidLoad
     /// 後套用（arm 當下即呼叫 applyWarning，view 可能
@@ -1454,43 +1458,85 @@ private final class PiPVideoCallViewController:
         radarView.state = pendingRadar
         radarView.mapBackdrop = pendingMapBackdrop
 
+        // v2.04 深色玻璃浮動膠囊（Howard 照示意圖指定）：
+        // 上方置中、圓角全圓、半透明深底＋細邊框＋柔影，
+        // 不再整條色底橫幅；等級色只染圖示與距離數字。
         bannerView.translatesAutoresizingMaskIntoConstraints = false
         bannerView.isUserInteractionEnabled = false
+        bannerView.backgroundColor = UIColor(
+            red: 0.04, green: 0.05, blue: 0.07, alpha: 0.82)
+        bannerView.layer.cornerRadius = 22
+        bannerView.layer.cornerCurve = .continuous
+        bannerView.layer.borderWidth = 1
+        bannerView.layer.borderColor = UIColor(
+            white: 1, alpha: 0.18).cgColor
+        bannerView.layer.shadowColor = UIColor.black.cgColor
+        bannerView.layer.shadowOpacity = 0.35
+        bannerView.layer.shadowRadius = 10
+        bannerView.layer.shadowOffset = CGSize(width: 0, height: 4)
         view.addSubview(bannerView)
 
-        // 字體提示在上方小一點（Howard 指定）：單行小字
-        // 橫幅，不佔雷達畫面；長文自動縮字不截斷。
+        // 圓形驚嘆號圖示（示意圖左側等級色圓圈）。
+        bannerIconView.translatesAutoresizingMaskIntoConstraints = false
+        bannerIconView.layer.cornerRadius = 14
+        bannerIconView.layer.cornerCurve = .continuous
+        bannerIconView.isUserInteractionEnabled = false
+        bannerView.addSubview(bannerIconView)
+        bannerIconLabel.text = "!"
+        bannerIconLabel.textAlignment = .center
+        bannerIconLabel.font = .systemFont(ofSize: 19, weight: .heavy)
+        bannerIconLabel.textColor = .black
+        bannerIconLabel.isAccessibilityElement = false
+        bannerIconView.isAccessibilityElement = false
+        bannerIconLabel.translatesAutoresizingMaskIntoConstraints = false
+        bannerIconView.addSubview(bannerIconLabel)
+
+        // 單行白字，長文自動縮字不截斷；寬度隨內容收縮
+        // 成膠囊，太長時上限為窗寬減邊距。
         bannerLabel.numberOfLines = 1
-        bannerLabel.textAlignment = .center
-        bannerLabel.font = .systemFont(ofSize: 24, weight: .heavy)
+        bannerLabel.textAlignment = .left
+        bannerLabel.font = .systemFont(ofSize: 23, weight: .heavy)
+        bannerLabel.textColor = .white
         bannerLabel.adjustsFontSizeToFitWidth = true
         bannerLabel.minimumScaleFactor = 0.5
+        bannerLabel.setContentHuggingPriority(
+            .required, for: .horizontal)
+        bannerLabel.setContentCompressionResistancePriority(
+            .defaultLow, for: .horizontal)
         bannerLabel.translatesAutoresizingMaskIntoConstraints = false
         bannerView.addSubview(bannerLabel)
 
-        // 橫幅貼頂全寬（PiP 窗無 safe area 顧慮，貼
-        // view 頂緣）；小字橫幅高度至少 40pt（640 寬
-        // 座標系，縮到實際窗寬仍可讀）。
         NSLayoutConstraint.activate([
+            bannerView.centerXAnchor
+                .constraint(equalTo: view.centerXAnchor),
+            bannerView.topAnchor
+                .constraint(equalTo: view.topAnchor, constant: 10),
+            bannerView.heightAnchor.constraint(equalToConstant: 44),
             bannerView.leadingAnchor
-                .constraint(equalTo: view.leadingAnchor),
-            bannerView.trailingAnchor
-                .constraint(equalTo: view.trailingAnchor),
-            bannerView.topAnchor.constraint(equalTo: view.topAnchor),
-            bannerView.heightAnchor
-                .constraint(greaterThanOrEqualToConstant: 40),
-            bannerLabel.leadingAnchor
-                .constraint(equalTo: bannerView.leadingAnchor,
+                .constraint(greaterThanOrEqualTo: view.leadingAnchor,
                             constant: 12),
+            bannerView.trailingAnchor
+                .constraint(lessThanOrEqualTo: view.trailingAnchor,
+                            constant: -12),
+            bannerIconView.leadingAnchor
+                .constraint(equalTo: bannerView.leadingAnchor,
+                            constant: 8),
+            bannerIconView.centerYAnchor
+                .constraint(equalTo: bannerView.centerYAnchor),
+            bannerIconView.widthAnchor.constraint(equalToConstant: 28),
+            bannerIconView.heightAnchor.constraint(equalToConstant: 28),
+            bannerIconLabel.centerXAnchor
+                .constraint(equalTo: bannerIconView.centerXAnchor),
+            bannerIconLabel.centerYAnchor
+                .constraint(equalTo: bannerIconView.centerYAnchor),
+            bannerLabel.leadingAnchor
+                .constraint(equalTo: bannerIconView.trailingAnchor,
+                            constant: 9),
             bannerLabel.trailingAnchor
                 .constraint(equalTo: bannerView.trailingAnchor,
-                            constant: -12),
-            bannerLabel.topAnchor
-                .constraint(equalTo: bannerView.topAnchor,
-                            constant: 5),
-            bannerLabel.bottomAnchor
-                .constraint(equalTo: bannerView.bottomAnchor,
-                            constant: -5),
+                            constant: -18),
+            bannerLabel.centerYAnchor
+                .constraint(equalTo: bannerView.centerYAnchor),
         ])
 
         applyWarning(text: pendingText, level: pendingLevel)
@@ -1508,32 +1554,55 @@ private final class PiPVideoCallViewController:
         view.bringSubviewToFront(bannerView)
     }
 
-    /// 套用警告橫幅狀態（主執行緒，PiPController 呼叫）。
+    /// 套用警告膠囊狀態（主執行緒，PiPController 呼叫）。
     /// view 未載入時只存 pending，viewDidLoad 後套用。
+    /// v2.04：深色玻璃膠囊常駐，等級色染圖示與距離數字；
+    /// 文案開頭的 ⚠ 由圓形圖示取代（顯示副本剝除，
+    /// accessibility 保留原文）。
     func applyWarning(text: String, level: PiPWarningLevel) {
         pendingText = text
         pendingLevel = level
         guard isViewLoaded else { return }
-        bannerLabel.text = text
         bannerLabel.accessibilityLabel = text
+        let accent: UIColor
         switch level {
         case .danger:
-            bannerView.backgroundColor = UIColor(
-                red: 0.85, green: 0.10, blue: 0.10, alpha: 0.95)
-            bannerLabel.textColor = .white
+            accent = UIColor(red: 1.0, green: 0.30, blue: 0.24, alpha: 1)
         case .caution:
-            bannerView.backgroundColor = UIColor(
-                red: 1.0, green: 0.80, blue: 0.10, alpha: 0.95)
-            bannerLabel.textColor = .black
+            accent = UIColor(red: 1.0, green: 0.66, blue: 0.10, alpha: 1)
         case .clear:
-            bannerView.backgroundColor = UIColor(
-                red: 0.10, green: 0.65, blue: 0.25, alpha: 0.95)
-            bannerLabel.textColor = .white
+            accent = UIColor(red: 0.25, green: 0.85, blue: 0.45, alpha: 1)
         case .degraded:
-            bannerView.backgroundColor = UIColor(
-                red: 0.35, green: 0.35, blue: 0.38, alpha: 0.95)
-            bannerLabel.textColor = .white
+            accent = UIColor(red: 0.62, green: 0.65, blue: 0.70, alpha: 1)
         }
+        bannerIconView.backgroundColor = accent
+        bannerIconLabel.text = level == .clear ? "✓" : "!"
+        bannerIconLabel.textColor = level == .danger ? .white : .black
+        var display = text
+        for prefix in ["⚠️ ", "⚠ ", "✓ ", "⚠️", "⚠", "✓"] {
+            if display.hasPrefix(prefix) {
+                display = String(display.dropFirst(prefix.count))
+                break
+            }
+        }
+        let attributed = NSMutableAttributedString(
+            string: display,
+            attributes: [
+                .font: bannerLabel.font as Any,
+                .foregroundColor: UIColor.white,
+            ])
+        // 距離數字（如 2.5m）染等級色，照示意圖。
+        if let regex = try? NSRegularExpression(
+            pattern: "([0-9]+(\\.[0-9]+)?\\s*m|約\\s*[0-9]+(\\.[0-9]+)?–[0-9]+(\\.[0-9]+)?\\s*公尺|[0-9]+公尺以上|太近（盲區內）|太近|很近|較遠|距離未知)") {
+            let range = NSRange(
+                display.startIndex..., in: display)
+            for match in regex.matches(in: display, range: range) {
+                attributed.addAttribute(
+                    .foregroundColor, value: accent,
+                    range: match.range)
+            }
+        }
+        bannerLabel.attributedText = attributed
     }
 
     func applyRadar(_ state: PiPRadarState) {
