@@ -59,7 +59,7 @@ struct MetalRadarView: UIViewRepresentable {
             view.clearColor = MTLClearColor(
                 red: 200.0 / 255, green: 204.0 / 255,
                 blue: 207.0 / 255, alpha: 1)
-            view.preferredFramesPerSecond = 30
+            view.preferredFramesPerSecond = 40  // v1.99 Howard 雷達上限40
             view.enableSetNeedsDisplay = false
             view.isPaused = false
             view.framebufferOnly = true

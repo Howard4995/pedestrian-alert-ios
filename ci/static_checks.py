@@ -3380,8 +3380,8 @@ def check_map_version_contract() -> None:
     if not hub:
         err("Sources/LocationHub.swift missing")
     # CI 注入值明確斷言 == 本版帳本版號（升版同步改此處）。
-    if 'PEDESTRIAN_IPA_VERSION: "1.98"' not in project:
-        err('project PEDESTRIAN_IPA_VERSION must be "1.98"')
+    if 'PEDESTRIAN_IPA_VERSION: "1.99"' not in project:
+        err('project PEDESTRIAN_IPA_VERSION must be "1.99"')
     # v1.96 Jupyter 安全/重連修復不得回歸：JWT URL 只存
     # Keychain + SecureField 遮罩、不進 WebView；401/403
     # 停重連、404/adapter 分類、指數退避、ping/watchdog、
@@ -3418,10 +3418,10 @@ def check_map_version_contract() -> None:
         err("v1.97 authBlocked clear must defer to debounce expiry")
     if "cloudURLIsJupyterTransport" not in content:
         err("v1.97 token field must follow isJupyterURL transport")
-    # v1.98 Howard：雷達顯示上限 30fps（ackHz 約41→30），
-    # 非 force/非轉換快照推送距上次至少 1/30 秒。
-    if "now - lastSentAt < 1.0 / 30" not in bridge:
-        err("v1.98 radar 30fps snapshot cap missing")
+    # v1.99 Howard：雷達顯示上限 40fps（v1.98 上限30
+    # 實測 ackHz 約24），非 force/非轉換快照至少 1/40 秒。
+    if "now - lastSentAt < 1.0 / 40" not in bridge:
+        err("v1.99 radar 40fps snapshot cap missing")
     # v1.98 Howard：本地偵測固定 20fps。
     if "let minInterval: TimeInterval = 1.0 / 20" not in engine:
         err("v1.98 detection fixed 20fps missing")
