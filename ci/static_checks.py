@@ -3380,8 +3380,37 @@ def check_map_version_contract() -> None:
     if not hub:
         err("Sources/LocationHub.swift missing")
     # CI 注入值明確斷言 == 本版帳本版號（升版同步改此處）。
-    if 'PEDESTRIAN_IPA_VERSION: "1.95"' not in project:
-        err('project PEDESTRIAN_IPA_VERSION must be "1.95"')
+    if 'PEDESTRIAN_IPA_VERSION: "1.96"' not in project:
+        err('project PEDESTRIAN_IPA_VERSION must be "1.96"')
+    # v1.96 Jupyter 安全/重連修復不得回歸：JWT URL 只存
+    # Keychain + SecureField 遮罩、不進 WebView；401/403
+    # 停重連、404/adapter 分類、指數退避、ping/watchdog、
+    # 改 URL 主動重連、isJupyterURL 只認 https/wss。
+    cloud196 = read("Sources/CloudGaussian.swift")
+    for needle in ["kSecClassGenericPassword", "SecItemAdd",
+                   "keychainWrite", "migrateLegacyJupyterURLIfNeeded",
+                   "looksLikeJupyterSecret", "authBlocked",
+                   "reconnectBackoff = min(60",
+                   "failJupyterKernelsRequest",
+                   "Jupyter adapter 未就緒",
+                   "sendPing", "lastInboundAt",
+                   "scheduleURLChangeReconnect",
+                   "雲端網址已變更，重新連線中"]:
+        if needle not in cloud196:
+            err(f"v1.96 cloud fix missing: {needle}")
+    if "http://" in cloud196.split(
+            "static func isJupyterURL")[1].split("}")[0] or \
+            '"ws://"' in cloud196.split(
+            "static func isJupyterURL")[1].split("}")[0]:
+        err("isJupyterURL must accept https/wss only (ATS)")
+    if "serverURL" in bridge or "serverURL" in read(
+            "Sources/WebMessageHandler.swift"):
+        err("cloud serverURL (Jupyter JWT) must not enter WebView")
+    if "SecureField(\"Jupyter proxy URL" not in content or \
+            "Jupyter 模式：token 不用填" not in content:
+        err("v1.96 Jupyter masking/token note missing in ContentView")
+    if "Security.framework" not in project:
+        err("Security.framework dependency missing (Keychain)")
     # v1.81 Howard 實機看不到地圖：muted/低 alpha 不得回歸。
     if "userInterfaceStyle: .dark" not in overlay:
         err("map snapshot must be dark style (Apple Maps dark grey roads)")

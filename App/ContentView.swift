@@ -3418,6 +3418,11 @@ struct ContentView: View {
         CloudGaussianClient.shared.token
     @State private var cloudModelText: String =
         CloudGaussianClient.shared.depthModel
+    /// Jupyter JWT URL 遮罩判定（與儲存分流同口徑）：
+    /// 含 jupyter 或 JWT 形狀即 SecureField，不明文顯示。
+    private var cloudURLIsJupyter: Bool {
+        CloudGaussianClient.looksLikeJupyterSecret(cloudURLText)
+    }
     private var cloudGaussianRow: some View {
         VStack(alignment: .leading, spacing: 6) {
             Toggle(isOn: Binding(
@@ -3429,15 +3434,25 @@ struct ContentView: View {
             }
             .tint(PedNativeTheme.amber)
             .frame(minHeight: 44)
-            TextField("wss://伺服器/ws 或 Jupyter proxy URL",
-                      text: $cloudURLText)
-                .textFieldStyle(.roundedBorder)
-                .autocorrectionDisabled()
-                .textInputAutocapitalization(.never)
-                .onChange(of: cloudURLText) { _, v in
-                    CloudGaussianClient.shared.serverURL = v
+            // Jupyter JWT URL 用 SecureField 遮罩（貼上即
+            // 切換遮罩、存 Keychain）；原版 wss URL 維持
+            // 一般欄位。改 URL 停手 1 秒自動斷舊連線重連。
+            Group {
+                if cloudURLIsJupyter {
+                    SecureField("Jupyter proxy URL（已遮罩）",
+                                text: $cloudURLText)
+                } else {
+                    TextField("wss://伺服器/ws 或 Jupyter proxy URL",
+                              text: $cloudURLText)
                 }
-            Text("傳輸切換：填 wss:// 走原版協議；貼 Kaggle Jupyter proxy URL（含 session JWT，https 或 wss）自動走 Jupyter transport，幀與結果格式不變。JWT 於 session 結束即失效，屆時需重貼新 URL；URL 等同 kernel 執行權，勿外流。")
+            }
+            .textFieldStyle(.roundedBorder)
+            .autocorrectionDisabled()
+            .textInputAutocapitalization(.never)
+            .onChange(of: cloudURLText) { _, v in
+                CloudGaussianClient.shared.serverURL = v
+            }
+            Text("傳輸切換：填 wss:// 走原版協議；貼 Kaggle Jupyter proxy URL（含 session JWT，須 https 或 wss，明文 http/ws 被 ATS 擋）自動走 Jupyter transport，幀與結果格式不變。Jupyter URL 遮罩顯示並存入 Keychain（不進一般設定明文）；要換新 URL 全選貼上覆蓋，改完自動斷線重連。JWT 於 session 結束即失效，屆時需重貼新 URL；URL 等同 kernel 執行權，勿外流。")
                 .font(.footnote)
                 .foregroundStyle(PedNativeTheme.ink2)
                 .fixedSize(horizontal: false, vertical: true)
@@ -3451,9 +3466,17 @@ struct ContentView: View {
             }
             SecureField("token（可空）", text: $cloudTokenText)
                 .textFieldStyle(.roundedBorder)
+                .disabled(cloudURLIsJupyter)
+                .opacity(cloudURLIsJupyter ? 0.45 : 1)
                 .onChange(of: cloudTokenText) { _, v in
                     CloudGaussianClient.shared.token = v
                 }
+            Text(cloudURLIsJupyter
+                 ? "Jupyter 模式：token 不用填（認證在 URL 的 JWT 內），此欄忽略。"
+                 : "原版 wss 模式：token 可空，依伺服器設定填寫。")
+                .font(.footnote)
+                .foregroundStyle(PedNativeTheme.ink2)
+                .fixedSize(horizontal: false, vertical: true)
             Text("開啟後偵測期間相機畫面以 JPEG 上傳到你填的伺服器，雲端高斯距離場進障礙警告並畫在雷達上；本地只做行人識別。雲端開啟時本地深度模型不載入；雲端斷線或幀齡過高時自動載入本地深度接手，載入期間僅本地行人警告、障礙物未判斷，畫面會明示。實收 fps 顯示於雷達左上。")
                 .font(.footnote)
                 .foregroundStyle(PedNativeTheme.ink2)

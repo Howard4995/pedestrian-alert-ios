@@ -76,8 +76,9 @@ class ProbeTiming(unittest.TestCase):
 class ProbeFrame(unittest.TestCase):
     def test_invalidate_and_rebuild_vt_before_probe(self):
         body = func_body("startProbe")
+        # 註解先提及 makeVTSession 名稱，須比對實際呼叫形狀
         self.assertLess(body.index("invalidateVTSession()"),
-                        body.index("makeVTSession"))
+                        body.index("makeVTSession(w:"))
         self.assertIn("kVTEncodeFrameOptionKey_ForceKeyFrame", body)
 
     def test_keyframe_with_sps_pps_required(self):
@@ -163,10 +164,17 @@ class ProbeGatingAndVT(unittest.TestCase):
                       func_body("resetH264RetryState"))
 
     def test_vt_invalidated_on_all_teardown_paths(self):
-        # 定義 + disconnect/新連線/receive-failure/
-        # send-error/探測前/探測失敗 至少 6 處呼叫
+        # v1.96 teardown 統一經 clearConnectionState
+        # （disconnect/改 URL/receive-failure/send-error/
+        # watchdog 共用）+ 新連線/探測前/探測失敗呼叫
         self.assertGreaterEqual(
-            SRC.count("invalidateVTSession()"), 7)
+            SRC.count("invalidateVTSession()"), 6)
+        self.assertIn("invalidateVTSession()",
+                      func_body("clearConnectionState"))
+        self.assertIn("clearConnectionState()",
+                      func_body("failConnection"))
+        self.assertIn("clearConnectionState()",
+                      func_body("teardownConnection"))
         self.assertIn("VTCompressionSessionInvalidate",
                       func_body("invalidateVTSession"))
 

@@ -3,6 +3,7 @@ import CoreGraphics
 import CoreVideo
 import CoreImage
 import Compression
+import Security
 import VideoToolbox
 import CoreMedia
 
@@ -106,6 +107,34 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     private var jupyterSessionID = ""
     private var jupyterConnecting = false  // GET kernels 中，防重入
     private var connectGeneration: UInt64 = 0  // disconnect 使 pending GET 失效
+    // v1.96 重連錯誤分類/退避（queue 保護）：401/403
+    // authBlocked 停重連等重貼 JWT；其餘失敗指數退避
+    // 2→4→…→60 秒封頂，連線證據（ready/ack/柵格）歸零。
+    private var reconnectBackoff: TimeInterval = 2
+    private var authBlocked = false
+    // 目前連線/pending GET 所屬 URL（trimmed，queue 保護，
+    // 絕不 log/顯示）：改 URL 防抖到期時比對，決定是否
+    // 主動 teardown 舊連線重連新位址。
+    private var connectionURL = ""
+    // comm_close/ready 逾時/watchdog 先記分類再 cancel，
+    // receive-failure 統一 failConnection 讀取（綁 task
+    // 身分，舊連線分類不污染新連線）。
+    private var pendingFailure: (id: ObjectIdentifier,
+                                 status: String,
+                                 stopReconnect: Bool)?
+    // v1.96 WS ping + inbound watchdog（queue 保護）：
+    // 每 10 秒 sendPing，pong/任何 inbound 刷新
+    // lastInboundAt；逾 30 秒無 inbound 判定半開連線切斷。
+    private var pingWork: DispatchWorkItem?
+    private var lastInboundAt: TimeInterval = 0
+    // 改 URL 防抖（queue 保護）：逐字輸入不逐字斷線，
+    // 停手 1 秒後 teardown 舊連線，下一幀連新位址。
+    private var urlChangeWork: DispatchWorkItem?
+    // Jupyter JWT URL Keychain 快取（lock 保護）：getter
+    // 被 submit/watchdog 高頻呼叫，不逐次查 Keychain；
+    // jupyterCacheLoaded 兼作舊設定遷移 once 旗標。
+    private var cachedJupyterURL: String?
+    private var jupyterCacheLoaded = false
     // v1.73 保持 30 幀（Howard）：信用窗 6->12（30fps x
     // 300ms 管線需 9 幀在途，窗 6 上限僅 20fps）；取消
     // 幀齡降 fps（基準幀齡 ~300ms 永遠跨不過 <120 恢復
@@ -180,14 +209,216 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         set {
             UserDefaults.standard.set(newValue,
                                       forKey: "cloudGaussianEnabled")
-            if !newValue { disconnect(status: "雲端關閉") }
+            if !newValue {
+                disconnect(status: "雲端關閉")
+            } else {
+                // 手動重新開啟＝明確重試：清 401/403 停重連
+                // 與退避，不必改 URL 也能再試一次。
+                queue.async { [weak self] in
+                    self?.authBlocked = false
+                    self?.reconnectBackoff = 2
+                    self?.reconnectAt = 0
+                }
+            }
         }
     }
+    /// 共用欄位分流儲存（v1.96）：Jupyter JWT URL 只存
+    /// Keychain（等同 kernel 執行權，不進 UserDefaults
+    /// 明文、不 log、不進 WebView payload）；原版 wss URL
+    /// 行為不變，仍存 UserDefaults cloudGaussianURL。
+    /// 單一欄位語意不變：寫入新值取代舊值（換模式即清
+    /// 另一邊），清空即兩邊都清。舊版（v1.94/95）已存
+    /// UserDefaults 的 Jupyter URL 首次讀取自動遷移
+    /// Keychain 並抹除明文，不遺失設定。
     var serverURL: String {
-        get { UserDefaults.standard.string(
-                forKey: "cloudGaussianURL") ?? "" }
-        set { UserDefaults.standard.set(
-                newValue, forKey: "cloudGaussianURL") }
+        get {
+            migrateLegacyJupyterURLIfNeeded()
+            lock.lock()
+            let cached = cachedJupyterURL
+            lock.unlock()
+            if let cached, !cached.isEmpty { return cached }
+            return UserDefaults.standard.string(
+                forKey: "cloudGaussianURL") ?? ""
+        }
+        set {
+            let old = serverURL
+            let defaults = UserDefaults.standard
+            if Self.looksLikeJupyterSecret(newValue) {
+                if Self.keychainWrite(newValue) {
+                    defaults.removeObject(
+                        forKey: "cloudGaussianURL")
+                } else {
+                    // Keychain 寫入失敗：絕不退回明文
+                    // UserDefaults，只留記憶體快取本次
+                    // 執行有效並明示（重啟需重貼）。
+                    defaults.removeObject(
+                        forKey: "cloudGaussianURL")
+                    setStatus("Jupyter URL 存入 Keychain 失敗，僅本次執行有效（本地）",
+                              connected: false)
+                }
+                defaults.set(true, forKey:
+                    "cloudGaussianURLIsJupyter")
+                setCachedJupyterURL(newValue)
+            } else if newValue.trimmingCharacters(
+                    in: .whitespacesAndNewlines).isEmpty {
+                _ = Self.keychainWrite(nil)
+                defaults.removeObject(forKey: "cloudGaussianURL")
+                defaults.set(false, forKey:
+                    "cloudGaussianURLIsJupyter")
+                setCachedJupyterURL(nil)
+            } else {
+                defaults.set(newValue,
+                             forKey: "cloudGaussianURL")
+                _ = Self.keychainWrite(nil)
+                defaults.set(false, forKey:
+                    "cloudGaussianURLIsJupyter")
+                setCachedJupyterURL(nil)
+            }
+            if old != newValue {
+                scheduleURLChangeReconnect()
+            }
+        }
+    }
+
+    /// 含 "jupyter" 或 JWT 形狀（eyJ 開頭段）即視為
+    /// 機密 URL：逐字輸入/貼上途中也走 Keychain，不讓
+    /// JWT 片段落入 UserDefaults 明文。transport 判定
+    /// 仍只認 isJupyterURL（https/wss），兩者分工不同。
+    static func looksLikeJupyterSecret(_ raw: String) -> Bool {
+        raw.lowercased().contains("jupyter")
+            || raw.contains("eyJ")
+    }
+
+    private func setCachedJupyterURL(_ value: String?) {
+        lock.lock()
+        cachedJupyterURL = value
+        jupyterCacheLoaded = true
+        lock.unlock()
+    }
+
+    /// 舊設定遷移（once，lock 內）：UserDefaults 內已有
+    /// Jupyter JWT URL（v1.94/95 共用欄位明文）→ 移入
+    /// Keychain 成功才抹除明文；Keychain 失敗保留明文
+    /// 不遺失、下次啟動重試遷移，本次以快取供連線。
+    /// 無舊 Jupyter 值時依旗標載入 Keychain 快取；
+    /// 原版 wss 設定完全不動。
+    private func migrateLegacyJupyterURLIfNeeded() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !jupyterCacheLoaded else { return }
+        jupyterCacheLoaded = true
+        let defaults = UserDefaults.standard
+        if let legacy = defaults.string(
+                forKey: "cloudGaussianURL"),
+           Self.looksLikeJupyterSecret(legacy),
+           !legacy.trimmingCharacters(
+               in: .whitespacesAndNewlines).isEmpty {
+            if Self.keychainWrite(legacy) {
+                defaults.removeObject(
+                    forKey: "cloudGaussianURL")
+            }
+            defaults.set(true, forKey:
+                "cloudGaussianURLIsJupyter")
+            cachedJupyterURL = legacy
+            return
+        }
+        if defaults.bool(forKey: "cloudGaussianURLIsJupyter") {
+            cachedJupyterURL = Self.keychainRead()
+        }
+    }
+
+    // MARK: Keychain（Jupyter JWT URL 專用）
+    private static let keychainService =
+        "com.howard.pedestrian.cloud"
+    private static let keychainAccount = "jupyterProxyURL"
+
+    private static func keychainQuery() -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: keychainService,
+         kSecAttrAccount as String: keychainAccount,
+         kSecAttrSynchronizable as String: false]
+    }
+
+    private static func keychainRead() -> String? {
+        var query = keychainQuery()
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary,
+                                  &item) == errSecSuccess,
+              let data = item as? Data,
+              let value = String(data: data, encoding: .utf8),
+              !value.isEmpty else { return nil }
+        return value
+    }
+
+    /// nil/空字串＝刪除。回傳是否成功；失敗由呼叫端
+    /// 明示，絕不靜默退回明文儲存。
+    @discardableResult
+    private static func keychainWrite(_ value: String?) -> Bool {
+        let query = keychainQuery()
+        guard let value, !value.isEmpty else {
+            let status = SecItemDelete(query as CFDictionary)
+            return status == errSecSuccess
+                || status == errSecItemNotFound
+        }
+        let data = Data(value.utf8)
+        let updateStatus = SecItemUpdate(
+            query as CFDictionary,
+            [kSecValueData as String: data] as CFDictionary)
+        if updateStatus == errSecSuccess { return true }
+        guard updateStatus == errSecItemNotFound else {
+            return false
+        }
+        var add = query
+        add[kSecValueData as String] = data
+        add[kSecAttrAccessible as String] =
+            kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        return SecItemAdd(add as CFDictionary, nil)
+            == errSecSuccess
+    }
+
+    /// 改 URL 主動斷線重連（v1.96）：逐字輸入防抖 1 秒，
+    /// 停手後若現有連線/pending GET 屬於舊位址即
+    /// teardown，下一幀 submit 以新位址重連；新位址的
+    /// 連線已先建立（無舊連線時 submit 立即連）則不誤殺。
+    /// 新 URL 一律清 401/403 停重連與退避，給新 JWT
+    /// 乾淨的第一次機會。queue 內排程。
+    private func scheduleURLChangeReconnect() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.urlChangeWork?.cancel()
+            self.authBlocked = false
+            self.reconnectBackoff = 2
+            self.reconnectAt = 0
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.urlChangeWork = nil
+                let current = self.serverURL
+                    .trimmingCharacters(
+                        in: .whitespacesAndNewlines)
+                if self.connectionURL == current,
+                   self.task != nil || self.jupyterConnecting {
+                    return
+                }
+                guard self.task != nil
+                        || self.jupyterConnecting else {
+                    if self.enabled {
+                        self.setStatus(
+                            "雲端網址已變更，連線中…",
+                            connected: false)
+                    }
+                    return
+                }
+                self.teardownConnection(
+                    status: self.enabled
+                        ? "雲端網址已變更，重新連線中…"
+                        : "雲端關閉")
+            }
+            self.urlChangeWork = work
+            self.queue.asyncAfter(deadline: .now() + 1.0,
+                                  execute: work)
+        }
     }
     /// 雲端深度模型（A/B 切換，Howard 自用非商業）：
     /// "da3"（DA3Metric-Large，Apache-2.0）或
@@ -698,30 +929,198 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
 
     private func disconnect(status: String) {
         queue.async { [weak self] in
-            if let self {
-                // Jupyter pending GET kernels 一併失效，
-                // 不在關閉後又自己連上。
-                self.connectGeneration &+= 1
-                self.jupyterConnecting = false
-                self.jupyterMode = false
-                self.jupyterReady = false
-                self.jupyterCommID = nil
-            }
-            self?.task?.cancel(with: .goingAway, reason: nil)
-            self?.setCurrentTask(nil)
-            self?.inFlight = 0
-            self?.ackedSeq = self?.sentSeq ?? 0
-            self?.needKeyframe = true
-            self?.resetH264RetryState()
-            self?.invalidateVTSession()
-            self?.nextSlotUptime = 0
-            self?.setStatus(status, connected: false)
+            guard let self else { return }
+            // 明確 disconnect（關閉/深連結）取消改 URL
+            // 防抖，避免 1 秒後誤殺剛建立的新連線。
+            self.urlChangeWork?.cancel()
+            self.urlChangeWork = nil
+            self.teardownConnection(status: status)
         }
+    }
+
+    /// 連線狀態統一清除（queue 內）：Jupyter pending GET
+    /// 一併失效不在關閉後又自己連上；ping watchdog 停；
+    /// latch/VT/信用/keyframe 重置與舊版 disconnect 同。
+    /// 不碰 status/reconnectAt，由呼叫端分類決定。
+    private func clearConnectionState() {
+        connectGeneration &+= 1
+        jupyterConnecting = false
+        jupyterMode = false
+        jupyterReady = false
+        jupyterCommID = nil
+        pingWork?.cancel()
+        pingWork = nil
+        pendingFailure = nil
+        connectionURL = ""
+        setCurrentTask(nil)
+        inFlight = 0
+        ackedSeq = sentSeq
+        needKeyframe = true
+        resetH264RetryState()
+        invalidateVTSession()
+        nextSlotUptime = 0
+    }
+
+    /// 主動 teardown（queue 內）：改 URL/關閉/深連結。
+    private func teardownConnection(status: String) {
+        task?.cancel(with: .goingAway, reason: nil)
+        clearConnectionState()
+        setStatus(status, connected: false)
+    }
+
+    /// 失敗後排程（queue 內）：401/403 停重連等重貼
+    /// JWT（authBlocked，改 URL/重新開啟才清）；其餘
+    /// 指數退避 2→4→…→60 秒封頂，取代固定 2 秒。
+    private func scheduleReconnectOrStop(status: String,
+                                         stop: Bool) {
+        if stop {
+            authBlocked = true
+            setStatus(status
+                + "；已停止重連，請重貼新 Jupyter URL",
+                connected: false)
+            return
+        }
+        let delay = reconnectBackoff
+        reconnectAt = ProcessInfo.processInfo.systemUptime
+            + delay
+        reconnectBackoff = min(60, delay * 2)
+        setStatus(status + "（\(Int(delay))秒後重連）",
+                  connected: false)
+    }
+
+    /// WS 連線失敗統一分類（queue 內，receive-failure/
+    /// send-error/watchdog 共用）：HTTP upgrade 狀態優先
+    /// （401/403 認證失效停重連、404 kernel 死），其次
+    /// pendingFailure 分類（comm_close/ready 逾時 adapter
+    /// 未就緒、watchdog 半開），其餘一般斷線退避重連。
+    /// 狀態文案永遠不含 URL/JWT/error 原文。
+    private func failConnection(
+            _ t: URLSessionWebSocketTask) {
+        guard task === t else { return }
+        let httpCode = (t.response as? HTTPURLResponse)?
+            .statusCode
+        var status: String?
+        var stop = false
+        if let pendingFailure,
+           pendingFailure.id == ObjectIdentifier(t) {
+            status = pendingFailure.status
+            stop = pendingFailure.stopReconnect
+        }
+        if httpCode == 401 || httpCode == 403 {
+            status = "雲端認證失敗（HTTP \(httpCode!)）：JWT 可能已失效（本地）"
+            stop = true
+        } else if httpCode == 404 {
+            status = "雲端 kernel 不存在或已結束（HTTP 404），請確認 session 仍在執行（本地）"
+            stop = false
+        } else if status == nil {
+            status = httpCode.map {
+                "雲端斷線（HTTP \($0)，本地）"
+            } ?? "雲端斷線（本地）"
+        }
+        t.cancel(with: .abnormalClosure, reason: nil)
+        clearConnectionState()
+        scheduleReconnectOrStop(status: status!, stop: stop)
+    }
+
+    /// GET /api/kernels 失敗分類（queue 內）：與 WS
+    /// upgrade 同口徑（401/403 停、404 kernel 死、
+    /// 200 無 kernel＝session 已結束），其餘退避重連。
+    private func failJupyterKernelsRequest(
+            statusCode: Int?, kernelFound: Bool) {
+        connectionURL = ""
+        switch statusCode {
+        case 401, 403:
+            scheduleReconnectOrStop(
+                status: "雲端認證失敗（HTTP \(statusCode!)）：JWT 可能已失效（本地）",
+                stop: true)
+        case 404:
+            scheduleReconnectOrStop(
+                status: "雲端 kernel 不存在或已結束（HTTP 404），請確認 session 仍在執行（本地）",
+                stop: false)
+        case 200 where !kernelFound:
+            scheduleReconnectOrStop(
+                status: "找不到 kernel（session 可能已結束），請確認 Kaggle session 仍在執行（本地）",
+                stop: false)
+        case .some(let code):
+            scheduleReconnectOrStop(
+                status: "雲端連線失敗（HTTP \(code)，本地）",
+                stop: false)
+        case nil:
+            scheduleReconnectOrStop(
+                status: "雲端連線失敗（本地）", stop: false)
+        }
+    }
+
+    /// 連線證據（ready/ack/柵格，queue 內）：退避歸零、
+    /// 清停重連，之後的偶發斷線從 2 秒重新退避。
+    private func noteConnectionAlive() {
+        reconnectBackoff = 2
+        authBlocked = false
+        lastInboundAt = ProcessInfo.processInfo.systemUptime
+    }
+
+    // MARK: WS ping + inbound watchdog（v1.96）
+
+    /// 每條新 task 啟動（queue 內，兩種 transport 共用）：
+    /// 10 秒一 ping，pong 或任何 inbound 刷新
+    /// lastInboundAt；逾 30 秒無 inbound 判定半開連線
+    /// （NAT/代理默默丟棄、receive 永不回來）主動切斷
+    /// 走分類退避重連，不無限卡「連線」假活。
+    private func startPingWatchdog(
+            _ t: URLSessionWebSocketTask) {
+        pingWork?.cancel()
+        lastInboundAt = ProcessInfo.processInfo.systemUptime
+        schedulePing(t, after: 10)
+    }
+
+    private func schedulePing(_ t: URLSessionWebSocketTask,
+                              after delay: TimeInterval) {
+        let work = DispatchWorkItem { [weak self] in
+            self?.pingTick(t)
+        }
+        pingWork = work
+        queue.asyncAfter(deadline: .now() + delay,
+                         execute: work)
+    }
+
+    private func pingTick(_ t: URLSessionWebSocketTask) {
+        guard task === t else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - lastInboundAt > 30 {
+            pendingFailure = (
+                id: ObjectIdentifier(t),
+                status: "雲端連線逾時無回應（半開連線已切斷，本地）",
+                stopReconnect: false)
+            failConnection(t)
+            return
+        }
+        t.sendPing { [weak self] error in
+            guard let self else { return }
+            self.queue.async {
+                guard self.task === t else { return }
+                if error != nil {
+                    self.pendingFailure = (
+                        id: ObjectIdentifier(t),
+                        status: "雲端 ping 失敗（連線已失效，本地）",
+                        stopReconnect: false)
+                    self.failConnection(t)
+                } else {
+                    self.lastInboundAt = ProcessInfo
+                        .processInfo.systemUptime
+                }
+            }
+        }
+        // ping completion 可能永不回來（半開）：下一 tick
+        // 照常排，watchdog 以 lastInboundAt 判定切斷。
+        schedulePing(t, after: 10)
     }
 
     private func ensureConnected() {
         guard enabled else { return }
         if task != nil { return }
+        // 401/403 已停重連：保留分類文案，不逐幀覆寫，
+        // 等改 URL 或重新開啟雲端才再試。
+        guard !authBlocked else { return }
         let now = ProcessInfo.processInfo.systemUptime
         guard now >= reconnectAt else { return }
         var urlStr = serverURL.trimmingCharacters(
@@ -730,11 +1129,20 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             setStatus("雲端未設定伺服器網址（本地）", connected: false)
             return
         }
+        connectionURL = urlStr
         // Jupyter proxy URL（https/wss 皆可）走 adapter；
         // token 欄位不套用（認證在 URL 的 JWT 段）。
         // 其餘一律原版 wss 路徑，行為完全不變。
         if Self.isJupyterURL(urlStr) {
             ensureJupyterConnected(urlStr)
+            return
+        }
+        if urlStr.lowercased().contains("jupyter") {
+            // http/ws 明文 Jupyter：ATS 擋，明確提示改
+            // https/wss，不誤走原版路徑含糊報格式錯誤。
+            connectionURL = ""
+            setStatus("Jupyter URL 須為 https/wss（明文 http/ws 被 ATS 擋），請重貼（本地）",
+                      connected: false)
             return
         }
         jupyterMode = false
@@ -747,6 +1155,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         }
         guard let url = URL(string: urlStr),
               url.scheme == "ws" || url.scheme == "wss" else {
+            connectionURL = ""
             setStatus("雲端網址格式錯誤（本地）", connected: false)
             return
         }
@@ -770,6 +1179,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         setCurrentTask(t)
         setStatus("雲端連線中…", connected: false)
         t.resume()
+        startPingWatchdog(t)
         t.send(.string("{\"type\":\"hello\",\"uplink\":\"h264\"}")) { _ in }
         receiveLoop(t)
     }
@@ -777,16 +1187,18 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     // MARK: Jupyter transport（adapter，原版 wss 並存）
 
     /// transport 切換判定（唯一來源）：含 "jupyter" 的
-    /// http/https/ws/wss URL 走 Jupyter comm adapter，
-    /// 其餘走原版 wss。WarningEngine 的 urlBad 共用此
-    /// 判定，https Jupyter URL 不被誤判格式錯誤而提早
-    /// latch 本地深度 fallback（雲端寬限期照常）。
+    /// https/wss URL 走 Jupyter comm adapter，其餘走
+    /// 原版 wss。明文 http/ws 不認（ATS 擋，v1.96）：
+    /// 貼 http Jupyter URL 明確報須改 https/wss。
+    /// WarningEngine 的 urlBad 共用此判定，https Jupyter
+    /// URL 不被誤判格式錯誤而提早 latch 本地深度
+    /// fallback（雲端寬限期照常）。
     static func isJupyterURL(_ raw: String) -> Bool {
         let s = raw.trimmingCharacters(
             in: .whitespacesAndNewlines).lowercased()
         return s.contains("jupyter")
-            && (s.hasPrefix("https://") || s.hasPrefix("http://")
-                || s.hasPrefix("wss://") || s.hasPrefix("ws://"))
+            && (s.hasPrefix("https://")
+                || s.hasPrefix("wss://"))
     }
 
     /// 貼上 URL 推導 proxy base（.../proxy）與既有 kernel_id。
@@ -801,7 +1213,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     private static func jupyterTarget(_ raw: String) -> JupyterTarget? {
         guard var comps = URLComponents(string: raw),
               let scheme = comps.scheme?.lowercased(),
-              ["https", "http", "wss", "ws"].contains(scheme),
+              ["https", "wss"].contains(scheme),
               comps.host != nil else { return nil }
         // percentEncodedPath 切段：JWT 段不解碼、不重編碼。
         let parts = comps.percentEncodedPath
@@ -830,11 +1242,9 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             ? "" : "/" + baseParts.joined(separator: "/")
         comps.fragment = nil
         var httpBase = comps
-        httpBase.scheme = (scheme == "wss" || scheme == "https")
-            ? "https" : "http"
+        httpBase.scheme = "https"
         var wsBase = comps
-        wsBase.scheme = (scheme == "https" || scheme == "wss")
-            ? "wss" : "ws"
+        wsBase.scheme = "wss"
         return JupyterTarget(httpBase: httpBase, wsBase: wsBase,
                              kernelID: kernelID)
     }
@@ -849,10 +1259,12 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     /// Jupyter 連線（queue 內呼叫）：URL 已含
     /// /api/kernels/<id> 直接開 channels；否則 GET
     /// {base}/api/kernels 取第一個 kernel_id 再開。失敗
-    /// 沿用原版斷線狀態字串與 2 秒重連節流。
+    /// 依 HTTP 狀態分類（401/403 停重連、404 kernel
+    /// 死、其餘指數退避），文案不含 URL/JWT。
     private func ensureJupyterConnected(_ raw: String) {
         guard !jupyterConnecting else { return }
         guard let target = Self.jupyterTarget(raw) else {
+            connectionURL = ""
             setStatus("雲端網址格式錯誤（本地）", connected: false)
             return
         }
@@ -860,6 +1272,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             guard let wsURL = Self.jupyterURL(
                 target.wsBase,
                 "/api/kernels/\(kernelID)/channels") else {
+                connectionURL = ""
                 setStatus("雲端網址格式錯誤（本地）", connected: false)
                 return
             }
@@ -868,6 +1281,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         }
         guard let kernelsURL = Self.jupyterURL(
             target.httpBase, "/api/kernels") else {
+            connectionURL = ""
             setStatus("雲端網址格式錯誤（本地）", connected: false)
             return
         }
@@ -883,9 +1297,12 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         httpSession.dataTask(with: request) {
             [weak self] data, response, _ in
             httpSession.finishTasksAndInvalidate()
+            // 只取狀態碼分類，error 原文可能含 URL 絕不
+            // 顯示/log；kernel 清單只取第一個 id。
+            let statusCode = (response as? HTTPURLResponse)?
+                .statusCode
             var kernelID: String? = nil
-            if let http = response as? HTTPURLResponse,
-               http.statusCode == 200, let data,
+            if statusCode == 200, let data,
                let list = try? JSONSerialization.jsonObject(
                    with: data) as? [[String: Any]] {
                 kernelID = list.first?["id"] as? String
@@ -909,10 +1326,10 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                           target.wsBase,
                           "/api/kernels/\(kernelID)/channels")
                 else {
-                    self.reconnectAt =
-                        ProcessInfo.processInfo.systemUptime + 2
-                    self.setStatus("雲端斷線（本地）",
-                                   connected: false)
+                    self.failJupyterKernelsRequest(
+                        statusCode: statusCode,
+                        kernelFound: kernelID != nil
+                            && !(kernelID!.isEmpty))
                     return
                 }
                 self.startJupyterTask(wsURL: wsURL)
@@ -944,6 +1361,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         setCurrentTask(t)
         setStatus("雲端連線中…", connected: false)
         t.resume()
+        startPingWatchdog(t)
         // comm_open 無回覆語意：等 kernel comm_msg
         // data.type="ready" ack 才標 connected 並送 hello
         // 等效訊息（handleJupyterMessage），ready 前
@@ -959,13 +1377,17 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         receiveLoop(t, jupyterCommID: commID)
         // ready 逾時：adapter 未註冊/kernel 未就緒時
         // comm_open 可能永遠無回覆（也無 comm_close），
-        // 10 秒未 ready 就取消 task，走既有 receive-
-        // failure 斷線/2 秒重連，不無限卡「連線中」。
+        // 10 秒未 ready 就分類「adapter 未就緒」切斷
+        // 退避重連，不無限卡「連線中」。
         queue.asyncAfter(deadline: .now() + 10) { [weak self] in
             guard let self, self.task === t, self.jupyterMode,
                   !self.jupyterReady,
                   self.jupyterCommID == commID else { return }
-            t.cancel(with: .abnormalClosure, reason: nil)
+            self.pendingFailure = (
+                id: ObjectIdentifier(t),
+                status: "Jupyter adapter 未就緒（ready 逾時）：請確認 kernel 內 adapter 已啟動（本地）",
+                stopReconnect: false)
+            self.failConnection(t)
         }
     }
 
@@ -1110,12 +1532,17 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         let content = obj["content"] as? [String: Any]
         if msgType == "comm_close" {
             // kernel 關閉 comm（target 未註冊/kernel 重啟）：
-            // 取消 task，走既有 receive-failure 斷線/重連。
+            // 分類「adapter 未就緒」切斷退避重連（adapter
+            // 之後啟動仍可自動接上），不含糊報一般斷線。
             if let cid = content?["comm_id"] as? String,
                cid != commID { return }
             queue.async { [weak self] in
                 guard let self, self.task === t else { return }
-                t.cancel(with: .abnormalClosure, reason: nil)
+                self.pendingFailure = (
+                    id: ObjectIdentifier(t),
+                    status: "Jupyter adapter 未就緒（comm 已關閉）：請確認 kernel 內 adapter 已啟動（本地）",
+                    stopReconnect: false)
+                self.failConnection(t)
             }
             return
         }
@@ -1131,6 +1558,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                       self.jupyterMode, !self.jupyterReady,
                       self.jupyterCommID == commID else { return }
                 self.jupyterReady = true
+                self.noteConnectionAlive()
                 // ready 前丟棄的 keyframe 不算數：首幀強制
                 // IDR，H.264 無回應窗自 hello 起算。
                 self.needKeyframe = true
@@ -1167,6 +1595,14 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             guard let self else { return }
             switch result {
             case .success(let msg):
+                // inbound 證據刷新 watchdog（queue 保護；
+                // 舊連線訊息不刷新新連線計時）。
+                self.queue.async {
+                    if self.task === t {
+                        self.lastInboundAt = ProcessInfo
+                            .processInfo.systemUptime
+                    }
+                }
                 // v1.75 下行計數（含控制訊息，擋舊連線）
                 self.lock.lock()
                 let isCur = self.currentTaskID
@@ -1198,23 +1634,12 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             case .failure:
                 self.queue.async {
                     // v1.74 舊連線 failure 不污染新連線：
-                    // 身分不符整包忽略（不清 inFlight/latch/
-                    // status、不推 reconnectAt）。
-                    guard self.task === t else { return }
-                    self.setCurrentTask(nil)
-                    self.jupyterMode = false
-                    self.jupyterReady = false
-                    self.jupyterCommID = nil
-                    self.inFlight = 0
-                    self.ackedSeq = self.sentSeq
-                    self.needKeyframe = true
-                    self.resetH264RetryState()
-                    // v1.78 receive-failure 統一 invalidate
-                    // VT（舊版不清，重連編碼可能連續失敗）。
-                    self.invalidateVTSession()
-                    self.reconnectAt =
-                        ProcessInfo.processInfo.systemUptime + 2
-                    self.setStatus("雲端斷線（本地）", connected: false)
+                    // 身分不符整包忽略。v1.96 統一分類
+                    // （HTTP 401/403 停、404 kernel 死、
+                    // adapter 未就緒、半開）+ 指數退避；
+                    // clearConnectionState 含 latch/VT
+                    // 重置（v1.74/78 契約不變）。
+                    self.failConnection(t)
                 }
             }
         }
@@ -1232,6 +1657,8 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             // v1.74 舊連線 control 不污染新連線（舊 ack/pli/
             // fallback/config_ack 不得 latch 或對帳新連線）。
             guard let self, self.task === t else { return }
+            // server 有回話＝連線活著：退避歸零。
+            self.noteConnectionAlive()
             switch type {
             case "ack":
                 // 任何 ack 都刷新 lastAckAt（防 watchdog 鎖死）
@@ -1392,6 +1819,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         let fullHeight = height.map { Data($0) }
         queue.async { [weak self] in
             guard let self, self.task === t else { return }
+            self.noteConnectionAlive()
             if resultSeq > self.ackedSeq {
                 self.ackedSeq = resultSeq
                 self.lastAckAt = ProcessInfo.processInfo.systemUptime
@@ -1749,24 +2177,11 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                 guard let self, self.task === t else { return }
                 self.inFlight = max(0, self.inFlight - 1)
                 if err != nil {
-                    t.cancel(with: .abnormalClosure, reason: nil)
-                    self.setCurrentTask(nil)
-                    self.jupyterMode = false
-                    self.jupyterReady = false
-                    self.jupyterCommID = nil
-                    self.inFlight = 0
-                    self.ackedSeq = self.sentSeq
-                    self.needKeyframe = true
-                    // v1.74 send-error 重置 latch 四欄：舊版
-                    // 不清 latch/firstH264At，重連後黏 JPEG
-                    // 或瞬間誤觸無回應 latch。v1.78 一併
-                    // invalidate VT、取消探測計時。
-                    self.resetH264RetryState()
-                    self.invalidateVTSession()
-                    self.reconnectAt =
-                        ProcessInfo.processInfo.systemUptime + 2
-                    self.setStatus("雲端斷線（本地）",
-                                    connected: false)
+                    // v1.96 send-error 與 receive-failure
+                    // 統一分類+退避；clearConnectionState
+                    // 含 v1.74 latch 四欄重置、v1.78
+                    // invalidate VT/取消探測計時。
+                    self.failConnection(t)
                 }
             }
         }
