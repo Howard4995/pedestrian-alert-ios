@@ -18,8 +18,9 @@
   [1,2]、verify_ipa 紅）、UIBackgroundModes 兩處恰
   [audio, voip]（audio 警告音；voip 供視訊通話型 PiP
   浮窗（相機預覽＋警告橫幅）在背景存活；PiP 編入正式
-  build、運行時開關預設關，僅使用者開啟 PiP 且裝置支援
-  多工相機時才啟用背景續拍/偵測，未開/不支援切背景照樣
+  build、運行時開關預設關；v2.01 起多工相機物理旗標每次
+  偵測啟動都啟用供外部 PiP 共存，但背景續拍/偵測資格僅
+  使用者開啟自家 PiP 且裝置支援時成立，未開/不支援切背景照樣
   暫停並誠實降級。非通話宣告 voip 上架審核高風險，自用
   側載前提，上架版須移除 voip 並停用浮窗；repo 無
   entitlements 時警告自簽 profile 須含 multitasking-
@@ -1022,7 +1023,8 @@ def _swift_code_lines(text: str):
 
 
 def pip_default_errors(file_texts: dict) -> list:
-    """PiP 預設關 + 多工相機僅使用者開啟才啟用檢查
+    """PiP 預設關 + 多工相機意圖預設關檢查（v2.01 物理旗標
+    偵測啟動時啟用供外部 PiP 共存，背景續跑許可另行解耦）
     （mutation 可測）。
 
     新契約（視訊通話型 PiP）：背景模式/FEATURE_PIP 把關
@@ -3380,8 +3382,8 @@ def check_map_version_contract() -> None:
     if not hub:
         err("Sources/LocationHub.swift missing")
     # CI 注入值明確斷言 == 本版帳本版號（升版同步改此處）。
-    if 'PEDESTRIAN_IPA_VERSION: "2.00"' not in project:
-        err('project PEDESTRIAN_IPA_VERSION must be "2.00"')
+    if 'PEDESTRIAN_IPA_VERSION: "2.01"' not in project:
+        err('project PEDESTRIAN_IPA_VERSION must be "2.01"')
     # v1.96 Jupyter 安全/重連修復不得回歸：JWT URL 只存
     # Keychain + SecureField 遮罩、不進 WebView；401/403
     # 停重連、404/adapter 分類、指數退避、ping/watchdog、
@@ -3435,6 +3437,21 @@ def check_map_version_contract() -> None:
             "automaticallyConfiguresApplicationAudioSession = false" \
             not in read("Sources/CameraSession.swift"):
         err("v2.00 PiP audio isolation missing")
+    # v2.01 Howard：YouTube PiP 啟動偵測後黑畫面。自家
+    # PiP 關閉亦須在 camera.start() 前啟用多工相機物理
+    # 旗標供外部 PiP 共存（backgroundContinuation: false
+    # 不給背景續跑許可），且 CameraSession 背景閘門須查
+    # 解耦的續跑許可、teardown 即時撤許可——旗標常開
+    # 不得污染背景續跑資格（切背景照舊暫停）。
+    if "backgroundContinuation: false" not in engine:
+        err("v2.01 external PiP multitasking coexistence missing")
+    camera_src = read("Sources/CameraSession.swift")
+    if "multitaskingBackgroundContinuationDesired" not in camera_src \
+            or "revokeMultitaskingBackgroundContinuation" \
+            not in camera_src \
+            or "revokeMultitaskingBackgroundContinuation" \
+            not in engine:
+        err("v2.01 background-continuation decoupling missing")
     # v2.00 Howard：靜音30秒鈕改停用聲音開關。
     if "停用聲音" not in js or "靜音30秒" in read("WebUI/index.html"):
         err("v2.00 sound toggle button missing")

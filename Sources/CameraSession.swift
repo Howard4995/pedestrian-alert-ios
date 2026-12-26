@@ -10,12 +10,17 @@ import UIKit
 /// setMultitaskingCameraAccess(enabled:) 明示啟用多工相機後，
 /// 切出 App 串流可在 PiP 下續跑、偵測照常，背景通知不停止
 /// 串流、不撤銷 ready；主預覽與 PiP 預覽可同時掛載同一
-/// session（attachPreviewLayer registry）。未啟用（預設）或
-/// 裝置不支援時維持前景專用 fail-closed：背景不開相機、系統
-/// 中斷誠實降級，launch/prepare/watchdog 閘門不因 PiP 浮窗
-/// 本身放寬——放行條件只有「多工意圖已啟用且裝置支援」，
-/// 實際旗標在 startRunning 前套用並讀回，背景閘門同時查
-/// 意圖與旗標實際值，任一不符即 fail-closed。即使已啟用，系統
+/// session（attachPreviewLayer registry）。v2.01 起物理旗標
+/// 每次偵測啟動都啟用（supported 時），讓系統在 App 上呈現
+/// 其他 App 的 PiP 視窗（如 YouTube）時相機可繼續運作、不
+/// 把該 PiP 影片軌黑掉；但「旗標啟用」與「背景續跑資格」
+/// 解耦——背景放行另須 backgroundContinuation 意圖（只由
+/// 自家 PiP 開啟路徑給，見 multitaskingBackgroundContinuationDesired），
+/// 外部 PiP 共存啟用不放行背景 launch/prepare/watchdog，
+/// 切背景照舊 fail-closed 暫停。未啟用（預設）或裝置不
+/// 支援時同樣前景專用。實際旗標在 startRunning 前套用並
+/// 讀回，背景閘門同時查意圖、續跑許可與旗標實際值，任一
+/// 不符即 fail-closed。即使已啟用，系統
 /// 若仍中斷（來電/其他 App 占用/PiP 未實際保住相機）一律
 /// 誠實回報 interrupted，恢復 launch 後重套全部預覽
 /// connection 並等合格首幀才 ready，不假裝續跑。
@@ -248,12 +253,23 @@ final class CameraSession: NSObject {
         let live = previewLayers.values.filter { $0.layer != nil }
         return !live.isEmpty && live.allSatisfy { $0.configurationVerified }
     }
-    /// 多工相機存取意圖（queue）：setMultitaskingCameraAccess
-    /// 設定，預設 false 維持前景專用 fail-closed。背景閘門以
-    /// 「意圖已啟用且裝置支援」放行，實際旗標由 launchLocked
-    /// 在 startRunning 前套用並讀回；意圖不因 stop() 清除
-    /// （PiP 開關由上層管理，關 PiP 時應呼叫 set(false)）。
+    /// 多工相機物理旗標意圖（queue）：setMultitaskingCameraAccess
+    /// 設定，預設 false；v2.01 起每次偵測啟動啟用供外部 PiP
+    /// 共存。實際旗標由 launchLocked 在 startRunning 前套用
+    /// 並讀回；stop() 清除意圖並嘗試關閉實際旗標。背景閘門
+    /// 不只查此意圖，另須下方背景續跑許可（解耦）。
     private var multitaskingCameraAccessDesired = false
+    /// 背景續跑許可意圖（queue，v2.01 解耦）：物理旗標
+    /// （multitaskingCameraAccessDesired）每次偵測啟動都
+    /// 啟用供外部 PiP 共存，但只有自家 PiP 路徑
+    /// （setMultitaskingCameraAccess backgroundContinuation:
+    /// true 且旗標讀回啟用）才設此許可；背景/inactive 的
+    /// launch/prepare/watchdog 閘門查此許可而非只查旗標，
+    /// 旗標常開不誤判背景可續跑。teardown 經
+    /// revokeMultitaskingBackgroundContinuation 即時撤銷
+    /// （物理旗標可延至停止才停用，許可不延），stop() 一併
+    /// 清除。預設 false，fail-closed。
+    private var multitaskingBackgroundContinuationDesired = false
     /// 多工切換節流/合併（queue）：物理切換（停串流/旗標
     /// 實際改變）後 0.35 秒內的後續請求合併為最新意圖，
     /// 只執行一次 stop->set->relaunch，全部 completion 以
@@ -262,6 +278,7 @@ final class CameraSession: NSObject {
     /// 免停止後遲到啟用復活背景意圖。
     private var lastMultitaskingSwitchUptime: TimeInterval = -.infinity
     private var pendingMultitaskingEnabled: Bool?
+    private var pendingMultitaskingBackgroundContinuation = false
     private var pendingMultitaskingCompletions:
         [((MultitaskingCameraAccessStatus) -> Void)?] = []
     private var pendingMultitaskingSupersededCount = 0
@@ -634,21 +651,29 @@ final class CameraSession: NSObject {
     }
 
     /// 背景/inactive 是否可維持/恢復串流（queue）：多工意圖
-    /// 已啟用、裝置支援、且旗標實際值讀回為 true 三者皆備
-    /// 才放行。意圖 true 但實際旗標 false（設定未生效/被
-    /// 系統或外部重置/stop 已清除）一律 fail-closed，不以
-    /// 意圖冒充生效；恢復須重新 setMultitaskingCameraAccess
-    /// (true) 套用旗標並觸發 relaunch，或回前景啟動。
-    /// 外部直接改 session 旗標但意圖未啟用同樣不放行。
+    /// 已啟用、背景續跑許可已給（自家 PiP 路徑，v2.01 解耦：
+    /// 外部 PiP 共存只開物理旗標、不給許可）、裝置支援、且
+    /// 旗標實際值讀回為 true 四者皆備才放行。意圖 true 但
+    /// 實際旗標 false（設定未生效/被系統或外部重置/stop
+    /// 已清除）一律 fail-closed，不以意圖冒充生效；恢復須
+    /// 重新 setMultitaskingCameraAccess(true) 套用旗標並
+    /// 觸發 relaunch，或回前景啟動。外部直接改 session
+    /// 旗標但意圖/許可未啟用同樣不放行。
     private func multitaskingCameraAccessPermittedLocked() -> Bool {
         let actual = refreshMultitaskingMirrorLocked()
         return multitaskingCameraAccessDesired
+            && multitaskingBackgroundContinuationDesired
             && actual.supported && actual.enabled
     }
 
-    /// 同步更新多工意圖本體與鏡像（queue 呼叫）。
-    private func setMultitaskingDesiredLocked(_ desired: Bool) {
+    /// 同步更新多工意圖本體與鏡像（queue 呼叫）；續跑許可
+    /// 與物理意圖分開寫入，許可只在要求續跑且旗標讀回
+    /// 啟用時由呼叫端傳 true，其餘一律 false。
+    private func setMultitaskingDesiredLocked(
+        _ desired: Bool, backgroundContinuation: Bool) {
         multitaskingCameraAccessDesired = desired
+        multitaskingBackgroundContinuationDesired =
+            desired && backgroundContinuation
         intentLock.lock()
         multitaskingDesiredMirror = desired
         intentLock.unlock()
@@ -987,7 +1012,10 @@ final class CameraSession: NSObject {
     }
 
     /// 啟用/停用視訊通話型 PiP 多工相機存取（camera queue
-    /// 上執行，completion 回主執行緒）。建議在 start() 前
+    /// 上執行，completion 回主執行緒）。`backgroundContinuation`
+    /// （預設 true，自家 PiP 路徑）決定是否同時給背景續跑
+    /// 許可；v2.01 外部 PiP 共存啟用傳 false——只開物理
+    /// 旗標，背景閘門不放行。建議在 start() 前
     /// 設定（例：PiP willStart 時）：未運行時直接在
     /// startRunning 前套用旗標，無串流空窗；運行中切換依
     /// Apple 要求 stop -> set -> relaunch，期間 emit
@@ -1004,6 +1032,7 @@ final class CameraSession: NSObject {
     /// 意圖並取消待執行合併請求，停止後須重新啟用。
     func setMultitaskingCameraAccess(
         enabled: Bool,
+        backgroundContinuation: Bool = true,
         completion: ((MultitaskingCameraAccessStatus) -> Void)? = nil
     ) {
         queue.async { [weak self] in
@@ -1018,7 +1047,9 @@ final class CameraSession: NSObject {
                 return
             }
             self.registerMultitaskingRequestLocked(
-                enabled: enabled, completion: completion)
+                enabled: enabled,
+                backgroundContinuation: backgroundContinuation,
+                completion: completion)
         }
     }
 
@@ -1027,7 +1058,7 @@ final class CameraSession: NSObject {
     /// 距上次物理切換不足 0.35 秒的請求合併為最新意圖，
     /// 到期只執行一次；其餘立即執行。
     private func registerMultitaskingRequestLocked(
-        enabled: Bool,
+        enabled: Bool, backgroundContinuation: Bool,
         completion: ((MultitaskingCameraAccessStatus) -> Void)?) {
         let actual = refreshMultitaskingMirrorLocked()
         let needsRecovery = enabled && currentIntent().desired
@@ -1041,19 +1072,24 @@ final class CameraSession: NSObject {
             }()
         let idempotent = actual.enabled == enabled
             && multitaskingCameraAccessDesired == enabled
+            && multitaskingBackgroundContinuationDesired
+                == (enabled && backgroundContinuation)
             && !needsRecovery
         if pendingMultitaskingEnabled == nil,
            idempotent || uptimeNow() - lastMultitaskingSwitchUptime
                >= 0.35 {
             executeMultitaskingRequestLocked(
-                enabled: enabled, coalesced: false,
-                completions: [completion])
+                enabled: enabled,
+                backgroundContinuation: backgroundContinuation,
+                coalesced: false, completions: [completion])
             return
         }
         if pendingMultitaskingEnabled != nil {
             pendingMultitaskingSupersededCount += 1
         }
         pendingMultitaskingEnabled = enabled
+        pendingMultitaskingBackgroundContinuation =
+            backgroundContinuation
         pendingMultitaskingCompletions.append(completion)
         scheduleMultitaskingFlushLocked()
     }
@@ -1077,23 +1113,30 @@ final class CameraSession: NSObject {
             let completions = self.pendingMultitaskingCompletions
             let coalesced = completions.count > 1
                 || self.pendingMultitaskingSupersededCount > 0
+            let backgroundContinuation =
+                self.pendingMultitaskingBackgroundContinuation
             self.pendingMultitaskingEnabled = nil
+            self.pendingMultitaskingBackgroundContinuation = false
             self.pendingMultitaskingCompletions = []
             self.pendingMultitaskingSupersededCount = 0
             self.executeMultitaskingRequestLocked(
-                enabled: enabled, coalesced: coalesced,
-                completions: completions)
+                enabled: enabled,
+                backgroundContinuation: backgroundContinuation,
+                coalesced: coalesced, completions: completions)
         }
     }
 
     /// 執行多工請求並回報全部 completion（queue）：物理
     /// 切換（停串流或旗標實際改變）才更新節流時鐘。
     private func executeMultitaskingRequestLocked(
-        enabled: Bool, coalesced: Bool,
+        enabled: Bool, backgroundContinuation: Bool,
+        coalesced: Bool,
         completions: [((MultitaskingCameraAccessStatus) -> Void)?]) {
         let flagBefore = session.isMultitaskingCameraAccessEnabled
         let status = setMultitaskingCameraAccessLocked(
-            enabled: enabled, coalesced: coalesced)
+            enabled: enabled,
+            backgroundContinuation: backgroundContinuation,
+            coalesced: coalesced)
         if status.stoppedStream || status.enabled != flagBefore {
             lastMultitaskingSwitchUptime = uptimeNow()
         }
@@ -1108,10 +1151,12 @@ final class CameraSession: NSObject {
     /// 為 true。任何靜默停串流路徑都撤銷 ready 並回報
     /// interrupted/readiness false，不留假 ready。
     private func setMultitaskingCameraAccessLocked(
-        enabled: Bool, coalesced: Bool)
+        enabled: Bool, backgroundContinuation: Bool,
+        coalesced: Bool)
         -> MultitaskingCameraAccessStatus {
         guard session.isMultitaskingCameraAccessSupported else {
-            setMultitaskingDesiredLocked(false)
+            setMultitaskingDesiredLocked(
+                false, backgroundContinuation: false)
             let stopped = false
             if session.isMultitaskingCameraAccessEnabled {
                 // 不支援卻實際啟用：矛盾，嘗試關閉；運行中
@@ -1144,7 +1189,8 @@ final class CameraSession: NSObject {
                 coalesced: coalesced)
         }
         if session.isMultitaskingCameraAccessEnabled == enabled {
-            setMultitaskingDesiredLocked(enabled)
+            setMultitaskingDesiredLocked(
+                enabled, backgroundContinuation: backgroundContinuation)
             // 旗標已相符但串流未恢復（interrupted/failed/
             // idle 且意圖運行）：啟用時主動 relaunch，不只
             // 回報 enabled 假裝已恢復。
@@ -1159,7 +1205,10 @@ final class CameraSession: NSObject {
             // 停用後實際仍 true 時 apply 內重試關閉，仍失敗
             // 由 status.flagMismatch 回報矛盾。
             let actual = applyMultitaskingFlagLocked(enabled)
-            setMultitaskingDesiredLocked(enabled && actual.enabled)
+            setMultitaskingDesiredLocked(
+                enabled && actual.enabled,
+                backgroundContinuation: backgroundContinuation
+                    && actual.enabled)
             var relaunched = false
             if enabled, actual.enabled {
                 relaunched = attemptRecoveryAfterMultitaskingLocked()
@@ -1210,7 +1259,10 @@ final class CameraSession: NSObject {
         runningSinceUptime = nil
         stopRunningExpectedLocked()
         let actual = applyMultitaskingFlagLocked(enabled)
-        setMultitaskingDesiredLocked(enabled && actual.enabled)
+        setMultitaskingDesiredLocked(
+            enabled && actual.enabled,
+            backgroundContinuation: backgroundContinuation
+                && actual.enabled)
         var relaunched = false
         if shouldRelaunch {
             // 旗標不一致（啟用未生效/停用仍 true）由
@@ -1231,6 +1283,23 @@ final class CameraSession: NSObject {
             requested: enabled, restarted: relaunched,
             relaunched: relaunched, stoppedStream: true,
             coalesced: coalesced)
+    }
+
+    /// 即時撤銷背景續跑許可（v2.01 解耦）：自家 PiP
+    /// teardown（關開關/失敗/收起）呼叫，物理旗標可延至
+    /// 停止偵測才停用（外部 PiP 共存、避免運行中切旗標
+    /// 凍結串流），但許可不延——排入 camera queue 後背景
+    /// launch/prepare/watchdog 閘門立即 fail-closed。
+    /// 待執行合併請求若是啟用，改為不給許可的共存啟用，
+    /// 遲到 flush 不復活許可。物理意圖/旗標不動。
+    func revokeMultitaskingBackgroundContinuation() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.multitaskingBackgroundContinuationDesired = false
+            if self.pendingMultitaskingEnabled == true {
+                self.pendingMultitaskingBackgroundContinuation = false
+            }
+        }
     }
 
     /// 預組裝（啟動前暖機）。失敗只記錄狀態、不 latch configured，
@@ -1434,9 +1503,11 @@ final class CameraSession: NSObject {
                 self.pendingMultitaskingCompletions
             let hadPending = self.pendingMultitaskingEnabled != nil
             self.pendingMultitaskingEnabled = nil
+            self.pendingMultitaskingBackgroundContinuation = false
             self.pendingMultitaskingCompletions = []
             self.pendingMultitaskingSupersededCount = 0
-            self.setMultitaskingDesiredLocked(false)
+            self.setMultitaskingDesiredLocked(
+                false, backgroundContinuation: false)
             self.state = .idle
             self.clearSystemInterruptedLocked(resetBackoff: true)
             self.lastFramePtsSeconds = nil
@@ -1904,7 +1975,8 @@ final class CameraSession: NSObject {
                 wantedMultitasking)
             if actual.enabled != wantedMultitasking {
                 if wantedMultitasking {
-                    setMultitaskingDesiredLocked(false)
+                    setMultitaskingDesiredLocked(
+                        false, backgroundContinuation: false)
                 }
                 let reason = wantedMultitasking
                     ? "多工相機無法啟用（實際旗標未生效），相機暫停"

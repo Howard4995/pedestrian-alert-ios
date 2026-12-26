@@ -2848,17 +2848,31 @@ final class WarningEngine: ObservableObject {
         startMotion()
         if autoSpeedEnabled { speedFusion.start() }
         mapOverlay.start()  // 無條件立 running，偵測中首次開地圖才啟動
-        // PiP 開啟時在 camera.start() 前先送多工相機啟用
-        // （camera queue 串行，旗標在 startRunning 前套用，
-        // 無運行中切換的串流重啟空窗）；completion 回報
-        // 成功後才 attach preview 並取得背景續跑資格，
+        // 在 camera.start() 前先送多工相機啟用（camera
+        // queue 串行，旗標在 startRunning 前套用，無運行中
+        // 切換的串流重啟空窗）。自家 PiP 開啟：completion
+        // 回報成功後才 attach preview 並取得背景續跑資格，
         // 武裝在 isRunning 後由 armPiPIfEnabled 完成。
+        // v2.01 自家 PiP 關閉亦啟用物理旗標（supported 時，
+        // 不支援由 CameraSession 誠實維持關閉）：一般模式
+        // 啟動相機會與系統 PiP 視窗衝突、黑掉其他 App
+        // （YouTube）PiP 影片軌；啟用後系統呈現 PiP 時
+        // 相機可繼續運作。backgroundContinuation: false
+        // 只開旗標不給背景續跑許可、不建 controller、不
+        // attach、不武裝，pipMultitaskingCameraActive 維持
+        // false，資格判定（pipEnabled 把關）與切背景暫停
+        // 行為不變。
         if pipEnabled {
             // 新一輪 start 是 attach 重試預算的重置點
             // （anchorHosted/arm 不重置，見各函式）。
             pipAttachRetryAttempts = 0
             cancelPiPAttachRetry()
             preparePiPBackgroundContinuation(allowBeforeRunning: true)
+        } else {
+            pipMultitaskingDeferredForNextStart = false
+            pipMultitaskingDisableDeferred = false
+            camera.setMultitaskingCameraAccess(
+                enabled: true, backgroundContinuation: false)
         }
         camera.start()
         isRunning = true
@@ -3675,9 +3689,11 @@ final class WarningEngine: ObservableObject {
 
     /// 背景續跑收尾：detach PiP preview（不留凍結幀）、
     /// 資格即時撤銷；supported 保留供降級文案。運行中
-    /// 不即時停用多工旗標（切旗標停串流凍結）：標
-    /// disableDeferred 延至停止/下次 start 前套用，期間
-    /// pipEnabled/資格已撤銷、切背景照舊暫停。
+    /// 不即時停用多工旗標（切旗標停串流凍結，v2.01 旗標
+    /// 本就為外部 PiP 共存常開）：標 disableDeferred 延至
+    /// 停止/下次 start 前套用，期間 pipEnabled/資格已
+    /// 撤銷、CameraSession 背景續跑許可即時撤銷（解耦，
+    /// 不隨物理旗標延後）、切背景照舊暫停。
     /// `applyFlagNow` 只供 stop()（camera.stop 已先排入
     /// camera queue，旗標在串流停止後才切，無凍結）與
     /// 未運行收尾。controller 未建立時不為 detach 建立。
@@ -3685,6 +3701,7 @@ final class WarningEngine: ObservableObject {
         applyFlagNow: Bool = false) {
         cancelPiPAttachRetry()
         pipMultitaskingRequestID += 1
+        camera.revokeMultitaskingBackgroundContinuation()
         let shouldDisable = pipMultitaskingCameraActive
             || pipMultitaskingEnablePending
             || camera.isMultitaskingCameraAccessEnabled

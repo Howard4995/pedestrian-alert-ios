@@ -409,7 +409,7 @@ class NavigationContractTest(unittest.TestCase):
                       self.privacy)
 
     def test_version_184(self):
-        self.assertIn('PEDESTRIAN_IPA_VERSION: "2.00"',
+        self.assertIn('PEDESTRIAN_IPA_VERSION: "2.01"',
                       self.project)
         self.assertIn("步行導航", self.project)
 
