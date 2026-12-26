@@ -93,6 +93,19 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     private var warnCellM = 0.1
     private var warnCaptureMs: Int64 = 0
     private var reconnectAt: TimeInterval = 0
+    // Jupyter transport（adapter；原版 wss 並存）：serverURL
+    // 含 "jupyter"（Kaggle proxy / VS Code Compatible URL，
+    // https 或 wss）走 Jupyter comm 通道，幀與結果仍是原版
+    // 整包 bytes（上行 buffers=[整包]、下行 buffers[0] 餵
+    // handleResult、控制 dict 餵 handleControl），警告/雷達/
+    // 解碼邏輯不改。以下欄位 queue 保護（receiveLoop 以捕獲
+    // 的 commID 判別，不讀這些欄位）。URL 含 JWT，絕不 log。
+    private var jupyterMode = false
+    private var jupyterReady = false  // kernel ack ready 後才送幀/hello
+    private var jupyterCommID: String?
+    private var jupyterSessionID = ""
+    private var jupyterConnecting = false  // GET kernels 中，防重入
+    private var connectGeneration: UInt64 = 0  // disconnect 使 pending GET 失效
     // v1.73 保持 30 幀（Howard）：信用窗 6->12（30fps x
     // 300ms 管線需 9 幀在途，窗 6 上限僅 20fps）；取消
     // 幀齡降 fps（基準幀齡 ~300ms 永遠跨不過 <120 恢復
@@ -685,6 +698,15 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
 
     private func disconnect(status: String) {
         queue.async { [weak self] in
+            if let self {
+                // Jupyter pending GET kernels 一併失效，
+                // 不在關閉後又自己連上。
+                self.connectGeneration &+= 1
+                self.jupyterConnecting = false
+                self.jupyterMode = false
+                self.jupyterReady = false
+                self.jupyterCommID = nil
+            }
             self?.task?.cancel(with: .goingAway, reason: nil)
             self?.setCurrentTask(nil)
             self?.inFlight = 0
@@ -708,6 +730,16 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             setStatus("雲端未設定伺服器網址（本地）", connected: false)
             return
         }
+        // Jupyter proxy URL（https/wss 皆可）走 adapter；
+        // token 欄位不套用（認證在 URL 的 JWT 段）。
+        // 其餘一律原版 wss 路徑，行為完全不變。
+        if urlStr.lowercased().contains("jupyter") {
+            ensureJupyterConnected(urlStr)
+            return
+        }
+        jupyterMode = false
+        jupyterReady = false
+        jupyterCommID = nil
         if !token.isEmpty {
             urlStr += (urlStr.contains("?") ? "&" : "?") + "token=" +
                 (token.addingPercentEncoding(
@@ -742,7 +774,382 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         receiveLoop(t)
     }
 
-    private func receiveLoop(_ t: URLSessionWebSocketTask) {
+    // MARK: Jupyter transport（adapter，原版 wss 並存）
+
+    /// 貼上 URL 推導 proxy base（.../proxy）與既有 kernel_id。
+    /// httpBase 供 GET /api/kernels，wsBase 供 channels wss；
+    /// query 原樣保留，fragment 丟棄。
+    private struct JupyterTarget {
+        var httpBase: URLComponents
+        var wsBase: URLComponents
+        var kernelID: String?
+    }
+
+    private static func jupyterTarget(_ raw: String) -> JupyterTarget? {
+        guard var comps = URLComponents(string: raw),
+              let scheme = comps.scheme?.lowercased(),
+              ["https", "http", "wss", "ws"].contains(scheme),
+              comps.host != nil else { return nil }
+        // percentEncodedPath 切段：JWT 段不解碼、不重編碼。
+        let parts = comps.percentEncodedPath
+            .split(separator: "/").map(String.init)
+        var kernelID: String? = nil
+        var apiIndex: Int? = nil
+        if parts.count >= 2 {
+            for i in 0...(parts.count - 2)
+            where parts[i] == "api" && parts[i + 1] == "kernels" {
+                apiIndex = i
+                if i + 2 < parts.count, parts[i + 2] != "channels" {
+                    kernelID = parts[i + 2]
+                }
+                break
+            }
+        }
+        let baseParts: [String]
+        if let proxyIndex = parts.lastIndex(of: "proxy") {
+            baseParts = Array(parts[...proxyIndex])
+        } else if let apiIndex {
+            baseParts = Array(parts[..<apiIndex])
+        } else {
+            baseParts = parts
+        }
+        comps.percentEncodedPath = baseParts.isEmpty
+            ? "" : "/" + baseParts.joined(separator: "/")
+        comps.fragment = nil
+        var httpBase = comps
+        httpBase.scheme = (scheme == "wss" || scheme == "https")
+            ? "https" : "http"
+        var wsBase = comps
+        wsBase.scheme = (scheme == "https" || scheme == "wss")
+            ? "wss" : "ws"
+        return JupyterTarget(httpBase: httpBase, wsBase: wsBase,
+                             kernelID: kernelID)
+    }
+
+    private static func jupyterURL(_ base: URLComponents,
+                                   _ suffix: String) -> URL? {
+        var comps = base
+        comps.percentEncodedPath += suffix
+        return comps.url
+    }
+
+    /// Jupyter 連線（queue 內呼叫）：URL 已含
+    /// /api/kernels/<id> 直接開 channels；否則 GET
+    /// {base}/api/kernels 取第一個 kernel_id 再開。失敗
+    /// 沿用原版斷線狀態字串與 2 秒重連節流。
+    private func ensureJupyterConnected(_ raw: String) {
+        guard !jupyterConnecting else { return }
+        guard let target = Self.jupyterTarget(raw) else {
+            setStatus("雲端網址格式錯誤（本地）", connected: false)
+            return
+        }
+        if let kernelID = target.kernelID {
+            guard let wsURL = Self.jupyterURL(
+                target.wsBase,
+                "/api/kernels/\(kernelID)/channels") else {
+                setStatus("雲端網址格式錯誤（本地）", connected: false)
+                return
+            }
+            startJupyterTask(wsURL: wsURL)
+            return
+        }
+        guard let kernelsURL = Self.jupyterURL(
+            target.httpBase, "/api/kernels") else {
+            setStatus("雲端網址格式錯誤（本地）", connected: false)
+            return
+        }
+        jupyterConnecting = true
+        connectGeneration &+= 1
+        let generation = connectGeneration
+        setStatus("雲端連線中…", connected: false)
+        var request = URLRequest(url: kernelsURL)
+        request.timeoutInterval = 10
+        request.setValue("application/json",
+                         forHTTPHeaderField: "Accept")
+        let httpSession = URLSession(configuration: .ephemeral)
+        httpSession.dataTask(with: request) {
+            [weak self] data, response, _ in
+            httpSession.finishTasksAndInvalidate()
+            var kernelID: String? = nil
+            if let http = response as? HTTPURLResponse,
+               http.statusCode == 200, let data,
+               let list = try? JSONSerialization.jsonObject(
+                   with: data) as? [[String: Any]] {
+                kernelID = list.first?["id"] as? String
+            }
+            guard let self else { return }
+            self.queue.async {
+                guard generation == self.connectGeneration
+                else { return }
+                self.jupyterConnecting = false
+                // 期間已關閉/改 URL/已有連線：舊 GET 結果
+                // 丟棄，不連到使用者已換掉的位址。
+                guard self.enabled, self.task == nil,
+                      self.serverURL.trimmingCharacters(
+                          in: .whitespacesAndNewlines) == raw
+                else { return }
+                guard let kernelID, !kernelID.isEmpty,
+                      kernelID.allSatisfy({
+                          $0.isLetter || $0.isNumber
+                              || "-_.".contains($0) }),
+                      let wsURL = Self.jupyterURL(
+                          target.wsBase,
+                          "/api/kernels/\(kernelID)/channels")
+                else {
+                    self.reconnectAt =
+                        ProcessInfo.processInfo.systemUptime + 2
+                    self.setStatus("雲端斷線（本地）",
+                                   connected: false)
+                    return
+                }
+                self.startJupyterTask(wsURL: wsURL)
+            }
+        }.resume()
+    }
+
+    private func startJupyterTask(wsURL: URL) {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.waitsForConnectivity = false
+        cfg.timeoutIntervalForRequest = 10
+        let s = URLSession(configuration: cfg, delegate: self,
+                           delegateQueue: nil)
+        session = s
+        let t = s.webSocketTask(with: wsURL)
+        t.maximumMessageSize = 4 * 1024 * 1024
+        // 與原版新連線相同重置（latch/VT/信用/keyframe）。
+        resetH264RetryState()
+        invalidateVTSession()
+        inFlight = 0
+        ackedSeq = sentSeq
+        needKeyframe = true
+        jupyterMode = true
+        jupyterReady = false
+        let commID = UUID().uuidString.lowercased()
+        let sessionID = UUID().uuidString.lowercased()
+        jupyterCommID = commID
+        jupyterSessionID = sessionID
+        setCurrentTask(t)
+        setStatus("雲端連線中…", connected: false)
+        t.resume()
+        // comm_open 無回覆語意：等 kernel comm_msg
+        // data.type="ready" ack 才標 connected 並送 hello
+        // 等效訊息（handleJupyterMessage），ready 前
+        // sendFrame 丟幀，不送進未 ack 的 comm。
+        if let text = Self.jupyterText(
+            msgType: "comm_open",
+            content: ["comm_id": commID,
+                      "target_name": "pedestrian-cloud",
+                      "data": [String: Any]()],
+            sessionID: sessionID) {
+            t.send(.string(text)) { _ in }
+        }
+        receiveLoop(t, jupyterCommID: commID)
+        // ready 逾時：adapter 未註冊/kernel 未就緒時
+        // comm_open 可能永遠無回覆（也無 comm_close），
+        // 10 秒未 ready 就取消 task，走既有 receive-
+        // failure 斷線/2 秒重連，不無限卡「連線中」。
+        queue.asyncAfter(deadline: .now() + 10) { [weak self] in
+            guard let self, self.task === t, self.jupyterMode,
+                  !self.jupyterReady,
+                  self.jupyterCommID == commID else { return }
+            t.cancel(with: .abnormalClosure, reason: nil)
+        }
+    }
+
+    private static func jupyterMessage(
+        msgType: String, content: [String: Any],
+        sessionID: String) -> [String: Any] {
+        [
+            "channel": "shell",
+            "header": [
+                "msg_id": UUID().uuidString.lowercased(),
+                "username": "",
+                "session": sessionID,
+                "msg_type": msgType,
+                "version": "5.3",
+            ] as [String: Any],
+            "parent_header": [String: Any](),
+            "metadata": [String: Any](),
+            "content": content,
+            "buffers": [Any](),
+        ]
+    }
+
+    private static func jupyterText(
+        msgType: String, content: [String: Any],
+        sessionID: String) -> String? {
+        guard let data = try? JSONSerialization.data(
+            withJSONObject: jupyterMessage(
+                msgType: msgType, content: content,
+                sessionID: sessionID)) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    /// Jupyter default binary protocol：[uint32 BE nbufs]
+    /// [uint32 BE offsets...][JSON][buffers...]，nbufs 含
+    /// JSON 本身（offsets[0]=JSON 起點，offsets[1]=第一個
+    /// buffer 起點，其後依序）。
+    private static func jupyterBinary(
+        msgType: String, content: [String: Any],
+        sessionID: String, buffers: [Data]) -> Data? {
+        guard let json = try? JSONSerialization.data(
+            withJSONObject: jupyterMessage(
+                msgType: msgType, content: content,
+                sessionID: sessionID)) else { return nil }
+        let nbufs = buffers.count + 1
+        var offsets = [4 + 4 * nbufs]
+        var offset = 4 + 4 * nbufs + json.count
+        for buffer in buffers {
+            offsets.append(offset)
+            offset += buffer.count
+        }
+        var frame = Data()
+        frame.reserveCapacity(offset)
+        func appendBE32(_ value: Int) {
+            var be = UInt32(value).bigEndian
+            withUnsafeBytes(of: &be) {
+                frame.append(contentsOf: $0)
+            }
+        }
+        appendBE32(nbufs)
+        offsets.forEach(appendBE32)
+        frame.append(json)
+        buffers.forEach { frame.append($0) }
+        return frame
+    }
+
+    /// 解析 Jupyter binary frame（default protocol，同上）：
+    /// 回傳 JSON 物件與 buffers（不含 JSON 本身）。offset
+    /// 不保證對齊，逐 byte 讀 BE，不做 unaligned load。
+    private static func parseJupyterBinary(
+        _ data: Data) -> ([String: Any], [Data])? {
+        let base = data.startIndex
+        func be32(_ off: Int) -> Int? {
+            guard off + 4 <= data.count else { return nil }
+            return Int(data[base + off]) << 24
+                | Int(data[base + off + 1]) << 16
+                | Int(data[base + off + 2]) << 8
+                | Int(data[base + off + 3])
+        }
+        guard let nbufs = be32(0), nbufs >= 1, nbufs <= 16,
+              data.count >= 4 + 4 * nbufs else { return nil }
+        var offsets: [Int] = []
+        for i in 0..<nbufs {
+            guard let value = be32(4 + 4 * i) else { return nil }
+            offsets.append(value)
+        }
+        guard offsets[0] >= 4 + 4 * nbufs,
+              offsets == offsets.sorted(),
+              let last = offsets.last, last <= data.count
+        else { return nil }
+        let jsonEnd = nbufs > 1 ? offsets[1] : data.count
+        let jsonData = data.subdata(
+            in: (base + offsets[0])..<(base + jsonEnd))
+        guard let obj = try? JSONSerialization.jsonObject(
+            with: jsonData) as? [String: Any] else { return nil }
+        var buffers: [Data] = []
+        for i in 1..<nbufs {
+            let end = i + 1 < nbufs ? offsets[i + 1] : data.count
+            buffers.append(data.subdata(
+                in: (base + offsets[i])..<(base + end)))
+        }
+        return (obj, buffers)
+    }
+
+    /// Jupyter 下行轉換層：comm_msg content.data.type=
+    /// "result" 時 buffers[0]（原版 CGD1 整包）餵
+    /// handleResult；其他 data dict 轉 JSON 字串餵
+    /// handleControl（ack/pli/config_ack/fallback/net_stats
+    /// 與原版同形）；"ready" 為 comm ack，標 connected 並
+    /// 送 hello 等效訊息。非 comm_msg（iopub status/stream
+    /// 等 broadcast）與他人 comm_id 一律忽略。task 身分
+    /// 檢查沿用 handleResult/handleControl 既有機制。
+    private func handleJupyterMessage(
+        _ msg: URLSessionWebSocketTask.Message,
+        from t: URLSessionWebSocketTask, commID: String) {
+        let obj: [String: Any]
+        var buffers: [Data] = []
+        switch msg {
+        case .data(let data):
+            guard let parsed = Self.parseJupyterBinary(data)
+            else { return }
+            obj = parsed.0
+            buffers = parsed.1
+        case .string(let text):
+            guard let data = text.data(using: .utf8),
+                  let parsed = try? JSONSerialization.jsonObject(
+                      with: data) as? [String: Any]
+            else { return }
+            obj = parsed
+            // text 訊息 buffers 若為 base64 字串陣列一併解；
+            // 正常 kernel 帶 buffers 時走 binary frame。
+            if let encoded = obj["buffers"] as? [String] {
+                buffers = encoded.compactMap {
+                    Data(base64Encoded: $0)
+                }
+            }
+        @unknown default:
+            return
+        }
+        guard let header = obj["header"] as? [String: Any],
+              let msgType = header["msg_type"] as? String
+        else { return }
+        let content = obj["content"] as? [String: Any]
+        if msgType == "comm_close" {
+            // kernel 關閉 comm（target 未註冊/kernel 重啟）：
+            // 取消 task，走既有 receive-failure 斷線/重連。
+            if let cid = content?["comm_id"] as? String,
+               cid != commID { return }
+            queue.async { [weak self] in
+                guard let self, self.task === t else { return }
+                t.cancel(with: .abnormalClosure, reason: nil)
+            }
+            return
+        }
+        guard msgType == "comm_msg", let content else { return }
+        if let cid = content["comm_id"] as? String,
+           cid != commID { return }
+        guard let data = content["data"] as? [String: Any],
+              let type = data["type"] as? String else { return }
+        switch type {
+        case "ready":
+            queue.async { [weak self] in
+                guard let self, self.task === t,
+                      self.jupyterMode, !self.jupyterReady,
+                      self.jupyterCommID == commID else { return }
+                self.jupyterReady = true
+                // ready 前丟棄的 keyframe 不算數：首幀強制
+                // IDR，H.264 無回應窗自 hello 起算。
+                self.needKeyframe = true
+                self.firstH264At = 0
+                self.lastAckAt =
+                    ProcessInfo.processInfo.systemUptime
+                self.setStatus("雲端連線", connected: true)
+                if let text = Self.jupyterText(
+                    msgType: "comm_msg",
+                    content: ["comm_id": commID,
+                              "data": ["type": "hello",
+                                       "uplink": "h264"]],
+                    sessionID: self.jupyterSessionID) {
+                    t.send(.string(text)) { _ in }
+                }
+            }
+        case "result":
+            if let first = buffers.first {
+                handleResult(first, from: t)
+            }
+        default:
+            if let jsonData = try? JSONSerialization.data(
+                   withJSONObject: data),
+               let text = String(data: jsonData,
+                                 encoding: .utf8) {
+                handleControl(text, from: t)
+            }
+        }
+    }
+
+    private func receiveLoop(_ t: URLSessionWebSocketTask,
+                             jupyterCommID: String? = nil) {
         t.receive { [weak self] result in
             guard let self else { return }
             switch result {
@@ -760,13 +1167,21 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                     @unknown default: break
                     }
                 }
-                if case .data(let data) = msg {
-                    self.handleResult(data, from: t)
+                if let jupyterCommID {
+                    // Jupyter：envelope 解析後轉回原版
+                    // handleResult/handleControl（見
+                    // handleJupyterMessage）。
+                    self.handleJupyterMessage(
+                        msg, from: t, commID: jupyterCommID)
+                } else {
+                    if case .data(let data) = msg {
+                        self.handleResult(data, from: t)
+                    }
+                    if case .string(let text) = msg {
+                        self.handleControl(text, from: t)
+                    }
                 }
-                if case .string(let text) = msg {
-                    self.handleControl(text, from: t)
-                }
-                self.receiveLoop(t)
+                self.receiveLoop(t, jupyterCommID: jupyterCommID)
             case .failure:
                 self.queue.async {
                     // v1.74 舊連線 failure 不污染新連線：
@@ -774,6 +1189,9 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                     // status、不推 reconnectAt）。
                     guard self.task === t else { return }
                     self.setCurrentTask(nil)
+                    self.jupyterMode = false
+                    self.jupyterReady = false
+                    self.jupyterCommID = nil
                     self.inFlight = 0
                     self.ackedSeq = self.sentSeq
                     self.needKeyframe = true
@@ -1284,10 +1702,33 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         withUnsafeBytes(of: &lenBE) { msg.append(contentsOf: $0) }
         msg.append(metaData)
         msg.append(payload)
+        // Jupyter：原版整包原樣進 comm_msg buffers[0]，
+        // 外層只加 Jupyter envelope，content.data 帶
+        // type=frame 與 seq 供 kernel 對幀；ready 前丟幀
+        // （comm 未 ack）並強制下一幀 IDR 補被丟 keyframe。
+        // 原版模式 wire 即整包，行為完全不變。
+        let wire: Data
+        if jupyterMode {
+            guard jupyterReady, let commID = jupyterCommID,
+                  let frame = Self.jupyterBinary(
+                      msgType: "comm_msg",
+                      content: ["comm_id": commID,
+                                "data": ["type": "frame",
+                                         "seq": NSNumber(
+                                             value: seq)]],
+                      sessionID: jupyterSessionID,
+                      buffers: [msg]) else {
+                needKeyframe = true
+                return
+            }
+            wire = frame
+        } else {
+            wire = msg
+        }
         sentSeq = max(sentSeq, seq)
         inFlight += 1
-        let msgBytes = msg.count
-        t.send(.data(msg)) { [weak self] err in
+        let msgBytes = wire.count
+        t.send(.data(wire)) { [weak self] err in
             if err == nil { self?.recordTx(msgBytes) }
             self?.queue.async {
                 // v1.74 舊連線 send completion 不污染新連線：
@@ -1297,6 +1738,9 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                 if err != nil {
                     t.cancel(with: .abnormalClosure, reason: nil)
                     self.setCurrentTask(nil)
+                    self.jupyterMode = false
+                    self.jupyterReady = false
+                    self.jupyterCommID = nil
                     self.inFlight = 0
                     self.ackedSeq = self.sentSeq
                     self.needKeyframe = true

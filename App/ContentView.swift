@@ -3429,7 +3429,8 @@ struct ContentView: View {
             }
             .tint(PedNativeTheme.amber)
             .frame(minHeight: 44)
-            TextField("wss://伺服器/ws", text: $cloudURLText)
+            TextField("wss://伺服器/ws 或 Jupyter proxy URL",
+                      text: $cloudURLText)
                 .textFieldStyle(.roundedBorder)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
