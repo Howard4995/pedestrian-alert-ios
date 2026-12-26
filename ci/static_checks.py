@@ -3422,6 +3422,9 @@ def check_map_version_contract() -> None:
     # 非 force/非轉換快照推送距上次至少 1/30 秒。
     if "now - lastSentAt < 1.0 / 30" not in bridge:
         err("v1.98 radar 30fps snapshot cap missing")
+    # v1.98 Howard：本地偵測固定 20fps。
+    if "let minInterval: TimeInterval = 1.0 / 20" not in engine:
+        err("v1.98 detection fixed 20fps missing")
     if "Security.framework" not in project:
         err("Security.framework dependency missing (Keychain)")
     # v1.81 Howard 實機看不到地圖：muted/低 alpha 不得回歸。

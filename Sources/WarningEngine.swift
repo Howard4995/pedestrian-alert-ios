@@ -4663,16 +4663,14 @@ final class WarningEngine: ObservableObject {
             launchEpoch: info.launchEpoch)
         busyLock.lock()
         if inferenceBusy { busyLock.unlock(); return }
-        // 偵測目標 30fps 不因過熱降速（Howard 指令）；
-        // 雲端障礙警告接管時本地只認行人，降 20fps 省電
-        // 降熱（行人追蹤 coasting 0.9s 足夠），雲端斷線
-        // 立即回 30fps。fps 顯示誠實反映。
+        // v1.98 Howard：本地偵測固定 20fps（原雲端健康
+        // 20、斷線回 30；改一律 20 省電降熱，行人追蹤
+        // coasting 0.9s 足夠）。雲端高斯送幀在本閘門之前、
+        // 不受影響；警告邏輯不動。fps 顯示誠實反映。
         // 過熱 serious/critical 仍在 publish 明示降級、不給綠，
         // 系統自身降頻造成的實際 fps 下降以實時 fps 誠實顯示。
         // 丟的是新幀不是舊幀，幀齡不受影響。
-        let minInterval: TimeInterval =
-            CloudGaussianClient.shared.isHealthy
-            ? 1.0 / 20 : 1.0 / 30
+        let minInterval: TimeInterval = 1.0 / 20
         let uptime = ProcessInfo.processInfo.systemUptime
         if minInterval != lastDetectionInterval,
            var due = nextDetectionDuePTS {
