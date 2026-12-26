@@ -2647,6 +2647,16 @@ struct WebUIView: UIViewRepresentable {
             // inactive（來電/控制中心）期間只送 danger/force，
             // 一般快照等回 active 的 force 同步，不餵 eval 佇列。
             if suspendedAt != nil, !immediate { return }
+            // v1.98 Howard：雷達顯示上限 30fps。timer 本身
+            // 30Hz，但 danger/newGrid immediate 與 timer 相位
+            // 錯開使快照/paint-ack 達約 41Hz；非 force/非
+            // 狀態轉換的推送距上次送出至少 1/30 秒，pending
+            // 由 timer/eval drain 補送最新狀態。danger/caution
+            // 進入屬 transition 豁免，警告不延遲；高斯/警告
+            // 邏輯不動，只節流顯示快照。
+            if !force, !transition, now - lastSentAt < 1.0 / 30 {
+                pendingPush = true; pendingPushForce = force; return
+            }
             if !immediate, now - lastSentAt < 0.028 {
                 pendingPush = true; pendingPushForce = force; return
             }
