@@ -65,8 +65,8 @@
   --radius-sheet:18px;
   --radius-full:9999px;
 
-  --font-sans:system-ui,-apple-system,BlinkMacSystemFont,"SF Pro Text",
-    "SF Pro Display","PingFang TC","PingFang SC",sans-serif;
+  --font-sans:ui-rounded,"SF Pro Rounded","Hiragino Maru Gothic ProN",
+    "PingFang TC",-apple-system,BlinkMacSystemFont,sans-serif;
   --focus-ring:2px solid var(--action-focus);
   --press-scale:.95;
   --touch-min:44px;

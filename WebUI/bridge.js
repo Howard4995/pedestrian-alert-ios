@@ -82,6 +82,7 @@
   var sheetLocalChangeAt = 0;  // 本地開關 sheet 時刻（原生回送同步防打架）
   var bootAt = monoNow();
   var lastNearestHtml = "", lastListKey = "", lastBannerKey = "";
+  var lastNearestTitle = null, lastNearestDistance = null, lastNearestSub = null;
   var lastSpeedChipHtml = "";
   var lastBevRectKey = "", lastBevRectSentAt = 0;
   var lastTiltHtml = null, lastFpsChipHtml = "";
@@ -1885,7 +1886,7 @@
       ctx.beginPath(); ctx.arc(egoX, egoY, d * scale, Math.PI, 2 * Math.PI);
       ctx.stroke();
       ctx.fillStyle = "rgba(255,255,255,.55)";
-      ctx.font = "600 12px 'PingFang TC',sans-serif";
+      ctx.font = "600 12px ui-rounded,'SF Pro Rounded','Hiragino Maru Gothic ProN','PingFang TC',sans-serif";
       ctx.fillText(d + "m", egoX + 8, egoY - d * scale);
     });
     if (p.isRunning) {
@@ -1984,7 +1985,12 @@
     }
     var obstacles = p.isRunning ? (p.obstacles || []) : [];
     var target = pickDisplayTarget(p);
+    var liveIds = {};
     obstacles.slice().sort(function (a, b) { if ((a===target)!==(b===target)) return a===target?1:-1; return (b.dist == null ? 99 : b.dist) - (a.dist == null ? 99 : a.dist); }).forEach(function (o) {
+      var sm = smoothObstacle(o);
+      liveIds[o.id || (o.label + ":" + (o.dist || 0))] = true;
+      var drawDist = sm.dist;
+      var drawLat = sm.lat;
       var isTarget = o === target;
       var far = o.dist != null && o.dist > 4.5 && o.level === "clear";
       var col = !p.gateReady ? "#8fa3b5" :
@@ -2011,9 +2017,14 @@
         drawObstacle2D(x, y, o, isTarget);
         ctx.fillStyle="#333"; ctx.font="700 11px sans-serif"; ctx.textAlign="center"; ctx.fillText(">" + rangeM + "m ↑", x, y - 34); ctx.textAlign="left";
       } else {
-        var rawX = egoX + (o.lat == null ? Math.sin(clamp(o.bearing||0,-60,60)*Math.PI/180)*o.dist : o.lat) * scale;
-        x = clamp(rawX, 44, w - 44); y = clamp(egoY - o.dist * scale, 44, h - 44);
-drawObstacle2D(x, y, o, isTarget);
+        var rawX = egoX + (drawLat == null ? Math.sin(clamp(o.bearing||0,-60,60)*Math.PI/180)*drawDist : drawLat) * scale;
+        x = clamp(rawX, 44, w - 44); y = clamp(egoY - drawDist * scale, 44, h - 44);
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.scale(sm.scale || 1, sm.scale || 1);
+        ctx.translate(-x, -y);
+        drawObstacle2D(x, y, o, isTarget);
+        ctx.restore();
         /* 目前地面可見區外的標記（深度/coasting 位置）加虛線圈，
            不讓人以為該處正被鏡頭看著 */
         if (visPoly && !pointInPolygon(x, y, visPoly)) {
@@ -2085,10 +2096,23 @@ drawObstacle2D(x, y, o, isTarget);
     }
     drawMapLabel(ctx, p, w, h, mapShowing2D);
     /* 自己：平面原點標記（圓點，無行人圖示） */
+    pruneRadarMotion(liveIds);
+    var pulseR = 14 + (radarMotion.pulse % 1) * (p.isRunning ? 46 : 22);
+    ctx.beginPath(); ctx.arc(egoX, egoY, pulseR, Math.PI, 2 * Math.PI);
+    ctx.strokeStyle = p.isRunning ? "rgba(0,102,204,.35)" : "rgba(255,255,255,.18)";
+    ctx.lineWidth = 1.6; ctx.stroke();
+    if (target && target.level === "danger" && target.dist != null) {
+      var dangerPulse = 10 + (radarMotion.pulse % 1) * 16;
+      var tx = egoX + (target.lat || 0) * scale;
+      var ty = egoY - target.dist * scale;
+      ctx.beginPath(); ctx.arc(tx, ty, dangerPulse, 0, 2 * Math.PI);
+      ctx.strokeStyle = "rgba(215,0,21,.55)"; ctx.lineWidth = 2; ctx.stroke();
+    }
     ctx.beginPath(); ctx.arc(egoX, egoY, 9, 0, 2 * Math.PI);
     ctx.fillStyle = "#FFFFFF"; ctx.fill();
     ctx.beginPath(); ctx.arc(egoX, egoY, 6, 0, 2 * Math.PI);
     ctx.fillStyle = "#2B2F36"; ctx.fill();
+    scheduleRadarMotion();
   }
 
   /* ---------- 巨字自適應縮字（移植 fitNearestText） ---------- */
@@ -2286,13 +2310,93 @@ drawObstacle2D(x, y, o, isTarget);
      中斷等）2 秒後解鎖並退回最後快照狀態，讓使用者能重按，不永久卡死；
      安全面此時另有 stale 橫幅把關。 */
   var pendingRun = null;   // { running, timer, retryTimer, retries }
+  function reduceMotion() {
+    return window.matchMedia &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  }
+  var rollTimers = typeof WeakMap === "function" ? new WeakMap() : null;
+  function rollLabel(el, next) {
+    if (!el) return;
+    var prev = el.getAttribute("data-roll");
+    if (prev == null) prev = el.textContent || "";
+    if (rollTimers && rollTimers.has(el)) {
+      clearTimeout(rollTimers.get(el));
+      rollTimers.delete(el);
+    }
+    if (prev === next) {
+      el.classList.remove("rolling", "roll-clip");
+      el.textContent = next;
+      el.setAttribute("data-roll", next);
+      return;
+    }
+    el.setAttribute("data-roll", next);
+    if (reduceMotion()) { el.textContent = next; return; }
+    el.classList.add("roll-clip");
+    el.innerHTML = '<span class="roll-track"><span>' + esc(prev) +
+      '</span><span>' + esc(next) + '</span></span>';
+    requestAnimationFrame(function () { el.classList.add("rolling"); });
+    var timer = setTimeout(function () {
+      if (rollTimers) rollTimers.delete(el);
+      if (el.getAttribute("data-roll") !== next) return;
+      el.classList.remove("rolling", "roll-clip");
+      el.textContent = next;
+    }, 270);
+    if (rollTimers) rollTimers.set(el, timer);
+  }
+  var radarMotion = { items: {}, raf: 0, pulse: 0 };
+  function smoothObstacle(o) {
+    var id = o.id || (o.label + ":" + (o.dist || 0));
+    var now = performance.now();
+    var cur = radarMotion.items[id];
+    if (!cur) {
+      cur = { dist: o.dist, lat: o.lat, widthM: o.widthM,
+              born: now, seen: now, scale: reduceMotion() ? 1 : 0.65 };
+      radarMotion.items[id] = cur;
+    }
+    var k = reduceMotion() ? 1 : 0.22;
+    if (o.dist != null && cur.dist != null) cur.dist += (o.dist - cur.dist) * k;
+    else cur.dist = o.dist;
+    if (o.lat != null && cur.lat != null) cur.lat += (o.lat - cur.lat) * k;
+    else cur.lat = o.lat;
+    if (o.widthM != null && cur.widthM != null)
+      cur.widthM += (o.widthM - cur.widthM) * k;
+    else cur.widthM = o.widthM;
+    cur.seen = now;
+    var age = now - cur.born;
+    if (!reduceMotion() && age < 260) {
+      var t = age / 260;
+      cur.scale = t < 0.7 ? 0.65 + (1.04 - 0.65) * (t / 0.7)
+        : 1.04 - 0.04 * ((t - 0.7) / 0.3);
+    } else cur.scale = 1;
+    return cur;
+  }
+  function pruneRadarMotion(liveIds) {
+    var now = performance.now();
+    Object.keys(radarMotion.items).forEach(function (id) {
+      if (liveIds[id]) return;
+      var cur = radarMotion.items[id];
+      if (!cur.dying) cur.dying = now;
+      if (now - cur.dying > 200) delete radarMotion.items[id];
+    });
+  }
+  function scheduleRadarMotion() {
+    if (reduceMotion() || radarMotion.raf) return;
+    radarMotion.raf = requestAnimationFrame(function () {
+      radarMotion.raf = 0;
+      radarMotion.pulse += 0.035;
+      if (last && !staleShown) {
+        try { drawBev(last); } catch (e) {}
+      }
+    });
+  }
   function paintStartButton(running, pending) {
     var start = $("btnStart");
     /* P0 停止永遠可用：啟動未確認（pending）、stale、boot 未收到
        首幀時原生實際狀態未知，按鈕一律呈現停止且永不 disabled；
        停止冪等且原生永不節流，誤按只會停、不會啟動。 */
     var stopMode = !!running || staleShown || !!$("bootLoader");
-    start.textContent = stopMode ? "■ 停止" : "▶ 啟動鏡頭";
+    rollLabel(start, stopMode ? "■ 停止" : "▶ 啟動鏡頭");
+    start.setAttribute("aria-label", stopMode ? "停止" : "啟動鏡頭");
     start.className = "btn toggle-main " + (stopMode ? "stop" : "primary") +
       (pending ? " pending" : "");
     start.disabled = false;
@@ -2438,13 +2542,30 @@ drawObstacle2D(x, y, o, isTarget);
     if (backdrop) backdrop.inert = bootPresent || !sheetOpen;
   }
   var sheetIntentTimer = null;
+  var sheetCloseTimer = null;
   function setSheet(open, fromNative) {
     if (!fromNative) sheetLocalChangeAt = Date.now();
     if (!open) flushSettings();   // 關閉前先送最終設定值，不遺失
     var wasOpen = sheetOpen;
     sheetOpen = open;
-    $("settingsSheet").classList.toggle("open", open);
-    $("sheetBackdrop").classList.toggle("show", open);
+    if (sheetCloseTimer) { clearTimeout(sheetCloseTimer); sheetCloseTimer = null; }
+    var sheetEl = $("settingsSheet");
+    sheetEl.classList.remove("closing");
+    if (open) {
+      sheetEl.classList.add("open");
+      $("sheetBackdrop").classList.add("show");
+    } else if (wasOpen && !reduceMotion()) {
+      sheetEl.classList.add("closing");
+      sheetEl.classList.remove("open");
+      $("sheetBackdrop").classList.remove("show");
+      sheetCloseTimer = setTimeout(function () {
+        sheetCloseTimer = null;
+        if (!sheetOpen) sheetEl.classList.remove("closing");
+      }, 400);
+    } else {
+      sheetEl.classList.remove("open", "closing");
+      $("sheetBackdrop").classList.remove("show");
+    }
     $("wrap").classList.toggle("sheet-open", open);
     $("btnSettings").setAttribute("aria-expanded", open ? "true" : "false");
     if (!fromNative) {
@@ -3200,8 +3321,30 @@ drawObstacle2D(x, y, o, isTarget);
       (p.nearestDistance ? '<b class="nearest-line2">' + esc(p.nearestDistance) + '</b>' : '') +
       '<div class="nearest-sub">' + esc(p.nearestSub) + '</div></span>';
     if (html !== lastNearestHtml) {
+      var prevTitle = lastNearestTitle;
+      var prevDist = lastNearestDistance;
+      var prevSub = lastNearestSub;
       lastNearestHtml = html;
+      lastNearestTitle = p.nearestTitle || "";
+      lastNearestDistance = p.nearestDistance || "";
+      lastNearestSub = p.nearestSub || "";
       $("nearestPill").innerHTML = html;
+      var arrow = $("nearestPill").querySelector(".nearest-arrow");
+      if (arrow && !reduceMotion()) {
+        var deg = ({ "←": -28, "↖": -18, "↑": 0, "↗": 18, "→": 28 })[p.nearestArrow] || 0;
+        arrow.style.transform = "rotate(" + deg + "deg)";
+      }
+      if (prevTitle != null) {
+        var line1 = $("nearestPill").querySelector(".nearest-line1");
+        var line2 = $("nearestPill").querySelector(".nearest-line2");
+        var sub = $("nearestPill").querySelector(".nearest-sub");
+        if (line1) line1.setAttribute("data-roll", prevTitle);
+        if (line2) line2.setAttribute("data-roll", prevDist || "");
+        if (sub) sub.setAttribute("data-roll", prevSub || "");
+        rollLabel(line1, lastNearestTitle);
+        if (lastNearestDistance) rollLabel(line2, lastNearestDistance);
+        rollLabel(sub, lastNearestSub);
+      }
       fitNearestText();
     }
     /* 巨字卡與 banner 同源 displayState：banner 非綠時卡片永不 ok */

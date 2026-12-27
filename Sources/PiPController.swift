@@ -2,6 +2,12 @@ import AVFoundation
 import AVKit
 import UIKit
 
+private func roundedFont(ofSize size: CGFloat, weight: UIFont.Weight) -> UIFont {
+    let base = UIFont.systemFont(ofSize: size, weight: weight)
+    guard let descriptor = base.fontDescriptor.withDesign(.rounded) else { return base }
+    return UIFont(descriptor: descriptor, size: size)
+}
+
 /// PiP 事件（主執行緒回呼，見 PiPController.onEvent）。
 ///
 /// 每個事件帶武裝 generation（每次成功 arm 遞增）：delegate
@@ -385,7 +391,7 @@ final class PiPController: NSObject {
         label.text = "PiP 尚未武裝\n切背景可能無浮窗"
         label.numberOfLines = 2
         label.textAlignment = .center
-        label.font = .systemFont(ofSize: 12, weight: .bold)
+        label.font = roundedFont(ofSize: 12, weight: .bold)
         label.adjustsFontSizeToFitWidth = true
         label.minimumScaleFactor = 0.8
         label.textColor = UIColor(red: 0.85, green: 1,
@@ -1485,7 +1491,7 @@ private final class PiPVideoCallViewController:
         bannerView.addSubview(bannerIconView)
         bannerIconLabel.text = "!"
         bannerIconLabel.textAlignment = .center
-        bannerIconLabel.font = .systemFont(ofSize: 19, weight: .heavy)
+        bannerIconLabel.font = roundedFont(ofSize: 19, weight: .heavy)
         bannerIconLabel.textColor = .black
         bannerIconLabel.isAccessibilityElement = false
         bannerIconView.isAccessibilityElement = false
@@ -1498,7 +1504,7 @@ private final class PiPVideoCallViewController:
         bannerLabel.numberOfLines = 2
         bannerLabel.lineBreakMode = .byWordWrapping
         bannerLabel.textAlignment = .left
-        bannerLabel.font = .systemFont(ofSize: 23, weight: .heavy)
+        bannerLabel.font = roundedFont(ofSize: 23, weight: .heavy)
         bannerLabel.textColor = UIColor.white
         bannerLabel.adjustsFontSizeToFitWidth = true
         bannerLabel.minimumScaleFactor = 0.75
@@ -1606,6 +1612,14 @@ private final class PiPVideoCallViewController:
             }
         }
         bannerLabel.attributedText = attributed
+        bannerView.transform = CGAffineTransform(scaleX: 0.98, y: 0.98)
+        UIView.animate(withDuration: 0.28, delay: 0,
+                       usingSpringWithDamping: 0.82,
+                       initialSpringVelocity: 0.4,
+                       options: [.allowUserInteraction, .beginFromCurrentState]) {
+            self.bannerView.transform = .identity
+            self.bannerIconView.transform = .identity
+        }
     }
 
     func applyRadar(_ state: PiPRadarState) {
@@ -2092,8 +2106,7 @@ private final class PiPRadarView: UIView {
     private func drawText(_ text: String, at point: CGPoint, size: CGFloat,
                           bold: Bool = false, color: UIColor, centered: Bool = false) {
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: bold ? UIFont.systemFont(ofSize: size, weight: .bold)
-                        : UIFont.systemFont(ofSize: size),
+            .font: roundedFont(ofSize: size, weight: bold ? .bold : .regular),
             .foregroundColor: color,
         ]
         let str = text as NSString

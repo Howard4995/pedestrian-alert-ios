@@ -2936,8 +2936,8 @@ def check_pip_landscape_contract() -> None:
     for needle, msg in [
         ("preferredContentSize = CGSize(width: 640, height: 360)",
          "PiP 必須大尺寸橫式 640×360"),
-        ("bannerLabel.font = .systemFont(ofSize: 23, weight: .heavy)",
-         "PiP 警告膠囊字 23pt（v2.04 示意圖）"),
+        ("bannerLabel.font = roundedFont(ofSize: 23, weight: .heavy)",
+         "PiP 警告膠囊字 23pt 圓體"),
         ("bannerLabel.numberOfLines = 2",
          "PiP 警告膠囊最多兩行（長文可讀，不縮到半號）"),
     ]:
