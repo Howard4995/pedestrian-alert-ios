@@ -57,6 +57,7 @@ struct RadarMapGroundView: UIViewRepresentable {
     final class Coordinator {
         var renderer: Renderer?
 
+        @MainActor
         final class Renderer: NSObject, MTKViewDelegate {
             weak var engine: WarningEngine?
             private let device: MTLDevice
@@ -95,9 +96,15 @@ struct RadarMapGroundView: UIViewRepresentable {
                 self.loader = MTKTextureLoader(device: device)
             }
 
-            func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+            nonisolated func mtkView(
+                _ view: MTKView, drawableSizeWillChange size: CGSize
+            ) {}
 
-            func draw(in view: MTKView) {
+            nonisolated func draw(in view: MTKView) {
+                MainActor.assumeIsolated { drawMain(in: view) }
+            }
+
+            private func drawMain(in view: MTKView) {
                 guard let engine,
                       engine.isRunning,
                       engine.radarMapEnabled,
