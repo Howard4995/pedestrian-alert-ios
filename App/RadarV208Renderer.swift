@@ -2,6 +2,7 @@ import SwiftUI
 
 /// v2.08 `drawBev3D` 雷達內部：同一套相機、錨定、距離圈、
 /// 行人模型、雲端點雲與距離／未知距離標籤。顯示 only。
+@MainActor
 enum RadarV208 {
     static let rangeM: Double = 8
     static let corridorHalf: Double = 0.3
@@ -214,6 +215,7 @@ private extension Color {
     }
 }
 
+@MainActor
 extension RadarV208 {
     static func draw(
         context: GraphicsContext,
