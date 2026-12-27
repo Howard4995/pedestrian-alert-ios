@@ -1,319 +1,385 @@
 ---
 version: alpha
-name: Native
-description: "The phone's own design language, current generation: a warm-white canvas with a breath of sky at the top, content grouped on floating frosted-glass panels with large continuous corners, the system font, very large medium-weight figures with small grey units, and exactly one soft amber tint. Navigation floats as glass capsules and circles. Calm, bright, trustworthy."
+name: Iris Keepsake
+description: "A soft, personal iOS style: white rounded cards resting on a pearl-grey ground under wide, barely-there violet shadows; round white controls; a periwinkle-to-mauve summary card carrying one oversized white number; soft multi-hue glyphs and gradient discs for content — and a single saturated iris circle floating above everything as the next action."
 colors:
+  primary: "#5E55D6"
+  primary-top: "#6A61E2"
+  primary-pale: "#A99CF0"
+  wash-top: "#8683BE"
+  wash-bottom: "#A183B4"
+  halo-pink: "#F9D5E5"
+  halo-lilac: "#DCD5FB"
+  halo-ice: "#D6E8FB"
   light:
-    canvas: "#F6F6F4"
-    well: "#ECECE9"
-    hairline: "#DCDCD8"
-    ink: "#111113"
-    ink-2: "#6E6E73"
-    ink-3: "#B4B4B9"
-    tint: "#B4791F"
-    glow: "#F2C97A"
-    mist: "#DCE5EB"
-    glass: "rgba(255,255,255,0.72)"
-    glass-clear: "rgba(255,255,255,0.50)"
-    rim: "#FFFFFF"
+    ground: "#F2F0F5"
+    ground-top: "#F8F3F4"
+    page: "#FDFCFD"
+    card: "#FFFFFF"
+    chip: "#ECEAF0"
+    hairline: "#E9E7EC"
+    ink: "#111114"
+    body: "#1F1F24"
+    grey: "#8A8A92"
+    faint: "#B9B8C0"
+    slate: "#47465E"
   dark:
-    canvas: "#0B0B0D"
-    well: "#2A2A2E"
-    hairline: "#303034"
-    ink: "#F5F5F7"
-    ink-2: "#98989F"
-    ink-3: "#4A4A50"
-    tint: "#E9B45C"
-    glow: "#F3CB84"
-    mist: "#141A20"
-    glass: "rgba(44,44,48,0.60)"
-    glass-clear: "rgba(44,44,48,0.40)"
-    rim: "rgba(255,255,255,0.18)"
-rounded:
-  ribbon: 8px
-  tile: 24px
-  panel: 26px
-  hero-panel: 28px
-  full: 9999px
-spacing:
-  page-hero: 20px
-  page-list: 16px
-  panel-gap: 14px
-  panel-pad: 18px
-  row: 54px
-  row-two-line: 66px
+    ground: "#0E0D12"
+    card: "#1C1B22"
+    ink: "#F4F3F7"
+    grey: "#A3A2AC"
+typography:
+  hero-figure: { fontFamily: SF Pro, fontSize: 58px, fontWeight: 700, lineHeight: 1.0, letterSpacing: -1.5px }
+  screen-title: { fontFamily: SF Pro, fontSize: 31px, fontWeight: 700, lineHeight: 1.15, letterSpacing: -0.5px }
+  side-figure: { fontFamily: SF Pro, fontSize: 21px, fontWeight: 700, lineHeight: 1.15 }
+  card-title: { fontFamily: SF Pro, fontSize: 16.5px, fontWeight: 600, lineHeight: 1.25 }
+  body: { fontFamily: SF Pro, fontSize: 15px, fontWeight: 400, lineHeight: 1.35 }
+  note: { fontFamily: SF Pro, fontSize: 13px, fontWeight: 400, lineHeight: 1.3 }
+rounded: { thumb: 9px, picture: 13px, tile: 18px, card: 20px, suggestion: 22px, sheet: 34px, full: 9999px }
+spacing: { side: 16px, card-gap: 12px, card-pad: 14px, control: 38px, float: 56px }
 ---
 
-# Design System: Native (iOS)
+# Design System: Iris Keepsake (iOS)
+
+All dimensions are iOS points (the front matter writes them as `px`; 1px = 1pt). Everything here describes the *style*. The example screens it was drawn from are only examples — carry the treatment to whatever the product is.
 
 ## 1. Visual Theme & Atmosphere
 
-Native is the look of an app that could have shipped with the phone — the current generation of that look, where chrome is glass and content sits on air. The canvas is a warm white (`#F6F6F4`), never a flat grey sheet: the top third of every screen carries a breath of sky, a cool mist (`#DCE5EB`) that fades into the canvas, plus one soft warm glow (`#F2C97A` at low alpha) near the top-right corner. Everything on top of that is grouped into **floating glass panels**: frosted, almost-white, 24–28pt continuous corners, a half-point white rim lit from above, a very soft wide shadow. There are no outlined cards, no coloured cards, no grey grouped-table sheets.
+Iris Keepsake looks like a small box of keepsakes laid out on pearl-grey felt. The ground is a warm, almost colourless pearl (`#F2F0F5`) with a breath of pink at the very top (`#F8F3F4`). Everything the person owns sits on it in **white cards with 20pt continuous corners**, lifted by a shadow so wide and so pale (violet-grey at 7%) that you feel it more than see it. There are no borders on cards, no hard lines, no square corners. Top controls are **38pt white circles and capsules** with the same soft shadow — never bare glyphs, never a filled bar.
 
-Type is the system font and nothing else. The loudest thing on any screen is a **figure**: one number set very large in *medium* weight, near-black, with its unit at about 40% size in grey on the same baseline — `6h 37m`, `25 days`. Under it sits one 20pt semibold sentence that says what the number means, then one grey 15pt line of context.
+Colour is rationed in three tiers. **Tier one is a single saturated iris (`#5E55D6`)**: each screen spends it on at most one round button that says "this is the next action" — a floating circle (add), or a small circle in the top bar (confirm, edit). **Tier two is one washed summary card** — a quiet periwinkle-to-mauve gradient (`#8683BE → #A183B4`) with white type and one oversized white number; it is the only coloured surface. **Tier three is soft content colour**: each list glyph may take its own gentle hue, small gradient discs and squares stand for kinds of things, chart bars run through a pastel spectrum, and pictures bring the rest. Tier three is always small and scattered; it never becomes a fill for buttons or panels.
 
-Colour is rationed. One soft amber (`#B4791F`) is the tint: the selected tab, the icon of the one row that is "now / next", the travelled part of a chart line, the current-point dot. Its lighter sibling (`#F2C97A`) is used only as light — glows behind the current point, the fill under a curve, and the fill of the single primary capsule button, which carries *ink* text, not white. Everything else is ink and two greys.
+Type is the plain system grotesk: a bold 31pt near-black screen title, modest 15–16.5pt content, cool mid-grey metadata. A screen reads top to bottom as: bold title → the washed summary card → white cards → the iris circle hovering bottom-right.
 
-Navigation chrome floats: toolbar actions are 44pt glass circles, a context switcher is a glass capsule, the tab bar is a glass capsule hovering above the bottom edge. Nothing is docked edge to edge with a hard line.
+One more device is kept for special occasions: a **pastel halo** — blurred pink, lilac and ice-blue light behind a frosted card. It appears only where the app itself offers a thought (a suggestion, a prompt, a tip), never as general decoration.
+
+The mood is gentle, private, a little precious: a personal collection, not a dashboard.
 
 **Key Characteristics:**
-- Warm-white canvas `#F6F6F4` with a cool mist + one warm glow fading out over the top of the screen — never flat, never a photo
-- Content on frosted glass panels: radius 28 / 26 / 24, 0.5pt white top-lit rim, one soft wide shadow
-- One tint, soft amber `#B4791F`, in 2–4 small places per screen; its light sibling `#F2C97A` only as glow, area fill and the one primary button
-- Figures 96 / 64 / 36pt in medium weight with a grey unit at ~40% size; system font only (PingFang SC for Chinese)
-- Rows inside panels (54 / 66pt, bare 18pt icons, hairlines inset 60pt); at most one "current" row in amber
-- Charts: solid amber for what has happened, grey dots for what is to come, a white-ringed amber dot with a glow for *now*
-- Floating glass chrome: 44pt circles, capsule pills, a capsule tab bar with a grey selection pill
-
-### Hard rules vs. reference habits
-
-Two kinds of statement appear in this document. **Hard rules** define the style (canvas, ink, how much amber, the font, the radius family, the glass treatment); break one and the result is a different style. **Reference habits** describe what the reference screens happened to do (a hero screen with no large title, three tabs, one button). Follow those by default, but they are not prohibitions: when the product needs something the reference did not show, build it from the components below. Section 4 says how for each.
+- Pearl ground `#F2F0F5` (top fades from `#F8F3F4`); a text-first writing/reading page goes near-white `#FDFCFD`
+- White cards, 20pt continuous radius, no border, wide violet-grey shadow at 7% — the default container for everything
+- At most one iris `#5E55D6` element per screen, always a circle: floating 56pt, or 38pt in the top bar
+- One washed summary card `#8683BE → #A183B4` with white text and a 58pt bold white figure
+- Top controls are 38pt white circles / capsules with ink glyphs and a soft shadow
+- System grotesk only; bold 31pt titles, semibold 16.5pt card titles, grey `#8A8A92` metadata
+- Soft multi-hue content marks: coloured filled glyphs, two-stop gradient discs, pastel capsule chart bars
+- Pictures live *inside* cards with 8pt of white around them, 13pt corners, tiled with 3pt gaps
+- Cards holding an item end with a hairline and a foot row: pale-iris sparkle · grey timestamp · ellipsis
+- Pastel halo (pink / lilac / ice) only behind app-authored suggestion cards, at most one per screen
+- Capsule and circle are the only control shapes
 
 ## 2. Color Palette & Roles
 
-### Tint (hard rule: one hue, small doses)
-- **Amber** (`#B4791F` light / `#E9B45C` dark): selected tab icon + label, the current row's icon and sub-line, the travelled segment of a chart line, the now marker, a small glyph in a context pill. Never body text, never a figure, never a panel fill.
-- **Glow** (`#F2C97A` light / `#F3CB84` dark): the same hue, lighter. Only as light: radial glows (alpha 0.34–0.8 → 0), area fill under a curve (0.42 → 0.04), highlighted band in a ribbon, and the fill of the primary capsule button. Label on glow is ink `#111113` in both appearances.
-- Budget per screen: 2–4 amber marks plus at most one glow-filled button. A chart's amber line and its now marker count as one mark; the selected tab counts as one. If a screen needs more emphasis, use weight and size, not more amber.
+### Accent
+- **Iris** (`#5E55D6`): the floating action circle or the top-bar action circle; drawn as a vertical gradient `#6A61E2 → #5E55D6`. Also allowed as a 2pt ring marking "today / current" on a calendar disc, and as the hue of one category glyph among others. Never text, never a link colour, never a card, tab or header fill.
+- **Pale Iris** (`#A99CF0`): the tiny sparkle mark in foot rows, one app-suggested sentence inside body text (semibold), and progress fills on white cards.
 
-### Canvas & Surfaces (Light)
-- **Canvas** (`#F6F6F4`): the page. Warm white, not `#FFFFFF`, not the cool grey `#F2F2F7`.
-- **Glass** (`rgba(255,255,255,0.72)` over a 20–30pt background blur): every panel, tile, toolbar circle, tab bar. Reads as `#FBFBFA` over the canvas.
-- **Clear glass** (`rgba(255,255,255,0.50)` + blur): the panel that overlaps scenery on a hero screen, so the sky shows through its top edge.
-- **Well** (`#ECECE9`): recessed fills — segmented-control track, the selected-tab pill, progress tracks, resting bars, chips.
-- **Hairline** (`#DCDCD8`): 0.5pt row separators, 1pt chart baselines.
-- **Rim** (`#FFFFFF`): 0.5pt panel edge, vertical gradient from 95% alpha at the top to 25% at the bottom.
+### Summary Wash
+- **Periwinkle → Mauve** (`#8683BE` top → `#A183B4` bottom): the one summary card. Content on it is white; secondary text is white at 78%.
 
-### Canvas & Surfaces (Dark)
-- **Canvas** `#0B0B0D` · **Glass** `rgba(44,44,48,0.60)` · **Well** `#2A2A2E` · **Hairline** `#303034` · **Rim** white at 18% → 4%.
-- Mist becomes `#141A20`; the glow stays amber at roughly half the alpha.
+### Ground & Surfaces
+- **Pearl Ground** (`#F2F0F5`): every screen that has cards. Its top half fades down from **Pearl Pink** `#F8F3F4`.
+- **Page White** (`#FDFCFD`): ground for a writing/reading page where text sits directly on the page.
+- **Card White** (`#FFFFFF`): cards, top controls, sheets, floating bars.
+- **Chip Grey** (`#ECEAF0`; on the ground `#E4E2EA`): small quiet controls — a 24–30pt circle behind a plus or ellipsis, progress tracks, chips inside a card.
+- **Hairline** (`#E9E7EC`): 1pt rules inside cards. Empty outlines `#DDDAE3`.
 
 ### Text
-- **Ink** (`#111113` / `#F5F5F7`): figures, titles, row titles, the current row's value, toolbar glyphs, unselected tab icons.
-- **Ink 2** (`#6E6E73` / `#98989F`): eyebrows, units, sub-lines, trailing values, row icons, captions, axis labels.
-- **Ink 3** (`#B4B4B9` / `#4A4A50`): chevrons, icons of past rows, dotted "future" strokes, minor ticks.
+- **Ink** (`#111114`): titles, card titles, row labels, glyphs in white controls.
+- **Body** (`#1F1F24`): paragraphs.
+- **Grey** (`#8A8A92`): metadata, counts, section labels, timestamps.
+- **Faint** (`#B9B8C0`): chevrons, axis labels, weekday letters, inactive page dots.
+- **Slate** (`#47465E`): text on suggestion cards.
 
-### Atmosphere (only behind glass)
-- **Mist** (`#DCE5EB`): cool top gradient. **Haze** (`#F7EAD7`) and **Dusk** (`#F4E2C8`): warm variants for a screen whose subject is warm/evening/celebratory. Low saturation always; these never fill a component.
+### Content Hues (tier three)
+Glyph hues — one per row, medium-soft, never neon: apricot `#F0A23A`, rose `#EC6F78`, dusty blue `#5C82C0`, iris `#5E55D6`, teal `#3FAFB8`, neutral `#8E8E96`.
+
+Swatch pairs (top → bottom) for gradient discs, row squares and picture-less tiles:
+
+| Name | Top | Bottom | Glyph on it |
+|------|-----|--------|-------------|
+| Day | `#4A96E2` | `#B5DAF7` | white |
+| Dusk | `#7A58B0` | `#FFB45E` | white |
+| Sea | `#2F7FB8` | `#9BD0EC` | white |
+| Night | `#1B1F5A` | `#7C5FAE` | white |
+| Slate | `#39475C` | `#A9B8C4` | white |
+| Dawn | `#9FB0E6` | `#FFC9A6` | white, or none |
+| Rose | `#F3B6C6` | `#FBE2C6` | Slate `#47465E`, or none |
+| Mist | `#C6D4D2` | `#EEEDE6` | Slate `#47465E`, or none |
+
+Chart spectrum, left to right across the x-axis: `#5E55D6` → `#8C78DB` → `#F5A8C2` → `#7DBDF2` → `#F7B061` → `#EB7A94` → `#8C78DB`.
+
+### Halo
+Pink `#F9D5E5`, Lilac `#DCD5FB`, Ice `#D6E8FB` as blurred blooms; suggestion-card fill `#EEF3FD → #ECE7FD → #F8E6F2` (top-left to bottom-right).
 
 ### Semantic
-- Prefer words and weight. Where colour is unavoidable: error `#C2452D`, success `#3F7D58`, as 15pt text or an 18pt glyph only. Money and deltas stay ink with a `+` / `−` sign, not red/green.
+- No red/green for money or status. Say it with a sign or a word; values stay Ink. A destructive label may be rose `#EC6F78`.
+- Done / not-done: a filled disc with a white check vs. a 1.2pt `#DDDAE3` outline circle.
+- Dark (derived, not in the reference): ground `#0E0D12`, cards `#1C1B22` without shadows, Ink `#F4F3F7`, Grey `#A3A2AC`; iris and wash unchanged.
 
 ## 3. Typography Rules
 
 ### Font Family
-- **Everything**: the system font — SF Pro (`-apple-system, system-ui`). No rounded, mono, serif or expanded variants.
-- **Chinese**: PingFang SC (SF Pro has no Chinese glyphs). Semibold where the table says 600/700, Regular for 400, Medium for 500. Stack: `-apple-system, "SF Pro Text", "PingFang SC", system-ui, sans-serif`.
-- **Numerals**: tabular (`tabular-nums` / monospaced digits) for every value in a row, stamp or chart label. Figures at 36pt and up use proportional digits.
+- **Everything**: `SF Pro` — the iOS system font, default design. No rounded, serif, mono or condensed faces.
+- **Chinese**: SF Pro has no Chinese glyphs — set Chinese in `PingFang SC` (Semibold where the table says 600/700, Regular for 400). No negative tracking on Chinese titles; Chinese paragraphs and suggestion text get line height 1.5.
+- **Digits**: proportional; tabular where values stack in a right-aligned column.
 
 ### Hierarchy
 
-| Role | Size | Weight | Tracking | Colour |
-|------|------|--------|----------|--------|
-| Hero figure (one per hero screen) | 96pt | 500 | -2.4pt | Ink |
-| Hero unit (same baseline) | 38pt | 500 | 0 | Ink 2 |
-| Panel figure (unit 26pt) | 64pt | 500 | -1.6pt | Ink |
-| Tile figure (unit 17pt) | 36pt | 500 | -0.9pt | Ink |
-| Large title | 34pt | 700 | 0 | Ink |
-| Key word (one-word answer in a panel) | 26pt | 600 | -0.4pt | Ink |
-| Statement (sentence under a hero figure) | 20pt | 600 | 0 | Ink |
-| Row title / Body (600 on the current row) | 17pt | 400 | 0 | Ink |
-| Row value, tabular | 17pt | 400 | 0 | Ink 2 |
-| Eyebrow above a hero figure | 17pt | 600 | 0 | Ink 2 |
-| Label (panel / tile eyebrow, section label) | 15pt | 600 | 0 | Ink 2 |
-| Panel title | 15–17pt | 600 | 0 | Ink |
-| Sub-line / Note | 15pt | 400 | 0 | Ink 2 |
-| Stamp label / value | 13pt / 17pt | 400 / 600 | 0 | Ink 2 / Ink |
-| Chart callout / caption | 13pt / 12pt | 600 / 400 | 0 | Ink / Ink 2 |
-| Axis (current period 700 Ink) | 12pt | 400 | 0 | Ink 2 |
-| Tab label | 10pt | 600 | 0 | Ink / Amber |
+| Role | Size | Weight | Colour | Notes |
+|------|------|--------|--------|-------|
+| Hero Figure | 58pt | 700 | White | Tracking −1.5pt. Only on the summary wash; one per screen |
+| Screen Title | 31pt | 700 | Ink | Tracking −0.5pt. Left-aligned under the top controls |
+| Side Figure | 21pt | 700 | White / Ink | Secondary numbers beside the hero figure |
+| Suggestion | 19pt | 600 | Slate | Text on a halo suggestion card |
+| Group Head | 18pt | 700 | Ink | A bold word on the ground that breaks a long feed (a month, "Earlier") |
+| Item Title | 16.5–17pt | 600 | Ink | Title inside an item card; title of a stat card |
+| Row Label | 16.5pt | 400 | Ink | List rows |
+| Row Value | 16pt | 400 | Grey | Trailing count / value in a list row |
+| Reading Body | 16pt | 400 | Body | Text on a writing/reading page, +3pt leading |
+| Card Body | 15pt | 400 | Body | Paragraph inside a card, +2.5pt leading |
+| Section Label | 15pt | 600 | Grey | On the ground above a card; white when it labels the wash |
+| Unit | 15pt 600 / 13pt 500 | — | White; 2nd line 78% | Two short lines beside the hero figure |
+| Subtitle | 14pt | 400 | Grey | Under a screen title; 13.5pt 600 when it sits above the title |
+| Note | 12.5–13pt | 400 | Grey | Timestamps, notes in card headers, captions |
+| Micro | 11–11.5pt | 500–600 | Faint | Axis labels, weekday letters |
 
 ### Principles
-- **Figures are medium, not bold.** 500 at 96pt is what makes this read as the system rather than as a dashboard. Do not use 700+ for figures and do not use light/thin.
-- **Split number and unit.** `6h 37m`, `25 days`, `¥ 2,480`: digits large in ink; unit or currency mark at 40–47% size in Ink 2 on the baseline. A 96pt figure fits about 6 glyphs at 393pt width; for longer values step down to 80 or 72pt rather than letting it wrap, keeping the ratios (unit 40%, tracking -2.5% of the size). Chinese units (`天`, `元`, `小时`) are PingFang SC Medium at unit size.
-- **Grey semibold labels, ink regular content.** Emphasis in a list is weight (400 → 600), never a size change.
-- **Sentence case** everywhere; no all-caps or letter-spaced labels.
-- Negative tracking applies to digits and Latin only; Chinese stays at 0.
+- **One bold title per screen**, then nothing above 21pt except the hero figure on the wash.
+- **Three weights**: 700 titles and figures, 600 card titles and labels, 400 rows and prose.
+- **Title Case for section and card names** in English ("Current Streak"); sentence case for content. No ALL CAPS, no letter-spaced eyebrows.
+- **Grey means supporting**: counts, dates, units are `#8A8A92`. Never tint text iris to make it important.
+- **Left-aligned**; trailing values right-aligned; only weekday letters, bar labels and tab labels are centred.
 
 ## 4. Component Stylings
 
-### Glass Panel (the container for everything)
-- Fill: system glass material; where no material exists, `rgba(255,255,255,0.72)` with `backdrop-filter: blur(24px)`; with no blur at all, `rgba(255,255,255,0.78)`.
-- Rim: 0.5pt, white, 95% alpha at top → 25% at bottom (a flat `rgba(255,255,255,0.8)` hairline is an acceptable fallback).
-- Shadow: `0 10pt 30pt rgba(17,17,19,0.07)` — wide and faint. This is the only shadow in the system.
-- Radius: 28pt for a hero or chart panel, 26pt for list panels, 24pt for tiles and single-row panels. Continuous (squircle) corners where available.
-- Padding: 18–20pt horizontal, 16–20pt vertical; list panels use 4pt vertical padding and let rows supply their own height.
-- Gap between panels: 14pt (12pt between a hero panel and the single-row panel directly under it).
-- **Good for**: one idea each — a chart with its title, a list of 3–7 rows, one statistic, one shortcut. **Not for**: a whole screen's content in one giant panel, nesting a panel inside a panel, or wrapping the hero figure (on a hero screen the figure sits on the atmosphere).
+Shadow values are named here and listed in §6.
 
-### Atmosphere Backdrop
-Painted once behind the whole screen, in this order; everything is a smooth gradient with no visible edge.
-- **Quiet** (list, chart, settings, form screens — the default): canvas `#F6F6F4`; a vertical gradient over the top 330pt, mist `#DCE5EB` at 90% → 0%; a radial glow, `#F2C97A` 34% → 0%, radius 250pt, centred at 92% across / 85pt down.
-- **Scenic** (hero and detail screens): over the top 580pt a vertical gradient mist `#DCE5EB` (0%) → `#F3EFE8` (56%) → canvas (82%). Then one radial glow centred about 80% across / 175pt down, radius half the screen width: `#F2C97A` at 55% in the centre, 16% at a third of the radius, 0% at the edge. In its centre a 30pt disc `#FFFBF0`, slightly blurred. Keep the glow and disc clear of the figure's digits — to the right of or above them.
-- **Warm scenic** (a screen whose subject is evening, reward, celebration): same, but the top colour is dusk `#F4E2C8`, and the glow is larger (radius 78% of the width, 85% → 36% → 0) and sits lower, around 300pt down.
-- The cool mist must stay visible: the upper-left of the screen reads pale blue-grey, the warmth is a local pool on the right. A screen washed yellow from edge to edge is wrong.
-- Optional, scenic only: two or three hazy bands (`#AEBDBC` at 40–70% alpha) near 60–70% of the scenic height, each with an irregular top edge and fading to 0 within 120pt below. Only draw them if they can be that soft; a straight hard-edged stripe is worse than nothing, so with plain views skip them.
-- The scenery is abstract light — never a photograph, illustration or pattern. Without a gradient API, stack 6–8 full-width strips of falling alpha for the mist and 4–5 concentric circles of low alpha for the glow. A flat canvas with no atmosphere is the most common way to lose this style.
+### Buttons & Controls
 
-### Figure
-- Digits + unit pairs on one baseline; gap between pairs 13% of the figure size; 3pt between digits and their unit.
-- Sizes 96 / 64 / 36 as in the table. Colour ink; unit Ink 2. Line height 1.05 — give the figure its full line box so commas and descenders never touch the line below.
-- A currency mark is a unit: Ink 2 at 40% size, on the baseline *before* the digits, 3pt gap. Decimals stay at digit size. Only figures are split this way; amounts in rows, stamps and sentences are plain text at one size (`¥86.50`).
-- **Good for**: the one quantity the screen is about — time left, balance, total, count, streak. **Not for**: several competing numbers (use stat tiles), or labels and names.
+**Floating Action Circle**
+- 56pt circle, vertical gradient `#6A61E2 → #5E55D6`, 1pt inner keyline white at 22%, *iris float* shadow
+- Glyph: `plus` (or the product's one creation glyph), 24pt medium, white
+- Position: bottom-trailing, 16–20pt from the edge, 14pt above the safe area; it floats *over* scrolling cards and may overlap one
+- **For**: the single most frequent creation action of the product, on overview and feed screens. Not navigation, not a secondary action.
 
-### Hero Block (reference: the two hero screens)
-- Directly on the scenic backdrop, 20pt side margins, 28pt below the toolbar: eyebrow 17pt/600 Ink 2 → hero figure (2pt below) → statement 20pt/600 (6pt below the figure's line box) → note 15pt Ink 2 (3pt below). The first panel starts 46pt below the note, and is the one panel that uses clear glass; every other panel on the screen is regular glass.
-- **Good for**: a home or detail screen led by one number. A screen without a natural number uses a large title (34pt bold) on the quiet backdrop instead.
+**Top-bar Action Circle** — on a detail, editing or composing screen the iris moves into the control row instead: a 38pt iris circle at the trailing end, white glyph 16pt semibold (`checkmark` to confirm, `pencil` to edit), shadow `rgba(94,85,214,0.35)` 0 3 16. That screen has no floating circle. A screen with no primary action has no iris at all — that is fine.
 
-### List Row (inside a list panel)
-- Height 54pt single-line, 66pt with a sub-line. Horizontal padding 18pt.
-- Leading icon: 18pt glyph, medium stroke, centred in a 30pt column, Ink 2. 12pt gap to the text. No coloured icon tiles or circles behind icons.
-- Title 17pt/400 ink; optional sub-line 15pt Ink 2, 2pt below.
-- Trailing value 17pt/400 Ink 2, tabular, right-aligned; optional 13pt/600 chevron in Ink 3, 8pt after the value.
-- Separator: 0.5pt hairline, inset 60pt from the panel's left edge, flush right; none after the last row.
-- **Current row** (at most one per list, and only when a row truly is *now / next / in progress / needs action* — the next event, today's task, a pending payment): icon amber, title 600, sub-line amber, value 600 ink. A plain history list (past transactions, logs, messages) has no current row: every row is normal weight with Ink 2 icons, and that is correct.
-- **Past / inactive rows**: icon Ink 3, title Ink 2, value Ink 2.
-- **Good for**: schedules, transactions, settings, facts with a value. Five to seven rows per panel; split longer lists into panels with a 15pt/600 Ink 2 label above each (18pt left inset, 8pt below). **Not for**: paragraphs, thumbnails larger than the 30pt icon column, or multiple trailing controls.
-- Rows that need a leading picture (avatar, merchant, cover): a 30pt circle or 8pt-radius square in the icon column, greyscale or the image itself; no tinted backgrounds.
+**Labelled Primary Button (when an action needs words — "Save", "Continue")** — not in the reference; same language: a full-width iris capsule 52pt tall, gradient and shadow as the floating circle, label 17pt 600 white. It is that screen's one iris element.
 
-### Single-Row Panel (shortcut / next-up)
-- One row on its own 24pt-radius glass panel, 72pt tall, 18pt padding: 22pt amber glyph in the 30pt column, 14pt gap, title 17pt/600, sub 15pt Ink 2, trailing chevron.
-- **Good for**: the one thing coming up next, a resume/continue entry, a notice. Use at most two per screen.
+**White Control Circle / Capsule (top bar)**
+- 38pt white circle, *control* shadow; glyph 16pt semibold Ink
+- Two related glyphs share one 38pt-tall white capsule (15pt side padding, 16pt between glyphs); a disabled glyph is Faint
+- Use for back, share, search, more, undo, profile. Leading: back. Trailing: up to four controls, 10pt apart.
+- Secondary labelled button: the same white capsule, 44pt tall, label 16pt 600 Ink.
 
-### Stat Tiles
-- Two equal glass tiles side by side, 14pt gap, radius 24pt, padding 18pt × 16pt: label 15pt/600 Ink 2 → tile figure 36pt (6pt below) → note 15pt Ink 2 (1pt below). Left-aligned.
-- **Good for**: two or four secondary numbers under a main panel. Three in a row is too narrow at 393pt; use two rows of two. **Not for**: icons, sparklines, coloured backgrounds.
+**Chip Circle** — 24pt (`#E4E2EA`, on the ground) or 30pt (`#ECEAF0`, in a card/sheet) circle with an 11–13pt bold Ink glyph (`plus`, `ellipsis`, `xmark`); on a picture, white at 85%. For small per-section actions.
 
-### Stamps
-- A row of three label/value columns at the bottom of a panel: label 13pt Ink 2, value 17pt/600 ink tabular, 2pt apart; first column left-aligned, middle centred, last right-aligned.
-- **Good for**: start / middle / end, min / avg / max, budget / spent / left.
+**Chips / Segments** — not in the reference. On the ground: selected = white capsule 32pt tall with the control shadow, label 14pt 600 Ink; unselected = no fill, 14pt 500 Grey. Inside a white card the selected fill is `#ECEAF0`. Never iris.
 
-### Charts
-All charts live inside a glass panel, under a header line (title 15–17pt/600 ink at left, a 15pt Ink 2 summary at right). No gridlines, no boxed axes, no legends; print one or two values directly on the chart instead.
-- **Line / curve**: travelled part 2.5–3pt solid amber, round caps; the part still to come 2pt dotted (0.1 on / 6 off, round caps) in Ink 3 or 50% amber. Baseline 1pt hairline. Optional area fill: glow 42% → 4% top to bottom. End points: 9pt hollow circles, canvas fill, 1.5pt stroke.
-- **Now marker**: a 12–14pt amber dot inside an 18–22pt white disc, over a radial glow (glow 80% → 0, radius 26–38pt). This marker is the signature of the style; use one per chart.
-- **Ribbon** (a period shown as a bar): 16pt tall, radius 8pt, well or soft gradient fill, highlighted span in glow; *now* is a 3pt × 22pt ink tick with a canvas outline. 12pt Ink 2 labels beneath at the ends and quarter points.
-- **Progress** (not in the reference; drawn as a ribbon): track 8pt tall, radius 4pt, well; fill amber; optional now marker at the fill's end for a hero progress (centre it on the track in an 18pt-tall row; its glow may spill over the panel). Label and value sit above as a header line, or below as stamps.
-- **Bars** (not in the reference): 5–12 bars, well-coloured, 6pt top radius, gap ≥ 6pt; the current bar amber, with its value printed above it in 13pt/600 ink; 12pt Ink 2 axis letters, the current one 700 ink.
-- **Dial / ring**: 1pt ticks in Ink 3 / Ink 2 / ink by rank, a 4pt amber arc with the now marker at its end; a progress ring is a 6pt well track with an amber arc and the figure centred.
-- **Good for**: one series, one story. **Not for**: multi-series comparisons with a legend, pie charts, or anything needing a second hue — use opacity steps of amber, or ink vs. Ink 3.
+**Glyphs** — filled symbol variants, medium weight. With an outline-only icon set, use stroke 2–2.2 and, for content-hue glyphs, also fill the shape with the same hue at ~25%.
 
-### Buttons
-- **Primary**: full-width capsule, 50pt tall, fill glow `#F2C97A`, label 17pt/600 ink `#111113`, optional 17pt leading glyph; faint glass rim. Pinned 20pt from the sides and 28pt above the bottom edge (6pt above the home-indicator inset), on detail and form screens. One per screen.
-- **Secondary**: same capsule in glass with ink label; or a text button 17pt/400 ink with an Ink 3 chevron. Never an amber outline.
-- **Toolbar circle**: 44pt glass circle, 20pt ink glyph (back, share, calendar, bell, more). Leading and trailing, on the page margin (20pt on hero screens, 16pt on list screens) so the leading control shares the content's left edge.
-- **Toolbar pill**: 44pt-tall glass capsule, 13pt amber glyph + 16pt/600 ink label, 14pt horizontal padding — a context switcher (place, account, month).
-- **Quick actions** (not in the reference): a row of 3–4 equal glass tiles, radius 24pt, about 76pt tall, each a 22pt Ink 2 glyph over a 13pt/500 ink label; or 44pt glass circles with a 12pt Ink 2 caption beneath. The glyph of at most one may be amber. Do not fill them with colour. An optional 15pt/600 Ink 2 label may sit above the row, as for lists.
-- Pressed state: opacity 0.7, scale 0.97. Disabled: label Ink 3, fill well.
+### Cards
 
-### Segmented Control, Chips, Inputs
-- **Segmented control**: full-width capsule track, 32pt tall, well fill; selected segment a white capsule inset 2pt with shadow `0 1pt 3pt rgba(0,0,0,0.08)`; labels 13pt, 600 selected / 500 others, ink. Sits directly under the large title, above the first panel. For 2–4 peer views of the same screen.
-- **Chips / tags** (not in the reference): capsule 28pt tall, 12pt horizontal padding, well fill, 13pt/500 Ink 2. Selected: white fill with the segment shadow and ink text, or amber text on glow at 22%. Status tags in rows are plain 15pt Ink 2 text, not pills.
-- **Search field**: glass capsule 44pt tall, 16pt magnifier in Ink 2, placeholder 17pt Ink 3.
-- **Form fields**: rows in a list panel — title at left, the value or placeholder right-aligned in Ink 2; the active field's value ink with an amber caret. No boxed inputs.
+**Base Card**
+- White, 20pt continuous radius, no border, *card* shadow
+- Full content width (16pt side margins); 12pt between cards (14pt between item cards in a feed)
+- Padding 14pt sides, 13pt top, 10–12pt bottom when led by a title; 8pt all round when led by a picture
+
+**Summary Wash Card (hero)**
+- 20pt radius, vertical gradient `#8683BE → #A183B4`, *wash* shadow; 126–146pt tall (to ~160pt with a bottom strip); padding 16pt sides, 14pt top, 8–12pt bottom
+- Texture: four 1pt concentric circle outlines in white at 10% → 5%, centred beyond the lower-right corner (radii ≈ 0.6–1.4× card height), plus a faint white glow top-left. Subtle; skip rather than overdo.
+- Layout: a white 15pt 600 label top-left; the **hero figure** (58pt 700 white) bottom-left with a two-line unit to its right, the unit's last line sharing the figure's baseline (15pt 600 / 13pt 500 at 78%); on the right, a column of one or two **side stats** — a 14pt glyph + 21pt 700 figure, and under it a 12.5pt 500 label at 78%
+- A currency sign goes before the hero figure at half size (28pt 700), on the baseline; or name the currency in the unit
+- Optional bottom strip: seven 26pt discs (white at 24% with a white check; the current one solid white with a mauve check) over 11.5pt letters — any 5–7-step recent-progress strip. Or a 6pt capsule progress line (track white at 24%, fill white) with what it measures said in the unit line.
+- **Good for**: the one number that sums up the screen — a streak, a balance, what is left of a budget, this week's total — plus up to two supporting figures. If the product has more numbers, the label may carry one qualifier ("Budget · ¥4,000") and the rest go into the next card. **Not for**: lists, long text, buttons. One per screen; not every screen needs one.
+
+**Picture Card** — a card whose whole face is an image (a map, a cover, a photo): 20pt radius, 124–200pt tall, card shadow. A white 15pt 600 label and a 21pt 700 figure sit top-left over a soft blue-grey scrim that fades out within a third of the card. Round 22–40pt gradient discs with a 2–3pt white ring can mark points on it.
+
+**Item Card (feed entry)**
+- Base card with 8pt padding (12pt at the bottom)
+- Top (optional): pictures. One picture: full card width, ~150pt, 13pt radius. Several: a **mosaic** 168pt tall, clipped to 13pt — one tall tile at 46% width beside a 2×2 grid, 3pt white gaps.
+- Title 16.5pt 600 Ink, inset 6pt more, 12pt below the picture
+- Body 15pt Body-colour, +2.5pt leading, 8pt below; an optional small thumbnail (74×60pt, 8pt radius) to its left, 10pt gap
+- **Foot row**: a 1pt hairline, then 9pt below it a `sparkle` 11pt bold Pale Iris + timestamp 12.5pt Grey, and a trailing `ellipsis` 14pt bold Grey
+- Any part may be missing (text-only, picture-and-title-only). **Good for**: one dated thing the person made or received — an entry, a note, an order, a post. **Not for**: settings, dense tables.
+
+**Stat Card** — base card; header row with title 16.5pt 600 Ink left and one 13pt Grey note right ("24 of 26 days", "Mostly at 5 PM"); then one visual (see Data) 10–12pt below. One chart per card.
+
+**Small Stat Tile** — white, **18pt radius**, 10pt padding, card shadow: a 46pt square thumbnail (9pt radius: picture, or a swatch gradient with a glyph) + three lines: 12pt Grey caption, 15pt 600 Ink name, 12.5pt Grey value. Two side by side, 12pt gap. **Good for**: "most / least / latest" call-outs. As a **quick-action tile** (3–4 in a row, 10–12pt gaps, ~72pt tall): a 22pt hue glyph over a 13pt 500 Ink label, centred.
+
+### Lists
+
+**List Card**
+- One base card holding all rows; no padding of its own
+- Row: 52pt tall (46–56), 14pt side padding; a 19pt medium **filled glyph in its own content hue** centred in a 30pt slot; 12pt gap; label 16.5pt 400 Ink; trailing count 16pt Grey, then `chevron.right` 12pt semibold Faint
+- Hairline between rows, 1pt `#E9E7EC`, from the label edge (56pt in) to the card's edge; none after the last row
+- **Good for**: collections, categories, settings, navigation into subsets. About six rows per card; split longer lists with a section label.
+
+**Two-line Row (records: transactions, sessions, messages)** — derived from the list row and the stat tile: 62pt tall in a list card; leading 40pt rounded square (10pt radius) — a picture thumbnail, or a swatch gradient with an 18pt glyph; title 16pt 600 Ink over 12.5pt Grey meta; trailing value 16pt 600 Ink (tabular) with an optional 12.5pt Grey line under it; hairline from the text edge (66pt in). No chevron when a value is present.
+
+**Fact Row (label → value)** — a list row without glyph: label 16pt 400 Ink left, value 16pt 400 Grey right, 48pt tall, hairline from 14pt. A 20pt gradient disc may precede a value that names a kind.
+
+**Section Label** — on the ground above a card: 15pt 600 Grey, inset 6pt from the card edge, 18pt above and 8pt below; optional trailing 24pt chip circle or a 13pt Grey "See all". **Group Head**: 18pt 700 Ink, 20pt above, 10pt below — only for breaking a feed by time.
+
+**Status Line** — one quiet line on the ground under the last card: sparkle 11pt Pale Iris + a 13pt Grey sentence ("Last saved yesterday at 4:52 PM").
+
+### Data
+
+**Capsule Bar Chart**
+- Bars are capsules, bottoms aligned; no axes, gridlines or value labels on bars
+- Many slots (12–31): bars ≤9pt wide, centred in equal slots; 3–4 axis labels below (11pt 500 Faint), left-aligned to their slots
+- Few slots (5–7): bars 14–18pt wide, centred in equal slots, tallest bar using the full plot height; one label under every bar, centred (11pt 500 Faint; the current slot's label 600 Ink)
+- Colour: one flat colour per bar taken along the chart spectrum from first slot to last. Zero = a 5pt stub at 25% opacity. (The spectrum's iris end is content colour; it does not count as the screen's iris element.)
+- Plot height 62–176pt; labels 6pt below. The reading ("Mostly at 5 PM", "avg ¥109") goes in the card header's grey note.
+
+**Disc Calendar / Dot Grid** — 7 equal columns; weekday letters 11pt 600 Faint; rows 26–33pt. A recorded day is a **20pt gradient disc** (swatch pair by kind); a missed day a 7pt `#E2E0E8` dot; a future day a 20pt 1.2pt `#DDDAE3` outline; today gets a 2pt iris ring at 27pt. Good for any history-by-day view; the disc alone works as a category mark elsewhere (legend, pin, fact-row value).
+
+**Progress on white** — 6pt capsule line, track `#ECEAF0`, fill Pale Iris `#A99CF0`. Prefer the line or the disc strip to rings.
 
 ### Navigation
 
-**Top bar.** Transparent over the atmosphere — no bar background, no hairline. Hero and detail screens: only floating toolbar circles / a pill, no title (the eyebrow names the screen). List and chart screens: toolbar circles on the first line, then the 34pt bold large title, left-aligned, 16pt margin, 12pt above the first control.
+**Top Bar** — no bar fill, no centred title. A row of white control circles 4pt below the safe area; the screen title (31pt bold) sits 14pt *below* that row with a 14pt Grey subtitle under it. On a root screen there is no back circle: a 13.5pt 600 Grey line (date or greeting) sits above the title, with one white circle (more, search or profile) trailing on the title's level.
 
-**Tab bar.** A floating glass capsule, 62pt tall, 20pt from the screen sides and 20pt above the bottom edge (inside the safe area), with the same rim and shadow as panels. Each tab: 24pt glyph over a 10pt/600 label. Selected tab: a well-coloured (`#ECECE9`) capsule behind it, inset 4pt from the bar's edge, glyph and label amber. Unselected: ink glyph and label, no background.
-- The reference has three tabs in a capsule about 210pt wide plus a **detached 62pt glass circle** to its right (10pt gap) holding one ink glyph — search there. With four or five tabs, let the capsule span the full width between the margins and divide it equally; keep the detached circle only if a global action is needed, and shrink the capsule to make room.
-- **Floating action** (add, compose, scan): use that detached circle — 62pt glass with a 24pt ink glyph, bottom-right, level with the tab bar. If it is the product's main action, fill it with glow `#F2C97A` and keep the glyph ink. Do not add a second coloured round button elsewhere.
-- Content scrolls under the tab bar; leave 100pt of bottom padding. Detail screens pushed from a tab hide the tab bar and may show the primary capsule button in its place.
+**Tab Bar (when the product has top-level sections)** — the reference navigates from its home screen by list rows and has no tab bar; prefer that for 2–3 destinations. When tabs are needed, draw them as the same white floating controls:
+- A white capsule floating 8pt above the safe area, 60pt tall, 16pt from the leading edge, control shadow widened to 0 6 28
+- 3–4 equal slots; each a 22pt glyph over a 10.5pt label. Current: Ink glyph, label 600 Ink, on a `#ECEAF0` capsule 48pt tall inside the bar. Others: Grey. No iris in the tabs.
+- The **floating action circle sits in the same row to the capsule's right** (12pt gap, 16pt from the trailing edge, vertically centred on the capsule): the bottom reads "white capsule + iris circle". Without a creation action the capsule spans the full width.
+- Content scrolls behind; a list card may be cut by the bottom edge. On a short screen (≤852pt) shrink the chart card or show three rows rather than tightening type.
 
-**Sheets** (not in the reference): glass, top radius 28pt, a 36 × 5pt Ink 3 grabber, the same rows and buttons inside.
+**Bottom Sheet** — white, top corners 34pt, *sheet* shadow, no scrim when it is part of the page. Inside: content, then a 1pt hairline inset 20pt and a 12pt Grey footnote with a trailing 30pt chip circle.
 
-### A Typical Home Screen, Top to Bottom
-For the common request — a summary number, a small chart, quick actions, a recent list, a bottom tab bar:
-1. **Scenic backdrop**, then toolbar: context pill at left (amber glyph + name), one glass circle at right.
-2. **Hero block** on the atmosphere: eyebrow → 96pt figure with grey unit → 20pt statement → 15pt note.
-3. **Chart panel** (clear glass, radius 28), 30–46pt below: header line, then the small chart (progress ribbon, 7 bars, or a curve with a now marker), then stamps.
-4. **Quick actions**: a row of four glass tiles, 12–14pt below.
-5. **Recent list**: a 15pt/600 Ink 2 label, then a list panel of 3–5 rows with icons, sub-lines and tabular values; the newest or pending row may be the current row.
-6. **Floating tab bar** over the bottom, the list scrolling beneath it.
-Normally this scrolls, with the list passing under the tab bar. If everything must fit one viewport, give up space in this order: figure 96 → 72pt; an 8pt progress ribbon instead of a tall chart; toolbar → eyebrow 28 → 16pt; note → first panel 46 → 24pt; quick-action tiles 76 → 64pt; three list rows, the last allowed to end 12pt above the tab bar. Keep 12pt between panels and 16–18pt inside them; if it still does not fit, drop the chart panel's header line, then let the list scroll under the tab bar; do not shrink type below the table sizes or drop the atmosphere.
+### Distinctive Components
+
+**Halo Suggestion Card**
+- 22pt radius, fill `#EEF3FD → #ECE7FD → #F8E6F2` diagonal, 1.2pt white keyline at 90%, *halo* shadow; text 19pt 600 Slate `#47465E` (Chinese 17pt), padding 18/16pt, top-left aligned
+- Behind it, the halo: three blurred ellipses (~34pt blur) — pink low-left, lilac high-centre, ice low-right — that spill ~24pt beyond the card's edges and are layered *beneath* neighbouring cards, never over them. Where blur is unavailable, keep the gradient fill and lilac shadow and drop the blooms.
+- **As a carousel in a sheet** (the reference): cards 270×140pt, neighbours at 80% opacity peeking in from both edges (14pt gaps); 6.5pt page dots 20pt below — current Ink, others Faint at 70%
+- **As a single card in a scrolling page**: full content width like any card, height hugging its text (min 96pt), last in the stack; an optional sparkle + 12.5pt Grey caption line inside, under the text ("Based on this month")
+- **Good for**: something the app proposes — a prompt, a tip, an insight, an AI answer. **Not for**: the person's own content, navigation, promos. One halo area per screen.
+
+**Suggested Line in text** — one sentence in Pale Iris `#A99CF0` 600 between the person's own paragraphs: the app's voice inside their writing.
+
+**Pictures** — rounded tiles (8–14pt), inside a card or on the near-white page with 16pt margins; never full-bleed, never with text baked on (except the Picture Card label). Without real imagery, use a swatch gradient or a flat illustration in the soft palette. A reading-page lead picture is 176–280pt tall, 14pt radius, with an optional 24pt white-85% close circle top-right.
 
 ## 5. Layout Principles
 
 ### Spacing System
-- Page margin: 20pt on hero / detail screens, 16pt on large-title screens.
-- Panel gap 14pt; related pair 12pt; hero block → first panel 46pt (30pt when space is tight).
-- Inside panels: 18–20pt sides; header → chart 8–14pt; chart → stamps 10pt.
+- Base unit 2pt; common steps 3, 6, 8, 10, 12, 14, 16, 18, 20
+- Screen side margin 16pt for cards; text set directly on a page is inset 24pt
+- Between cards 12pt; feed item cards 14pt; title block → first card 14–16pt
+- Inside title-led cards 14pt; inside picture-led cards 8pt (text there inset a further 6pt)
 
-### Screen Types
-- **Hero** (home, detail): scenic backdrop, no title, hero block, then 1–3 panels. Fits one viewport when it can.
-- **List / chart** (browse, history, statistics): quiet backdrop, large title, optional segmented control, then panels at 16pt margins, scrolling.
-- Map other screens to the nearer one: settings and forms are list screens; a receipt, order or profile summary is a hero screen.
+### Screen Archetypes
+Map a product screen to the nearest one.
+1. **Home / overview** (pearl): date line + title → summary wash card → a picture card or stat card → section label → list card → status line; floating circle bottom-right.
+2. **Feed** (pearl): control row → title + count subtitle → item cards, broken by group heads; floating circle over the feed.
+3. **Insights** (pearl): control row → title + subtitle → wash card with a progress strip → stat cards (calendar, chart) → a pair of small stat tiles. No iris needed.
+4. **Write / read** (near-white `#FDFCFD`): control row ending in the iris action circle → lead picture → title 17pt 600 → paragraphs directly on the page (24pt inset) → a bottom sheet with halo suggestions.
+
+### A Typical Home Screen (summary number + small chart + quick actions + recent list + tabs)
+Top to bottom on the pearl ground, 16pt margins:
+1. **Header**: grey date line, bold 31pt title, one white control circle trailing.
+2. **Summary wash card** (≈140pt): label, hero figure with its two-line unit, one or two side stats on the right; if a ratio matters, the white 6pt progress line along the bottom.
+3. **Small chart**: a stat card ~130pt tall — title + grey note, a 5–7-bar capsule chart ~64pt high. (Or two small stat tiles when there is no series.)
+4. **Quick actions**: a section label, then a row of 3–4 quick-action tiles.
+5. **Recent list**: a section label with a trailing "See all", then one list card of two-line rows — 3–5 rows; it may run under the tab bar.
+6. **Bottom**: floating white tab capsule + the iris circle to its right.
+
+Keep the order (wash card first, lists last); drop pieces the product does not have rather than inventing filler. Do not add a second wash card or a second iris button to "balance" the page.
+
+### A Record Detail Screen (a transaction, an order, a session)
+The reference detail is a writing page; for a read-only record use the pearl ground and cards: control row (white back circle; trailing white share/more circles, ending in the **iris 38pt edit circle** when the record is editable) → the record's name as the 31pt title + grey subtitle → a wash card with the record's key figure, *or* a lead picture card → a list card of fact rows → an item-style card for notes with a foot row → optionally one full-width halo suggestion card if the app has something to say.
 
 ### Whitespace Philosophy
-- **Air above, substance below**: the top of the screen is atmosphere and one figure; panels gather in the lower two thirds. One idea per panel. Everything left-aligned on the page margin; only stamps and tab items centre.
+- **Cards carry everything**: only titles, section labels, group heads and the status line sit bare on the pearl.
+- **Soft, not sparse**: 12pt gaps keep cards reading as one stack; no large empty bands, and no stretching cards to fill the height.
+- **Let it float**: the iris circle and tab capsule hover over content instead of reserving a bar.
 
 ### Border Radius Scale
-- 4pt: progress track · 8pt: ribbon, picture in a row · 24pt: tiles, single-row panels, quick-action tiles · 26pt: list panels · 28pt: hero and chart panels, sheets · capsule: buttons, pills, segmented control, chips, tab bar · circle: toolbar buttons, markers.
-- Nothing between 8pt and 24pt: no 12pt or 16pt cards. Big soft corners are a hard rule.
+8–10pt thumbnails and row squares · 13–14pt pictures · 18pt small tiles · 20pt cards · 22pt suggestion cards · 34pt sheet top · capsule/circle for every control, bar and progress line. Continuous (squircle) corners; nothing square.
 
 ## 6. Depth & Elevation
 
-- **Atmosphere**: gradients only — canvas, mist, glow.
-- **Glass**: blur + 72% white + 0.5pt rim + `0 10 30 rgba(17,17,19,0.07)` — panels, tiles, toolbar, tab bar. Clear glass is the same at 50% white.
-- **Raised chip**: `0 1 3 rgba(0,0,0,0.08)` — the selected segment only.
+| Level | Shadow (CSS-style: colour, x y blur) | Use |
+|-------|-----------|-----|
+| Ground | none | Page |
+| Card | `rgba(58,46,92,0.07)` 0 6 28 + `rgba(58,46,92,0.03)` 0 1 4 | White cards, tiles, picture cards |
+| Control | `rgba(58,46,92,0.10)` 0 3 14 | White circles, capsules, tab capsule |
+| Wash | `rgba(161,131,180,0.30)` 0 8 28 | Summary wash card |
+| Iris float | `rgba(94,85,214,0.42)` 0 8 28 | Floating action circle, labelled primary |
+| Halo | `rgba(140,123,224,0.22)` 0 8 32 + blurred blooms | Suggestion card |
+| Sheet | `rgba(90,62,140,0.14)` 0 −6 44 | Bottom sheet |
 
-Depth comes from translucency and the lit rim, not from dark shadows. In dark appearance the shadow disappears and the rim (white 18%) does the work.
+(SwiftUI `shadow(radius:)` takes half the CSS blur: card = radius 14, control = 7.)
 
-### Motion
-- System springs. Panels fade and rise 8pt over 300ms; figures count up over 400ms; the now marker's glow breathes slowly (scale 1 → 1.08, 2s); the tab's well pill slides between tabs in 250ms. Press: scale 0.97 + opacity 0.7.
+**Shadow philosophy**: always violet-tinted, wide and faint — a whisper. A coloured element casts its own colour. Never neutral black, never tight or dark, never a border in place of a shadow. On the near-white page, pictures and text carry no shadow; only controls and the sheet do.
+
+**Motion**: gentle springs, 250–350ms; cards fade and rise 8pt; the floating circle scales to 0.94 on press with a soft haptic; chart bars grow from the baseline once.
 
 ## 7. Do's and Don'ts
 
 ### Do
-- Keep the canvas warm white `#F6F6F4` and always paint the mist + glow at the top
-- Put content on glass panels with 24 / 26 / 28pt corners, a white rim and the one soft shadow
-- Lead with one medium-weight figure and its small grey unit; explain it with a 20pt semibold sentence
-- Keep amber to 2–4 small marks; fill the single primary capsule with glow `#F2C97A` and label it in ink
-- Use tabular numerals for every value in rows, stamps and charts
-- Mark *now* on charts with the white-ringed amber dot and glow; draw the future dotted
-- Float the chrome: glass circles, pills, a capsule tab bar with a well-coloured selection pill
+- Paint the ground pearl `#F2F0F5` with the faint `#F8F3F4` top; put content in white 20pt cards with the wide 7% violet shadow
+- Spend iris `#5E55D6` on one round action per screen — floating on overviews and feeds, in the top bar on detail and editing screens
+- Lead overview screens with one periwinkle-to-mauve wash card and a 58pt white figure
+- Make top controls 38pt white circles/capsules with Ink glyphs
+- Give list glyphs individual soft hues; use two-stop gradient discs and squares for kinds and days
+- Keep pictures inside cards with 8pt white margins, 13pt corners and 3pt mosaic gaps
+- Close item cards with hairline + sparkle · timestamp · ellipsis
+- Draw charts as pastel capsule bars with faint labels and no gridlines
+- Reserve the pastel halo for app-authored suggestions
+- When the product needs something not listed, build it from white capsules, chip-grey circles and the soft palette
 
 ### Don't
-- Don't use a flat grey grouped background with opaque white cells — that is the previous generation of this look
-- Don't introduce a second hue, system blue, or red/green deltas; don't set figures or body text in amber
-- Don't put white text on amber, or use bold / black weights or rounded / mono / serif faces for figures
-- Don't draw grey or coloured borders around panels, stack heavy shadows, or use 12–16pt card corners
-- Don't put icons in coloured tiles or circles; icons are bare glyphs in Ink 2
-- Don't dock an opaque tab bar or header with a hard hairline to the screen edge
-- Don't use gridlines, legends, multi-colour charts, photographs or illustrations
+- Don't outline cards or use square or tight (<8pt) corners
+- Don't use iris on text, links, tabs, chips or card fills, or on two elements at once
+- Don't add a second saturated colour or a second washed card; no full-bleed saturated headers
+- Don't use dark, tight or neutral-black shadows
+- Don't leave bare glyph buttons on the ground — put them in a white circle
+- Don't colour money or status red/green
+- Don't set ALL-CAPS or letter-spaced labels; no rounded, serif or mono faces
+- Don't spread the halo behind ordinary cards, over neighbouring cards, or use it twice on a screen
+- Don't run pictures edge to edge; don't lay white cards on the near-white page
+- Don't draw gridlines, axis lines or square-ended bars
+- Don't use a system tab bar or a filled navigation bar — navigation floats as white capsules
 
 ## 8. Responsive Behavior
 
-### Device Sizes
-- 375pt wide: hero figure 80pt, page margins 16pt. 390–402pt: the reference metrics. 430pt+: same metrics, panels widen. Tablet: panels cap at 560pt, centred or in two columns; the tab bar stays a floating capsule.
+| Device | Width | Key Changes |
+|--------|-------|-------------|
+| iPhone SE / mini | 375pt | Wash card 126pt; chart plot ≥62pt; calendar rows 26pt; mosaic 150pt |
+| iPhone 17 / Pro | 393–402pt | Compact reference layout; list rows 48–52pt |
+| iPhone Pro Max | 430–440pt | Wash card 146pt; picture card to 200pt; list rows 56pt; chart plot to 176pt |
+| iPad | 768pt+ | A single card column, max 560pt, centred on the pearl |
 
-### Dynamic Type, Touch, Safe Area
-- Titles, rows, statements and notes scale; figures, tab labels, axis labels and stamps stay fixed. Two-line rows grow in height rather than truncating.
-- Touch targets: rows 54 / 66pt full-width; toolbar circles 44pt; tabs ≥ 60 × 54pt; primary button 50pt.
-- Atmosphere runs under the status bar; toolbar circles sit just below it. The tab bar and primary button float inside the bottom safe area; scrolling content passes beneath them.
-
-### Implementation Without System Materials
-- **Glass**: `backgroundColor: rgba(255,255,255,0.72)` + `backdropFilter: blur(24px)` where supported, otherwise raise alpha to 0.78; border 0.5–1pt `rgba(255,255,255,0.8)`; shadow colour `#111113`, opacity 0.07, radius 30, offset y 10.
-- **Icons**: the system symbol set on iOS; elsewhere a line icon set at 2pt stroke, 18pt in rows, 20pt in toolbar circles, 24pt in tabs, with `currentColor` set to the role colour.
+- Flexible pieces absorb height: picture cards, chart plots, calendar rows, lead pictures. Type, radii and control sizes stay fixed.
+- Touch: control circles 38pt drawn / 44pt hit; rows ≥46pt; floating circle 56pt.
+- Safe areas: the ground runs under the status bar and home indicator; the floating circle and tab capsule sit 8–14pt above the bottom safe area; a sheet extends to the screen bottom.
 
 ## 9. Agent Prompt Guide
 
 ### Quick Color Reference
-- Canvas `#F6F6F4` · Well `#ECECE9` · Hairline `#DCDCD8`
-- Ink `#111113` · Ink 2 `#6E6E73` · Ink 3 `#B4B4B9`
-- Tint amber `#B4791F` · Glow `#F2C97A` · Mist `#DCE5EB`
-- Glass `rgba(255,255,255,0.72)` + blur 24 · rim white 0.5pt · shadow `0 10 30 rgba(17,17,19,0.07)`
-- Dark: canvas `#0B0B0D`, glass `rgba(44,44,48,0.60)`, ink `#F5F5F7`, Ink 2 `#98989F`, amber `#E9B45C`
+- Ground `#F2F0F5` (top `#F8F3F4`) · reading page `#FDFCFD` · card `#FFFFFF`
+- Chip grey `#ECEAF0` / `#E4E2EA` · hairline `#E9E7EC` · outline `#DDDAE3`
+- Ink `#111114` · body `#1F1F24` · grey `#8A8A92` · faint `#B9B8C0` · slate `#47465E`
+- Iris `#5E55D6` (gradient top `#6A61E2`) · pale iris `#A99CF0` · wash `#8683BE → #A183B4`
+- Halo `#F9D5E5` / `#DCD5FB` / `#D6E8FB`; suggestion fill `#EEF3FD → #ECE7FD → #F8E6F2`
+- Glyph hues `#F0A23A` · `#EC6F78` · `#5C82C0` · `#3FAFB8` · `#8E8E96`
 
 ### Example Component Prompts
-- "Build a home screen: canvas `#F6F6F4`; behind everything the scenic backdrop — a 580pt top gradient `#DCE5EB` → `#F3EFE8` → canvas, and a radial glow `#F2C97A` 55% → 0 with a 30pt cream disc at 80% across, clear of the digits. Toolbar: a 44pt-tall glass capsule at left (13pt amber glyph + 16pt semibold ink label) and a 44pt glass circle at right. Then, on the background with 20pt margins: a 17pt semibold `#6E6E73` eyebrow, a 96pt medium `#111113` figure with -2.4pt tracking whose unit is 38pt `#6E6E73` on the same baseline, a 20pt semibold sentence, a 15pt `#6E6E73` note."
+- "Build an Iris Keepsake home screen. Ground: vertical gradient `#F8F3F4 → #F2F0F5` ending mid-screen. Header: a 13.5pt semibold `#8A8A92` date line over a 31pt bold `#111114` title, with a 38pt white circle (shadow `rgba(58,46,92,0.10)` 0 3 14, 16pt semibold ink ellipsis) trailing. Then a 140pt summary card, 20pt radius, gradient `#8683BE → #A183B4`, shadow `rgba(161,131,180,0.30)` 0 8 28, padding 16: white 15pt semibold label top-left; bottom-left a 58pt bold white figure (tracking −1.5) with a two-line unit to its right (15pt semibold / 13pt medium at 78%); on the right two stacked side stats (14pt glyph + 21pt bold figure, 12.5pt medium label at 78%)."
+- "Create an Iris Keepsake item card: white, 20pt radius, 8pt padding. A 168pt mosaic clipped to 13pt radius — one tile 46% wide, then a 2×2 grid, 3pt gaps. Title 16.5pt semibold ink, inset 6pt. Body 15pt `#1F1F24` with 2.5pt extra leading beside a 74×60pt thumbnail (8pt radius). Then a 1pt `#E9E7EC` rule and a foot row: 11pt bold `#A99CF0` sparkle, 12.5pt `#8A8A92` timestamp, trailing 14pt bold grey ellipsis."
+- "Add the Iris Keepsake bottom chrome: a white capsule tab bar 60pt tall floating 8pt above the safe area, from 16pt off the leading edge to 12pt before a 56pt circle at the trailing edge. Tabs: 22pt glyph over 10.5pt label, current `#111114` on a `#ECEAF0` capsule, others `#8A8A92`. The circle: gradient `#6A61E2 → #5E55D6`, 1pt white-22% keyline, white 24pt plus, shadow `rgba(94,85,214,0.42)` 0 8 28."
+
 ### Iteration Guide
-1. Canvas is warm white `#F6F6F4` with cool mist and one warm glow at the top — if the background looks flat or all yellow, fix the atmosphere first
-2. Every group of content is a glass panel: translucent white, radius 24 / 26 / 28, white rim, one faint wide shadow
-3. One figure leads: 96 / 64 / 36pt, weight 500, grey unit at ~40% size, room to breathe below it
-4. Amber `#B4791F` appears 2–4 times in small marks; glow `#F2C97A` is light and the one button fill, labelled in ink
-5. Text is ink and two greys in the system font; labels grey semibold, values tabular; Chinese in PingFang SC
-6. Chrome floats: 44pt glass circles, capsule pills, a capsule tab bar with a `#ECECE9` selection pill
-7. When the product needs something not shown here, build it from panel + row + figure + capsule — never from a new colour or a new corner radius
-8. If the screen feels empty, add a panel or a row, not decoration; if it feels crowded, split into panels and let it scroll
+1. Ground is pearl `#F2F0F5`, not white; cards are pure white with 20pt corners and no border
+2. Shadows are wide, violet and faint (7%); if you can clearly see a shadow edge, it is too strong
+3. Count the iris: at most one round `#5E55D6` element per screen; tabs, links and chips are never iris
+4. One washed card `#8683BE → #A183B4` with a 58pt white figure leads an overview; no other coloured surfaces
+5. Controls are white 38pt circles/capsules; small in-card actions are chip-grey circles
+6. Type: 31pt bold title, 16.5pt semibold card titles, 15–16.5pt regular content, `#8A8A92` metadata; Chinese in PingFang SC
+7. Content colour is soft and small: hued filled glyphs, gradient discs, pastel capsule bars
+8. Pictures sit inside cards with white margins; item cards end with hairline + sparkle · time · ellipsis
+9. Halo only for the app's own suggestions, once per screen, never spilling over other cards
+10. Navigation floats: white tab capsule plus the iris circle beside it — no filled bars

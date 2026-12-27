@@ -2195,104 +2195,67 @@ final class HotUpdateSession: ObservableObject {
 }
 
 
-// MARK: - Native 視覺主題（DESIGN.md / WebUI/tokens.css 同步值）
+// MARK: - Iris Keepsake 視覺主題（DESIGN.md / tokens.css 同步值）
 
-/// 原生備援/遮罩/狀態條的唯一色票：暖白 canvas、冷 mist +
-/// 一團 amber glow 的氛圍底、毛玻璃面板、單一 amber tint。
-/// 警告語意色（danger/caution/ok）只用於警告狀態，不作裝飾。
-/// 備援與遮罩的氛圍底為不透明（canvas 打底），玻璃面板只
-/// 疊在氛圍底上，凍結 WebUI 的殘留綠色永遠透不出來；
-/// 疊在 WebUI 上的狀態條/pill 用近不透明玻璃，同理不透色。
+/// 原生備援/遮罩/狀態條的唯一色票：珍珠灰底、白卡片、
+/// 淡紫寬陰影、單一 iris 動作色。警告語意色只用於警告狀態。
+/// 備援與遮罩的底為不透明，凍結 WebUI 的殘留綠色透不出來。
 private enum PedNativeTheme {
-    static let canvas = Color(red: 0.965, green: 0.965, blue: 0.957) // #F6F6F4
-    static let well = Color(red: 0.925, green: 0.925, blue: 0.914) // #ECECE9
-    static let hairline = Color(red: 0.863, green: 0.863, blue: 0.847) // #DCDCD8
-    static let ink = Color(red: 0.067, green: 0.067, blue: 0.075) // #111113
-    static let ink2 = Color(red: 0.431, green: 0.431, blue: 0.451) // #6E6E73
-    static let amber = Color(red: 0.706, green: 0.475, blue: 0.122) // #B4791F
-    static let glow = Color(red: 0.949, green: 0.788, blue: 0.478) // #F2C97A
-    static let mist = Color(red: 0.863, green: 0.898, blue: 0.922) // #DCE5EB
+    static let canvas = Color(red: 0.949, green: 0.941, blue: 0.961) // #F2F0F5
+    static let pearlPink = Color(red: 0.973, green: 0.953, blue: 0.957) // #F8F3F4
+    static let well = Color(red: 0.925, green: 0.918, blue: 0.941) // #ECEAF0
+    static let hairline = Color(red: 0.914, green: 0.906, blue: 0.925) // #E9E7EC
+    static let ink = Color(red: 0.067, green: 0.067, blue: 0.078) // #111114
+    static let ink2 = Color(red: 0.541, green: 0.541, blue: 0.573) // #8A8A92
+    static let amber = Color(red: 0.706, green: 0.475, blue: 0.122) // 注意語意，不作裝飾
+    static let iris = Color(red: 0.369, green: 0.333, blue: 0.839) // #5E55D6
+    static let glow = Color(red: 0.416, green: 0.380, blue: 0.886) // #6A61E2
+    static let mist = pearlPink
     static let danger = Color(red: 0.761, green: 0.271, blue: 0.176) // #C2452D
-    static let ok = Color(red: 0.247, green: 0.490, blue: 0.345) // #3F7D58
-    /// 疊在 WebUI 上的近不透明玻璃（不透出下層警告色假裝狀態）。
-    static let glassOverWeb = Color.white.opacity(0.92)
-    /// 疊在氛圍底上的毛玻璃（配 .ultraThinMaterial 模糊）。
-    static let glassPanel = Color.white.opacity(0.72)
+    static let ok = Color(red: 0.180, green: 0.490, blue: 0.310) // #2E7D4F
+    /// 疊在 WebUI 上的近不透明白卡（不透出下層警告色假裝狀態）。
+    static let glassOverWeb = Color.white.opacity(0.96)
+    static let glassPanel = Color.white
+    static let cardShadow = Color(red: 0.227, green: 0.180, blue: 0.361).opacity(0.07)
 }
 
-/// 不透明氛圍底：暖白 canvas + 頂部冷 mist 漸層 + 右上
-/// 一團 amber glow（quiet 版，tokens.css --atmosphere-quiet）。
+/// 不透明珍珠底：頂部淡粉融進 pearl。
 private struct PedNativeAtmosphere: View {
     var body: some View {
-        ZStack {
-            PedNativeTheme.canvas
-            LinearGradient(
-                stops: [
-                    .init(color: PedNativeTheme.mist.opacity(0.9),
-                          location: 0),
-                    .init(color: PedNativeTheme.mist.opacity(0),
-                          location: 0.42),
-                ],
-                startPoint: .top, endPoint: .bottom)
-            RadialGradient(
-                colors: [PedNativeTheme.glow.opacity(0.34),
-                         PedNativeTheme.glow.opacity(0)],
-                center: UnitPoint(x: 0.92, y: 0.10),
-                startRadius: 0, endRadius: 250)
-        }
+        LinearGradient(
+            stops: [
+                .init(color: PedNativeTheme.pearlPink, location: 0),
+                .init(color: PedNativeTheme.canvas, location: 0.46),
+                .init(color: PedNativeTheme.canvas, location: 1),
+            ],
+            startPoint: .top, endPoint: .bottom)
         .ignoresSafeArea()
     }
 }
 
 private extension View {
-    /// 玻璃面板：毛玻璃 + 上亮下淡受光邊 + 唯一柔和陰影，
-    /// 圓角只用 24/26/28（DESIGN.md 硬規則）。
-    func pedNativeGlass(radius: CGFloat = 24,
+    /// 白卡片：20pt 連續圓角、無描邊、淡紫寬陰影。
+    func pedNativeGlass(radius: CGFloat = 20,
                         overWeb: Bool = false) -> some View {
         self
             .background {
                 RoundedRectangle(cornerRadius: radius,
                                  style: .continuous)
                     .fill(overWeb
-                          ? AnyShapeStyle(PedNativeTheme.glassOverWeb)
-                          : AnyShapeStyle(.ultraThinMaterial))
-                    .overlay {
-                        if !overWeb {
-                            RoundedRectangle(cornerRadius: radius,
-                                             style: .continuous)
-                                .fill(PedNativeTheme.glassPanel)
-                        }
-                    }
+                          ? PedNativeTheme.glassOverWeb
+                          : PedNativeTheme.glassPanel)
             }
-            .overlay {
-                RoundedRectangle(cornerRadius: radius,
-                                 style: .continuous)
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [.white.opacity(0.95),
-                                     .white.opacity(0.25)],
-                            startPoint: .top, endPoint: .bottom),
-                        lineWidth: 0.5)
-            }
-            .shadow(color: PedNativeTheme.ink.opacity(0.07),
-                    radius: 30, x: 0, y: 10)
+            .shadow(color: PedNativeTheme.cardShadow,
+                    radius: 14, x: 0, y: 6)
     }
 
-    /// 膠囊按鈕底（主按鈕 glow+ink、次按鈕玻璃、停止 danger）。
+    /// 膠囊按鈕底（主按鈕 iris、次按鈕白、停止 danger）。
     func pedNativeCapsule(fill: Color) -> some View {
         self
             .background(fill)
             .clipShape(Capsule())
-            .overlay {
-                Capsule().strokeBorder(
-                    LinearGradient(
-                        colors: [.white.opacity(0.95),
-                                 .white.opacity(0.25)],
-                        startPoint: .top, endPoint: .bottom),
-                    lineWidth: 0.5)
-            }
-            .shadow(color: PedNativeTheme.ink.opacity(0.07),
-                    radius: 30, x: 0, y: 10)
+            .shadow(color: PedNativeTheme.cardShadow,
+                    radius: 7, x: 0, y: 3)
     }
 }
 
@@ -2581,7 +2544,7 @@ struct ContentView: View {
             .presentationDetents([.medium, .large])
         }
         .preferredColorScheme(.light)
-        .tint(PedNativeTheme.amber)
+        .tint(PedNativeTheme.iris)
         .onAppear {
             engine.prepare()
             // 熱更新 once 消費/檢查在 session 內把關，
@@ -3270,7 +3233,7 @@ struct ContentView: View {
                     .font(.headline)
                     .foregroundStyle(PedNativeTheme.ink)
             }
-            .tint(PedNativeTheme.amber)
+            .tint(PedNativeTheme.iris)
             .frame(minHeight: 44)
             .accessibilityHint(engine.pipEnabled
                 ? "關閉後解除武裝並收起浮窗（收起完成前 anchor 暫留畫面）；背景或鎖屏續跑中關閉即暫停偵測，之後切背景或鎖屏偵測暫停且無浮窗。關閉狀態會保存"
@@ -3339,7 +3302,7 @@ struct ContentView: View {
                     .font(.headline)
                     .foregroundStyle(PedNativeTheme.ink)
             }
-            .tint(PedNativeTheme.amber)
+            .tint(PedNativeTheme.iris)
             .frame(minHeight: 44)
             Text(engine.autoSpeedEnabled
                  ? "偵測期間用定位速度（GPS）與步態感測估計步速調整警告時機，訊號不足退回設定步速；只取速度數值在本機計算，不儲存、不上傳位置或軌跡，停止偵測即停止定位。"
@@ -3367,7 +3330,7 @@ struct ContentView: View {
                     .font(.headline)
                     .foregroundStyle(PedNativeTheme.ink)
             }
-            .tint(PedNativeTheme.amber)
+            .tint(PedNativeTheme.iris)
             .frame(minHeight: 44)
             Text(engine.radarMapEnabled
                  ? "偵測期間把 Apple 地圖貼在雷達地面（GPS 中心點釘雷達原點、1 公尺對 1 公尺），只顯示不判別障礙、不進警告決策；位置會傳給 Apple 載入地圖圖磚，不儲存軌跡，精度或方向不足時不顯示或淡化，停止偵測即停止定位與產圖。"
@@ -3395,7 +3358,7 @@ struct ContentView: View {
                     .font(.headline)
                     .foregroundStyle(PedNativeTheme.ink)
             }
-            .tint(PedNativeTheme.amber)
+            .tint(PedNativeTheme.iris)
             .frame(minHeight: 44)
             Text(engine.metalRadarFailed
                  ? "Metal 渲染失敗，已自動回退 WebGL 雷達；重新開啟開關可再試。"
@@ -3439,7 +3402,7 @@ struct ContentView: View {
                     .font(.headline)
                     .foregroundStyle(PedNativeTheme.ink)
             }
-            .tint(PedNativeTheme.amber)
+            .tint(PedNativeTheme.iris)
             .frame(minHeight: 44)
             // Jupyter JWT URL 用 SecureField 遮罩（貼上即
             // 切換遮罩、存 Keychain）；原版 wss URL 維持
@@ -3608,7 +3571,7 @@ struct ContentView: View {
         }
         .presentationDetents([.medium, .large])
         .preferredColorScheme(.light)
-        .tint(PedNativeTheme.amber)
+        .tint(PedNativeTheme.iris)
     }
 
     /// 多工相機不支援/啟用失敗（引擎公開狀態；啟用中
@@ -3947,10 +3910,9 @@ struct ContentView: View {
                 .font(.system(size: 20, weight: .semibold))
                 .frame(maxWidth: .infinity, minHeight: 56)
         }
-        .foregroundStyle(engine.isRunning
-            ? Color.white : PedNativeTheme.ink)
+        .foregroundStyle(Color.white)
         .pedNativeCapsule(fill: engine.isRunning
-            ? PedNativeTheme.danger : PedNativeTheme.glow)
+            ? PedNativeTheme.danger : PedNativeTheme.iris)
         .accessibilityLabel(engine.isRunning ? "停止偵測" : "啟動鏡頭開始偵測")
         .accessibilityHint(engine.isRunning
             ? "立即停止相機與警告"
@@ -4621,8 +4583,8 @@ private struct NavigationSearchSheet: View {
                             .frame(maxWidth: .infinity,
                                    minHeight: 50)
                     }
-                    .foregroundStyle(PedNativeTheme.ink)
-                    .pedNativeCapsule(fill: PedNativeTheme.glow)
+                    .foregroundStyle(Color.white)
+                    .pedNativeCapsule(fill: PedNativeTheme.iris)
                     .disabled(query.trimmingCharacters(
                         in: .whitespacesAndNewlines).isEmpty)
                     Toggle(isOn: Binding(
@@ -4632,7 +4594,7 @@ private struct NavigationSearchSheet: View {
                             .font(.headline)
                             .foregroundStyle(PedNativeTheme.ink)
                     }
-                    .tint(PedNativeTheme.amber)
+                    .tint(PedNativeTheme.iris)
                     .frame(minHeight: 44)
                     if manager.isActive {
                         Button {
@@ -4670,7 +4632,7 @@ private struct NavigationSearchSheet: View {
         }
         .presentationDetents([.medium, .large])
         .preferredColorScheme(.light)
-        .tint(PedNativeTheme.amber)
+        .tint(PedNativeTheme.iris)
         .onAppear { manager.beginSearchSession() }
         .onChange(of: manager.state) { _, newState in
             if newState == .navigating {

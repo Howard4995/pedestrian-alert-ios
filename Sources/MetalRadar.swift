@@ -1345,7 +1345,7 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
                     quad(&v, prev, pt,
                          SIMD3(pt.x, 0.05, pt.z),
                          SIMD3(prev.x, 0.05, prev.z),
-                         color: Self.hex(0xB4791F, 0.95))
+                         color: Self.hex(0x5C82C0, 0.95))
                 }
                 prev = pt
                 a += 6

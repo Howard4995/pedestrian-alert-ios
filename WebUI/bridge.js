@@ -1238,7 +1238,7 @@
               Math.hypot(prevA[0], prevA[2]) <= 9.5)
             lines.quad([prevA[0],0.034,prevA[2]],
               [apt[0],0.034,apt[2]],[apt[0],0.05,apt[2]],
-              [prevA[0],0.05,prevA[2]], rgba("#B4791F", 0.95));
+              [prevA[0],0.05,prevA[2]], rgba("#5C82C0", 0.95));
           prevA = apt;
         }
       }

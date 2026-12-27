@@ -1461,22 +1461,21 @@ private final class PiPVideoCallViewController:
         radarView.state = pendingRadar
         radarView.mapBackdrop = pendingMapBackdrop
 
-        // v2.04 深色玻璃浮動膠囊（Howard 照示意圖指定）：
-        // 上方置中、圓角全圓、半透明深底＋細邊框＋柔影，
-        // 不再整條色底橫幅；等級色只染圖示與距離數字。
+        // Iris Keepsake 白膠囊：上方置中、圓角 22、淡紫柔影。
+        // 等級色只染圖示與距離數字，警告語意不改。
         bannerView.translatesAutoresizingMaskIntoConstraints = false
         bannerView.isUserInteractionEnabled = false
         bannerView.backgroundColor = UIColor(
-            red: 0.04, green: 0.05, blue: 0.07, alpha: 0.82)
+            red: 1, green: 1, blue: 1, alpha: 0.94)
         bannerView.layer.cornerRadius = 22
         bannerView.layer.cornerCurve = .continuous
-        bannerView.layer.borderWidth = 1
-        bannerView.layer.borderColor = UIColor(
-            white: 1, alpha: 0.18).cgColor
-        bannerView.layer.shadowColor = UIColor.black.cgColor
-        bannerView.layer.shadowOpacity = 0.35
-        bannerView.layer.shadowRadius = 10
-        bannerView.layer.shadowOffset = CGSize(width: 0, height: 4)
+        bannerView.layer.borderWidth = 0
+        bannerView.layer.borderColor = UIColor.clear.cgColor
+        bannerView.layer.shadowColor = UIColor(
+            red: 0.227, green: 0.180, blue: 0.361, alpha: 1).cgColor
+        bannerView.layer.shadowOpacity = 0.16
+        bannerView.layer.shadowRadius = 14
+        bannerView.layer.shadowOffset = CGSize(width: 0, height: 6)
         view.addSubview(bannerView)
 
         // 圓形驚嘆號圖示（示意圖左側等級色圓圈）。
@@ -1501,7 +1500,8 @@ private final class PiPVideoCallViewController:
         bannerLabel.lineBreakMode = .byWordWrapping
         bannerLabel.textAlignment = .left
         bannerLabel.font = .systemFont(ofSize: 23, weight: .heavy)
-        bannerLabel.textColor = .white
+        bannerLabel.textColor = UIColor(
+            red: 0.067, green: 0.067, blue: 0.078, alpha: 1)
         bannerLabel.adjustsFontSizeToFitWidth = true
         bannerLabel.minimumScaleFactor = 0.75
         bannerLabel.setContentHuggingPriority(
@@ -1594,7 +1594,8 @@ private final class PiPVideoCallViewController:
             string: display,
             attributes: [
                 .font: bannerLabel.font as Any,
-                .foregroundColor: UIColor.white,
+                .foregroundColor: UIColor(
+                    red: 0.067, green: 0.067, blue: 0.078, alpha: 1),
             ])
         // 距離數字（如 2.5m）染等級色，照示意圖。
         if let regex = try? NSRegularExpression(
