@@ -23,13 +23,17 @@ struct WalkingRadarCanvas: View {
     @State private var lastTick: Date = .now
 
     var body: some View {
+        // 在進入 Canvas 之前、主執行緒上拷貝引擎欄位。
+        // Canvas 閉包是 nonisolated，只能讀這份值型快照。
+        let snapshot = RadarV208Snapshot(engine: engine)
+        let drawnMarks = marks
         TimelineView(.animation(minimumInterval: reduceMotion
                                 ? 1.0 / 20.0 : 1.0 / 120.0,
                                 paused: false)) { timeline in
             Canvas { context, size in
                 RadarV208.draw(context: context, size: size,
-                               engine: engine, stale: stale,
-                               marks: marks)
+                               snapshot: snapshot, stale: stale,
+                               marks: drawnMarks)
             }
             .onChange(of: timeline.date) { _, now in
                 tick(now: now)

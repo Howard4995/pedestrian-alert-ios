@@ -1,8 +1,58 @@
 import SwiftUI
 
+/// 主執行緒從 WarningEngine 拷出的雷達畫面值。Canvas
+/// 繪圖閉包是 nonisolated，只能讀這份快照，不可再碰引擎。
+struct RadarV208Snapshot {
+    var isRunning: Bool
+    var state: WarningState
+    var phoneHeightM: Double
+    var longEdgeFovDeg: Double
+    var tiltBiasDeg: Double
+    var geometryCalibrated: Bool
+    var geometryCalibrationRecord: GeometryCalibration?
+    var currentFovKnowledge: FOVKnowledge
+    var tiltDeg: Double
+    var rollDeg: Double
+    var degradedReasons: [String]
+    var warnTargetId: String?
+    var nearestId: String?
+    var obstacles: [Obstacle]
+    var sideWalls: SideWallDetector.Pair
+    var cloudGrid: Data?
+    var cloudHeight: Data?
+    var cloudGridW: Int
+    var cloudGridH: Int
+    var cloudCellM: Double
+
+    @MainActor
+    init(engine: WarningEngine) {
+        isRunning = engine.isRunning
+        state = engine.state
+        phoneHeightM = engine.phoneHeightM
+        longEdgeFovDeg = engine.longEdgeFovDeg
+        tiltBiasDeg = engine.tiltBiasDeg
+        geometryCalibrated = engine.geometryCalibrated
+        geometryCalibrationRecord = engine.geometryCalibrationRecord
+        currentFovKnowledge = engine.currentFovKnowledge
+        tiltDeg = engine.tiltDeg
+        rollDeg = engine.rollDeg
+        degradedReasons = engine.degradedReasons
+        warnTargetId = engine.warnTargetId
+        nearestId = engine.nearestId
+        obstacles = engine.obstacles
+        sideWalls = engine.sideWalls
+        let cloud = CloudGaussianClient.shared.snapshot()
+        cloudGrid = cloud.gridData
+        cloudHeight = cloud.heightData
+        cloudGridW = cloud.gridW
+        cloudGridH = cloud.gridH
+        cloudCellM = cloud.cellM
+    }
+}
+
 /// v2.08 `drawBev3D` 雷達內部：同一套相機、錨定、距離圈、
 /// 行人模型、雲端點雲與距離／未知距離標籤。顯示 only。
-@MainActor
+/// 全部靜態方法只讀 `RadarV208Snapshot`，可在 Canvas 閉包呼叫。
 enum RadarV208 {
     static let rangeM: Double = 8
     static let corridorHalf: Double = 0.3
@@ -166,18 +216,18 @@ enum RadarV208 {
         }
     }
 
-    static func visibleRing(engine: WarningEngine) -> [[Double]]? {
-        guard engine.isRunning, engine.state.gateReady else { return nil }
+    static func visibleRing(snapshot: RadarV208Snapshot) -> [[Double]]? {
+        guard snapshot.isRunning, snapshot.state.gateReady else { return nil }
         func fin3(_ x: Double) -> Double {
             x.isFinite ? (x * 1000).rounded() / 1000 : 0
         }
         var geo = GroundGeometry(config: GeometryConfig(
-            phoneHeightM: engine.phoneHeightM,
-            longEdgeFovDeg: engine.longEdgeFovDeg,
-            tiltBiasDeg: engine.tiltBiasDeg,
-            calibrated: engine.geometryCalibrated,
-            calibration: engine.geometryCalibrationRecord,
-            fovKnowledge: engine.currentFovKnowledge))
+            phoneHeightM: snapshot.phoneHeightM,
+            longEdgeFovDeg: snapshot.longEdgeFovDeg,
+            tiltBiasDeg: snapshot.tiltBiasDeg,
+            calibrated: snapshot.geometryCalibrated,
+            calibration: snapshot.geometryCalibrationRecord,
+            fovKnowledge: snapshot.currentFovKnowledge))
         geo.streamWidth = 720
         geo.streamHeight = 1280
         var left: [[Double]] = []
@@ -186,8 +236,8 @@ enum RadarV208 {
         while d <= rangeM + 0.001 {
             let dist = min(d, rangeM)
             guard let range = geo.visibleLatRangeM(
-                atForwardM: dist, tiltDeg: engine.tiltDeg,
-                rollDeg: engine.rollDeg) else {
+                atForwardM: dist, tiltDeg: snapshot.tiltDeg,
+                rollDeg: snapshot.rollDeg) else {
                 if left.isEmpty { d += 0.2; continue }
                 break
             }
@@ -215,12 +265,11 @@ private extension Color {
     }
 }
 
-@MainActor
 extension RadarV208 {
     static func draw(
         context: GraphicsContext,
         size: CGSize,
-        engine: WarningEngine,
+        snapshot: RadarV208Snapshot,
         stale: Bool,
         marks: [String: WalkingRadarMark]
     ) {
@@ -228,15 +277,15 @@ extension RadarV208 {
         context.fill(Path(CGRect(origin: .zero, size: size)),
                      with: .color(Color(hex: 0x1d1d1f)))
 
-        let ring = visibleRing(engine: engine)
+        let ring = visibleRing(snapshot: snapshot)
         var coverM = rangeM
         if let ring {
             coverM = min(ring.map { $0[1] }.max() ?? 0, rangeM)
         }
-        let green = engine.isRunning && !stale
-            && engine.state.level == .clear
-            && engine.state.gateReady
-            && engine.degradedReasons.isEmpty
+        let green = snapshot.isRunning && !stale
+            && snapshot.state.level == .clear
+            && snapshot.state.gateReady
+            && snapshot.degradedReasons.isEmpty
 
         fillGround(context: context, cam: cam)
         if let ring, ring.count >= 3 {
@@ -248,24 +297,24 @@ extension RadarV208 {
         }
         drawRings(context: context, cam: cam, coverM: ring == nil ? 0 : coverM)
 
-        if engine.isRunning, !stale {
-            drawCloud(context: context, cam: cam)
-            let targetId = engine.warnTargetId ?? engine.nearestId
-            let ordered = engine.obstacles.sorted {
+        if snapshot.isRunning, !stale {
+            drawCloud(context: context, cam: cam, snapshot: snapshot)
+            let targetId = snapshot.warnTargetId ?? snapshot.nearestId
+            let ordered = snapshot.obstacles.sorted {
                 ($0.dist ?? 99) > ($1.dist ?? 99)
             }
             for obstacle in ordered where obstacle.superClass == .person {
                 let mark = marks[obstacle.id]
                 drawPerson(context: context, cam: cam, obstacle: obstacle,
                            lat: mark?.lat, dist: mark?.dist,
-                           gateReady: engine.state.gateReady,
+                           gateReady: snapshot.state.gateReady,
                            green: green,
                            isTarget: obstacle.id == targetId)
             }
         }
 
         drawEgo(context: context, cam: cam)
-        drawLabels(context: context, cam: cam, engine: engine,
+        drawLabels(context: context, cam: cam, snapshot: snapshot,
                    stale: stale, ring: ring, coverM: coverM,
                    marks: marks, green: green)
     }
@@ -404,15 +453,15 @@ extension RadarV208 {
         }
     }
 
-    private static func drawCloud(context: GraphicsContext, cam: Camera) {
-        let snap = CloudGaussianClient.shared.snapshot()
-        guard let grid = snap.gridData, !grid.isEmpty else { return }
-        let gw = max(snap.gridW, 1)
-        let gh = max(snap.gridH, 1)
-        let cell = (snap.cellM.isFinite && snap.cellM >= 0.01
-                    && snap.cellM <= 1) ? snap.cellM : 0.1
+    private static func drawCloud(context: GraphicsContext, cam: Camera,
+                                  snapshot: RadarV208Snapshot) {
+        guard let grid = snapshot.cloudGrid, !grid.isEmpty else { return }
+        let gw = max(snapshot.cloudGridW, 1)
+        let gh = max(snapshot.cloudGridH, 1)
+        let cell = (snapshot.cloudCellM.isFinite && snapshot.cloudCellM >= 0.01
+                    && snapshot.cloudCellM <= 1) ? snapshot.cloudCellM : 0.1
         guard grid.count >= gw * gh else { return }
-        let height = snap.heightData
+        let height = snapshot.cloudHeight
         let xMin = -Double(gw) * cell / 2
         let yMax = Double(gh) * cell
         let rLo = max(0, Int(ceil((yMax - rangeM) / cell - 0.5)))
@@ -503,11 +552,11 @@ extension RadarV208 {
     }
 
     private static func drawLabels(
-        context: GraphicsContext, cam: Camera, engine: WarningEngine,
+        context: GraphicsContext, cam: Camera, snapshot: RadarV208Snapshot,
         stale: Bool, ring: [[Double]]?, coverM: Double,
         marks: [String: WalkingRadarMark], green: Bool
     ) {
-        if engine.isRunning, ring != nil {
+        if snapshot.isRunning, ring != nil {
             for d in 1...8 where Double(d) <= coverM {
                 for lx in [-1.15, 1.15] {
                     guard let pt = cam.project(lx, 0, -Double(d)) else { continue }
@@ -518,8 +567,8 @@ extension RadarV208 {
                 }
             }
         }
-        guard engine.isRunning, !stale else { return }
-        for obstacle in engine.obstacles where obstacle.superClass == .person {
+        guard snapshot.isRunning, !stale else { return }
+        for obstacle in snapshot.obstacles where obstacle.superClass == .person {
             let mark = marks[obstacle.id]
             let placed = place(obstacle, latOverride: mark?.lat,
                                distOverride: mark?.dist)
@@ -551,11 +600,11 @@ extension RadarV208 {
                              at: CGPoint(x: pt.x, y: pt.y + 16))
             }
         }
-        drawSideWalls(context: context, cam: cam, engine: engine)
-        if engine.state.gateReady, engine.isRunning,
-           let target = engine.obstacles.first(where: {
-               $0.id == (engine.warnTargetId ?? engine.nearestId)
-           }) ?? engine.obstacles.min(by: { ($0.dist ?? 99) < ($1.dist ?? 99) }) {
+        drawSideWalls(context: context, cam: cam, snapshot: snapshot)
+        if snapshot.state.gateReady, snapshot.isRunning,
+           let target = snapshot.obstacles.first(where: {
+               $0.id == (snapshot.warnTargetId ?? snapshot.nearestId)
+           }) ?? snapshot.obstacles.min(by: { ($0.dist ?? 99) < ($1.dist ?? 99) }) {
             let mark = marks[target.id]
             let placed = place(target, latOverride: mark?.lat,
                                distOverride: mark?.dist)
@@ -583,8 +632,8 @@ extension RadarV208 {
     }
 
     private static func drawSideWalls(context: GraphicsContext,
-                                      cam: Camera, engine: WarningEngine) {
-        let walls = engine.sideWalls
+                                      cam: Camera, snapshot: RadarV208Snapshot) {
+        let walls = snapshot.sideWalls
         let dashed = walls.attitudeStatus != .corrected
         for (side, sign, name) in [
             (walls.left, -1.0, "左牆"),
