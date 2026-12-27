@@ -23,6 +23,7 @@ struct WalkingRadarCanvas: View {
     @State private var marks: [String: WalkingRadarMark] = [:]
     @State private var lastTick: Date = .now
     @State private var mapSeq: Int64 = 0
+    @State private var mapSeqSeenAt: Date = .distantPast
 
     var body: some View {
         // 在進入 Canvas 之前、主執行緒上拷貝引擎欄位。
@@ -39,6 +40,7 @@ struct WalkingRadarCanvas: View {
         ZStack {
             if engine.radarMapEnabled, engine.isRunning {
                 RadarMapGroundView(engine: engine)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             TimelineView(.animation(minimumInterval: reduceMotion
                                     ? 1.0 / 20.0 : 1.0 / 120.0,
@@ -106,8 +108,17 @@ struct WalkingRadarCanvas: View {
     private func tick(now: Date) {
         if engine.radarMapEnabled, engine.isRunning {
             engine.mapOverlay.promotePendingWithoutAck()
+            // seq 瞬斷（閘門閃爍）保留上一張：黑底遮蓋與
+            // 地圖層同源續顯，不因一幀 nil 就黑掉。
             let seq = engine.mapOverlay.fields().seq ?? 0
-            if seq != mapSeq { mapSeq = seq }
+            if seq != 0 {
+                mapSeqSeenAt = now
+                if seq != mapSeq { mapSeq = seq }
+            } else if now.timeIntervalSince(mapSeqSeenAt) > 3 {
+                // 續顯上限 3 秒：持續無圖（GPS 過期等）撤圖，
+                // 不無限期凍結假裝對齊。
+                mapSeq = 0
+            }
         } else if mapSeq != 0 {
             mapSeq = 0
         }

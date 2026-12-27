@@ -71,6 +71,7 @@ struct RadarMapGroundView: UIViewRepresentable {
             private var failedSeq: Int64 = 0
             private var fadeStart: TimeInterval = 0
             private var shownCorners: [[Double]]?
+            private var lastValidAt: TimeInterval = 0
 
             init?(device: MTLDevice) {
                 guard let queue = device.makeCommandQueue(),
@@ -117,8 +118,15 @@ struct RadarMapGroundView: UIViewRepresentable {
 
                 let fields = engine.mapOverlay.fields()
                 loadTextureIfNeeded(engine: engine, fields: fields)
+                // fields 瞬斷時以最後四角+紋理續顯，與 Canvas
+                // 黑底遮蓋同源，不閃黑。
+                if fields.seq != nil {
+                    lastValidAt = ProcessInfo.processInfo.systemUptime
+                }
+                let withinGrace = ProcessInfo.processInfo.systemUptime
+                    - lastValidAt <= 3
                 let corners = (fields.seq == currentSeq ? fields.corners : nil)
-                    ?? (fields.seq != nil && shownCorners?.count == 4
+                    ?? (withinGrace && shownCorners?.count == 4
                         ? shownCorners : nil)
                 if fields.seq == currentSeq, fields.corners?.count == 4 {
                     shownCorners = fields.corners
