@@ -50,6 +50,12 @@ struct RadarV208Snapshot {
     }
 }
 
+enum RadarV208Pass {
+    case full
+    case base
+    case overlay
+}
+
 /// v2.08 `drawBev3D` 雷達內部：同一套相機、錨定、距離圈、
 /// 行人模型、雲端點雲與距離／未知距離標籤。顯示 only。
 /// 全部靜態方法只讀 `RadarV208Snapshot`，可在 Canvas 閉包呼叫。
@@ -272,14 +278,10 @@ extension RadarV208 {
         snapshot: RadarV208Snapshot,
         stale: Bool,
         marks: [String: WalkingRadarMark],
-        showsMapGround: Bool = false
+        showsMapGround: Bool = false,
+        pass: RadarV208Pass = .full
     ) {
         let cam = makeCamera(width: size.width, height: size.height)
-        if !showsMapGround {
-            context.fill(Path(CGRect(origin: .zero, size: size)),
-                         with: .color(Color(hex: 0x1d1d1f)))
-        }
-
         let ring = visibleRing(snapshot: snapshot)
         var coverM = rangeM
         if let ring {
@@ -290,20 +292,27 @@ extension RadarV208 {
             && snapshot.state.gateReady
             && snapshot.degradedReasons.isEmpty
 
-        if !showsMapGround {
-            fillGround(context: context, cam: cam)
+        if pass != .overlay {
+            if !showsMapGround {
+                context.fill(Path(CGRect(origin: .zero, size: size)),
+                             with: .color(Color(hex: 0x1d1d1f)))
+            }
+            if !showsMapGround {
+                fillGround(context: context, cam: cam)
+            }
+            if let ring, ring.count >= 3, !showsMapGround {
+                fillVisible(context: context, cam: cam, ring: ring)
+            }
+            if ring != nil {
+                fillCorridor(context: context, cam: cam, coverM: coverM)
+                drawGrid(context: context, cam: cam, coverM: coverM)
+            }
+            drawRings(context: context, cam: cam, coverM: ring == nil ? 0 : coverM)
         }
-        if let ring, ring.count >= 3, !showsMapGround {
-            fillVisible(context: context, cam: cam, ring: ring)
-        }
-        if ring != nil {
-            fillCorridor(context: context, cam: cam, coverM: coverM)
-            drawGrid(context: context, cam: cam, coverM: coverM)
-        }
-        drawRings(context: context, cam: cam, coverM: ring == nil ? 0 : coverM)
+
+        if pass == .base { return }
 
         if snapshot.isRunning, !stale {
-            drawCloud(context: context, cam: cam, snapshot: snapshot)
             let targetId = snapshot.warnTargetId ?? snapshot.nearestId
             let ordered = snapshot.obstacles.sorted {
                 ($0.dist ?? 99) > ($1.dist ?? 99)
@@ -456,98 +465,6 @@ extension RadarV208 {
                        [placed.lat + e, dims.h + 0.04, -centerDist],
                        Color(hex: 0x111113), width: 1.6)
         }
-    }
-
-    private static func drawCloud(context: GraphicsContext, cam: Camera,
-                                  snapshot: RadarV208Snapshot) {
-        guard let grid = snapshot.cloudGrid, !grid.isEmpty else { return }
-        let gw = max(snapshot.cloudGridW, 1)
-        let gh = max(snapshot.cloudGridH, 1)
-        let cell = (snapshot.cloudCellM.isFinite && snapshot.cloudCellM >= 0.01
-                    && snapshot.cloudCellM <= 1) ? snapshot.cloudCellM : 0.1
-        guard grid.count >= gw * gh else { return }
-        let height = snapshot.cloudHeight
-        let xMin = -Double(gw) * cell / 2
-        let yMax = Double(gh) * cell
-        let rLo = max(0, Int(ceil((yMax - rangeM) / cell - 0.5)))
-        let rHi = min(gh - 1, Int(floor((yMax - 0.15) / cell - 0.5)))
-        guard rLo <= rHi else { return }
-        var occupied = 0
-        grid.withUnsafeBytes { raw in
-            let bytes = raw.bindMemory(to: UInt8.self)
-            for r in rLo...rHi {
-                if yMax - (Double(r) + 0.5) * cell > 5 { continue }
-                let base = r * gw
-                for c in 0..<gw where bytes[base + c] != 0 { occupied += 1 }
-            }
-        }
-        let keepMod = max(1, Int(ceil(Double(occupied) / 1400.0)))
-        var drawn = 0
-        let heights = (height?.count == gw * gh) ? height : nil
-        var r = rHi
-        while r >= rLo {
-            let distC = yMax - (Double(r) + 0.5) * cell
-            let fade = max(0.5, min(1, 1.18 - distC / 13))
-            let aFade = max(0.5, min(1, 1.15 - distC / 14))
-            let size = max(0.065, cell * 1.15) + 0.035 * exp(-distC / 1.5)
-            let rowBase = r * gw
-            for c in 0..<gw {
-                let idx = rowBase + c
-                guard idx < grid.count, grid[idx] != 0 else { continue }
-                let mod = distC > 5 ? keepMod * 3 : keepMod
-                if mod > 1 && ((r * 3 + c) % mod) != 0 { continue }
-                if drawn >= 9000 { return }
-                let code = heights?[idx] ?? 0
-                let known = code > 0
-                let hgt = known ? (code >= 255 ? 5.1 : Double(code) * 0.02) : 0.3
-                let rgb = cloudColor(height: hgt, known: known, fade: fade)
-                let alpha = (known ? 0.78 : 0.34) * aFade
-                let latC = xMin + (Double(c) + 0.5) * cell
-                var y = 0.09
-                let step = max(0.26, hgt / 9)
-                var n = 0
-                while y <= hgt + 0.01 && n < 12 {
-                    if let pt = cam.project(latC, y, -distC) {
-                        let px = max(1.6, size * 18 / max(distC, 0.6))
-                        let rect = CGRect(x: pt.x - px / 2, y: pt.y - px / 2,
-                                          width: px, height: px)
-                        context.fill(Path(ellipseIn: rect),
-                                     with: .color(rgb.opacity(alpha)))
-                    }
-                    y += step
-                    n += 1
-                    drawn += 1
-                }
-            }
-            r -= 1
-        }
-    }
-
-    private static func cloudColor(height: Double, known: Bool,
-                                   fade: Double) -> Color {
-        let ramp: [(Double, Double, Double, Double)] = [
-            (0, 0.18, 0.62, 0.56), (0.5, 0.34, 0.72, 0.29),
-            (1.0, 0.89, 0.79, 0.23), (1.7, 0.88, 0.47, 0.25),
-            (2.5, 0.78, 0.29, 0.78)
-        ]
-        var cr = 0.78, cg = 0.29, cb = 0.78
-        for k in 1..<ramp.count {
-            if height <= ramp[k].0 || k == ramp.count - 1 {
-                let a = ramp[k - 1], b = ramp[k]
-                let t = max(0, min(1, (height - a.0) / (b.0 - a.0)))
-                cr = a.1 + (b.1 - a.1) * t
-                cg = a.2 + (b.2 - a.2) * t
-                cb = a.3 + (b.3 - a.3) * t
-                break
-            }
-        }
-        if !known {
-            let grey = (cr + cg + cb) / 3
-            cr = cr * 0.45 + grey * 0.55
-            cg = cg * 0.45 + grey * 0.55
-            cb = cb * 0.45 + grey * 0.55
-        }
-        return Color(red: cr * fade, green: cg * fade, blue: cb * fade)
     }
 
     private static func drawEgo(context: GraphicsContext, cam: Camera) {

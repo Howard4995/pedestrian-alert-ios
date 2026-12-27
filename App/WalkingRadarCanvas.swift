@@ -43,15 +43,28 @@ struct WalkingRadarCanvas: View {
             TimelineView(.animation(minimumInterval: reduceMotion
                                     ? 1.0 / 20.0 : 1.0 / 120.0,
                                     paused: false)) { timeline in
-                Canvas { context, size in
-                    RadarV208.draw(context: context, size: size,
-                                   snapshot: snapshot, stale: stale,
-                                   marks: drawnMarks,
-                                   showsMapGround: showsMapGround)
-                    RadarRouteOverlay.draw(
-                        context: context, size: size,
-                        route: route, userLat: userLat,
-                        userLon: userLon, headingDeg: heading)
+                ZStack {
+                    Canvas { context, size in
+                        RadarV208.draw(context: context, size: size,
+                                       snapshot: snapshot, stale: stale,
+                                       marks: drawnMarks,
+                                       showsMapGround: showsMapGround,
+                                       pass: .base)
+                    }
+                    if engine.isRunning, !stale {
+                        RadarCloudMetalView(stale: stale)
+                    }
+                    Canvas { context, size in
+                        RadarV208.draw(context: context, size: size,
+                                       snapshot: snapshot, stale: stale,
+                                       marks: drawnMarks,
+                                       showsMapGround: showsMapGround,
+                                       pass: .overlay)
+                        RadarRouteOverlay.draw(
+                            context: context, size: size,
+                            route: route, userLat: userLat,
+                            userLon: userLon, headingDeg: heading)
+                    }
                 }
                 .onChange(of: timeline.date) { _, now in
                     tick(now: now)
