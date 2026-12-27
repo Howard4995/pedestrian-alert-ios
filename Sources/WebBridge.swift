@@ -891,7 +891,7 @@ struct WebUIView: UIViewRepresentable {
 
     /// Metal 啟用中 WebView 透明露出原生雷達層；關閉或
     /// 失敗回 WebGL 時恢復不透明＋CSS canvas 同色底
-    /// （#F2F0F5，style.css --canvas），不殘留透明讓
+    /// （#f5f5f7，style.css --canvas），不殘留透明讓
     /// 下層氛圍底透出。isOpaque 切換只影響合成，頁面
     /// 背景由 bridge.js metal-radar class 同步。
     @MainActor
@@ -900,7 +900,7 @@ struct WebUIView: UIViewRepresentable {
             && !engine.metalRadarFailed
         webView.isOpaque = !metalOn
         let bg: UIColor = metalOn ? .clear : UIColor(
-            red: 0.949, green: 0.941, blue: 0.961, alpha: 1)
+            red: 0.961, green: 0.961, blue: 0.969, alpha: 1)
         webView.backgroundColor = bg
         webView.scrollView.backgroundColor = bg
     }

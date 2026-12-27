@@ -1,169 +1,75 @@
 /* ============================================================
-   Iris Keepsake 設計 Token（唯一來源）
-   依據：專案根目錄 DESIGN.md 與參考圖
-   https://stringers.io/styles/refs/iris-keepsake.jpg
-   珍珠灰底、白卡片 20pt、淡紫寬陰影、單一 iris 動作色、
-   一張 periwinkle→mauve 摘要卡。
+   Apple 設計 Token（唯一來源）
+   依據：專案根目錄 DESIGN.md（VoltAgent/awesome-design-md Apple）
+   羊皮紙底、白卡片 18px、1px hairline、單一 Action Blue。
+   警告語意色只用於危險／注意／暫停，缺資料不套可通行色。
 
    使用規則：
-   1. 新寫／改版的樣式一律用這裡的 var(--*)，不要再寫死色碼、
-      圓角或字級；需要新值先加 token，不要在元件裡發明。
+   1. 新寫／改版的樣式一律用這裡的 var(--*)。
    2. WebUI/style.css 因熱更新與 CSP 只放行三檔，不能 @import
       本檔；style.css 的 :root 是本檔的執行副本。改 token 時
       兩檔一起改。
    3. 本檔只定義變數，不套用版面。
    4. DESIGN.md 的 pt 在 iOS WebView 的 CSS 裡以 px 等值使用。
-   5. 行人警告語意色（--danger / --caution / --ok）是安全顯示，
-      不是裝飾配色。危險、注意、可通行必須仍能一眼分開；
-      缺資料、未就緒、暫停不得套用 --ok。iris 不作警告色。
+   5. 行人警告語意色（--danger / --caution）是安全顯示。
+      缺資料、未就緒、暫停不得套用綠色安全結論。
 
    ⚠ 熱更新注意：熱更新與 WebUILoader 只認
    index.html/style.css/bridge.js 三檔，tokens.css 不在包內。
    ============================================================ */
 
 :root{
-  /* ---------- 顏色：地面與表面 ---------- */
-  --pearl:#F2F0F5;              /* 有卡片的畫面底 */
-  --pearl-pink:#F8F3F4;         /* 頂部淡粉，往下融進 pearl */
-  --page-white:#FDFCFD;         /* 文字直接落在頁面上的閱讀底 */
-  --card:#FFFFFF;               /* 卡片、頂部控制、sheet、浮動列 */
-  --chip:#ECEAF0;               /* 卡片內的安靜控制、進度軌 */
-  --chip-ground:#E4E2EA;        /* 落在地面上的 chip */
-  --hairline:#E9E7EC;           /* 卡片內 1pt 分隔 */
-  --outline:#DDDAE3;            /* 空心輪廓 */
-  --canvas:var(--pearl);        /* 舊名相容：頁面底 = pearl */
+  --parchment:#f5f5f7;
+  --canvas:#f5f5f7;
+  --card:#ffffff;
+  --pearl:#fafafc;
+  --hairline:#e0e0e0;
+  --divider:#f0f0f0;
+  --ink:#1d1d1f;
+  --body:#1d1d1f;
+  --secondary:#333333;
+  --muted:#7a7a7a;
+  --ink-2:var(--secondary);
+  --ink-3:var(--muted);
+  --action:#0066cc;
+  --action-focus:#0071e3;
+  --action-on-dark:#2997ff;
+  --on-primary:#ffffff;
+  --tile:#272729;
+  --tile-2:#2a2a2c;
+  --tile-3:#252527;
+  --void:#000000;
+  --on-dark:#ffffff;
+  --on-dark-2:#cccccc;
 
-  /* ---------- 顏色：文字 ---------- */
-  --ink:#111114;
-  --body:#1F1F24;
-  --grey:#8A8A92;
-  --faint:#B9B8C0;
-  --slate:#47465E;
-  --ink-2:var(--grey);          /* 舊名相容 */
-  --ink-3:var(--faint);
+  --danger:#d93025;
+  --danger-on-dark:#ff3b30;
+  --caution:#b25e00;
+  --caution-on-dark:#ff9f0a;
+  --ok:#1f7a3a;
+  --danger-ink:#d93025;
+  --danger-bg:rgba(217,48,37,.10);
+  --danger-border:rgba(217,48,37,.45);
+  --caution-ink:#b25e00;
+  --caution-bg:rgba(178,94,0,.12);
+  --caution-border:rgba(178,94,0,.45);
+  --ok-ink:#1f7a3a;
+  --ok-bg:rgba(31,122,58,.10);
+  --ok-border:rgba(31,122,58,.40);
 
-  /* ---------- 顏色：iris 與摘要卡 ---------- */
-  --iris:#5E55D6;               /* 每畫面最多一個動作；不作文字、不作卡片填色 */
-  --iris-top:#6A61E2;
-  --iris-pale:#A99CF0;          /* 進度、建議句、足列小記號 */
-  --wash-top:#8683BE;
-  --wash-bottom:#A183B4;
-  --wash:linear-gradient(180deg, var(--wash-top), var(--wash-bottom));
-  --on-wash:#FFFFFF;
-  --on-wash-2:rgba(255,255,255,.78);
-
-  /* ---------- 顏色：內容色（小面積，不作按鈕或面板填色） ---------- */
-  --hue-apricot:#F0A23A;
-  --hue-rose:#EC6F78;
-  --hue-blue:#5C82C0;
-  --hue-teal:#3FAFB8;
-  --hue-neutral:#8E8E96;
-
-  /* ---------- 顏色：光暈（只給 App 自己的建議卡） ---------- */
-  --halo-pink:#F9D5E5;
-  --halo-lilac:#DCD5FB;
-  --halo-ice:#D6E8FB;
-  --suggest:linear-gradient(135deg, #EEF3FD, #ECE7FD, #F8E6F2);
-
-  /* ---------- 顏色：警告語意（僅警告狀態，見檔頭規則 5） ---------- */
-  --danger:#C2452D;
-  --caution:#B4791F;
-  --ok:#2E7D4F;
-  --danger-ink:#A83A24;
-  --danger-bg:rgba(194,69,45,.12);
-  --caution-ink:#7C5514;
-  --caution-bg:rgba(240,162,58,.22);
-  --ok-ink:#1F6A40;
-  --ok-bg:rgba(46,125,79,.12);
-
-  /* ---------- 地面漸層 ---------- */
-  --ground:linear-gradient(180deg, var(--pearl-pink) 0, var(--pearl) 46%, var(--pearl) 100%);
-
-  /* ---------- 陰影（一律淡紫、寬、淡） ---------- */
-  --shadow-card:0 6px 28px rgba(58,46,92,.07), 0 1px 4px rgba(58,46,92,.03);
-  --shadow-control:0 3px 14px rgba(58,46,92,.10);
-  --shadow-wash:0 8px 28px rgba(161,131,180,.30);
-  --shadow-iris:0 8px 28px rgba(94,85,214,.42);
-  --shadow-sheet:0 -6px 44px rgba(90,62,140,.14);
-  --shadow-panel:var(--shadow-card);   /* 舊名相容 */
-  --shadow-chip:var(--shadow-control);
-
-  /* ---------- 圓角 ---------- */
-  --radius-thumb:10px;
-  --radius-picture:13px;
+  --radius-sm:8px;
+  --radius-md:11px;
+  --radius-lg:18px;
+  --radius-card:18px;
   --radius-tile:18px;
-  --radius-card:20px;
-  --radius-suggest:22px;
-  --radius-sheet:34px;
+  --radius-sheet:18px;
   --radius-full:9999px;
-  --radius-panel:var(--radius-card);
-  --radius-hero:var(--radius-card);
-  --radius-ribbon:8px;
 
-  /* ---------- 間距與尺寸 ---------- */
-  --page:16px;
-  --card-gap:12px;
-  --card-pad-x:14px;
-  --row-height:52px;
-  --control:38px;
+  --font-sans:system-ui,-apple-system,BlinkMacSystemFont,"SF Pro Text",
+    "SF Pro Display","PingFang TC","PingFang SC",sans-serif;
+  --focus-ring:2px solid var(--action-focus);
+  --press-scale:.95;
   --touch-min:44px;
-  --primary-height:52px;
-  --float-size:56px;
-
-  /* ---------- 字體 ---------- */
-  --font-sans:-apple-system,"SF Pro Text","PingFang TC","PingFang SC",
-    system-ui,sans-serif;
-  --numeric:tabular-nums;
-  --weight-regular:400;
-  --weight-medium:500;
-  --weight-semibold:600;
-  --weight-bold:700;
-
-  --figure-hero:58px;
-  --text-title:31px;
-  --text-side:21px;
-  --text-card:16.5px;
-  --text-body:15px;
-  --text-label:15px;
-  --text-sub:14px;
-  --text-note:12.5px;
-  --text-micro:11px;
-  --tracking-title:-.5px;
-  --tracking-figure:-1.5px;
-
-  /* ---------- 動效 ---------- */
-  --ease-spring:cubic-bezier(.32,.72,0,1);
-  --duration:300ms;
-  --press-scale:.94;
-  --press-opacity:.86;
-  --focus-ring:3px solid var(--iris-pale);
-}
-
-/* ---------- 深色外觀（DESIGN.md 推導值） ---------- */
-@media (prefers-color-scheme:dark){
-  :root{
-    --pearl:#0E0D12;
-    --pearl-pink:#16141C;
-    --page-white:#121118;
-    --card:#1C1B22;
-    --chip:#2A2832;
-    --chip-ground:#24222C;
-    --hairline:#32303A;
-    --outline:#3E3C48;
-    --ink:#F4F3F7;
-    --body:#E4E2EA;
-    --grey:#A3A2AC;
-    --faint:#6E6D78;
-    --slate:#C8C6D4;
-    --shadow-card:none;
-    --shadow-control:0 3px 14px rgba(0,0,0,.35);
-    --shadow-wash:0 8px 28px rgba(161,131,180,.22);
-    --shadow-sheet:0 -6px 44px rgba(0,0,0,.45);
-    --danger-ink:#F0A08E;
-    --danger-bg:rgba(194,69,45,.28);
-    --caution-ink:#F0C27A;
-    --caution-bg:rgba(240,162,58,.18);
-    --ok-ink:#8FD0A8;
-    --ok-bg:rgba(46,125,79,.28);
-  }
+  --primary-height:50px;
+  --page:20px;
 }

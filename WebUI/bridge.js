@@ -1130,9 +1130,9 @@
     var groundG = new Geo(), g = new Geo(), lines = new Geo();
     var hatchG = new Geo(), solidG = new Geo();
     function rgba(hex, a) { var c = hexRGB(hex); return [c[0], c[1], c[2], a]; }
-    /* 地面：淺色底大平面（未覆蓋區） */
+    /* 地面：深色儀器底大平面（未覆蓋區） */
     groundG.quad([-14,0,3],[14,0,3],[80,0,-120],[-80,0,-120],
-           rgba(mapActive ? "#2D333F" : "#D6DADE", 1));
+           rgba(mapActive ? "#2D333F" : "#272729", 1));
     /* 可見地面多邊形（原生幾何）亮區 */
     var nativeVis = nativeVisiblePolygon(p, rangeM);
     var vis = nativeVis && !nativeVis.invalid ? nativeVis :
@@ -1147,7 +1147,7 @@
       for (var i = 1; i + 1 < ring.length; i++)
         g.tri(c0, [ring[i][0],0.012,-ring[i][1]],
               [ring[i+1][0],0.012,-ring[i+1][1]],
-              rgba("#F4F6F8", mapActive ? 0.0 : 1));
+              rgba("#3A3A3C", mapActive ? 0.0 : 1));
       /* 近盲區 */
       if (vis.nearD > 0.3 && vis.left && vis.right)
         g.tri([0,0.02,0], [vis.left[0].lat,0.02,-vis.left[0].dist],
@@ -1178,14 +1178,14 @@
         g.quad([-2.5, 0.028, -bd], [2.5, 0.028, -bd],
                [2.5, 0.028, -Math.min(coverM, bd + 0.5)],
                [-2.5, 0.028, -Math.min(coverM, bd + 0.5)],
-               rgba("#C9D4DE", mapActive ? 0.0 : 0.35));
+                   rgba("#8E8E93", mapActive ? 0.0 : 0.28));
       }
       for (var gx = -2; gx <= 2.001; gx += 0.5) {
         var majorX = Math.abs(gx % 1) < 0.01;
         lines.quad([gx - 0.008, 0.032, 0], [gx + 0.008, 0.032, 0],
                    [gx + 0.008, 0.032, -coverM],
                    [gx - 0.008, 0.032, -coverM],
-                   rgba(majorX ? "#7E8FA0" : "#A9B8C6",
+                   rgba(majorX ? "#AEAEB2" : "#636366",
                         majorX ? 0.75 : 0.45));
       }
       for (var gd = 0.5; gd <= coverM + 0.001; gd += 0.5) {
@@ -1194,7 +1194,7 @@
                    [2.5, 0.032, -gd - 0.008],
                    [2.5, 0.032, -gd + 0.008],
                    [-2.5, 0.032, -gd + 0.008],
-                   rgba(majorD ? "#64798C" : "#A9B8C6",
+                   rgba(majorD ? "#AEAEB2" : "#636366",
                         majorD ? 0.9 : 0.45));
       }
     }
@@ -1208,7 +1208,7 @@
         if (prev) lines.quad(
           [prev[0],0.03,prev[2]],[pt[0],0.03,pt[2]],
           [pt[0],0.045,pt[2]],[prev[0],0.045,prev[2]],
-          rgba("#5A6B7A", 0.9));
+          rgba("#AEAEB2", 0.9));
         prev = pt;
       }
     });
@@ -1451,7 +1451,7 @@
     });
     /* 渲染（labelsOnly 跳過 WebGL，Metal 層負責場景） */
     if (!labelsOnly) {
-    var bg = hexRGB("#E9EBEE");
+    var bg = hexRGB("#272729");
     gl.clearColor(bg[0], bg[1], bg[2], 1);
     gl.enable(gl.DEPTH_TEST);
     gl.enable(gl.BLEND);
@@ -1691,7 +1691,7 @@
       }
     } else {
       ctx.fillStyle = mapActive ?
-        "rgba(242,245,248,.95)" : "rgba(60,70,80,.95)";
+        "rgba(242,245,248,.95)" : "rgba(204,204,204,.95)";
       ctx.font = "700 13px 'PingFang TC',sans-serif";
       ctx.textAlign = "center";
       ctx.fillText("未偵測 · 前方未知", w / 2, 24);
@@ -1822,7 +1822,7 @@
           return toXY(pt.lat, pt.dist);
         }));
     }
-    ctx.fillStyle = "#E9EBEE"; ctx.fillRect(0, 0, w, h);
+    ctx.fillStyle = "#272729"; ctx.fillRect(0, 0, w, h);
     /* 2D fallback 地圖：四角 NW/NE/SW affine 貼圖
        （bg -> 地圖 -> 未知 overlay -> 可見/走廊），
        無法畫時只顯示 map status，不假裝有地圖。 */
@@ -1871,7 +1871,7 @@
       visPoly.slice(1).forEach(function (pt) { ctx.lineTo(pt[0], pt[1]); });
       ctx.closePath();
       ctx.fillStyle = mapShowing2D ?
-        "rgba(244,246,248,0)" : "rgba(255,255,255,.55)";
+        "rgba(244,246,248,0)" : "rgba(255,255,255,.12)";
       ctx.fill();
       ctx.strokeStyle = "rgba(90,105,120,.85)"; ctx.lineWidth = 2;
       ctx.stroke();
@@ -1950,7 +1950,7 @@
       ctx.fillStyle = "rgba(60,70,80,.95)";
       ctx.fillText(legend, w - lw, 16.5);
     }
-    if (!p.isRunning) { ctx.fillStyle="rgba(60,70,80,.95)"; ctx.font="700 13px 'PingFang TC',sans-serif"; ctx.textAlign="center"; ctx.fillText("未偵測 · 前方未知", egoX, 24); ctx.textAlign="left"; }
+    if (!p.isRunning) { ctx.fillStyle="rgba(204,204,204,.95)"; ctx.font="700 13px 'PingFang TC',sans-serif"; ctx.textAlign="center"; ctx.fillText("未偵測 · 前方未知", egoX, 24); ctx.textAlign="left"; }
     /* 三軸薄盒 2D 投影（與 3D 同表 thinBoxDims）：
        寬/高 = 實測寬×封頂高（公尺×雷達比例），斜移
        只反映薄深 d；地面半透明帶 = 安全半寬。 */
@@ -2879,8 +2879,8 @@ drawObstacle2D(x, y, o, isTarget);
       var s = fitCanvas(bev);
       bctx.setTransform(s.dpr, 0, 0, s.dpr, 0, 0);
       bctx.clearRect(0, 0, s.w, s.h);
-      bctx.fillStyle = "#E9EBEE"; bctx.fillRect(0, 0, s.w, s.h);
-      bctx.fillStyle = "rgba(60,70,80,.95)";
+      bctx.fillStyle = "#272729"; bctx.fillRect(0, 0, s.w, s.h);
+      bctx.fillStyle = "rgba(204,204,204,.95)";
       bctx.font = "700 13px 'PingFang TC',sans-serif";
       bctx.textAlign = "center"; bctx.textBaseline = "middle";
       bctx.fillText("狀態未知 · 前方未知", s.w / 2, Math.min(24, s.h / 2));
@@ -2893,7 +2893,7 @@ drawObstacle2D(x, y, o, isTarget);
       if (!(bev.width > 0) || !(bev.height > 0)) return false;
       bctx.setTransform(1, 0, 0, 1, 0, 0);
       bctx.clearRect(0, 0, bev.width, bev.height);
-      bctx.fillStyle = "#E9EBEE";
+      bctx.fillStyle = "#272729";
       bctx.fillRect(0, 0, bev.width, bev.height);
       return true;
     } catch (e) { return false; }
