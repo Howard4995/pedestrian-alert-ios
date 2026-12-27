@@ -49,8 +49,8 @@ pedestrian-native/
 ├── .github/workflows/ios.yml  唯一 CI job：unsigned IPA（見 CI.md 現況）
 ├── CI.md                      CI 現況 + 未實作的簽名管線未來設計
 ├── REPAIR_LOG.md              各輪修復紀錄（協調者彙整）
-├── DESIGN.md                  Native 設計規格（stringers.io Native 風格）
-├── tokens.css                 Native 設計 token 唯一來源（值同步 inline 進 WebUI/style.css）
+├── DESIGN.md                  Iris Keepsake 設計規格（stringers.io）
+├── tokens.css                 Iris Keepsake 設計 token 唯一來源（值同步 inline 進 WebUI/style.css）
 ├── Models/                    內建 CoreML 模型（隨 repo 提交、CI 逐檔驗雜湊）
 ├── ci/                        模型轉換/驗證腳本、icon、privacy manifest、佔位 ExportOptions
 ├── hotupdate/                 熱更新打包工具 + 發版/金鑰文件（已接通本機、未部署，見下）
@@ -60,7 +60,7 @@ pedestrian-native/
 │   ├── ContentView.swift      WKWebView 宿主 + 載入失敗原生備援
 │   ├── PreviewOverlay.swift   原生預覽小窗（AVCaptureVideoPreviewLayer 疊層）
 │   └── Info.plist             NSCameraUsageDescription、UIBackgroundModes([audio, voip]；voip 供 PiP 視訊預覽背景續跑)
-├── WebUI/                     網頁介面層（原型功能保留、Native 風格改版中；隨殼內建，熱更新可換三檔）
+├── WebUI/                     網頁介面層（原型功能保留、Iris Keepsake 風格；隨殼內建，熱更新可換三檔）
 │   ├── index.html             狀態帶 / BEV / 巨字 / 三按鈕 / 設定 sheet（CSP 鎖遠端）
 │   ├── style.css              原型 CSS 原樣
 │   ├── bridge.js              只顯示 WarningState 快照、回傳按鈕/設定事件，無警告邏輯
@@ -87,7 +87,7 @@ pedestrian-native/
 - **原生 Swift**：相機 / CoreML 雙模型 / 陀螺儀 / 警告決策（safetyGate）/
   聲音 / CoreHaptics 方向震動 / 原生預覽小窗。警告邏輯永遠在原生。
 - **網頁層**（`WebUI/` 三檔）：功能承接網頁版原型，視覺已依
-  `DESIGN.md`（stringers.io「Native」風格）+ `tokens.css` 改版
+  `DESIGN.md`（stringers.io「Iris Keepsake」風格）+ `tokens.css` 改版
   （token 值同步 inline 進 `style.css`，因熱更新/CSP 只認三檔；
   改 token 兩檔一起改）；既有功能須全數保留，改版尚待檢查迴圈
   與真機確認，不可宣稱已定版。`bridge.js` 只把原生推送的

@@ -1,16 +1,14 @@
 /* ============================================================
-   行人障礙物警告 — Native 風格（DESIGN.md）
-   暖白 canvas＋頂部 mist/glow 氛圍、浮起毛玻璃面板 24–28 圓角、
-   系統字體、單一 amber tint；警告語意色只用在警告狀態。
+   行人障礙物警告 — Iris Keepsake（DESIGN.md）
+   珍珠灰底、白卡片 20 圓角、淡紫寬陰影、單一 iris 動作色。
+   最近障礙物用 periwinkle→mauve 摘要卡。警告語意色只用於
+   危險／注意／可通行，缺資料不套可通行色。
 
    ⚠ Token 為何 inline 在本檔、不 @import tokens.css：
    熱更新與 WebKit 內容封鎖只放行 index.html/style.css/bridge.js
-   三檔（Sources/WebBridge.swift、HotUpdate.swift、ci/verify_ipa.py），
-   @import tokens.css 在真機必被擋、變數全未定義。故把 tokens.css
-   的值同步複製進下方 :root；改 token 時兩檔一起改（tokens.css
-   是設計來源文件，本檔是執行副本）。
-   本檔只改視覺：全部 ID/class 語意、版面幾何、觸控尺寸、
-   媒體查詢行為與舊版一致。
+   三檔。故把 tokens.css 的值同步複製進下方 :root；改 token
+   時兩檔一起改。本檔只改視覺：全部 ID/class 語意、版面幾何、
+   觸控尺寸、媒體查詢行為與舊版一致。
    ============================================================ */
 
 *{ box-sizing:border-box; }
@@ -18,106 +16,116 @@
 :root{
   color-scheme:light dark;
 
-  /* --- Native token（同步自 tokens.css，淺色預設） --- */
-  --canvas:#F6F6F4;
-  --well:#ECECE9;
-  --hairline:#DCDCD8;
-  --glass-panel:rgba(255,255,255,.72);
-  --glass-clear:rgba(255,255,255,.50);
-  --glass-opaque:rgba(255,255,255,.78);
-  --rim:rgba(255,255,255,.8);
-  --ink:#111113;
-  --ink-2:#6E6E73;
-  --ink-3:#B4B4B9;
-  --ink-on-glow:#111113;
-  --amber:#B4791F;
-  --glow:#F2C97A;
-  --mist:#DCE5EB;
-  --atmosphere-scenic:
-    radial-gradient(50vw circle at 80% 175px,
-      rgba(242,201,122,.55), rgba(242,201,122,.16) 33%,
-      rgba(242,201,122,0) 100%),
-    linear-gradient(180deg,
-      var(--mist) 0, #F3EFE8 325px, var(--canvas) 476px,
-      var(--canvas) 580px);
-  --glass-blur:24px;
-  --shadow-panel:0 10px 30px rgba(17,17,19,.07);
-  --shadow-chip:0 1px 3px rgba(0,0,0,.08);
+  --pearl:#F2F0F5;
+  --pearl-pink:#F8F3F4;
+  --page-white:#FDFCFD;
+  --card:#FFFFFF;
+  --chip:#ECEAF0;
+  --chip-ground:#E4E2EA;
+  --hairline:#E9E7EC;
+  --outline:#DDDAE3;
+  --canvas:var(--pearl);
+  --well:var(--chip);
+  --ink:#111114;
+  --body:#1F1F24;
+  --grey:#8A8A92;
+  --faint:#B9B8C0;
+  --slate:#47465E;
+  --ink-2:var(--grey);
+  --ink-3:var(--faint);
+  --ink-on-glow:#FFFFFF;
+  --iris:#5E55D6;
+  --iris-top:#6A61E2;
+  --iris-pale:#A99CF0;
+  --wash-top:#8683BE;
+  --wash-bottom:#A183B4;
+  --amber:var(--caution);
+  --glow:var(--iris);
+  --mist:var(--pearl-pink);
+  --ground:linear-gradient(180deg, var(--pearl-pink) 0, var(--pearl) 46%, var(--pearl) 100%);
+  --atmosphere-scenic:var(--ground);
+  --glass-panel:var(--card);
+  --glass-clear:var(--card);
+  --glass-opaque:var(--card);
+  --rim:transparent;
+  --glass-blur:0px;
+  --shadow-card:0 6px 28px rgba(58,46,92,.07), 0 1px 4px rgba(58,46,92,.03);
+  --shadow-control:0 3px 14px rgba(58,46,92,.10);
+  --shadow-wash:0 8px 28px rgba(161,131,180,.30);
+  --shadow-iris:0 8px 28px rgba(94,85,214,.42);
+  --shadow-sheet:0 -6px 44px rgba(90,62,140,.14);
+  --shadow-panel:var(--shadow-card);
+  --shadow-chip:var(--shadow-control);
   --radius-ribbon:8px;
-  --radius-tile:24px;
-  --radius-panel:26px;
-  --radius-hero:28px;
+  --radius-tile:18px;
+  --radius-panel:20px;
+  --radius-hero:20px;
+  --radius-card:20px;
+  --radius-sheet:34px;
   --radius-full:9999px;
   --font-sans:-apple-system,"SF Pro Text","PingFang TC","PingFang SC",
     system-ui,sans-serif;
-  --focus-ring:3px solid var(--amber);
-  --press-scale:.97;
-  --press-opacity:.7;
+  --focus-ring:3px solid var(--iris-pale);
+  --press-scale:.94;
+  --press-opacity:.86;
 
-  /* --- 警告語意（僅警告狀態，不做裝飾強調） --- */
   --danger:#C2452D;
-  --ok:#3F7D58;
+  --ok:#2E7D4F;
+  --caution:#B4791F;
   --danger-ink:#A83A24;
-  --danger-bg:rgba(194,69,45,.13);
+  --danger-bg:rgba(194,69,45,.12);
   --danger-border:rgba(194,69,45,.55);
   --caution-ink:#7C5514;
-  --caution-bg:rgba(242,201,122,.38);
+  --caution-bg:rgba(240,162,58,.22);
   --caution-border:rgba(180,121,31,.55);
-  --ok-ink:#2F6245;
-  --ok-bg:rgba(63,125,88,.14);
-  --ok-border:rgba(63,125,88,.5);
+  --ok-ink:#1F6A40;
+  --ok-bg:rgba(46,125,79,.12);
+  --ok-border:rgba(46,125,79,.45);
 
-  /* --- 鳥瞰圖深色島：canvas 內容由 bridge.js 以深底亮標籤繪製
-         （圖例/距離/盲區字皆淺色），CSS 底改淺色會洗掉對比，
-         故 bev 視為地圖/影像內容島保留深底，外框走玻璃 rim。
-         疊在其上的 idle/tilt/start-status 用 on-dark 文字。 --- */
-  --bev-bg:linear-gradient(180deg,#F2F3F5 0%,#E9EBEE 100%);
+  /* 鳥瞰圖是地圖內容島：canvas 標籤依淺底繪製，外框走卡片陰影。 */
+  --bev-bg:linear-gradient(180deg,#F7F5F8 0%,#EEEAF2 100%);
   --on-dark:#1D2126;
   --on-dark-2:rgba(29,33,38,.68);
-  --overlay-dark:rgba(255,255,255,.78);
+  --overlay-dark:rgba(255,255,255,.92);
   --on-dark-caution:#7C5514;
   --on-dark-danger:#A83A24;
-  --on-dark-ok:#2F6245;
+  --on-dark-ok:#1F6A40;
 
-  /* 原生狀態條已改 safeAreaInset 入流佔位（ContentView），
-     不再疊 BEV；底部只留控制列與 safe area 的間距，
-     收回舊 90px 預留給 BEV。勿改回大值（BEV 被吃掉）。 */
   --bottom-padding:12px;
 }
 
 @media (prefers-color-scheme:dark){
   :root{
-    --canvas:#0B0B0D;
-    --well:#2A2A2E;
-    --hairline:#303034;
-    --glass-panel:rgba(44,44,48,.60);
-    --glass-clear:rgba(44,44,48,.40);
-    --glass-opaque:rgba(44,44,48,.78);
-    --rim:rgba(255,255,255,.18);
-    --ink:#F5F5F7;
-    --ink-2:#98989F;
-    --ink-3:#4A4A50;
-    --amber:#E9B45C;
-    --glow:#F3CB84;
-    --mist:#141A20;
-    --atmosphere-scenic:
-      radial-gradient(50vw circle at 80% 175px,
-        rgba(243,203,132,.28), rgba(243,203,132,.08) 33%,
-        rgba(243,203,132,0) 100%),
-      linear-gradient(180deg,
-        var(--mist) 0, #17181B 325px, var(--canvas) 476px,
-        var(--canvas) 580px);
-    --shadow-panel:none;
-    --shadow-chip:0 1px 3px rgba(0,0,0,.35);
+    --pearl:#0E0D12;
+    --pearl-pink:#16141C;
+    --page-white:#121118;
+    --card:#1C1B22;
+    --chip:#2A2832;
+    --chip-ground:#24222C;
+    --hairline:#32303A;
+    --outline:#3E3C48;
+    --ink:#F4F3F7;
+    --body:#E4E2EA;
+    --grey:#A3A2AC;
+    --faint:#6E6D78;
+    --slate:#C8C6D4;
+    --shadow-card:none;
+    --shadow-control:0 3px 14px rgba(0,0,0,.35);
+    --shadow-wash:0 8px 28px rgba(161,131,180,.22);
+    --shadow-sheet:0 -6px 44px rgba(0,0,0,.45);
     --danger-ink:#F0A08E;
     --danger-bg:rgba(194,69,45,.28);
     --danger-border:rgba(194,69,45,.7);
-    --caution-ink:#F3CB84;
-    --caution-bg:rgba(242,201,122,.18);
-    --caution-border:rgba(233,180,92,.65);
+    --caution-ink:#F0C27A;
+    --caution-bg:rgba(240,162,58,.18);
+    --caution-border:rgba(240,194,122,.65);
     --ok-ink:#8FD0A8;
-    --ok-bg:rgba(63,125,88,.32);
-    --ok-border:rgba(63,125,88,.75);
+    --ok-bg:rgba(46,125,79,.32);
+    --ok-border:rgba(46,125,79,.75);
+    --bev-bg:linear-gradient(180deg,#1A1820 0%,#14131A 100%);
+    --on-dark:#F4F3F7;
+    --on-dark-2:rgba(244,243,247,.72);
+    --overlay-dark:rgba(28,27,34,.92);
   }
 }
 
@@ -154,18 +162,16 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
 /* ---------- 載入 ---------- */
 /* boot 只顯示狀態、不攔觸控：未就緒時停止鈕仍須可按
    （bridge.js applyModalInert 保留 actions 列，CSS 不可再封死） */
-.boot{ position:absolute; inset:0; z-index:60; display:flex;
+.boot{ position:absolute; inset:0 0 78px 0; z-index:60; display:flex;
   pointer-events:none;
   flex-direction:column; align-items:center; justify-content:center;
   gap:12px; text-align:center; color:var(--ink);
   font-size:17px; font-weight:600;
-  background:var(--glass-clear); border:1px solid var(--rim);
-  border-radius:var(--radius-hero); box-shadow:var(--shadow-panel);
-  backdrop-filter:blur(var(--glass-blur));
-  -webkit-backdrop-filter:blur(var(--glass-blur)); }
+  background:rgba(255,255,255,.92); border:0;
+  border-radius:var(--radius-card); box-shadow:var(--shadow-card); }
 .boot p{ margin:0; font-size:15px; font-weight:400; color:var(--ink-2); }
 .spinner{ width:38px; height:38px; border-radius:50%;
-  border:4px solid var(--well); border-top-color:var(--amber);
+  border:4px solid var(--chip); border-top-color:var(--iris);
   animation:spin .8s linear infinite; }
 @keyframes spin{ to{ transform:rotate(360deg); } }
 
@@ -173,8 +179,8 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
 .statusbar{ flex:none; min-height:32px; display:flex; gap:6px;
   align-items:center; flex-wrap:wrap; overflow:hidden; white-space:nowrap; }
 .pill{ display:inline-flex; align-items:center; gap:5px;
-  background:var(--glass-panel); border:1px solid var(--rim);
-  border-radius:var(--radius-full); box-shadow:var(--shadow-chip);
+  background:var(--card); border:0;
+  border-radius:var(--radius-full); box-shadow:var(--shadow-control);
   padding:5px 10px; font-size:13px; color:var(--ink-2);
   font-variant-numeric:tabular-nums; }
 .pill b{ color:var(--ink); font-weight:600; }
@@ -186,8 +192,8 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
 .dot{ width:9px; height:9px; border-radius:50%; background:var(--ink-3);
   flex:none; }
 .dot.on{ background:var(--ok); box-shadow:0 0 8px var(--ok-border); }
-.dot.warn{ background:var(--amber);
-  box-shadow:0 0 8px var(--caution-border); }
+.dot.warn{ background:var(--caution);
+  box-shadow:none; }
 .dot.err{ background:var(--danger);
   box-shadow:0 0 8px var(--danger-border); }
 .nearest{ margin-left:auto; min-width:0; overflow:hidden;
@@ -196,13 +202,12 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
 /* ---------- 警告橫幅：全畫面最大字，語意色只在此與最近卡 ---------- */
 .banner{ position:relative; z-index:5; flex:none; min-height:40px; max-height:76px; overflow:hidden;
   display:none; align-items:center; justify-content:center;
-  padding:6px 12px; border-radius:var(--radius-tile); text-align:center;
+  padding:6px 12px; border-radius:var(--radius-card); text-align:center;
   font-size:clamp(16px,4.6vw,20px); font-weight:700; line-height:1.32;
   overflow-wrap:anywhere; pointer-events:none;
   color:var(--caution-ink); background:var(--caution-bg);
-  border:1.5px solid var(--rim);
-  box-shadow:var(--shadow-panel);
-  backdrop-filter:blur(16px); -webkit-backdrop-filter:blur(16px); }
+  border:0;
+  box-shadow:var(--shadow-card); }
 /* v1.85 Howard：紅色警告橫幅刪掉不顯示（警告邏輯/聲音/
    震動/VO 播報不變，hero 主標題保留）。v1.87 上方也
    擴張：佔位一併移除，雷達向上長高、地圖往上延續；
@@ -211,22 +216,21 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
 .banner.show{ display:none; }
 .banner.red{ color:var(--danger-ink); background:var(--danger-bg);
   border-color:var(--danger-border); }
-.banner.slate{ color:var(--ink-2); background:var(--glass-panel);
-  border-color:var(--hairline); }
+.banner.slate{ color:var(--ink-2); background:var(--card);
+  border-color:transparent; }
 .banner.green{ color:var(--ok-ink); background:var(--ok-bg);
   border-color:var(--ok-border); }
 .global-banner{ display:none; position:absolute; z-index:90;
   left:0; right:0; top:36px; padding:12px 16px;
-  border-radius:var(--radius-tile); text-align:center; pointer-events:none;
+  border-radius:var(--radius-card); text-align:center; pointer-events:none;
   font-size:17px; font-weight:700; line-height:1.35;
   color:var(--caution-ink); background:var(--caution-bg);
-  border:1.5px solid var(--rim);
-  box-shadow:var(--shadow-panel);
-  backdrop-filter:blur(16px); -webkit-backdrop-filter:blur(16px); }
+  border:0;
+  box-shadow:var(--shadow-card); }
 .global-banner.red{ color:var(--danger-ink); background:var(--danger-bg);
   border-color:var(--danger-border); }
-.global-banner.slate{ color:var(--ink-2); background:var(--glass-opaque);
-  border-color:var(--hairline); }
+.global-banner.slate{ color:var(--ink-2); background:var(--card);
+  border-color:transparent; }
 .global-banner.green{ color:var(--ok-ink); background:var(--ok-bg);
   border-color:var(--ok-border); }
 .wrap.sheet-open .global-banner.show{ display:block; top:8px;
@@ -286,8 +290,8 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
    在 canvas 底部（ego 距底 30px），原生狀態條入流後
    不再疊住此區。 */
 .bev-wrap{ flex:1 1 auto; min-height:min(380px,46dvh); position:relative;
-  border-radius:var(--radius-hero); border:1px solid var(--rim);
-  box-shadow:var(--shadow-panel); overflow:hidden; background:var(--bev-bg); }
+  border-radius:var(--radius-card); border:0;
+  box-shadow:var(--shadow-card); overflow:hidden; background:var(--bev-bg); }
 .bev-wrap canvas.bev{ position:absolute; inset:0; width:100%; height:100%;
   border:0; border-radius:0; }
 .bev-wrap canvas.bev3d{ z-index:0; }
@@ -317,11 +321,9 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
   left:8px; top:8px; width:max-content;
   padding:2px 8px;
   border-radius:999px; text-align:center; white-space:nowrap;
-  background:var(--glass-opaque); border:1.5px solid var(--rim);
+  background:var(--card); border:0;
   color:var(--ink); font-size:15px; font-weight:600; line-height:1.3;
-  box-shadow:var(--shadow-panel); pointer-events:none;
-  backdrop-filter:blur(var(--glass-blur));
-  -webkit-backdrop-filter:blur(var(--glass-blur)); }
+  box-shadow:var(--shadow-control); pointer-events:none; }
 .tilt-overlay.show{ display:block; }
 .tilt-overlay .tilt-num{ display:inline; font-size:15px; font-weight:600;
   letter-spacing:0; line-height:1.3;
@@ -332,12 +334,10 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
 .speed-chip{ position:absolute; z-index:8; left:8px; top:42px;
   width:max-content; max-width:calc(100% - 16px);
   padding:2px 8px; border-radius:999px; white-space:nowrap;
-  background:var(--glass-opaque); border:1.5px solid var(--rim);
+  background:var(--card); border:0;
   color:var(--ink); font-size:15px; font-weight:600; line-height:1.3;
   font-variant-numeric:tabular-nums;
-  box-shadow:var(--shadow-panel); pointer-events:none;
-  backdrop-filter:blur(var(--glass-blur));
-  -webkit-backdrop-filter:blur(var(--glass-blur)); }
+  box-shadow:var(--shadow-control); pointer-events:none; }
 .speed-chip .speed-src{ font-size:11px; font-weight:600;
   color:var(--ink-2); }
 .fps-chip{ position:fixed; z-index:30; right:8px;
@@ -345,12 +345,10 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
   font-size:11.5px; text-align:right; line-height:1.35;
   width:max-content; max-width:min(58vw, 320px);
   padding:2px 8px; border-radius:999px; white-space:pre-line;
-  background:var(--glass-opaque); border:1.5px solid var(--rim);
+  background:var(--card); border:0;
   color:var(--ink); font-size:11.5px; font-weight:600; line-height:1.3;
   font-variant-numeric:tabular-nums;
-  box-shadow:var(--shadow-panel); pointer-events:none;
-  backdrop-filter:blur(var(--glass-blur));
-  -webkit-backdrop-filter:blur(var(--glass-blur)); }
+  box-shadow:var(--shadow-control); pointer-events:none; }
 /* fpsRest（網路行/perfLine）：pre-wrap 保留分行，
    超寬時以空格折行，不溢出膠囊/螢幕（cloudAge 在
    第一行尾，不再加長 perfLine）。 */
@@ -371,29 +369,36 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
 .start-status.ok{ border-color:var(--ok-border); color:var(--on-dark-ok); }
 
 /* ---------- 最近障礙物巨字卡（玻璃面板，figure 語彙） ---------- */
-.nearest-card{ flex:none; padding:10px 18px 12px;
-  background:var(--glass-panel); border:1.5px solid var(--rim);
-  border-radius:var(--radius-panel); box-shadow:var(--shadow-panel);
-  backdrop-filter:blur(var(--glass-blur)) saturate(1.2);
-  -webkit-backdrop-filter:blur(var(--glass-blur)) saturate(1.2); }
-.nearest-card.level-danger{ border-color:var(--danger-border);
-  background:var(--danger-bg); }
-.nearest-card.level-caution{ border-color:var(--caution-border);
-  background:var(--caution-bg); }
-.nearest-card.level-ok{ border-color:var(--ok-border); }
-.nearest-card.level-unknown{ border-color:var(--hairline); }
+.nearest-card{ flex:none; padding:14px 16px 12px;
+  background:linear-gradient(180deg, var(--wash-top), var(--wash-bottom));
+  border:0; color:var(--on-wash, #fff);
+  border-radius:var(--radius-card); box-shadow:var(--shadow-wash); }
+.nearest-card.level-danger{ border-color:transparent;
+  background:var(--danger-bg); box-shadow:var(--shadow-card); }
+.nearest-card.level-caution{ border-color:transparent;
+  background:var(--caution-bg); box-shadow:var(--shadow-card); }
+.nearest-card.level-danger .nearest-main b,
+.nearest-card.level-caution .nearest-main b{ color:var(--ink); }
+.nearest-card.level-danger .nearest-sub,
+.nearest-card.level-caution .nearest-sub,
+.nearest-card.level-danger .nearest-dir,
+.nearest-card.level-caution .nearest-dir{ color:var(--ink-2); }
+.nearest-card.level-ok{ border-color:transparent; }
+.nearest-card.level-unknown{ border-color:transparent; }
 .nearest-main{ display:flex; align-items:center; gap:10px; min-width:0; }
 .nearest-label{ flex:none; font-size:13px; font-weight:600;
-  color:var(--ink-2); }
+  color:rgba(255,255,255,.78); }
+.nearest-card.level-danger .nearest-label,
+.nearest-card.level-caution .nearest-label{ color:var(--ink-2); }
 .nearest-arrow{ flex:none; font-size:32px; font-weight:600; line-height:1;
-  min-width:36px; text-align:center; color:var(--ink-3); }
+  min-width:36px; text-align:center; color:rgba(255,255,255,.78); }
 .nearest-card.level-danger .nearest-arrow{ color:var(--danger); }
 .nearest-card.level-caution .nearest-arrow{ color:var(--amber); }
 .nearest-card.level-ok .nearest-arrow{ color:var(--ok); }
-.nearest-card.level-unknown .nearest-arrow{ color:var(--ink-3); }
+.nearest-card.level-unknown .nearest-arrow{ color:rgba(255,255,255,.78); }
 .nearest-text{ display:flex; flex-direction:column; min-width:0; flex:1; }
-.nearest-main b{ display:block; font-weight:600; line-height:1.15; letter-spacing:-.01em;
-  color:var(--ink); white-space:nowrap; overflow:hidden;
+.nearest-main b{ display:block; font-weight:700; line-height:1.05; letter-spacing:-1.5px;
+  color:#fff; white-space:nowrap; overflow:hidden;
   text-overflow:ellipsis;
   font-variant-numeric:tabular-nums; }
 .nearest-line1{ font-size:clamp(20px,6vw,28px); }
@@ -409,10 +414,12 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
 .nearest-line2.fit-23{font-size:23px}.nearest-line2.fit-21{font-size:21px}
 .nearest-line2.fit-19{font-size:19px}
 .nearest-main .nearest-dir{ flex:none; font-size:15px; font-weight:600;
-  color:var(--ink-2); }
-.nearest-sub{ display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; font-size:13.5px; color:var(--ink-2); font-weight:500;
-  white-space:normal; overflow:hidden; text-overflow:ellipsis;
+  color:rgba(255,255,255,.78); }
+.nearest-sub{ display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; font-size:13.5px; color:rgba(255,255,255,.78); font-weight:500;
+  white-space:normal; text-overflow:ellipsis;
   overflow-wrap:anywhere; line-height:1.4; margin-top:1px; }
+.nearest-card.level-danger .nearest-sub,
+.nearest-card.level-caution .nearest-sub{ color:var(--ink-2); }
 .nearest-card .obs-row{ min-height:25px; margin-top:3px; gap:6px; }
 
 /* ---------- 障礙 chips / 通知 / 免責 / 除錯 ---------- */
@@ -463,32 +470,34 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
   border-radius:var(--radius-full); font-size:15.5px; font-weight:600;
   border:1px solid var(--rim); background:var(--glass-panel);
   color:var(--ink); }
-.consent-card .model-actions button.primary{ background:var(--glow);
-  border-color:var(--rim); color:var(--ink-on-glow); }
+.consent-card .model-actions button.primary{
+  background:linear-gradient(180deg, var(--iris-top), var(--iris));
+  border-color:transparent; color:#fff; }
 
 /* ---------- 動作列：主膠囊 glow＋ink 字，側鈕玻璃膠囊 ---------- */
 .actions{ flex:none; display:flex; gap:9px; }
 .btn{ height:52px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; border-radius:var(--radius-full);
-  border:1px solid var(--rim); background:var(--glass-panel);
-  color:var(--ink); font-size:17px; font-weight:600;
+  border:0; background:var(--card);
+  color:var(--ink); font-size:16px; font-weight:600;
   padding:4px 6px; min-width:0; font-variant-numeric:tabular-nums; line-height:1.25;
-  box-shadow:var(--shadow-panel);
-  backdrop-filter:blur(16px); -webkit-backdrop-filter:blur(16px);
+  box-shadow:var(--shadow-control);
   transition:transform .15s ease, opacity .15s ease; }
 .btn:active:not(:disabled){ transform:scale(var(--press-scale));
   opacity:var(--press-opacity); }
 .btn:disabled{ opacity:.45; cursor:default; box-shadow:none; }
 /* 意圖待原生確認：鎖定防連按，但不淡到像壞掉 */
 .btn.pending:disabled{ opacity:.72; cursor:default; }
-.btn.primary{ flex:2.2; background:var(--glow);
-  border-color:var(--rim); color:var(--ink-on-glow); }
+.btn.primary{ flex:2.2; background:linear-gradient(180deg, var(--iris-top), var(--iris));
+  border-color:transparent; color:#fff;
+  box-shadow:var(--shadow-iris); }
 .btn.stop{ flex:1; color:var(--danger-ink);
   border-color:var(--danger-border); background:var(--danger-bg); }
 .btn.toggle-main{ flex:1.7; height:52px;
   font-size:clamp(17px,5.4vw,20px); }
 .btn.toggle-main.running{ background:var(--danger-bg);
   border-color:var(--danger-border); color:var(--danger-ink); }
-.btn.side{ flex:1; height:52px; font-size:clamp(13px,3.8vw,15px); }
+.btn.side{ flex:1; height:52px; font-size:clamp(13px,3.8vw,15px);
+  background:var(--chip); }
 #btnMute{ flex:1.25; }
 .btn.side.muted{ border-color:var(--caution-border);
   color:var(--caution-ink); background:var(--caution-bg); }
@@ -520,12 +529,10 @@ button:focus-visible, input:focus-visible, summary:focus-visible{
 /* ---------- 面板（鳥瞰/傾角舊版面與設定頁內共用） ---------- */
 .mid{ flex:1 1 auto; min-height:178px; display:grid;
   grid-template-columns:1.24fr .76fr; gap:8px; }
-.panel{ background:var(--glass-panel); border:1px solid var(--rim);
-  border-radius:var(--radius-panel); box-shadow:var(--shadow-panel);
+.panel{ background:var(--card); border:0;
+  border-radius:var(--radius-card); box-shadow:var(--shadow-card);
   padding:12px 16px; min-width:0; min-height:0;
-  display:flex; flex-direction:column; overflow:hidden;
-  backdrop-filter:blur(var(--glass-blur)) saturate(1.2);
-  -webkit-backdrop-filter:blur(var(--glass-blur)) saturate(1.2); }
+  display:flex; flex-direction:column; overflow:hidden; }
 .panel h2{ font-size:15px; margin:0 0 6px; color:var(--ink-2);
   font-weight:600; display:flex; justify-content:space-between;
   align-items:center; gap:6px; flex-wrap:wrap; }
@@ -588,26 +595,24 @@ canvas.bev{ flex:1 1 auto; min-height:0; width:100%; display:block;
   bottom:72px; max-height:min(72dvh,600px,calc(100% - 72px));
   overflow-y:auto; -webkit-overflow-scrolling:touch;
   overscroll-behavior:contain;
-  background:var(--glass-opaque); border:1px solid var(--rim);
-  border-radius:var(--radius-hero); padding:0 14px 16px;
-  box-shadow:var(--shadow-panel);
-  backdrop-filter:blur(28px) saturate(1.2);
-  -webkit-backdrop-filter:blur(28px) saturate(1.2); }
+  background:var(--card); border:0;
+  border-radius:var(--radius-sheet) var(--radius-sheet) var(--radius-card) var(--radius-card);
+  padding:0 14px 16px;
+  box-shadow:var(--shadow-sheet); }
 .sheet.open{ display:block; }
 /* sheet 開啟時預留 global banner 區，停止鈕永遠不被遮 */
 .wrap.sheet-open .sheet{
   max-height:min(72dvh,600px,calc(100% - 72px - 116px)); }
-.sheet h2{ position:sticky; top:0; z-index:2;
-  background:var(--glass-opaque);
-  backdrop-filter:blur(20px); -webkit-backdrop-filter:blur(20px);
-  font-size:20px; font-weight:600; color:var(--ink);
+.sheet > h2{ position:sticky; top:0; z-index:5;
+  background:var(--card);
+  font-size:20px; font-weight:700; color:var(--ink);
   margin:0 -14px 12px; padding:16px 18px 12px;
   border-bottom:1px solid var(--hairline);
   display:flex; justify-content:space-between; align-items:center; gap:8px; }
 .sheet .close, .sheet .sheet-stop{ min-height:48px; min-width:78px;
-  border-radius:var(--radius-full); border:1px solid var(--rim);
-  background:var(--glass-panel); color:var(--ink);
-  font-size:15px; font-weight:600; box-shadow:var(--shadow-chip); }
+  border-radius:var(--radius-full); border:0;
+  background:var(--chip); color:var(--ink);
+  font-size:15px; font-weight:600; box-shadow:none; }
 .sheet .sheet-stop{ border-color:var(--danger-border);
   color:var(--danger-ink); background:var(--danger-bg); }
 .sheet .sheet-stop:disabled{ opacity:.45; cursor:default; }
@@ -640,7 +645,7 @@ canvas.bev{ flex:1 1 auto; min-height:0; width:100%; display:block;
   margin-top:8px; }
 .hint-block-sm{ font-size:13px; color:var(--ink-2); margin-top:6px; }
 .field input[type=range]{ width:100%; height:48px; margin:0;
-  accent-color:var(--amber); touch-action:pan-y; }
+  accent-color:var(--iris-pale); touch-action:pan-y; }
 .field input[type=range]:disabled{ opacity:.45; }
 .numbox{ display:inline-flex; align-items:center; gap:6px;
   color:var(--ink-2); font-weight:400; }
@@ -670,8 +675,8 @@ canvas.bev{ flex:1 1 auto; min-height:0; width:100%; display:block;
   top:2px; left:2px; width:25px; height:25px; border-radius:50%;
   background:#fff; box-shadow:var(--shadow-chip);
   transition:left .18s ease; }
-.toggle input[type=checkbox]:checked{ background:var(--ok);
-  border-color:var(--ok-border); }
+.toggle input[type=checkbox]:checked{ background:var(--iris-pale);
+  border-color:transparent; }
 .toggle input[type=checkbox]:checked::after{ left:23px; }
 .toggle input[type=checkbox]:disabled{ opacity:.4; cursor:default; }
 
@@ -686,9 +691,9 @@ canvas.bev{ flex:1 1 auto; min-height:0; width:100%; display:block;
 .model-box b{ color:var(--ink); font-weight:600; }
 .model-actions{ display:flex; gap:8px; margin-top:8px; flex-wrap:wrap; }
 .model-actions button{ flex:1 1 40%; min-height:50px;
-  border-radius:var(--radius-full); border:1px solid var(--rim);
-  background:var(--glass-panel); color:var(--ink);
-  font-size:15px; font-weight:600; box-shadow:var(--shadow-chip); }
+  border-radius:var(--radius-full); border:0;
+  background:var(--card); color:var(--ink);
+  font-size:15px; font-weight:600; box-shadow:var(--shadow-control); }
 .model-actions button:disabled{ opacity:.45; }
 .model-actions button:active:not(:disabled){
   transform:scale(var(--press-scale)); opacity:var(--press-opacity); }
@@ -733,20 +738,28 @@ summary{ cursor:pointer; min-height:48px; display:flex; align-items:center;
   font-size:16px; font-weight:600; line-height:1.25;
   backdrop-filter:blur(var(--glass-blur)) saturate(1.2);
   -webkit-backdrop-filter:blur(var(--glass-blur)) saturate(1.2); }
-.context-glyph{ flex:none; color:var(--amber); font-size:13px;
+.context-glyph{ flex:none; color:var(--iris-pale); font-size:13px;
   line-height:1; }
 .eyebrow{ display:none; margin:16px 0 2px; font-size:17px; font-weight:600;
   line-height:1.3; color:var(--ink-2); }
-.hero .nearest-card{ background:transparent; border-color:transparent;
-  box-shadow:none; border-radius:var(--radius-tile);
-  padding:4px 8px; margin:0 -8px;
-  backdrop-filter:none; -webkit-backdrop-filter:none; }
+.hero .nearest-card{ background:linear-gradient(180deg, var(--wash-top), var(--wash-bottom));
+  border-color:transparent;
+  box-shadow:var(--shadow-wash); border-radius:var(--radius-card);
+  padding:14px 16px 12px; margin:0; }
 .hero .nearest-card.level-danger{ background:var(--danger-bg);
-  border-color:var(--danger-border); }
+  border-color:transparent; box-shadow:var(--shadow-card); }
 .hero .nearest-card.level-caution{ background:var(--caution-bg);
-  border-color:var(--caution-border); }
+  border-color:transparent; box-shadow:var(--shadow-card); }
+.hero .nearest-card.level-danger .nearest-main b,
+.hero .nearest-card.level-caution .nearest-main b,
+.hero .nearest-card.level-danger .nearest-sub,
+.hero .nearest-card.level-caution .nearest-sub,
+.hero .nearest-card.level-danger .nearest-arrow,
+.hero .nearest-card.level-caution .nearest-arrow{ color:var(--ink); }
+.hero .nearest-card.level-danger .nearest-sub,
+.hero .nearest-card.level-caution .nearest-sub{ color:var(--ink-2); }
 .hero .nearest-card.level-ok,
-.hero .nearest-card.level-unknown{ background:transparent;
+.hero .nearest-card.level-unknown{ background:linear-gradient(180deg, var(--wash-top), var(--wash-bottom));
   border-color:transparent; }
 /* statement：figure 下的 20/600 說明句；疊在深色島上時改 on-dark */
 .statement{ font-size:20px; font-weight:600; line-height:1.35;
@@ -777,17 +790,15 @@ summary{ cursor:pointer; min-height:48px; display:flex; align-items:center;
    bottom:72px 仍在其上方。 */
 .actions.floating-actions{ gap:8px; padding:6px;
   border-radius:var(--radius-full);
-  background:var(--glass-panel); border:1px solid var(--rim);
-  box-shadow:var(--shadow-panel);
-  backdrop-filter:blur(var(--glass-blur)) saturate(1.2);
-  -webkit-backdrop-filter:blur(var(--glass-blur)) saturate(1.2); }
+  background:var(--card); border:0;
+  box-shadow:var(--shadow-control); }
 .actions.floating-actions .btn{ height:54px; box-shadow:none; }
+.actions.floating-actions .btn.side{ background:var(--chip); }
 
 /* ---------- 設定 sheet 玻璃與 grabber/head ---------- */
-.glass-sheet{ background:var(--glass-opaque); border:1px solid var(--rim);
-  border-radius:var(--radius-hero); box-shadow:var(--shadow-panel);
-  backdrop-filter:blur(28px) saturate(1.2);
-  -webkit-backdrop-filter:blur(28px) saturate(1.2); }
+.glass-sheet{ background:var(--card); border:0;
+  border-radius:var(--radius-sheet) var(--radius-sheet) var(--radius-card) var(--radius-card);
+  box-shadow:var(--shadow-sheet); }
 /* grabber 36×5 ink-3（DESIGN Sheets）；sticky 讓捲動時仍可見，
    疊在 sticky sheet-head 之上（head 標題靠左、按鈕靠右，中間淨空） */
 .sheet-grabber{ position:sticky; top:8px; z-index:3;
@@ -801,10 +812,8 @@ summary{ cursor:pointer; min-height:48px; display:flex; align-items:center;
 /* ---------- 玻璃清單面板與列（DESIGN Glass Panel / List Row） ----------
    清單面板圓角 26；面板套面板時內層卸陰影改 clear glass，
    避免雙層浮起。panel-label＝15/600 ink-2 區塊標籤。 */
-.glass-panel{ background:var(--glass-panel); border:1px solid var(--rim);
-  border-radius:var(--radius-panel); box-shadow:var(--shadow-panel);
-  backdrop-filter:blur(var(--glass-blur)) saturate(1.2);
-  -webkit-backdrop-filter:blur(var(--glass-blur)) saturate(1.2); }
+.glass-panel{ background:var(--card); border:0;
+  border-radius:var(--radius-card); box-shadow:var(--shadow-card); }
 .glass-panel .glass-panel{ background:var(--glass-clear);
   border-color:var(--hairline); box-shadow:none; }
 .panel-label{ margin:2px 2px 10px; font-size:15px; font-weight:600;
@@ -960,6 +969,7 @@ summary{ cursor:pointer; min-height:48px; display:flex; align-items:center;
   /* panel-head 已隱藏，idle 說明不需再讓位 40px */
   .bev-wrap .idle-msg{ padding-top:14px; }
   .actions.floating-actions .btn{ height:46px; }
+  .boot{ inset:0 0 128px 0; }
   .banner{ min-height:42px; font-size:16px; padding:6px 14px; }
   .nearest-card{ padding:7px 14px 8px; }
   .nearest-main b{ font-size:22px; }
