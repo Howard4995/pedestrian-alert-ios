@@ -2405,9 +2405,6 @@ struct ContentView: View {
     @State private var walkingSettingsOpen = false
     @State private var pendingMapOpen = false
     @State private var mapScreenOpen = false
-    /// 啟動第一幀維持 v2.11 的淺色，避免根畫面在 window
-    /// 掛上前依 isRunning 動態改 preferredColorScheme。
-    @State private var rootColorScheme: ColorScheme = .light
     /// 版本晶片本體（IPA 版號＋實際載入 UI seq）。IPA 版號讀
     /// CI 注入 Info.plist，缺失顯示 v不明不寫死。
     private var versionChipLabel: some View {
@@ -2499,11 +2496,8 @@ struct ContentView: View {
             // 靠右顯示。遮罩／備援改由該畫面頂列自己排版本，
             // 避免與「偵測已暫停」標題重疊。設定 sheet 開啟
             // 時隱藏。不攔觸控。
-            // v2.12：主畫面不再顯示版本膠囊。
-            topVersionCapsule
-                .opacity(0)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
+            // v2.12：主畫面不再顯示版本膠囊。識別字留在
+            // topVersionCapsule，不掛進 ZStack，避免隱形層參與開始瞬間的排版。
             // v2.11：PiP 開關改在設定，主畫面不再放 PiP pill。
             // 武裝仍靠下方 anchor chip，不從畫面移除。
             // PiP anchor chip 保留在階層最上層：武裝/浮起中
@@ -2615,11 +2609,10 @@ struct ContentView: View {
             .background(PedNativeTheme.canvas)
             .presentationDetents([.medium, .large])
         }
-        .preferredColorScheme(rootColorScheme)
+        .preferredColorScheme(.light)
         .tint(PedNativeTheme.iris)
         .onAppear {
             engine.prepare()
-            rootColorScheme = engine.isRunning ? .dark : .light
             // 熱更新 once 消費/檢查在 session 內把關，
             // 重入與背景預熱不重跑（見 HotUpdateSession）。
             hot.onAppear(engine: engine, phase: scenePhase)
@@ -2657,7 +2650,6 @@ struct ContentView: View {
             }
         }
         .onChange(of: engine.isRunning) { _, running in
-            rootColorScheme = running ? .dark : .light
             cameraAuthRefresh += 1
             syncIdleTimer()
             // 停偵測且前景才結算 pending；背景停（鎖屏）等回前景。
@@ -3785,9 +3777,9 @@ struct ContentView: View {
                         ? engine.pipAnchorView
                         : (retainedPiPAnchorView
                            ?? engine.pipAnchorView),
-                    // 壓制時清空文字只留 anchor 本體，避免
-                    // 半透明文字與遮罩/備援文字重疊判讀。
-                    chipText: "",
+                    // 主畫面不顯示 PiP 字，但 label 必須留非空
+                    // 文案，開始當下才不會縮成零尺寸。
+                    chipText: pipChipText.isEmpty ? "PiP" : pipChipText,
                     // 非關閉保留期取消 controller 收尾隱藏
                     // （failed/dismissed 資訊 chip 與下次武裝
                     // 須看得見）；保留期不取消，收尾完成
@@ -3803,8 +3795,8 @@ struct ContentView: View {
                     // 10+160+預覽124+20=314 不重疊；高跟隨
                     // 動態字體。壓制時整體降 alpha（見
                     // pipChipSuppressed），保留階層供武裝。
-                    .frame(width: min(pipChipWidth, 120),
-                           height: pipChipHeight)
+                    .frame(width: max(88, min(pipChipWidth, 120)),
+                           height: max(44, pipChipHeight))
                     .onAppear {
                         // 擷取真 anchor 本體供關開關後保留期
                         // 使用（關閉後 engine 回 placeholder）；
@@ -4480,7 +4472,11 @@ private struct PiPAnchorHost: UIViewRepresentable {
             anchorView.accessibilityLabel = accessibilityText
             return
         }
-        if label.text != chipText { label.text = chipText }
+        // 空字串會讓 UILabel 在開始武裝當下失去固有尺寸。
+        // 畫面不顯示字，但本體必須留下可量測的非空內容。
+        let resolved = chipText.trimmingCharacters(
+            in: .whitespacesAndNewlines).isEmpty ? "PiP" : chipText
+        if label.text != resolved { label.text = resolved }
         label.accessibilityLabel = accessibilityText
         label.numberOfLines = 2
         label.adjustsFontForContentSizeCategory = true
@@ -4488,6 +4484,9 @@ private struct PiPAnchorHost: UIViewRepresentable {
             .scaledFont(for: .systemFont(ofSize: 12, weight: .bold))
         label.adjustsFontSizeToFitWidth = true
         label.minimumScaleFactor = 0.75
+        label.textColor = .clear
+        label.backgroundColor = .clear
+        label.layer.borderColor = UIColor.clear.cgColor
     }
 }
 
