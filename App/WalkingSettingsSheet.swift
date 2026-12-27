@@ -6,6 +6,7 @@ struct WalkingSettingsSheet: View {
     @ObservedObject var engine: WarningEngine
     @Binding var isPresented: Bool
     var versionText: String
+    var onOpenMap: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var cloudURLText = CloudGaussianClient.shared.serverURL
@@ -29,7 +30,7 @@ struct WalkingSettingsSheet: View {
                         Toggle(isOn: Binding(
                             get: { engine.pipEnabled },
                             set: { engine.setPiPEnabled($0) })) {
-                            labeled("PiP 背景偵測", engine.pipStatusText)
+                            labeled("子母畫面 / PiP", engine.pipStatusText)
                         }
                         .tint(WalkingTheme.action)
                         Toggle(isOn: $engine.soundOn) {
@@ -76,6 +77,26 @@ struct WalkingSettingsSheet: View {
                             .font(.walking(13))
                             .foregroundStyle(WalkingTheme.muted)
                             .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    groupCard("導航 / 地圖") {
+                        Button(action: onOpenMap) {
+                            HStack {
+                                labeled("導航 / 地圖",
+                                        "開啟互動地圖、位置與步行導航")
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .foregroundStyle(WalkingTheme.muted)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        Toggle(isOn: Binding(
+                            get: { engine.radarMapEnabled },
+                            set: { engine.radarMapEnabled = $0 })) {
+                            labeled("雷達地圖（Apple 地圖）",
+                                    engine.mapStatusText)
+                        }
+                        .tint(WalkingTheme.action)
                     }
 
                     groupCard("步速") {

@@ -2403,6 +2403,8 @@ struct ContentView: View {
     @State private var diagnosticsDisclosureOpen = false
     /// v2.09 原生設定 sheet（取代 WebUI settings）。
     @State private var walkingSettingsOpen = false
+    @State private var pendingMapOpen = false
+    @State private var mapScreenOpen = false
     /// 版本晶片本體（IPA 版號＋實際載入 UI seq）。IPA 版號讀
     /// CI 注入 Info.plist，缺失顯示 v不明不寫死。
     private var versionChipLabel: some View {
@@ -2462,6 +2464,7 @@ struct ContentView: View {
             .opacity(sceneCoverVisible ? 0 : 1)
             .accessibilityHidden(sceneCoverVisible)
             .allowsHitTesting(!sceneCoverVisible)
+            .accessibilityValue(showPiPRunningPill ? pipPillText : "")
             if engine.metalRadarEnabled, engine.metalRadarFailed {
                 // 保留 MetalRadarView 符號，失敗時不蓋住 Canvas。
                 MetalRadarView(engine: engine)
@@ -2474,13 +2477,16 @@ struct ContentView: View {
             // 或導航膠囊（箭頭/距轉彎/指令/剩餘/結束一鍵）。
             // 不遮頂部警告橫幅與底部停止鈕；備援/遮罩時
             // 不顯示（下層已蓋，導航語音仍受警告優先閘）。
+            // v2.11：主導航入口改在設定。導航進行中才留膠囊，
+            // 不放右下「導航」pill，避免蓋住停止鈕。
             if !webUILoadFailed, !sceneCoverVisible,
                !engine.webSettingsOpen,
-               scenePhase == .active {
+               scenePhase == .active,
+               engine.navigation.isActive {
                 NavigationOverlayView(
                     manager: engine.navigation,
                     sheetStopVisible: showSheetStopPill,
-                    onOpenSearch: { navSheetOpen = true })
+                    onOpenSearch: { openMapFromSettings() })
             }
             if showSheetStopPill {
                 sheetStopPill
@@ -2501,9 +2507,8 @@ struct ContentView: View {
                !sceneCoverVisible, !webUILoadFailed {
                 topVersionCapsule
             }
-            if showPiPRunningPill {
-                pipRunningPill
-            }
+            // v2.11：PiP 開關改在設定，主畫面不再放 PiP pill。
+            // 武裝仍靠下方 anchor chip，不從畫面移除。
             // PiP anchor chip 保留在階層最上層：武裝/浮起中
             // source view 不可被移除（系統以此判定可浮起與
             // 還原目標）；sheet/遮罩/備援開啟時只降 alpha +
@@ -2554,11 +2559,31 @@ struct ContentView: View {
         }
         .sheet(isPresented: $walkingSettingsOpen, onDismiss: {
             engine.webSettingsOpen = false
+            if pendingMapOpen {
+                pendingMapOpen = false
+                mapScreenOpen = true
+            }
         }) {
             WalkingSettingsSheet(
                 engine: engine,
                 isPresented: $walkingSettingsOpen,
-                versionText: AppVersionDisplay.ipaVersionText)
+                versionText: AppVersionDisplay.ipaVersionText,
+                onOpenMap: {
+                    pendingMapOpen = true
+                    walkingSettingsOpen = false
+                })
+        }
+        .fullScreenCover(isPresented: $mapScreenOpen, onDismiss: {
+            engine.navigation.endSearchSession()
+        }) {
+            WalkingMapScreen(
+                manager: engine.navigation,
+                engine: engine,
+                onClose: { mapScreenOpen = false },
+                onEmergencyStop: {
+                    engine.stop()
+                    mapScreenOpen = false
+                })
         }
         .sheet(isPresented: $diagSheetOpen) {
             // 既有診斷面板（死因/ready/ack/log/複製/分享）
@@ -3968,6 +3993,12 @@ struct ContentView: View {
                 }
             }
         }
+    }
+
+    private func openMapFromSettings() {
+        pendingMapOpen = true
+        walkingSettingsOpen = false
+        engine.webSettingsOpen = false
     }
 
     /// 走路 HUD 啟動/停止：與備援鈕共用成對閘門與防連按。

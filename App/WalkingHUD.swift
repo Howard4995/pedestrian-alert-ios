@@ -15,21 +15,41 @@ struct WalkingHUDView: View {
     @State private var lastDanger = false
     @Namespace private var heroSpace
 
+    @State private var popoutOpen = false
+    @State private var stopPressed = false
+    @State private var holdArmed = false
+    @State private var dragChoice: PopoutChoice?
+    @State private var pressStartedAt: Date?
+    @State private var holdWork: DispatchWorkItem?
+    @State private var soundFrame: CGRect = .zero
+    @State private var settingsFrame: CGRect = .zero
+
+    private enum PopoutChoice { case sound, settings }
+
     private var hero: WalkingHeroModel {
         WalkingHeroModel.make(engine: engine, stale: stale)
     }
 
+    private var running: Bool { engine.isRunning }
+
     var body: some View {
-        VStack(spacing: 12) {
-            heroCard
-            WalkingRadarCanvas(engine: engine, stale: stale)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            actionDock
+        ZStack {
+            WalkingTheme.canvas.ignoresSafeArea()
+            radarBackdrop
+            VStack(spacing: 12) {
+                heroCard
+                WalkingRadarCanvas(engine: engine, stale: stale)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .opacity(running ? 1 : 1)
+                actionDock
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, running ? 8 : 44)
+            .padding(.bottom, 10)
         }
-        .padding(.horizontal, 16)
-        .padding(.top, engine.isRunning ? 8 : 44)
-        .padding(.bottom, 10)
-        .background(WalkingTheme.canvas.ignoresSafeArea())
+        .animation(ExpressiveMotion.resolved(
+            ExpressiveMotion.effects, reduceMotion: reduceMotion),
+                   value: running)
         .onChange(of: engine.state.level) { _, level in
             let danger = engine.isRunning && level == .danger
             if danger && !lastDanger {
@@ -37,36 +57,58 @@ struct WalkingHUDView: View {
             }
             lastDanger = danger
         }
+        .onChange(of: engine.isRunning) { _, isRunning in
+            if !isRunning { collapsePopout() }
+        }
         .sensoryFeedback(.impact(weight: .medium),
                          trigger: engine.isRunning)
         .sensoryFeedback(.selection, trigger: engine.soundOn)
     }
 
+    /// 開始後把雷達同色深底擴到全螢幕；停止後收回圓角卡片。
+    private var radarBackdrop: some View {
+        GeometryReader { geo in
+            let expanded = running
+            RoundedRectangle(cornerRadius: expanded ? 0 : 24,
+                             style: .continuous)
+                .fill(WalkingTheme.obsidian)
+                .frame(
+                    width: expanded ? geo.size.width : max(0, geo.size.width - 32),
+                    height: expanded ? geo.size.height : max(180, geo.size.height * 0.52))
+                .position(
+                    x: geo.size.width / 2,
+                    y: expanded ? geo.size.height / 2 : geo.size.height * 0.46)
+                .animation(ExpressiveMotion.resolved(
+                    ExpressiveMotion.effects, reduceMotion: reduceMotion),
+                           value: expanded)
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+    }
+
     private var heroCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let dark = running
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline) {
                 ExpressivePulseIndicator(
-                    color: hero.accent,
+                    color: dark ? Color.white : hero.accent,
                     active: engine.isRunning && hero.kind != .paused)
                 Text(hero.cue)
                     .font(.walking(15, weight: .semibold))
-                    .foregroundStyle(hero.accent)
+                    .foregroundStyle(dark ? Color.white : hero.accent)
                     .contentTransition(.opacity)
-                    .id(hero.cue)
-                    .transition(.asymmetric(
-                        insertion: .opacity.combined(with: .move(edge: .top)),
-                        removal: .opacity.combined(with: .move(edge: .bottom))))
                 Spacer(minLength: 8)
                 Text(versionText)
                     .font(.walking(12, weight: .semibold))
                     .monospacedDigit()
-                    .foregroundStyle(WalkingTheme.muted)
-                    .opacity(engine.isRunning ? 1 : 0)
+                    .foregroundStyle(dark ? Color.white.opacity(0.7)
+                                     : WalkingTheme.muted)
+                    .opacity(running ? 1 : 0)
             }
             HStack(alignment: .center, spacing: 12) {
                 Image(systemName: "location.north.fill")
                     .font(.walking(22, weight: .semibold))
-                    .foregroundStyle(hero.accent)
+                    .foregroundStyle(dark ? Color.white : hero.accent)
                     .rotationEffect(.degrees(hero.bearing))
                     .animation(ExpressiveMotion.resolved(
                         ExpressiveMotion.spatial,
@@ -76,22 +118,19 @@ struct WalkingHUDView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(hero.obstacle)
                         .font(.walking(20, weight: .semibold))
-                        .foregroundStyle(WalkingTheme.ink)
+                        .foregroundStyle(dark ? Color.white : WalkingTheme.ink)
                         .lineLimit(1)
-                        .contentTransition(.opacity)
                     if let value = hero.distanceValue {
                         Text(String(format: "%.1f 公尺", value))
                             .font(.walking(34, weight: .semibold))
                             .monospacedDigit()
-                            .foregroundStyle(hero.accent)
-                            .contentTransition(
-                                .numericText(countsDown: true))
+                            .foregroundStyle(dark ? Color.white : hero.accent)
+                            .contentTransition(.numericText(countsDown: true))
                     } else {
                         Text(hero.distanceText)
                             .font(.walking(28, weight: .semibold))
                             .monospacedDigit()
-                            .foregroundStyle(hero.accent)
-                            .contentTransition(.opacity)
+                            .foregroundStyle(dark ? Color.white : hero.accent)
                     }
                 }
                 Spacer(minLength: 0)
@@ -100,12 +139,12 @@ struct WalkingHUDView: View {
         .padding(.horizontal, 18)
         .padding(.vertical, 16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(hero.cardFill)
-        .clipShape(RoundedRectangle(cornerRadius: hero.corner,
-                                    style: .continuous))
+        .background(dark ? Color.white.opacity(0.12) : hero.cardFill)
+        .clipShape(RoundedRectangle(cornerRadius: hero.corner, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: hero.corner, style: .continuous)
-                .strokeBorder(WalkingTheme.hairline, lineWidth: 1)
+                .strokeBorder(dark ? Color.white.opacity(0.18) : WalkingTheme.hairline,
+                              lineWidth: 1)
         }
         .animation(ExpressiveMotion.resolved(
             ExpressiveMotion.hero, reduceMotion: reduceMotion),
@@ -116,71 +155,199 @@ struct WalkingHUDView: View {
 
     private var actionDock: some View {
         VStack(spacing: 10) {
-            Button(action: onStartStop) {
-                HStack(spacing: 8) {
-                    Image(systemName: engine.isRunning
-                          ? "stop.fill" : "camera.fill")
-                        .contentTransition(.symbolEffect(.replace))
-                    Text(engine.isRunning ? "停止" : "啟動鏡頭")
-                        .contentTransition(.opacity)
-                }
+            if running && popoutOpen {
+                popoutRow
+                    .transition(.opacity.combined(with: .scale(scale: 0.86)))
             }
-            .buttonStyle(Lifted3DButtonStyle(
-                fill: engine.isRunning
-                    ? WalkingTheme.dangerFill : WalkingTheme.action,
-                minHeight: 54,
-                haptic: engine.isRunning ? .stop : .start))
-            .accessibilityLabel(engine.isRunning
-                                ? "停止偵測" : "啟動鏡頭開始偵測")
-
-            HStack(spacing: 10) {
-                Button(action: onToggleSound) {
+            if running {
+                stopControl
+            } else {
+                Button(action: onStartStop) {
                     HStack(spacing: 8) {
-                        Image(systemName: engine.soundOn
-                              ? "speaker.wave.2.fill"
-                              : "speaker.slash.fill")
-                            .contentTransition(.symbolEffect(.replace))
-                            .symbolEffect(.bounce, value: engine.soundOn)
-                        Text("聲音")
+                        Image(systemName: "camera.fill")
+                        Text("開始")
                     }
-                    .font(.walking(16, weight: .semibold))
-                    .foregroundStyle(WalkingTheme.ink)
-                    .frame(maxWidth: .infinity, minHeight: 48)
                 }
                 .buttonStyle(Lifted3DButtonStyle(
-                    fill: WalkingTheme.card,
-                    foreground: WalkingTheme.ink,
-                    minHeight: 48,
-                    hairline: true,
-                    haptic: .sound))
-                .accessibilityLabel(engine.soundOn
-                                    ? "停用警告聲音" : "啟用警告聲音")
+                    fill: WalkingTheme.action,
+                    minHeight: 54,
+                    haptic: .start))
+                .accessibilityLabel("啟動鏡頭開始偵測")
 
-                Button(action: onOpenSettings) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "gearshape.fill")
-                            .rotationEffect(.degrees(
-                                engine.webSettingsOpen ? 60 : 0))
-                        Text("設定")
-                    }
-                    .font(.walking(16, weight: .semibold))
-                    .foregroundStyle(WalkingTheme.ink)
-                    .frame(maxWidth: .infinity, minHeight: 48)
+                HStack(spacing: 10) {
+                    soundPill
+                    settingsPill
                 }
-                .buttonStyle(Lifted3DButtonStyle(
-                    fill: WalkingTheme.card,
-                    foreground: WalkingTheme.ink,
-                    minHeight: 48,
-                    hairline: true,
-                    haptic: .settings))
-                .accessibilityLabel("開啟設定")
+                .transition(.opacity.combined(with: .scale(scale: 0.92)))
             }
         }
         .animation(ExpressiveMotion.resolved(
-            ExpressiveMotion.press, reduceMotion: reduceMotion),
-                   value: engine.isRunning)
+            ExpressiveMotion.spatial, reduceMotion: reduceMotion),
+                   value: running)
         .animation(ExpressiveMotion.resolved(
-            ExpressiveMotion.effects, reduceMotion: reduceMotion),
-                   value: engine.soundOn)
+            ExpressiveMotion.lift, reduceMotion: reduceMotion),
+                   value: popoutOpen)
+    }
+
+    private var popoutRow: some View {
+        HStack(spacing: 10) {
+            soundPill
+                .background(frameReader { soundFrame = $0 })
+                .scaleEffect(dragChoice == .sound ? 1.06 : 1)
+            settingsPill
+                .background(frameReader { settingsFrame = $0 })
+                .scaleEffect(dragChoice == .settings ? 1.06 : 1)
+        }
+    }
+
+    private var soundPill: some View {
+        Button(action: {
+            onToggleSound()
+            if running { collapsePopout() }
+        }) {
+            HStack(spacing: 8) {
+                Image(systemName: engine.soundOn
+                      ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                Text("聲音")
+            }
+            .font(.walking(16, weight: .semibold))
+            .foregroundStyle(WalkingTheme.ink)
+            .frame(maxWidth: .infinity, minHeight: 48)
+        }
+        .buttonStyle(Lifted3DButtonStyle(
+            fill: WalkingTheme.card,
+            foreground: WalkingTheme.ink,
+            minHeight: 48,
+            hairline: true,
+            haptic: .sound))
+        .accessibilityLabel(engine.soundOn ? "停用警告聲音" : "啟用警告聲音")
+    }
+
+    private var settingsPill: some View {
+        Button(action: {
+            onOpenSettings()
+            if running { collapsePopout() }
+        }) {
+            HStack(spacing: 8) {
+                Image(systemName: "gearshape.fill")
+                Text("設定")
+            }
+            .font(.walking(16, weight: .semibold))
+            .foregroundStyle(WalkingTheme.ink)
+            .frame(maxWidth: .infinity, minHeight: 48)
+        }
+        .buttonStyle(Lifted3DButtonStyle(
+            fill: WalkingTheme.card,
+            foreground: WalkingTheme.ink,
+            minHeight: 48,
+            hairline: true,
+            haptic: .settings))
+        .accessibilityLabel("開啟設定")
+    }
+
+    private var stopControl: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "stop.fill")
+            Text("停止")
+        }
+        .font(.walking(17, weight: .semibold))
+        .foregroundStyle(.white)
+        .frame(maxWidth: .infinity, minHeight: 54)
+        .background(WalkingTheme.dangerFill)
+        .clipShape(Capsule())
+        .scaleEffect(stopPressed ? 1.035 : 1)
+        .offset(y: stopPressed ? -4.5 : 0)
+        .rotation3DEffect(.degrees(stopPressed ? 4 : 0),
+                          axis: (x: 1, y: 0, z: 0),
+                          perspective: 0.55)
+        .shadow(color: Color.black.opacity(stopPressed ? 0.28 : 0.12),
+                radius: stopPressed ? 16 : 6,
+                y: stopPressed ? 10 : 3)
+        .animation(ExpressiveMotion.lift, value: stopPressed)
+        .contentShape(Capsule())
+        .gesture(stopGesture)
+        .accessibilityLabel("停止偵測")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { onStartStop() }
+    }
+
+    private var stopGesture: some Gesture {
+        DragGesture(minimumDistance: 0, coordinateSpace: .global)
+            .onChanged { value in
+                if pressStartedAt == nil {
+                    pressStartedAt = Date()
+                    stopPressed = true
+                    HapticFeedbackManager.shared.touchDown(.stop)
+                    let work = DispatchWorkItem {
+                        guard engine.isRunning else { return }
+                        holdArmed = true
+                        popoutOpen = true
+                        HapticFeedbackManager.shared.release(.stop)
+                    }
+                    holdWork = work
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + 0.28, execute: work)
+                }
+                if popoutOpen {
+                    let next = hitChoice(value.location)
+                    if next != dragChoice {
+                        dragChoice = next
+                        if next != nil {
+                            HapticFeedbackManager.shared.touchDown(.generic)
+                        }
+                    }
+                }
+            }
+            .onEnded { value in
+                holdWork?.cancel()
+                holdWork = nil
+                stopPressed = false
+                let started = pressStartedAt ?? Date()
+                pressStartedAt = nil
+                let elapsed = Date().timeIntervalSince(started)
+                let choice = hitChoice(value.location) ?? dragChoice
+                dragChoice = nil
+                if popoutOpen, let choice {
+                    if choice == .sound { onToggleSound() }
+                    else { onOpenSettings() }
+                    collapsePopout()
+                    return
+                }
+                if holdArmed || elapsed >= 0.28 {
+                    holdArmed = false
+                    popoutOpen = true
+                    return
+                }
+                if popoutOpen {
+                    collapsePopout()
+                    return
+                }
+                HapticFeedbackManager.shared.release(.stop)
+                onStartStop()
+            }
+    }
+
+    private func hitChoice(_ point: CGPoint) -> PopoutChoice? {
+        if soundFrame.insetBy(dx: -8, dy: -8).contains(point) { return .sound }
+        if settingsFrame.insetBy(dx: -8, dy: -8).contains(point) {
+            return .settings
+        }
+        return nil
+    }
+
+    private func collapsePopout() {
+        popoutOpen = false
+        holdArmed = false
+        dragChoice = nil
+    }
+
+    private func frameReader(_ assign: @escaping (CGRect) -> Void) -> some View {
+        GeometryReader { geo in
+            Color.clear
+                .onAppear { assign(geo.frame(in: .global)) }
+                .onChange(of: geo.frame(in: .global)) { _, frame in
+                    assign(frame)
+                }
+        }
     }
 }

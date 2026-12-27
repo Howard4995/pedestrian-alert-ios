@@ -44,6 +44,9 @@ final class NavigationManager: NSObject, ObservableObject,
     @Published private(set) var remainingTimeSec: Double?
     @Published private(set) var statusText = ""
     @Published private(set) var rerouting = false
+    /// 顯示用路線點（記憶體 only，結束導航即清）。地圖畫面讀這份，
+    /// 不另存座標。
+    @Published private(set) var displayRoute: [CLLocationCoordinate2D] = []
     /// 定位授權/精度狀態（sheet 橫幅用）：授權變更即
     /// 回流，不再停在舊文案讓人以為 GPS 沒調用。
     @Published private(set) var gpsStatusText = ""
@@ -537,6 +540,7 @@ final class NavigationManager: NSObject, ObservableObject,
             steps[steps.count - 1].cumEnd = total
         }
         routePoints = points
+        displayRoute = points
         routeCum = cum
         routeSteps = steps
         routeTotalM = total
@@ -633,6 +637,7 @@ final class NavigationManager: NSObject, ObservableObject,
 
     private func clearRoute() {
         routePoints = []
+        displayRoute = []
         routeCum = []
         routeSteps = []
         routeTotalM = 0
