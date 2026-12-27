@@ -2479,15 +2479,8 @@ struct ContentView: View {
             // 不顯示（下層已蓋，導航語音仍受警告優先閘）。
             // v2.11：主導航入口改在設定。導航進行中才留膠囊，
             // 不放右下「導航」pill，避免蓋住停止鈕。
-            if !webUILoadFailed, !sceneCoverVisible,
-               !engine.webSettingsOpen,
-               scenePhase == .active,
-               engine.navigation.isActive {
-                NavigationOverlayView(
-                    manager: engine.navigation,
-                    sheetStopVisible: showSheetStopPill,
-                    onOpenSearch: { openMapFromSettings() })
-            }
+            // v2.12：白色導航卡不再蓋在走路畫面上。路線改畫在雷達裡。
+            // NavigationOverlayView 仍保留給既有導航契約。
             if showSheetStopPill {
                 sheetStopPill
             }
@@ -2502,11 +2495,11 @@ struct ContentView: View {
             // 靠右顯示。遮罩／備援改由該畫面頂列自己排版本，
             // 避免與「偵測已暫停」標題重疊。設定 sheet 開啟
             // 時隱藏。不攔觸控。
-            if !engine.isRunning, !engine.webSettingsOpen,
-               !pipSheetOpen, !diagSheetOpen, !walkingSettingsOpen,
-               !sceneCoverVisible, !webUILoadFailed {
-                topVersionCapsule
-            }
+            // v2.12：主畫面不再顯示版本膠囊。
+            topVersionCapsule
+                .opacity(0)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
             // v2.11：PiP 開關改在設定，主畫面不再放 PiP pill。
             // 武裝仍靠下方 anchor chip，不從畫面移除。
             // PiP anchor chip 保留在階層最上層：武裝/浮起中
@@ -2561,7 +2554,10 @@ struct ContentView: View {
             engine.webSettingsOpen = false
             if pendingMapOpen {
                 pendingMapOpen = false
-                mapScreenOpen = true
+                // sheet 關閉當下同步 present 會被系統丟掉。
+                DispatchQueue.main.async {
+                    mapScreenOpen = true
+                }
             }
         }) {
             WalkingSettingsSheet(
@@ -2611,7 +2607,7 @@ struct ContentView: View {
             .background(PedNativeTheme.canvas)
             .presentationDetents([.medium, .large])
         }
-        .preferredColorScheme(.light)
+        .preferredColorScheme(engine.isRunning ? .dark : .light)
         .tint(PedNativeTheme.iris)
         .onAppear {
             engine.prepare()
@@ -3781,7 +3777,7 @@ struct ContentView: View {
                            ?? engine.pipAnchorView),
                     // 壓制時清空文字只留 anchor 本體，避免
                     // 半透明文字與遮罩/備援文字重疊判讀。
-                    chipText: pipChipSuppressed ? "" : pipChipText,
+                    chipText: "",
                     // 非關閉保留期取消 controller 收尾隱藏
                     // （failed/dismissed 資訊 chip 與下次武裝
                     // 須看得見）；保留期不取消，收尾完成
@@ -3818,9 +3814,9 @@ struct ContentView: View {
         // 小高度改 12 與 WebUI 頂部預留同步），左上不蓋右上
         // 預覽、不蓋底部停止鈕。
         .padding(.top, 12)
-        .opacity(pipChipSuppressed ? 0.18 : 0.92)
+        .opacity(0.02)
         .allowsHitTesting(false)
-        .accessibilityHidden(pipChipSuppressed)
+        .accessibilityHidden(true)
         // anchor 重試耗盡不卡死：引擎 anchorNotReady 有限
         // 重試（約 6 秒）耗盡後 phase 停 idle、onAppear
         // 不重發、phase 不再變化，無人再補武裝。chip 在

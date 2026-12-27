@@ -38,7 +38,9 @@ struct WalkingHUDView: View {
             radarBackdrop
             VStack(spacing: 12) {
                 heroCard
-                WalkingRadarCanvas(engine: engine, stale: stale)
+                WalkingRadarCanvas(engine: engine,
+                                   navigation: engine.navigation,
+                                   stale: stale)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .opacity(running ? 1 : 1)
                 actionDock
@@ -98,12 +100,6 @@ struct WalkingHUDView: View {
                     .foregroundStyle(dark ? Color.white : hero.accent)
                     .contentTransition(.opacity)
                 Spacer(minLength: 8)
-                Text(versionText)
-                    .font(.walking(12, weight: .semibold))
-                    .monospacedDigit()
-                    .foregroundStyle(dark ? Color.white.opacity(0.7)
-                                     : WalkingTheme.muted)
-                    .opacity(running ? 1 : 0)
             }
             HStack(alignment: .center, spacing: 12) {
                 Image(systemName: "location.north.fill")
@@ -286,7 +282,7 @@ struct WalkingHUDView: View {
                     }
                     holdWork = work
                     DispatchQueue.main.asyncAfter(
-                        deadline: .now() + 0.28, execute: work)
+                        deadline: .now() + 0.22, execute: work)
                 }
                 if popoutOpen {
                     let next = hitChoice(value.location)
@@ -307,18 +303,14 @@ struct WalkingHUDView: View {
                 let elapsed = Date().timeIntervalSince(started)
                 let choice = hitChoice(value.location) ?? dragChoice
                 dragChoice = nil
+                // 放開手指就收起。只有還按著時才顯示兩個按鈕。
                 if popoutOpen, let choice {
                     if choice == .sound { onToggleSound() }
                     else { onOpenSettings() }
                     collapsePopout()
                     return
                 }
-                if holdArmed || elapsed >= 0.28 {
-                    holdArmed = false
-                    popoutOpen = true
-                    return
-                }
-                if popoutOpen {
+                if popoutOpen || holdArmed || elapsed >= 0.22 {
                     collapsePopout()
                     return
                 }

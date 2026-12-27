@@ -97,6 +97,14 @@ struct WalkingSettingsSheet: View {
                                     engine.mapStatusText)
                         }
                         .tint(WalkingTheme.action)
+                        if engine.navigation.isActive {
+                            Button("停止導航") {
+                                engine.navigation.endNavigation()
+                            }
+                            .font(.walking(16, weight: .semibold))
+                            .foregroundStyle(WalkingTheme.danger)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        }
                     }
 
                     groupCard("步速") {

@@ -16,6 +16,7 @@ struct WalkingRadarMark: Identifiable, Equatable {
 @MainActor
 struct WalkingRadarCanvas: View {
     @ObservedObject var engine: WarningEngine
+    @ObservedObject var navigation: NavigationManager
     var stale: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -27,6 +28,10 @@ struct WalkingRadarCanvas: View {
         // Canvas 閉包是 nonisolated，只能讀這份值型快照。
         let snapshot = RadarV208Snapshot(engine: engine)
         let drawnMarks = marks
+        let route = navigation.displayRoute
+        let userLat = navigation.userLatitude
+        let userLon = navigation.userLongitude
+        let heading = navigation.userHeadingDeg
         TimelineView(.animation(minimumInterval: reduceMotion
                                 ? 1.0 / 20.0 : 1.0 / 120.0,
                                 paused: false)) { timeline in
@@ -34,6 +39,10 @@ struct WalkingRadarCanvas: View {
                 RadarV208.draw(context: context, size: size,
                                snapshot: snapshot, stale: stale,
                                marks: drawnMarks)
+                RadarRouteOverlay.draw(
+                    context: context, size: size,
+                    route: route, userLat: userLat,
+                    userLon: userLon, headingDeg: heading)
             }
             .onChange(of: timeline.date) { _, now in
                 tick(now: now)

@@ -47,6 +47,10 @@ final class NavigationManager: NSObject, ObservableObject,
     /// 顯示用路線點（記憶體 only，結束導航即清）。地圖畫面讀這份，
     /// 不另存座標。
     @Published private(set) var displayRoute: [CLLocationCoordinate2D] = []
+    /// 雷達路線投影用的最新定位與朝向。只留記憶體。
+    @Published private(set) var userLatitude: Double?
+    @Published private(set) var userLongitude: Double?
+    @Published private(set) var userHeadingDeg: Double = 0
     /// 定位授權/精度狀態（sheet 橫幅用）：授權變更即
     /// 回流，不再停在舊文案讓人以為 GPS 沒調用。
     @Published private(set) var gpsStatusText = ""
@@ -675,6 +679,11 @@ final class NavigationManager: NSObject, ObservableObject,
     private func handleFix(_ loc: CLLocation) {
         guard sessionActive else { return }
         latestFix = loc
+        userLatitude = loc.coordinate.latitude
+        userLongitude = loc.coordinate.longitude
+        if loc.course >= 0 {
+            userHeadingDeg = loc.course
+        }
         if !gpsStatusText.isEmpty || pendingRouteGen != nil {
             refreshGPSStatus()
         }
