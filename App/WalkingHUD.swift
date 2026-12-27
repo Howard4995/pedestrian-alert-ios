@@ -32,6 +32,18 @@ struct WalkingHUDView: View {
 
     private var running: Bool { engine.isRunning }
 
+    /// 導航中只在狀態卡放一行抵達時間，不另加轉彎卡或底部摘要。
+    private var navigationETA: String? {
+        guard engine.navigation.isNavigating,
+              let sec = engine.navigation.remainingTimeSec,
+              sec.isFinite, sec >= 0 else { return nil }
+        let arrival = Date().addingTimeInterval(sec)
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_TW")
+        formatter.dateFormat = "H:mm"
+        return "抵達 \(formatter.string(from: arrival))"
+    }
+
     var body: some View {
         ZStack {
             WalkingTheme.canvas.ignoresSafeArea()
@@ -100,6 +112,14 @@ struct WalkingHUDView: View {
                     .foregroundStyle(dark ? Color.white : hero.accent)
                     .contentTransition(.opacity)
                 Spacer(minLength: 8)
+                if let eta = navigationETA {
+                    Text(eta)
+                        .font(.walking(13, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(dark ? Color.white.opacity(0.86)
+                                         : WalkingTheme.action)
+                        .contentTransition(.numericText(countsDown: true))
+                }
             }
             HStack(alignment: .center, spacing: 12) {
                 Image(systemName: "location.north.fill")
