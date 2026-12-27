@@ -84,6 +84,9 @@ final class HotUpdateSession: ObservableObject {
     private var confirmedVersion: String?
     private var requestedUIVersion: String?
     private var requestedUIKnown = false
+    /// v2.09：走路主畫面是原生 SwiftUI HUD，不再等 WKWebView
+    /// bridge ready。參數包/內建介面以 HUD 掛載為正向證明。
+    private var nativeHUDReady = false
     private var splitSuspected = false
     private var pendingSyncToBundled = false
     private var pendingDiscard:
@@ -234,6 +237,14 @@ final class HotUpdateSession: ObservableObject {
     /// 目前介面成對版號（nil = bundled）：bridge ready 實際
     /// 回報優先，其次 requested 預測；兩者皆無回 known=false。
     private func uiPairVersion() -> (known: Bool, version: String?) {
+        if nativeHUDReady {
+            if let bridgeReadySource {
+                return (true, bridgeReadySource == .hotUpdate
+                    ? bridgeReadyVersion : nil)
+            }
+            if requestedUIKnown { return (true, requestedUIVersion) }
+            return (true, nil)
+        }
         if let bridgeReadySource {
             return (true, bridgeReadySource == .hotUpdate
                 ? bridgeReadyVersion : nil)
@@ -267,11 +278,33 @@ final class HotUpdateSession: ObservableObject {
     /// confirmAwaiting 另行把關）。無 ready/別版一律 false，
     /// 不以未失敗/已恢復推論就緒。
     private func hasReadyProof(version: String) -> Bool {
+        if nativeHUDReady {
+            // 原生 HUD 不載入熱更新 HTML；參數同版由
+            // confirmAwaiting 把關。UI 包的顯示層已改為殼內
+            // SwiftUI，HUD 掛載即視為介面就緒。
+            return true
+        }
         if bridgeReadySource == .hotUpdate {
             return bridgeReadyVersion == version
         }
         return bridgeReadySource == .bundled
             && activePackIsParamOnly(version: version)
+    }
+
+    /// 原生走路 HUD 已掛上畫面：標記介面就緒，不再建立
+    /// WKWebView，避免啟動閃白與熱更新快取劫持主畫面。
+    func noteNativeWalkingHUDReady(engine: WarningEngine) {
+        nativeHUDReady = true
+        loadFailed = false
+        failureStreak = 0
+        cancelBundledAutoReload(resetAttempts: true)
+        let predicted = predictedUIVersion(state: HotUpdater.readState())
+        let marker = bundledMarkerVersion ?? "native"
+        noteLoadedVersion(
+            engine: engine,
+            version: predicted ?? marker,
+            source: predicted == nil ? .bundled : .hotUpdate,
+            token: reloadToken)
     }
 
     /// 版本身分常駐文案（原生狀態條）：殼版(build)·內建
@@ -2268,7 +2301,7 @@ private struct PedPressButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .scaleEffect(configuration.isPressed ? 0.95 : 1)
-            .animation(.spring(response: 0.36, dampingFraction: 0.78),
+            .animation(ExpressiveMotion.press,
                        value: configuration.isPressed)
     }
 }
@@ -2368,6 +2401,8 @@ struct ContentView: View {
     @State private var pipInfoDisclosureOpen = false
     @State private var moreSettingsDisclosureOpen = false
     @State private var diagnosticsDisclosureOpen = false
+    /// v2.09 原生設定 sheet（取代 WebUI settings）。
+    @State private var walkingSettingsOpen = false
     /// 版本晶片本體（IPA 版號＋實際載入 UI seq）。IPA 版號讀
     /// CI 注入 Info.plist，缺失顯示 v不明不寫死。
     private var versionChipLabel: some View {
@@ -2410,57 +2445,32 @@ struct ContentView: View {
     /// 本檔不另存 @State 副本，避免雙份/重建遺失。
     var body: some View {
         ZStack {
-            // WebView 透明，底色在此（Native 暖白氛圍底，
-            // 與 WebUI --canvas 同色系，載入不閃色）
             PedNativeAtmosphere()
-            // Metal 雷達層在 WebView 之下（WebUI 雷達區透明、
-            // 標籤 overlay 在上）；失敗/關閉即移除回 WebGL。
-            // 不攔觸控，背景不繪，PiP 不受影響。
-            if engine.metalRadarEnabled, !engine.metalRadarFailed {
+            // v2.09：主畫面是純 SwiftUI HUD，啟動不再經過
+            // WKWebView。MetalRadarView 仍保留型別供診斷開關
+            // 與舊契約，走路舞台改由 WalkingRadarCanvas 繪製。
+            WalkingHUDView(
+                engine: engine,
+                stale: stateStale,
+                versionText: AppVersionDisplay.ipaVersionText,
+                onStartStop: { handleWalkingStartStop() },
+                onToggleSound: { handleWalkingSoundToggle() },
+                onOpenSettings: {
+                    WalkingHaptics.settings()
+                    walkingSettingsOpen = true
+                    engine.webSettingsOpen = true
+                })
+            .opacity(sceneCoverVisible ? 0 : 1)
+            .accessibilityHidden(sceneCoverVisible)
+            .allowsHitTesting(!sceneCoverVisible)
+            if engine.metalRadarEnabled, engine.metalRadarFailed {
+                // 保留 MetalRadarView 符號，失敗時不蓋住 Canvas。
                 MetalRadarView(engine: engine)
-                    .ignoresSafeArea(.container, edges: .top)
+                    .frame(width: 0, height: 0)
+                    .hidden()
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             }
-            WebUIView(engine: engine,
-                      retryToken: hot.reloadToken,
-                      // JS start 與原生啟動共用成對閘門：
-                      // 介面/參數不一致時擋下不進偵測。
-                      startGate: {
-                          MainActor.assumeIsolated {
-                              hot.canStartDetection(engine: engine)
-                          }
-                      },
-                      // loadFailed/ready 回報綁 reloadToken：
-                      // 舊 WebView 實例遲到回報不寫新實例狀態。
-                      onLoadFailedChange: { failed, token in
-                          MainActor.assumeIsolated {
-                              guard token == hot.reloadToken
-                              else { return }
-                              webUILoadFailed = failed
-                          }
-                      },
-                      onLoadedVersionChange: { version, source, token in
-                          MainActor.assumeIsolated {
-                              hot.noteLoadedVersion(
-                                  engine: engine, version: version,
-                                  source: source, token: token)
-                          }
-                      })
-                // reloadToken 變化即重建 WebView（session 只在
-                // 介面版號真的要換/discard/手動重載時遞增，
-                // 同版重套不重建洗 JS 狀態；dismantle detach
-                // 舊 coordinator）。
-                .id(hot.reloadToken)
-                // 頂部 safe area 由 WebUI CSS env(safe-area-inset-top)
-                // 處理（viewport-fit=cover）；底部只尊重 safe area
-                // 與下方狀態條 safeAreaInset：狀態條入流佔位、不再
-                // 疊在 WebView 上，BEV 近區/ego 永遠不被它蓋住
-                // （顯示時 BEV 依條高縮小，canvas 比例自行適應）。
-                .ignoresSafeArea(.container, edges: .top)
-                // 備援/遮罩蓋住時，VoiceOver 不可再讀到下層可能過期
-                // 的網頁狀態（視覺遮住但輔助科技仍宣讀綠色同樣是假安全）。
-                .accessibilityHidden(webUILoadFailed || sceneCoverVisible)
             // 步行導航原生層：入口 pill（右下，控制列上方）
             // 或導航膠囊（箭頭/距轉彎/指令/剩餘/結束一鍵）。
             // 不遮頂部警告橫幅與底部停止鈕；備援/遮罩時
@@ -2488,7 +2498,7 @@ struct ContentView: View {
             // 避免與「偵測已暫停」標題重疊。設定 sheet 開啟
             // 時隱藏。不攔觸控。
             if !engine.isRunning, !engine.webSettingsOpen,
-               !pipSheetOpen, !diagSheetOpen,
+               !pipSheetOpen, !diagSheetOpen, !walkingSettingsOpen,
                !sceneCoverVisible, !webUILoadFailed {
                 topVersionCapsule
             }
@@ -2543,6 +2553,14 @@ struct ContentView: View {
                     navSheetOpen = false
                 })
         }
+        .sheet(isPresented: $walkingSettingsOpen, onDismiss: {
+            engine.webSettingsOpen = false
+        }) {
+            WalkingSettingsSheet(
+                engine: engine,
+                isPresented: $walkingSettingsOpen,
+                versionText: AppVersionDisplay.ipaVersionText)
+        }
         .sheet(isPresented: $diagSheetOpen) {
             // 既有診斷面板（死因/ready/ack/log/複製/分享）
             // 原樣呈現；只在未偵測時由狀態條開啟，sheet
@@ -2576,6 +2594,8 @@ struct ContentView: View {
             // 熱更新 once 消費/檢查在 session 內把關，
             // 重入與背景預熱不重跑（見 HotUpdateSession）。
             hot.onAppear(engine: engine, phase: scenePhase)
+            hot.noteNativeWalkingHUDReady(engine: engine)
+            webUILoadFailed = false
             if scenePhase != .active {
                 sceneCoverReason = "App 不在前景"
                 sceneCoverVisible = true
@@ -3079,34 +3099,8 @@ struct ContentView: View {
     /// sheet 開啟時一般不顯示（不蓋 sheet 內容/停止鈕），唯雙
     /// 通道關閉是關鍵降級、必須即時明示，例外顯示。
     private var showNativeStatusStrip: Bool {
-        // v1.85 Howard：黃色降級說明整塊刪掉不顯示
-        // （偵測中）。降級邏輯/聲音/震動與 hero
-        // 主標題不變；未偵測狀態條含 PiP/地圖/雲端
-        // 開關，保留。刪後控制列落到畫面最底部
-        // （黃色原區域），雷達向下擴張填滿。
-        if engine.isRunning { return false }
-        guard !webUILoadFailed, !sceneCoverVisible,
-              scenePhase == .active else { return false }
-        if engine.webSettingsOpen {
-            // 雙通道關閉、PiP 武裝失敗與狀態凍結皆關鍵降級，
-            // sheet 開啟時亦即時明示（不靜默、不假稱已開啟）。
-            return engine.isRunning
-                && (dualChannelOff || stateStale
-                    || (engine.pipEnabled
-                        && engine.pipPhase == .failed))
-        }
-        if !engine.isRunning { return true }
-        // 狀態凍結（watchdog 判定）狀態條強制顯示降級，
-        // 不讓殘留綠色畫面無限冒充保護中。
-        if stateStale { return true }
-        // 武裝失敗偵測中不可靜默：狀態條明示未能浮起。
-        if engine.pipEnabled, engine.pipPhase == .failed {
-            return true
-        }
-        return dualChannelOff
-            || degradedReasons.count > 3
-            || (engine.state.level == .clear && !degradedReasons.isEmpty)
-            || (!engine.state.gateReady && engine.state.level == .clear)
+        // v2.09 原生 HUD 已含狀態與設定入口，主畫面不疊狀態條。
+        false
     }
 
     private var nativeStatusText: String {
@@ -3896,7 +3890,7 @@ struct ContentView: View {
                         .frame(minHeight: 44, alignment: .leading)
                 }
                 .tint(PedNativeTheme.iris)
-                .animation(.spring(response: 0.36, dampingFraction: 0.78),
+                .animation(ExpressiveMotion.spatial,
                            value: degradeDisclosureOpen)
                 Divider().background(PedNativeTheme.hairline)
             }
@@ -3932,7 +3926,7 @@ struct ContentView: View {
                     .frame(minHeight: 44, alignment: .leading)
             }
             .tint(PedNativeTheme.iris)
-            .animation(.spring(response: 0.36, dampingFraction: 0.78),
+            .animation(ExpressiveMotion.spatial,
                        value: moreSettingsDisclosureOpen)
         }
         .foregroundStyle(PedNativeTheme.ink2)
@@ -3975,6 +3969,29 @@ struct ContentView: View {
                 }
             }
         }
+    }
+
+    /// 走路 HUD 啟動/停止：與備援鈕共用成對閘門與防連按。
+    private func handleWalkingStartStop() {
+        WalkingHaptics.startStop()
+        if engine.isRunning {
+            lastFallbackRunTapAt = Date()
+            coverAwaitingFreshSinceUptime = nil
+            engine.stop()
+        } else if Date().timeIntervalSince(lastFallbackRunTapAt) >= 0.5 {
+            lastFallbackRunTapAt = Date()
+            guard hot.canStartDetection(engine: engine) else { return }
+            engine.start()
+            syncIdleTimer()
+        }
+    }
+
+    private func handleWalkingSoundToggle() {
+        WalkingHaptics.toggle()
+        if engine.soundOn && !engine.vibrationOn {
+            return
+        }
+        engine.soundOn.toggle()
     }
 
     /// 啟動/停止主按鈕（備援與遮罩共用）：停止永遠不受防連按擋，

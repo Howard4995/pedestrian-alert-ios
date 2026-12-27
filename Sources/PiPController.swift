@@ -1425,6 +1425,8 @@ private final class PiPVideoCallViewController:
     /// 還沒被系統載入）。
     private var pendingText = "等待偵測"
     private var pendingLevel: PiPWarningLevel = .degraded
+    /// 保留進行中的膠囊彈簧，避免 animator 被釋放後動畫中斷。
+    private var bannerAnimator: UIViewPropertyAnimator?
 
     init(previewLayer: AVCaptureVideoPreviewLayer) {
         self.previewLayer = previewLayer
@@ -1613,13 +1615,21 @@ private final class PiPVideoCallViewController:
         }
         bannerLabel.attributedText = attributed
         bannerView.transform = CGAffineTransform(scaleX: 0.98, y: 0.98)
-        UIView.animate(withDuration: 0.28, delay: 0,
-                       usingSpringWithDamping: 0.82,
-                       initialSpringVelocity: 0.4,
-                       options: [.allowUserInteraction, .beginFromCurrentState]) {
+        // v2.09 Linear 高張力：stiffness 460 / damping 32，快攻、
+        // 指數減速、無橡皮回彈。
+        let spring = UISpringTimingParameters(
+            mass: 1, stiffness: 460, damping: 32,
+            initialVelocity: CGVector(dx: 1.1, dy: 1.1))
+        bannerAnimator?.stopAnimation(true)
+        let animator = UIViewPropertyAnimator(
+            duration: 0.28, timingParameters: spring)
+        animator.addAnimations {
             self.bannerView.transform = .identity
             self.bannerIconView.transform = .identity
         }
+        animator.isUserInteractionEnabled = true
+        bannerAnimator = animator
+        animator.startAnimation()
     }
 
     func applyRadar(_ state: PiPRadarState) {
