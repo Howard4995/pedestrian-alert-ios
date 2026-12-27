@@ -7,11 +7,9 @@
 <!-- 顯示層 only：無網路、無模型、無警告邏輯。
      狀態由原生 bridge 推送（PedestrianUI.render），按鈕事件回傳原生。
      CSP 鎖死遠端載入；熱更新包只能換 index.html/style.css/bridge.js 三檔。
-     版面結構（DESIGN.md Iris Keepsake）：珍珠底（style.css 以
-     tokens.css --ground 畫在 body/.wrap）→ hero 區塊
-     （最近障礙物摘要卡）→ banner 警告句 → 鳥瞰圖白卡片 →
-     浮動白膠囊操作列，啟動鈕為單一 iris；設定為白 sheet，
-     內含白清單卡片。
+     版面結構：珍珠底 → 最近障礙物摘要卡 → banner 警告句 →
+     鳥瞰圖 → 三個操作鈕（啟動、聲音、設定）。走路時先看
+     最近障礙和雷達，不另加標題列或說明標籤。
      ⚠ bridge 契約：bridge.js 會整串覆寫 #banner/#globalBanner/
      #bevWrap/#nearestCard/#btnStart/#btnMute 的 className，
      這幾個元素不要加裝飾 class（會被洗掉），樣式請用 ID 或
