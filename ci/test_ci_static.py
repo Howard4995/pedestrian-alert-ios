@@ -500,7 +500,7 @@ class PipContractTests(unittest.TestCase):
         # 運行時開關寫法（現行契約）不得誤紅
         self.assertEqual(static_checks.feature_pip_gate_errors({
             "Sources/WarningEngine.swift":
-                "@Published var pipEnabled: Bool = false\n",
+                "@Published var pipEnabled: Bool = true\n",
             "App/ContentView.swift":
                 "Toggle(isOn: $engine.pipEnabled) {}\n"}), [])
         # project.yml 把閘門定義回來同樣紅
@@ -513,15 +513,15 @@ class PipContractTests(unittest.TestCase):
                 'SWIFT_ACTIVE_COMPILATION_CONDITIONS: '
                 '"$(inherited)"\n'), [])
 
-    # 現行契約的最小合成程式碼（pipEnabled 宣告/載入、
+    # 現行契約的最小合成程式碼（pipEnabled 宣告/載入預設開、
     # desired 預設 false、變數賦值含跨行各一處）
     GOOD_CODE = {
         "Sources/WarningEngine.swift": (
-            "@Published var pipEnabled: Bool = false {\n"
+            "@Published var pipEnabled: Bool = true {\n"
             "    didSet { UserDefaults.standard.set("
             "pipEnabled, forKey: \"pipEnabled\") }\n}\n"
             "pipEnabled = d.object(forKey: \"pipEnabled\") "
-            "as? Bool ?? false\n"),
+            "as? Bool ?? true\n"),
         "Sources/CameraSession.swift": (
             "private var multitaskingCameraAccessDesired"
             " = false\n"
@@ -543,38 +543,38 @@ class PipContractTests(unittest.TestCase):
             "    wantedMultitasking\n"),
     }
 
-    def test_pip_default_off_contract(self):
+    def test_pip_default_on_contract(self):
         self.assertEqual(
             static_checks.pip_default_errors(self.GOOD_CODE), [])
         we = "Sources/WarningEngine.swift"
         cs = "Sources/CameraSession.swift"
         good_cs = self.GOOD_CODE[cs]
         mutations = [
-            # 預設值翻開 / 型別拿掉 / 宣告缺席 / 宣告重複
+            # 預設值翻關 / 型別拿掉 / 宣告缺席 / 宣告重複
             {we: self.GOOD_CODE[we].replace(
-                "Bool = false", "Bool = true"),
+                "Bool = true", "Bool = false"),
              cs: good_cs},
             {we: self.GOOD_CODE[we].replace(
-                "var pipEnabled: Bool = false",
-                "var pipEnabled = false"),
+                "var pipEnabled: Bool = true",
+                "var pipEnabled = true"),
              cs: good_cs},
             {cs: good_cs},
             {we: self.GOOD_CODE[we]
-             + "var pipEnabled: Bool = false\n",
+             + "var pipEnabled: Bool = true\n",
              cs: good_cs},
-            # 載入預設翻開 / 載入缺席
+            # 載入預設翻關 / 載入缺席
             {we: self.GOOD_CODE[we].replace(
-                "?? false", "?? true"),
+                "?? true", "?? false"),
              cs: good_cs},
             {we: self.GOOD_CODE[we].replace(
                 'pipEnabled = d.object(forKey: "pipEnabled") '
-                "as? Bool ?? false\n", ""),
+                "as? Bool ?? true\n", ""),
              cs: good_cs},
-            # 程式碼直接把開關打開（含跨行字面 true）
-            {we: self.GOOD_CODE[we] + "pipEnabled = true\n",
+            # 程式碼直接把開關關掉（含跨行字面 false）
+            {we: self.GOOD_CODE[we] + "pipEnabled = false\n",
              cs: good_cs},
             {we: self.GOOD_CODE[we] + "pipEnabled =\n"
-             "    true\n",
+             "    false\n",
              cs: good_cs},
             {we: self.GOOD_CODE[we] + "pipEnabled.toggle()\n",
              cs: good_cs},
@@ -654,9 +654,11 @@ class PipContractTests(unittest.TestCase):
                  "private var multitaskingCameraAccessDesired"
                  ": Bool = false")},
             {we: self.GOOD_CODE[we].replace(
-                "@Published var pipEnabled: Bool = false {",
+                "@Published var pipEnabled: Bool = true {",
                 "@Published var pipEnabled: Bool =\n"
-                "    false {"),
+                "    true {"),
+             cs: good_cs},
+            {we: self.GOOD_CODE[we] + "pipEnabled = true\n",
              cs: good_cs},
         ]
         for texts in ok_variants:
