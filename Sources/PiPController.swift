@@ -129,6 +129,9 @@ struct PiPRadarObstacle: Sendable, Equatable {
     var level: PiPWarningLevel
     var tooClose: Bool
     var isTarget: Bool
+    /// 雲端高斯聚類（id 前綴 cloud-）。PiP 畫精簡標記，
+    /// 不畫 v1.69 拿掉的 unknown 紅盒；只顯示不判別。
+    var isCloud: Bool = false
 }
 
 /// PiP 地圖底圖（v2.03）：與主雷達同一張 Apple Maps
@@ -1491,14 +1494,16 @@ private final class PiPVideoCallViewController:
         bannerIconLabel.translatesAutoresizingMaskIntoConstraints = false
         bannerIconView.addSubview(bannerIconLabel)
 
-        // 單行白字，長文自動縮字不截斷；寬度隨內容收縮
-        // 成膠囊，太長時上限為窗寬減邊距。
-        bannerLabel.numberOfLines = 1
+        // 最多兩行白字，長文換行可讀；寬度隨內容收縮
+        // 成膠囊，太長時上限為窗寬減邊距。不把完整
+        // 降級清單塞進膠囊（引擎只送短標記）。
+        bannerLabel.numberOfLines = 2
+        bannerLabel.lineBreakMode = .byWordWrapping
         bannerLabel.textAlignment = .left
         bannerLabel.font = .systemFont(ofSize: 23, weight: .heavy)
         bannerLabel.textColor = .white
         bannerLabel.adjustsFontSizeToFitWidth = true
-        bannerLabel.minimumScaleFactor = 0.5
+        bannerLabel.minimumScaleFactor = 0.75
         bannerLabel.setContentHuggingPriority(
             .required, for: .horizontal)
         bannerLabel.setContentCompressionResistancePriority(
@@ -1511,7 +1516,7 @@ private final class PiPVideoCallViewController:
                 .constraint(equalTo: view.centerXAnchor),
             bannerView.topAnchor
                 .constraint(equalTo: view.topAnchor, constant: 10),
-            bannerView.heightAnchor.constraint(equalToConstant: 44),
+            bannerView.heightAnchor.constraint(equalToConstant: 58),
             bannerView.leadingAnchor
                 .constraint(greaterThanOrEqualTo: view.leadingAnchor,
                             constant: 12),
@@ -1640,11 +1645,18 @@ private final class PiPRadarView: UIView {
         let w = bounds.width, h = bounds.height
         guard w > 40, h > 40 else { return }
         let rangeM = 8.0
-        let egoX = w / 2, egoY = h - 28
-        // 橫式窗：上方小字橫幅約 40pt，遠端正方體需
-        // 向上留頭部空間，比例以高度為準不溢出橫幅。
-        let scale = min(w / 8.75, max(0, h - 150) / rangeM)
+        let egoX = w / 2
+        // 系統會縮放 PiP 窗：上方按比例留給深色玻璃膠囊
+        // （含兩行字），底部留給自己圓點。不再寫死 150pt，
+        // 高度 ≤150 時雷達／地圖／障礙仍要畫出來。
+        let capsuleReserve = min(max(h * 0.22, 28), 70)
+        let bottomReserve = min(max(h * 0.10, 12), 28)
+        let egoY = h - bottomReserve
+        let usableH = max(h - capsuleReserve - bottomReserve,
+                          h * 0.42)
+        let scale = min(w / 8.75, usableH / rangeM)
         guard scale > 0 else { return }
+        let topSafe = capsuleReserve
         // 淺色底
         ctx.setFillColor(UIColor(red: 0.914, green: 0.922, blue: 0.933, alpha: 1).cgColor)
         ctx.fill(bounds)
@@ -1674,14 +1686,14 @@ private final class PiPRadarView: UIView {
                         ? UIColor(white: 1, alpha: 0.85)
                         : UIColor(red: 0.2, green: 0.24, blue: 0.29, alpha: 0.95))
         }
-        // 角度左上角數字（橫幅下方）
+        // 角度左上角數字（膠囊下方）
         let tiltText = state.tiltDeg.map { "\(Int($0.rounded()))°" } ?? "—°"
-        drawText(tiltText, at: CGPoint(x: 10, y: 48), size: 18, bold: true,
+        drawText(tiltText, at: CGPoint(x: 10, y: topSafe), size: 18, bold: true,
                  color: hasMap ? .white
                     : UIColor(red: 0.1, green: 0.12, blue: 0.15, alpha: 1))
         if !live {
             drawText(state.isRunning ? "結果已過期" : "未偵測 · 前方未知",
-                     at: CGPoint(x: egoX, y: 54), size: 15, bold: true,
+                     at: CGPoint(x: egoX, y: topSafe + 6), size: 15, bold: true,
                      color: hasMap ? .white
                         : UIColor(red: 0.35, green: 0.35, blue: 0.38, alpha: 1),
                      centered: true)
@@ -1701,7 +1713,9 @@ private final class PiPRadarView: UIView {
                 } else if let dist = o.distM {
                     let lat = o.latM ?? sin(min(max(o.bearingDeg, -60), 60) * .pi / 180) * dist
                     x = min(max(egoX + lat * scale, 44), w - 44)
-                    y = min(max(egoY - min(dist, rangeM) * scale, 96), h - 40)
+                    y = min(max(egoY - min(dist, rangeM) * scale,
+                                topSafe + 18),
+                            h - bottomReserve - 8)
                 } else {
                     let a = min(max(o.bearingDeg * .pi / 180, -1.05), 1.05)
                     x = egoX + sin(a) * (rangeM * scale - 14)
@@ -1731,7 +1745,16 @@ private final class PiPRadarView: UIView {
                         height: max(0.30 * scale, 4)))
                 }
                 let cyNear = y + dims.d / 2 * scale
-                if o.heightM != nil {
+                if o.isCloud {
+                    // 雲端聚類：精簡地面標記＋寬度帶，不畫
+                    // unknown 紅盒（v1.69 視覺），位置與等級
+                    // 仍清楚可讀。
+                    drawCloudMarker(ctx, cx: x, cy: y,
+                                    widthM: o.widthM ?? dims.w,
+                                    scale: scale, level: o.level,
+                                    isTarget: o.isTarget,
+                                    hasMap: hasMap)
+                } else if o.heightM != nil {
                     drawWall(ctx, cx: x, cy: cyNear,
                              widthM: dims.w,
                              heightM: dims.h,
@@ -1842,6 +1865,50 @@ private final class PiPRadarView: UIView {
                  size: 11,
                  color: UIColor(white: 1, alpha: 0.75))
         return true
+    }
+
+    /// 雲端障礙精簡標記：等級色菱形＋實測寬度帶，避免
+    /// 多個 unknown 紅盒塞滿 PiP 雷達。
+    private func drawCloudMarker(_ ctx: CGContext, cx: CGFloat,
+                                 cy: CGFloat, widthM: Double,
+                                 scale: CGFloat,
+                                 level: PiPWarningLevel,
+                                 isTarget: Bool, hasMap: Bool) {
+        let faces = facesForLevel(level)
+        let wpx = min(max(CGFloat(widthM) * scale, 16),
+                      bounds.width * 0.42)
+        ctx.setFillColor(faces[2].withAlphaComponent(0.38).cgColor)
+        ctx.fill(CGRect(x: cx - wpx / 2, y: cy - 3.5,
+                        width: wpx, height: 7))
+        let r: CGFloat = isTarget ? 9 : 7
+        let diamond = [
+            CGPoint(x: cx, y: cy - r),
+            CGPoint(x: cx + r, y: cy),
+            CGPoint(x: cx, y: cy + r),
+            CGPoint(x: cx - r, y: cy),
+        ]
+        ctx.beginPath()
+        ctx.move(to: diamond[0])
+        for pt in diamond.dropFirst() { ctx.addLine(to: pt) }
+        ctx.closePath()
+        ctx.setFillColor(faces[2].cgColor)
+        ctx.fillPath()
+        ctx.setStrokeColor(isTarget && state.gateReady
+            ? UIColor.black.cgColor
+            : UIColor(red: 0.22, green: 0.25, blue: 0.29,
+                      alpha: 0.75).cgColor)
+        ctx.setLineWidth(isTarget ? 2.2 : 1.2)
+        ctx.beginPath()
+        ctx.move(to: diamond[0])
+        for pt in diamond.dropFirst() { ctx.addLine(to: pt) }
+        ctx.closePath()
+        ctx.strokePath()
+        drawText("雲", at: CGPoint(x: cx, y: cy - r - 14),
+                 size: 11, bold: true,
+                 color: hasMap ? .white
+                    : UIColor(red: 0.12, green: 0.14, blue: 0.18,
+                              alpha: 0.95),
+                 centered: true)
     }
 
     /// 牆面薄板：寬/高 = planeExtent 實測公尺 × 雷達比例。

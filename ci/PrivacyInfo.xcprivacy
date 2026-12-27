@@ -9,7 +9,9 @@
     步行導航用於搜尋目的地與規劃路線（搜尋字詞一併
     傳給 Apple），目的地與路線只留記憶體不儲存
     （見 NSLocationWhenInUseUsageDescription）；
-    影像只在本機處理、不上傳（見 NSCameraUsageDescription）。
+    行人與障礙偵測在本機運算；開啟雲端模式時，相機影像
+    會上傳至使用者設定的雲端伺服器，供障礙物深度估計
+    （見 NSCameraUsageDescription）。
   - Required-reason API 兩類，皆為程式現行實際使用：
     * UserDefaults（WarningEngine 設定、HotUpdate A/B 槽指標）→ CA92.1
       （存取自己 App 的 defaults）

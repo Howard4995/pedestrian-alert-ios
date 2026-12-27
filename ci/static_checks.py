@@ -2935,8 +2935,8 @@ def check_pip_landscape_contract() -> None:
          "PiP 必須大尺寸橫式 640×360"),
         ("bannerLabel.font = .systemFont(ofSize: 23, weight: .heavy)",
          "PiP 警告膠囊字 23pt（v2.04 示意圖）"),
-        ("bannerLabel.numberOfLines = 1",
-         "PiP 上方提示必須單行"),
+        ("bannerLabel.numberOfLines = 2",
+         "PiP 警告膠囊最多兩行（長文可讀，不縮到半號）"),
     ]:
         if needle not in pip:
             err(f"PiP landscape contract: {msg}（缺 {needle!r}）")
@@ -3384,8 +3384,8 @@ def check_map_version_contract() -> None:
     if not hub:
         err("Sources/LocationHub.swift missing")
     # CI 注入值明確斷言 == 本版帳本版號（升版同步改此處）。
-    if 'PEDESTRIAN_IPA_VERSION: "2.04"' not in project:
-        err('project PEDESTRIAN_IPA_VERSION must be "2.04"')
+    if 'PEDESTRIAN_IPA_VERSION: "2.05"' not in project:
+        err('project PEDESTRIAN_IPA_VERSION must be "2.05"')
     # v1.96 Jupyter 安全/重連修復不得回歸：JWT URL 只存
     # Keychain + SecureField 遮罩、不進 WebView；401/403
     # 停重連、404/adapter 分類、指數退避、ping/watchdog、
