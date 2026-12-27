@@ -158,7 +158,7 @@ struct PiPRadarState: Sendable, Equatable {
     var sideWallAttitudeStatus: AttitudeStatus = .missing
 }
 
-/// PiP 視訊通話型浮窗（運行時開關、預設關，見
+/// PiP 視訊通話型浮窗（運行時開關、預設開，見
 /// WarningEngine.pipEnabled）：窗內全屏相機預覽
 /// （AVCaptureVideoPreviewLayer）＋頂部警告狀態橫幅，
 /// 切背景自動浮起（canStartPictureInPictureAutomatically

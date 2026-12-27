@@ -35,7 +35,7 @@
 - ci/PrivacyInfo.xcprivacy 與 AppIcon 1024 PNG 存在且內容正確
 - Sources/App 唯讀檢查（不改 Sources/App）：無
   #if/#elseif FEATURE_PIP 閘門殘留（PiP 由運行時開關控制）、
-  pipEnabled 型別/預設值/載入預設恰 false（翻預設即紅）、
+  pipEnabled 型別/預設值/載入預設恰 true（翻回預設關即紅）、
   multitaskingCameraAccessDesired 預設恰 false、
   isMultitaskingCameraAccessEnabled 禁字面 =true（含跨行/
   括號/!false/Bool(true)），pipEnabled/desired 同禁
@@ -1025,21 +1025,20 @@ def _swift_code_lines(text: str):
 
 
 def pip_default_errors(file_texts: dict) -> list:
-    """PiP 預設關 + 多工相機意圖預設關檢查（v2.01 物理旗標
-    偵測啟動時啟用供外部 PiP 共存，背景續跑許可另行解耦）
-    （mutation 可測）。
+    """PiP 預設開 + 多工相機意圖閒置關檢查（v2.06 視訊通話
+    路徑預設走；v2.01 物理旗標偵測啟動時啟用供外部 PiP
+    共存，背景續跑許可另行解耦）（mutation 可測）。
 
-    新契約（視訊通話型 PiP）：背景模式/FEATURE_PIP 把關
-    擋不住「把開關預設翻成開」或「無條件開啟多工相機讓
-    背景繼續拍」——兩者都會讓 CI 全綠卻破壞誠實邊界
-    （預設不浮窗、未開 PiP 切背景偵測/相機照停）。故：
-    - pipEnabled 宣告恰一處且型別 Bool、預設值 false；
-    - UserDefaults 載入恰一處 `as? Bool ?? false`
-      （無紀錄/損壞值一律關），不得 ?? true；
-    - 不得有 pipEnabled 字面 = true 賦值（含跨行、
-      Bool(true)/Bool(!false) 包裝）或 .toggle() 開啟；
+    新契約（視訊通話型 PiP）：偵測中預設武裝浮窗並給
+    背景續跑許可；使用者仍可用開關關閉。故：
+    - pipEnabled 宣告恰一處且型別 Bool、預設值 true；
+    - UserDefaults 載入恰一處 `as? Bool ?? true`
+      （無紀錄/損壞值一律開），不得 ?? false；
+    - 不得有 pipEnabled 字面 = false 把預設關回去
+      （含跨行、Bool(false) 包裝）；使用者關閉走
+      setPiPEnabled 變數賦值；
     - multitaskingCameraAccessDesired 宣告恰一處且預設
-      false（多工相機意圖預設關），不得字面 = true
+      false（多工相機意圖閒置關），不得字面 = true
       （含 Bool(true) 包裝）；
     - isMultitaskingCameraAccessEnabled 禁字面 = true
       （含跨行賦值、括號 (true)、!false、Bool(true)/
@@ -1069,25 +1068,29 @@ def pip_default_errors(file_texts: dict) -> list:
                               r"\bvar\s+"
                               r"multitaskingCameraAccessDesired\b"
                               r"[^\n{]*", code)]
-        for name in ("pipEnabled",
-                     "multitaskingCameraAccessDesired"):
-            # Bool(true) 包裝同樣是字面 true（舊版只擋裸
-            # true/(true)/!false，= Bool(true) 假通過）。
-            for m in re.finditer(
-                    r"\b" + name + r"\s*=(?!=)\s*(?:\(\s*)*"
-                    r"(?:(?:Swift\.)?Bool\s*\(\s*(?:\(\s*)*)?"
-                    r"(!\s*false|true)\b", code):
-                errs.append(
-                    f"{rel} assigns {name} = {m.group(1)} "
-                    "in code (PiP/multitasking camera must "
-                    "default off and only turn on by user "
-                    "action)")
+        for m in re.finditer(
+                r"\bpipEnabled\s*=(?!=)\s*(?:\(\s*)*"
+                r"(?:(?:Swift\.)?Bool\s*\(\s*(?:\(\s*)*)?"
+                r"(!\s*true|false)\b", code):
+            errs.append(
+                f"{rel} assigns pipEnabled = {m.group(1)} "
+                "in code (PiP must default on; user off "
+                "goes through setPiPEnabled)")
+        for m in re.finditer(
+                r"\bmultitaskingCameraAccessDesired\s*=(?!=)"
+                r"\s*(?:\(\s*)*"
+                r"(?:(?:Swift\.)?Bool\s*\(\s*(?:\(\s*)*)?"
+                r"(!\s*false|true)\b", code):
+            errs.append(
+                f"{rel} assigns multitaskingCameraAccessDesired"
+                f" = {m.group(1)} in code (multitasking "
+                "camera intent must stay idle-off and only "
+                "turn on through setMultitaskingCameraAccess)")
         if re.search(r"\bpipEnabled\s*\.\s*toggle\s*\(",
                      code):
             errs.append(
                 f"{rel} toggles pipEnabled in code (PiP "
-                "toggle must default off and only turn on "
-                "by user action)")
+                "toggle must go through setPiPEnabled)")
         # 多工相機旗標賦值：先數全部賦值出現次數，再逐一
         # 分類 RHS；無法辨識的 RHS 形狀 fail-closed 報錯，
         # 不讓新寫法繞過字面 true 檢查。
@@ -1130,7 +1133,7 @@ def pip_default_errors(file_texts: dict) -> list:
             elif value != "false":
                 variable_assignments += 1
     good_decl = [d for d in decls if re.search(
-        r"\bvar\s+pipEnabled\s*:\s*Bool\s*=\s*false\b",
+        r"\bvar\s+pipEnabled\s*:\s*Bool\s*=\s*true\b",
         "\n".join(_swift_code_lines(
             file_texts[d[0]])))]
     # 上面 good_decl 以整檔比對（宣告可跨行）；宣告筆數
@@ -1138,18 +1141,18 @@ def pip_default_errors(file_texts: dict) -> list:
     if len(decls) != 1 or not good_decl:
         errs.append(
             f"pipEnabled declaration must be exactly one "
-            f"'var pipEnabled: Bool = false', found "
-            f"{decls!r} (flipping the default on must "
+            f"'var pipEnabled: Bool = true', found "
+            f"{decls!r} (flipping the default off must "
             "fail CI)")
     good_load = [ld for ld in loads if re.search(
         r'\bpipEnabled\s*=.*object\(forKey:\s*"pipEnabled"\)'
-        r"\s*as\?\s*Bool\s*\?\?\s*false\b", ld[1], re.S)]
+        r"\s*as\?\s*Bool\s*\?\?\s*true\b", ld[1], re.S)]
     if len(loads) != 1 or len(good_load) != 1:
         errs.append(
             f"pipEnabled load must be exactly one "
             f"'pipEnabled = ...object(forKey: \"pipEnabled\") "
-            f"as? Bool ?? false', found {loads!r} (missing/"
-            "corrupt record must default off, never ?? true)")
+            f"as? Bool ?? true', found {loads!r} (missing/"
+            "corrupt record must default on, never ?? false)")
     good_desired = [
         d for d in desired_decls if re.search(
             r"\bvar\s+multitaskingCameraAccessDesired\s*"
@@ -3384,8 +3387,8 @@ def check_map_version_contract() -> None:
     if not hub:
         err("Sources/LocationHub.swift missing")
     # CI 注入值明確斷言 == 本版帳本版號（升版同步改此處）。
-    if 'PEDESTRIAN_IPA_VERSION: "2.05"' not in project:
-        err('project PEDESTRIAN_IPA_VERSION must be "2.05"')
+    if 'PEDESTRIAN_IPA_VERSION: "2.06"' not in project:
+        err('project PEDESTRIAN_IPA_VERSION must be "2.06"')
     # v1.96 Jupyter 安全/重連修復不得回歸：JWT URL 只存
     # Keychain + SecureField 遮罩、不進 WebView；401/403
     # 停重連、404/adapter 分類、指數退避、ping/watchdog、
@@ -3422,6 +3425,19 @@ def check_map_version_contract() -> None:
         err("v1.97 authBlocked clear must defer to debounce expiry")
     if "cloudURLIsJupyterTransport" not in content:
         err("v1.97 token field must follow isJupyterURL transport")
+    # v2.06 雲端上行固定 H.264：不得再走 JPEG 逐幀上傳
+    # 或 latch 回退；線格式仍是 annexB + codec=h264。
+    if "jpegRepresentation" in cloud196 or "latchJPEG" in cloud196 \
+            or "jpegLatch" in cloud196:
+        err("v2.06 cloud uplink must be H.264 only (no JPEG path)")
+    for needle, label in [
+            ('meta["codec"] = "h264"', "h264 codec meta"),
+            ("latestSubmit = request", "latest-frame-wins mailbox"),
+            ("maxKeyFrameInterval: Int = 6", "short GOP"),
+            ("CMVideoFormatDescriptionGetH264ParameterSetAtIndex",
+             "keyframe SPS/PPS")]:
+        if needle not in cloud196:
+            err(f"v2.06 H.264 uplink contract missing: {label}")
     # v1.99 Howard：雷達顯示上限 40fps（v1.98 上限30
     # 實測 ackHz 約24），非 force/非轉換快照至少 1/40 秒。
     if "now - lastSentAt < 1.0 / 40" not in bridge:
@@ -3633,7 +3649,7 @@ def main() -> int:
         return 1
     print("Static checks OK (workflow run lines/project/"
           "video PiP background modes + no FEATURE_PIP gate + "
-          "pipEnabled/desired default off + no literal "
+          "pipEnabled default on + desired idle off + no literal "
           "multitasking=true (variable assignment only) + "
           "entitlement gap warned if unverifiable "
           "+ AVKit critical-linked/weights/"

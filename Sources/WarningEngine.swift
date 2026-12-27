@@ -588,7 +588,7 @@ final class WarningEngine: ObservableObject {
             }
         }
     }
-    /// PiP 視訊預覽＋背景偵測開關（預設關、UserDefaults 持久化）。
+    /// PiP 視訊預覽＋背景偵測開關（預設開、UserDefaults 持久化）。
     /// 誠實邊界：開啟且偵測中時啟用多工相機、attach PiP
     /// preview layer 並武裝浮窗；切背景時浮窗已武裝/顯示且
     /// 多工相機啟用成功，偵測才在背景繼續（耗電較高），
@@ -607,7 +607,7 @@ final class WarningEngine: ObservableObject {
     /// invalidatePublishedState——PiP 開關不影響偵測判定，
     /// 不可因切換浮窗把已發布 clear 打成降級/觸發暫停訊號；
     /// 亦不 bump generation、不觸發熱更新 UI/參數切換。
-    @Published var pipEnabled: Bool = false {
+    @Published var pipEnabled: Bool = true {
         didSet {
             UserDefaults.standard.set(pipEnabled, forKey: "pipEnabled")
             guard pipEnabled != oldValue else { return }
@@ -959,7 +959,7 @@ final class WarningEngine: ObservableObject {
         }
     }
     /// PiP source view（ContentView anchor chip 掛載點）。
-    /// 預設關時只回 placeholder、不建 PiPController（lazy）；
+    /// 使用者關閉時只回 placeholder、不建 PiPController（lazy）；
     /// 開啟後回 controller 的 anchorView，UI 因 pipEnabled
     /// Published 變化重繪時即換上真 anchor，再經
     /// pipAnchorHosted 重驗/重建武裝。
@@ -1200,9 +1200,9 @@ final class WarningEngine: ObservableObject {
 
     let camera = CameraSession()
     /// PiP 視訊預覽＋背景偵測浮窗（程式碼編入正式 build，運行時開關
-    /// pipEnabled 預設關；關閉時不建 controller、不武裝、
-    /// 不浮起，行為與無 PiP 時完全一致）。lazy：首次開啟/
-    /// 武裝/取 anchorView 才經 pipController() 建立。
+    /// pipEnabled 預設開；使用者關閉時不建 controller、不武裝、
+    /// 不浮起）。lazy：首次開啟/武裝/取 anchorView 才經
+    /// pipController() 建立。
     private var pip: PiPController?
     private func pipController() -> PiPController {
         if let pip { return pip }
@@ -2093,8 +2093,14 @@ final class WarningEngine: ObservableObject {
         soundOn = d.object(forKey: "soundOn") as? Bool ?? true
         vibrationOn = d.object(forKey: "vibrationOn") as? Bool ?? true
         depthOn = d.object(forKey: "depthOn") as? Bool ?? true
-        // PiP 開關預設關：無紀錄/損壞值一律關，不自動浮窗。
-        pipEnabled = d.object(forKey: "pipEnabled") as? Bool ?? false
+        // v2.06：舊版預設關會把 pipEnabled=false 寫進
+        // UserDefaults。首次升到本版一次性改為預設開，
+        // 之後尊重使用者開關。無紀錄/損壞值一律開。
+        if d.object(forKey: "pipDefaultOnV206") == nil {
+            d.set(true, forKey: "pipEnabled")
+            d.set(true, forKey: "pipDefaultOnV206")
+        }
+        pipEnabled = d.object(forKey: "pipEnabled") as? Bool ?? true
         depthBackend = DepthEstimator.Backend(
             rawValue: d.object(forKey: "depthBackend") as? String ?? "")
             ?? .yolo26Depth
@@ -2291,7 +2297,7 @@ final class WarningEngine: ObservableObject {
         // pipEnabled 先設：先解除武裝/收窗，再動其他設定，
         // 避免其他設定 didSet 期間浮窗仍武裝；同值（本來就
         // 關）didSet 不觸發，殘留 phase 在此強制清理。
-        pipEnabled = false
+        pipEnabled = true
         autoSpeedEnabled = false
         radarMapEnabled = false
         metalRadarEnabled = true
@@ -2591,7 +2597,7 @@ final class WarningEngine: ObservableObject {
         camera.replayState()
         camera.prepare()
         // PiP 事件接線在 pipController() lazy 建立時完成
-        // （預設關不建 controller）；生命週期觀察者在 init
+        // （使用者關閉時不建 controller）；生命週期觀察者在 init
         // 已裝，不依賴 prepare/ContentView 掛載。
         // 下載版優先、bundled 備援（loadModels）；失敗保留
         // 舊模型（第4輪A P1-2）：ready 反映「有可用模型」，
