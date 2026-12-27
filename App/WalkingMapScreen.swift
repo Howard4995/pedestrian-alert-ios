@@ -158,6 +158,9 @@ private struct WalkingMKMapView: UIViewRepresentable {
         map.showsCompass = true
         map.isRotateEnabled = true
         map.isPitchEnabled = false
+        map.setRegion(Self.initialRegion(latitude: latitude,
+                                         longitude: longitude),
+                      animated: false)
         return map
     }
 
@@ -193,16 +196,52 @@ private struct WalkingMKMapView: UIViewRepresentable {
                       Self.isUsableCoordinate(
                         CLLocationCoordinate2D(latitude: latitude,
                                                longitude: longitude)) {
-                let center = CLLocationCoordinate2D(
-                    latitude: latitude, longitude: longitude)
                 map.setRegion(
-                    MKCoordinateRegion(
-                        center: center,
-                        latitudinalMeters: 600,
-                        longitudinalMeters: 600),
+                    Self.initialRegion(latitude: latitude,
+                                       longitude: longitude),
+                    animated: false)
+            } else if !context.coordinator.didSetFallbackRegion {
+                context.coordinator.didSetFallbackRegion = true
+                map.setRegion(
+                    Self.initialRegion(latitude: nil, longitude: nil),
                     animated: false)
             }
         }
+        if validRoute.count < 2,
+           let latitude, let longitude,
+           Self.isUsableCoordinate(
+            CLLocationCoordinate2D(latitude: latitude,
+                                   longitude: longitude)) {
+            let centerKey = String(format: "%.4f,%.4f", latitude, longitude)
+            if context.coordinator.centerSignature != centerKey {
+                context.coordinator.centerSignature = centerKey
+                map.setRegion(
+                    Self.initialRegion(latitude: latitude,
+                                       longitude: longitude),
+                    animated: false)
+            }
+        }
+    }
+
+    private static func initialRegion(
+        latitude: Double?, longitude: Double?
+    ) -> MKCoordinateRegion {
+        let fallback = CLLocationCoordinate2D(
+            latitude: 25.0330, longitude: 121.5654)
+        let center: CLLocationCoordinate2D
+        if let latitude, let longitude,
+           isUsableCoordinate(
+            CLLocationCoordinate2D(latitude: latitude,
+                                   longitude: longitude)) {
+            center = CLLocationCoordinate2D(
+                latitude: latitude, longitude: longitude)
+        } else {
+            center = fallback
+        }
+        return MKCoordinateRegion(
+            center: center,
+            latitudinalMeters: 600,
+            longitudinalMeters: 600)
     }
 
     static func dismantleUIView(_ map: MKMapView, coordinator: Coordinator) {
@@ -222,6 +261,8 @@ private struct WalkingMKMapView: UIViewRepresentable {
 
     final class Coordinator: NSObject, MKMapViewDelegate {
         var routeSignature = ""
+        var didSetFallbackRegion = false
+        var centerSignature = ""
 
         func applyTrackingIfReady(_ map: MKMapView) {
             guard map.window != nil,

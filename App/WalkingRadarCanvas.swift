@@ -22,6 +22,7 @@ struct WalkingRadarCanvas: View {
 
     @State private var marks: [String: WalkingRadarMark] = [:]
     @State private var lastTick: Date = .now
+    @State private var mapSeq: Int64 = 0
 
     var body: some View {
         // 在進入 Canvas 之前、主執行緒上拷貝引擎欄位。
@@ -32,20 +33,29 @@ struct WalkingRadarCanvas: View {
         let userLat = navigation.userLatitude
         let userLon = navigation.userLongitude
         let heading = navigation.userHeadingDeg
-        TimelineView(.animation(minimumInterval: reduceMotion
-                                ? 1.0 / 20.0 : 1.0 / 120.0,
-                                paused: false)) { timeline in
-            Canvas { context, size in
-                RadarV208.draw(context: context, size: size,
-                               snapshot: snapshot, stale: stale,
-                               marks: drawnMarks)
-                RadarRouteOverlay.draw(
-                    context: context, size: size,
-                    route: route, userLat: userLat,
-                    userLon: userLon, headingDeg: heading)
+        let showsMapGround = engine.radarMapEnabled
+            && engine.isRunning
+            && mapSeq != 0
+        ZStack {
+            if engine.radarMapEnabled, engine.isRunning {
+                RadarMapGroundView(engine: engine)
             }
-            .onChange(of: timeline.date) { _, now in
-                tick(now: now)
+            TimelineView(.animation(minimumInterval: reduceMotion
+                                    ? 1.0 / 20.0 : 1.0 / 120.0,
+                                    paused: false)) { timeline in
+                Canvas { context, size in
+                    RadarV208.draw(context: context, size: size,
+                                   snapshot: snapshot, stale: stale,
+                                   marks: drawnMarks,
+                                   showsMapGround: showsMapGround)
+                    RadarRouteOverlay.draw(
+                        context: context, size: size,
+                        route: route, userLat: userLat,
+                        userLon: userLon, headingDeg: heading)
+                }
+                .onChange(of: timeline.date) { _, now in
+                    tick(now: now)
+                }
             }
         }
         .background(WalkingTheme.obsidian)
@@ -81,6 +91,13 @@ struct WalkingRadarCanvas: View {
     }
 
     private func tick(now: Date) {
+        if engine.radarMapEnabled, engine.isRunning {
+            engine.mapOverlay.promotePendingWithoutAck()
+            let seq = engine.mapOverlay.fields().seq ?? 0
+            if seq != mapSeq { mapSeq = seq }
+        } else if mapSeq != 0 {
+            mapSeq = 0
+        }
         let dt = min(0.05, max(0.001, now.timeIntervalSince(lastTick)))
         lastTick = now
         var next = marks

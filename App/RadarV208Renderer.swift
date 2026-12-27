@@ -271,11 +271,14 @@ extension RadarV208 {
         size: CGSize,
         snapshot: RadarV208Snapshot,
         stale: Bool,
-        marks: [String: WalkingRadarMark]
+        marks: [String: WalkingRadarMark],
+        showsMapGround: Bool = false
     ) {
         let cam = makeCamera(width: size.width, height: size.height)
-        context.fill(Path(CGRect(origin: .zero, size: size)),
-                     with: .color(Color(hex: 0x1d1d1f)))
+        if !showsMapGround {
+            context.fill(Path(CGRect(origin: .zero, size: size)),
+                         with: .color(Color(hex: 0x1d1d1f)))
+        }
 
         let ring = visibleRing(snapshot: snapshot)
         var coverM = rangeM
@@ -287,8 +290,10 @@ extension RadarV208 {
             && snapshot.state.gateReady
             && snapshot.degradedReasons.isEmpty
 
-        fillGround(context: context, cam: cam)
-        if let ring, ring.count >= 3 {
+        if !showsMapGround {
+            fillGround(context: context, cam: cam)
+        }
+        if let ring, ring.count >= 3, !showsMapGround {
             fillVisible(context: context, cam: cam, ring: ring)
         }
         if ring != nil {
