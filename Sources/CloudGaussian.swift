@@ -1765,7 +1765,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             guard let self, let data else { return }
             let a = data.acceleration
             let g = self.imuMotion.gyroData?.rotationRate
-            let sample = [data.timestamp, a.x, a.y, a.z,
+            let sample: [Double] = [data.timestamp, a.x, a.y, a.z,
                           g?.x ?? 0, g?.y ?? 0, g?.z ?? 0]
             self.queue.async {
                 guard self.imuRunning else { return }
