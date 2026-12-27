@@ -1433,7 +1433,7 @@ private final class PiPVideoCallViewController:
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = UIColor(red: 0.914, green: 0.922, blue: 0.933, alpha: 1)
+        view.backgroundColor = UIColor(red: 0.114, green: 0.114, blue: 0.122, alpha: 1)
         view.isOpaque = true
 
         // 預覽層全屏墊底（frame 在 viewDidLayoutSubviews
@@ -1461,21 +1461,20 @@ private final class PiPVideoCallViewController:
         radarView.state = pendingRadar
         radarView.mapBackdrop = pendingMapBackdrop
 
-        // Iris Keepsake 白膠囊：上方置中、圓角 22、淡紫柔影。
+        // 深色玻璃膠囊：上方置中、圓角 22、白字。
         // 等級色只染圖示與距離數字，警告語意不改。
         bannerView.translatesAutoresizingMaskIntoConstraints = false
         bannerView.isUserInteractionEnabled = false
         bannerView.backgroundColor = UIColor(
-            red: 1, green: 1, blue: 1, alpha: 0.94)
+            red: 0.04, green: 0.05, blue: 0.07, alpha: 0.82)
         bannerView.layer.cornerRadius = 22
         bannerView.layer.cornerCurve = .continuous
-        bannerView.layer.borderWidth = 0
-        bannerView.layer.borderColor = UIColor.clear.cgColor
-        bannerView.layer.shadowColor = UIColor(
-            red: 0.227, green: 0.180, blue: 0.361, alpha: 1).cgColor
-        bannerView.layer.shadowOpacity = 0.16
-        bannerView.layer.shadowRadius = 14
-        bannerView.layer.shadowOffset = CGSize(width: 0, height: 6)
+        bannerView.layer.borderWidth = 1
+        bannerView.layer.borderColor = UIColor.white.withAlphaComponent(0.18).cgColor
+        bannerView.layer.shadowColor = UIColor.black.cgColor
+        bannerView.layer.shadowOpacity = 0.35
+        bannerView.layer.shadowRadius = 10
+        bannerView.layer.shadowOffset = CGSize(width: 0, height: 4)
         view.addSubview(bannerView)
 
         // 圓形驚嘆號圖示（示意圖左側等級色圓圈）。
@@ -1500,8 +1499,7 @@ private final class PiPVideoCallViewController:
         bannerLabel.lineBreakMode = .byWordWrapping
         bannerLabel.textAlignment = .left
         bannerLabel.font = .systemFont(ofSize: 23, weight: .heavy)
-        bannerLabel.textColor = UIColor(
-            red: 0.067, green: 0.067, blue: 0.078, alpha: 1)
+        bannerLabel.textColor = UIColor.white
         bannerLabel.adjustsFontSizeToFitWidth = true
         bannerLabel.minimumScaleFactor = 0.75
         bannerLabel.setContentHuggingPriority(
@@ -1594,8 +1592,7 @@ private final class PiPVideoCallViewController:
             string: display,
             attributes: [
                 .font: bannerLabel.font as Any,
-                .foregroundColor: UIColor(
-                    red: 0.067, green: 0.067, blue: 0.078, alpha: 1),
+                .foregroundColor: UIColor.white,
             ])
         // 距離數字（如 2.5m）染等級色，照示意圖。
         if let regex = try? NSRegularExpression(
@@ -1634,7 +1631,7 @@ private final class PiPRadarView: UIView {
     }
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundColor = UIColor(red: 0.914, green: 0.922, blue: 0.933, alpha: 1)
+        backgroundColor = UIColor(red: 0.153, green: 0.153, blue: 0.161, alpha: 1)
         isOpaque = true
         contentMode = .redraw
     }
@@ -1658,8 +1655,8 @@ private final class PiPRadarView: UIView {
         let scale = min(w / 8.75, usableH / rangeM)
         guard scale > 0 else { return }
         let topSafe = capsuleReserve
-        // 淺色底
-        ctx.setFillColor(UIColor(red: 0.914, green: 0.922, blue: 0.933, alpha: 1).cgColor)
+        // 深色黑曜石底
+        ctx.setFillColor(UIColor(red: 0.153, green: 0.153, blue: 0.161, alpha: 1).cgColor)
         ctx.fill(bounds)
         // 地圖底圖（v2.03）：四角雷達座標同主雷達
         // （原點 ego、1m=1m、PiP 既有 scale 不變），
@@ -1674,29 +1671,23 @@ private final class PiPRadarView: UIView {
                         width: GroundGeometry.corridorWidthM * scale,
                         height: rangeM * scale))
         // 距離圈（地圖深灰底上改淺色線/字才可讀）
-        ctx.setStrokeColor(hasMap
-            ? UIColor(white: 1, alpha: 0.45).cgColor
-            : UIColor(red: 0.31, green: 0.37, blue: 0.43, alpha: 0.7).cgColor)
+        ctx.setStrokeColor(UIColor(white: 1, alpha: 0.16).cgColor)
         ctx.setLineWidth(1.4)
         for d in [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0] {
             ctx.addArc(center: CGPoint(x: egoX, y: egoY), radius: d * scale,
                        startAngle: .pi, endAngle: 2 * .pi, clockwise: false)
             ctx.strokePath()
             drawText("\(Int(d))m", at: CGPoint(x: egoX + 6, y: egoY - d * scale - 8),
-                     size: 13, color: hasMap
-                        ? UIColor(white: 1, alpha: 0.85)
-                        : UIColor(red: 0.2, green: 0.24, blue: 0.29, alpha: 0.95))
+                     size: 13, color: UIColor(white: 1, alpha: 0.85))
         }
         // 角度左上角數字（膠囊下方）
         let tiltText = state.tiltDeg.map { "\(Int($0.rounded()))°" } ?? "—°"
         drawText(tiltText, at: CGPoint(x: 10, y: topSafe), size: 18, bold: true,
-                 color: hasMap ? .white
-                    : UIColor(red: 0.1, green: 0.12, blue: 0.15, alpha: 1))
+                 color: .white)
         if !live {
             drawText(state.isRunning ? "結果已過期" : "未偵測 · 前方未知",
                      at: CGPoint(x: egoX, y: topSafe + 6), size: 15, bold: true,
-                     color: hasMap ? .white
-                        : UIColor(red: 0.35, green: 0.35, blue: 0.38, alpha: 1),
+                     color: UIColor(white: 1, alpha: 0.86),
                      centered: true)
         }
         // 障礙物正方體（遠先畫、目標最後）
@@ -1776,7 +1767,7 @@ private final class PiPRadarView: UIView {
                 if let dist = o.distM, o.isTarget {
                     drawText(String(format: "%.1fm", dist),
                              at: CGPoint(x: x, y: y - 58), size: 15, bold: true,
-                             color: hasMap ? .white : .black,
+                             color: .white,
                              centered: true)
                 }
             }
@@ -1896,8 +1887,7 @@ private final class PiPRadarView: UIView {
         ctx.fillPath()
         ctx.setStrokeColor(isTarget && state.gateReady
             ? UIColor.black.cgColor
-            : UIColor(red: 0.22, green: 0.25, blue: 0.29,
-                      alpha: 0.75).cgColor)
+            : UIColor(white: 1, alpha: 0.55).cgColor)
         ctx.setLineWidth(isTarget ? 2.2 : 1.2)
         ctx.beginPath()
         ctx.move(to: diamond[0])
@@ -1906,9 +1896,7 @@ private final class PiPRadarView: UIView {
         ctx.strokePath()
         drawText("雲", at: CGPoint(x: cx, y: cy - r - 14),
                  size: 11, bold: true,
-                 color: hasMap ? .white
-                    : UIColor(red: 0.12, green: 0.14, blue: 0.18,
-                              alpha: 0.95),
+                 color: .white,
                  centered: true)
     }
 
@@ -1965,7 +1953,7 @@ private final class PiPRadarView: UIView {
         ctx.fill(CGRect(x: x0, y: y0, width: wpx, height: hpx))
         ctx.setStrokeColor(isTarget && state.gateReady
             ? UIColor.black.cgColor
-            : UIColor(red: 0.22, green: 0.25, blue: 0.29, alpha: 0.65).cgColor)
+            : UIColor(white: 1, alpha: 0.45).cgColor)
         ctx.setLineWidth(isTarget ? 2.2 : 1.2)
         ctx.stroke(CGRect(x: x0, y: y0, width: wpx, height: hpx))
     }
@@ -2063,7 +2051,7 @@ private final class PiPRadarView: UIView {
         ctx.fill(CGRect(x: x0, y: y0, width: wpx, height: hpx))
         ctx.setStrokeColor(isTarget && state.gateReady
             ? UIColor.black.cgColor
-            : UIColor(red: 0.22, green: 0.25, blue: 0.29, alpha: 0.65).cgColor)
+            : UIColor(white: 1, alpha: 0.45).cgColor)
         ctx.setLineWidth(isTarget ? 2.2 : 1.2)
         ctx.stroke(CGRect(x: x0, y: y0, width: wpx, height: hpx))
     }

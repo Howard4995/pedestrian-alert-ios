@@ -3473,14 +3473,13 @@ def check_map_version_contract() -> None:
             "automaticallyConfiguresApplicationAudioSession = false" \
             not in read("Sources/CameraSession.swift"):
         err("v2.00 PiP audio isolation missing")
-    # v2.01 Howard：YouTube PiP 啟動偵測後黑畫面。自家
-    # PiP 關閉亦須在 camera.start() 前啟用多工相機物理
-    # 旗標供外部 PiP 共存（backgroundContinuation: false
-    # 不給背景續跑許可），且 CameraSession 背景閘門須查
-    # 解耦的續跑許可、teardown 即時撤許可——旗標常開
-    # 不得污染背景續跑資格（切背景照舊暫停）。
-    if "backgroundContinuation: false" not in engine:
-        err("v2.01 external PiP multitasking coexistence missing")
+    # v2.08：啟動偵測一律啟用多工相機並給背景續跑許可，
+    # PiP 開關只控制浮窗。CameraSession 仍保留
+    # backgroundContinuation 參數與撤銷 API。
+    if "backgroundContinuation: true" not in engine:
+        err("v2.08 background camera continuation missing")
+    if "camera.isMultitaskingCameraAccessEnabled" not in engine:
+        err("v2.08 background continuation must key off multitasking camera")
     camera_src = read("Sources/CameraSession.swift")
     if "multitaskingBackgroundContinuationDesired" not in camera_src \
             or "revokeMultitaskingBackgroundContinuation" \

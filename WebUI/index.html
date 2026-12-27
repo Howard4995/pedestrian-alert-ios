@@ -53,8 +53,8 @@
       <div class="big statement">尚未開始偵測</div>
       <p id="idleTiltText">按下方「啟動鏡頭」，把手機舉到平常滑手機的姿勢。</p>
       <p class="limits">輔助警告，不能取代自己看路。</p>
-      <p id="idlePermText">影像只在這支手機上運算。</p>
-      <p class="ver" id="idleVer">介面 · 熱更新已部署（簽章驗證後套用）</p>
+      <p id="idlePermText">本機即時偵測；開啟雲端深度時會串流畫面分析。僅供輔助，請留意路況。</p>
+      <p class="ver hidden" id="idleVer">介面狀態見設定</p>
     </div>
     <div class="tilt-overlay" id="tiltOverlay" aria-hidden="true"></div>
     <div class="speed-chip" id="speedChip" role="img" aria-label="走路速度">步速 —</div>
@@ -63,7 +63,7 @@
 
   <div class="actions floating-actions inert-target" role="group" aria-label="主要操作">
     <button type="button" class="btn primary toggle-main" id="btnStart" aria-pressed="false">▶ 啟動鏡頭</button>
-    <button type="button" class="btn side" id="btnMute" aria-pressed="false">停用聲音</button>
+    <button type="button" class="btn side" id="btnMute" aria-pressed="false">聲音</button>
     <button type="button" class="btn side" id="btnSettings" aria-expanded="false" aria-haspopup="dialog" aria-controls="settingsSheet">設定</button>
   </div>
 
@@ -171,6 +171,7 @@
       </section>
       <div class="disclaimer">輔助警告，不能取代自己看路 · 影像不上傳 · YOLO26n＋YOLO26n-depth 已內建（原生 CoreML）作備援、模型下載通道未部署，載入失敗顯示未就緒，不假裝能偵測</div>
       <div class="hint hint-block-sm">目前參數：高度 <span class="mono" id="setHeightVal">1.10公尺</span> · 長邊視野角 <span class="mono" id="setFovVal">60°</span> · 步速 <span class="mono" id="setWalkVal">1.4</span></div>
+      <div class="hint hint-block-sm" id="settingsTelemetry">偵測幀率、傾角與步速只在此顯示，主畫面不放除錯膠囊。</div>
     </div>
     <div class="sheet-group glass-panel">
       <h3 class="panel-label">說明與版本</h3>
