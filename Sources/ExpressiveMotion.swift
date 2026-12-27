@@ -15,6 +15,9 @@ enum ExpressiveMotion {
     /// Crisp tactile button presses and SF Symbol swaps.
     static let press = Animation.interpolatingSpring(
         stiffness: 560, damping: 36)
+    /// v2.10 lift-in-place release: snap back onto the surface.
+    static let lift = Animation.interpolatingSpring(
+        stiffness: 540, damping: 32)
     /// Fast decisive colour / opacity / panel settles.
     static let effects = Animation.timingCurve(
         0.16, 1.0, 0.3, 1.0, duration: 0.24)

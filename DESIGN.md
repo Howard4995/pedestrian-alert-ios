@@ -185,7 +185,7 @@ Settings is an Apple-style sheet: grouped white cards, hairline rows, Action Blu
 
 ### Version badge
 
-`v2.09 / UI …` is metadata. It belongs in a structured top row or a compact trailing chip with safe-area top padding. It must not collide with `⚠ 偵測已暫停` or any header title on notch or Dynamic Island devices.
+`v2.10 / UI …` is metadata. It belongs in a structured top row or a compact trailing chip with safe-area top padding. It must not collide with `⚠ 偵測已暫停` or any header title on notch or Dynamic Island devices.
 
 Bundled WebUI identity comes from `WebUI/version.json` (`YYYY.MM.DD-seq`). `Sources/WebUILoader.swift` loads a signed hot-update pack only when it is strictly newer than that marker and passes signature + hash checks; otherwise the bundled trio loads. Display layer still never alters warning decisions.
 

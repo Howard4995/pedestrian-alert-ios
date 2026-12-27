@@ -2456,7 +2456,6 @@ struct ContentView: View {
                 onStartStop: { handleWalkingStartStop() },
                 onToggleSound: { handleWalkingSoundToggle() },
                 onOpenSettings: {
-                    WalkingHaptics.settings()
                     walkingSettingsOpen = true
                     engine.webSettingsOpen = true
                 })
@@ -3973,7 +3972,6 @@ struct ContentView: View {
 
     /// 走路 HUD 啟動/停止：與備援鈕共用成對閘門與防連按。
     private func handleWalkingStartStop() {
-        WalkingHaptics.startStop()
         if engine.isRunning {
             lastFallbackRunTapAt = Date()
             coverAwaitingFreshSinceUptime = nil
@@ -3987,7 +3985,6 @@ struct ContentView: View {
     }
 
     private func handleWalkingSoundToggle() {
-        WalkingHaptics.toggle()
         if engine.soundOn && !engine.vibrationOn {
             return
         }

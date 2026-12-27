@@ -79,21 +79,82 @@ struct ExpressivePulseIndicator: View {
     }
 }
 
+/// Minimalist 3D lift: press-and-hold raises the control in place,
+/// release snaps back with the Linear high-tension spring.
+struct Lifted3DButtonStyle: ButtonStyle {
+    var fill: Color
+    var foreground: Color = .white
+    var minHeight: CGFloat = 50
+    var hairline: Bool = false
+    var haptic: HapticFeedbackManager.Signature = .generic
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        let pressed = configuration.isPressed
+        configuration.label
+            .font(.system(size: 17, weight: .semibold, design: .rounded))
+            .foregroundStyle(foreground)
+            .frame(maxWidth: .infinity, minHeight: minHeight)
+            .background(fill.opacity(isEnabled ? 1 : 0.45))
+            .clipShape(RoundedRectangle(cornerRadius: 999, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 999, style: .continuous)
+                    .strokeBorder(
+                        hairline
+                        ? AnyShapeStyle(WalkingSafeHairline.color)
+                        : AnyShapeStyle(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(pressed ? 0.55 : 0.18),
+                                    Color.white.opacity(0.04)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom)),
+                        lineWidth: pressed ? 1.2 : 1)
+            }
+            .shadow(color: Color.black.opacity(pressed ? 0.22 : 0.08),
+                    radius: pressed ? 2 : 1, y: pressed ? 1 : 0.5)
+            .shadow(color: Color.black.opacity(pressed ? 0.28 : 0.10),
+                    radius: pressed ? 16 : 6, y: pressed ? 10 : 3)
+            .scaleEffect(pressed ? 1.035 : 1)
+            .offset(y: pressed ? -4.5 : 0)
+            .rotation3DEffect(
+                .degrees(pressed ? 4 : 0),
+                axis: (x: 1, y: 0, z: 0),
+                perspective: 0.55)
+            .animation(ExpressiveMotion.resolved(
+                ExpressiveMotion.lift, reduceMotion: reduceMotion),
+                       value: pressed)
+            .onChange(of: pressed) { _, isPressed in
+                if isPressed {
+                    HapticFeedbackManager.shared.touchDown(haptic)
+                } else {
+                    HapticFeedbackManager.shared.release(haptic)
+                }
+            }
+    }
+}
+
+private enum WalkingSafeHairline {
+    static let color = Color(red: 0.878, green: 0.878, blue: 0.878)
+}
+
 enum WalkingHaptics {
     static func startStop() {
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        HapticFeedbackManager.shared.release(.start)
     }
 
     static func toggle() {
-        UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
+        HapticFeedbackManager.shared.release(.sound)
     }
 
     static func settings() {
-        UIImpactFeedbackGenerator(style: .soft).impactOccurred()
+        HapticFeedbackManager.shared.release(.settings)
     }
 
     static func danger() {
-        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        HapticFeedbackManager.shared.danger()
     }
 }
 

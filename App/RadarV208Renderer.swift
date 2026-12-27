@@ -1,0 +1,679 @@
+import SwiftUI
+
+/// v2.08 `drawBev3D` 雷達內部：同一套相機、錨定、距離圈、
+/// 行人模型、雲端點雲與距離／未知距離標籤。顯示 only。
+enum RadarV208 {
+    static let rangeM: Double = 8
+    static let corridorHalf: Double = 0.3
+
+    struct Camera {
+        var mvp: [Double]
+        var width: Double
+        var height: Double
+
+        func project(_ x: Double, _ y: Double, _ z: Double) -> CGPoint? {
+            let cx = mvp[0] * x + mvp[4] * y + mvp[8] * z + mvp[12]
+            let cy = mvp[1] * x + mvp[5] * y + mvp[9] * z + mvp[13]
+            let cw = mvp[3] * x + mvp[7] * y + mvp[11] * z + mvp[15]
+            guard cw > 0 else { return nil }
+            return CGPoint(
+                x: (cx / cw * 0.5 + 0.5) * width,
+                y: (0.5 - cy / cw * 0.5) * height)
+        }
+    }
+
+    static func radarRefH(w: Double, h: Double) -> Double {
+        h > w ? w * 0.97 : h
+    }
+
+    static func radarTopOffset(w: Double, h: Double) -> Double {
+        h > w ? max(0, h - w * 1.173) : 0
+    }
+
+    static func makeCamera(width: Double, height: Double) -> Camera {
+        let w = max(width, 1)
+        let h = max(height, 1)
+        let href = radarRefH(w: w, h: h)
+        var mvp = matMul(
+            matPerspective(fovY: 50 * .pi / 180,
+                           aspect: w / max(1, href),
+                           near: 0.1, far: 60),
+            matLookAt(eye: [0, 3.6, 3.2],
+                      center: [0, 0, -2.4],
+                      up: [0, 1, 0]))
+        let anchorA = href / h
+        let anchorB = 1 - anchorA - 2 * radarTopOffset(w: w, h: h) / h
+        for mc in 0..<4 {
+            mvp[mc * 4 + 1] = anchorA * mvp[mc * 4 + 1]
+                + anchorB * mvp[mc * 4 + 3]
+        }
+        return Camera(mvp: mvp, width: w, height: h)
+    }
+
+    static func matMul(_ a: [Double], _ b: [Double]) -> [Double] {
+        var o = Array(repeating: 0.0, count: 16)
+        for c in 0..<4 {
+            for r in 0..<4 {
+                var s = 0.0
+                for k in 0..<4 { s += a[k * 4 + r] * b[c * 4 + k] }
+                o[c * 4 + r] = s
+            }
+        }
+        return o
+    }
+
+    static func matPerspective(fovY: Double, aspect: Double,
+                               near: Double, far: Double) -> [Double] {
+        let f = 1 / tan(fovY / 2)
+        let nf = 1 / (near - far)
+        return [f / aspect, 0, 0, 0,
+                0, f, 0, 0,
+                0, 0, (far + near) * nf, -1,
+                0, 0, 2 * far * near * nf, 0]
+    }
+
+    static func matLookAt(eye: [Double], center: [Double],
+                          up: [Double]) -> [Double] {
+        func sub(_ a: [Double], _ b: [Double]) -> [Double] {
+            [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+        }
+        func cross(_ a: [Double], _ b: [Double]) -> [Double] {
+            [a[1] * b[2] - a[2] * b[1],
+             a[2] * b[0] - a[0] * b[2],
+             a[0] * b[1] - a[1] * b[0]]
+        }
+        func norm(_ a: [Double]) -> [Double] {
+            let l = hypot(a[0], hypot(a[1], a[2]))
+            let d = l == 0 ? 1 : l
+            return [a[0] / d, a[1] / d, a[2] / d]
+        }
+        let z = norm(sub(eye, center))
+        let x = norm(cross(up, z))
+        let y = cross(z, x)
+        return [x[0], y[0], z[0], 0,
+                x[1], y[1], z[1], 0,
+                x[2], y[2], z[2], 0,
+                -(x[0] * eye[0] + x[1] * eye[1] + x[2] * eye[2]),
+                -(y[0] * eye[0] + y[1] * eye[1] + y[2] * eye[2]),
+                -(z[0] * eye[0] + z[1] * eye[1] + z[2] * eye[2]), 1]
+    }
+
+    struct ThinBox {
+        var w: Double
+        var h: Double
+        var d: Double
+        var safetyHalf: Double?
+    }
+
+    static func thinBoxDims(_ o: Obstacle) -> ThinBox {
+        let safetyHalf = min(max(o.halfWidth, 0), 3.4)
+        if let heightM = o.heightM {
+            return ThinBox(w: min(max(o.widthM ?? 0.3, 0.15), 8),
+                           h: min(max(heightM, 0.15), 3),
+                           d: 0.15, safetyHalf: safetyHalf)
+        }
+        var measured = o.widthM
+        if o.superClass == .unknown, let m = measured {
+            measured = min(max(m * 0.35, 0.15), 0.6)
+        }
+        switch o.superClass {
+        case .vehicle:
+            return ThinBox(w: min(max(measured ?? 0.45, 0.15), 4),
+                           h: 1.55, d: 0.55, safetyHalf: safetyHalf)
+        case .person:
+            return ThinBox(w: min(max(measured ?? 0.45, 0.15), 0.6),
+                           h: 1.7, d: 0.30, safetyHalf: safetyHalf)
+        case .static:
+            let sw = min(max(measured ?? 0.45, 0.15), 4)
+            return ThinBox(w: sw, h: min(max(sw, 0.15), 1.9),
+                           d: 0.30, safetyHalf: safetyHalf)
+        case .unknown:
+            return ThinBox(
+                w: measured == nil ? 0.45 : min(max(measured!, 0.15), 4),
+                h: 1.25, d: 0.30, safetyHalf: safetyHalf)
+        }
+    }
+
+    static func place(_ o: Obstacle, latOverride: Double?,
+                      distOverride: Double?) -> (lat: Double, dist: Double) {
+        if o.heightM != nil, let d = distOverride ?? o.dist {
+            return (min(max(latOverride ?? o.lat ?? 0, -3.4), 3.4),
+                    min(max(d, 0.3), rangeM))
+        }
+        if o.tooClose {
+            let br = min(max(o.bearing, -60), 60) * .pi / 180
+            return (sin(br) * 0.9, cos(br) * 0.9)
+        }
+        if distOverride == nil && o.dist == nil {
+            let a2 = min(max(o.bearing * .pi / 180, -1.05), 1.05)
+            return (sin(a2) * rangeM, cos(a2) * rangeM)
+        }
+        let dist = min(distOverride ?? o.dist ?? rangeM, rangeM)
+        var lat = latOverride ?? o.lat
+            ?? sin(min(max(o.bearing, -60), 60) * .pi / 180) * dist
+        lat = min(max(lat, -3.4), 3.4)
+        return (lat, dist)
+    }
+
+    static func personColor(_ o: Obstacle, gateReady: Bool,
+                            green: Bool) -> Color {
+        if !gateReady { return Color(hex: 0xBFC6CD) }
+        switch o.level {
+        case .danger: return Color(hex: 0xC2452D)
+        case .caution: return Color(hex: 0xD99A2B)
+        default: return green ? Color(hex: 0x2E9E57) : Color(hex: 0x8A939E)
+        }
+    }
+
+    static func visibleRing(engine: WarningEngine) -> [[Double]]? {
+        guard engine.isRunning, engine.state.gateReady else { return nil }
+        func fin3(_ x: Double) -> Double {
+            x.isFinite ? (x * 1000).rounded() / 1000 : 0
+        }
+        var geo = GroundGeometry(config: GeometryConfig(
+            phoneHeightM: engine.phoneHeightM,
+            longEdgeFovDeg: engine.longEdgeFovDeg,
+            tiltBiasDeg: engine.tiltBiasDeg,
+            calibrated: engine.geometryCalibrated,
+            calibration: engine.geometryCalibrationRecord,
+            fovKnowledge: engine.currentFovKnowledge))
+        geo.streamWidth = 720
+        geo.streamHeight = 1280
+        var left: [[Double]] = []
+        var right: [[Double]] = []
+        var d = 0.2
+        while d <= rangeM + 0.001 {
+            let dist = min(d, rangeM)
+            guard let range = geo.visibleLatRangeM(
+                atForwardM: dist, tiltDeg: engine.tiltDeg,
+                rollDeg: engine.rollDeg) else {
+                if left.isEmpty { d += 0.2; continue }
+                break
+            }
+            let inset = max(0.05, (range.right - range.left) * 0.03)
+            guard range.right - range.left > inset * 2 else {
+                if left.isEmpty { d += 0.2; continue }
+                break
+            }
+            left.append([fin3(range.left + inset), fin3(dist)])
+            right.append([fin3(range.right - inset), fin3(dist)])
+            d += 0.2
+        }
+        guard left.count >= 2 else { return nil }
+        return left + right.reversed()
+    }
+}
+
+private extension Color {
+    init(hex: UInt32, alpha: Double = 1) {
+        self.init(
+            red: Double((hex >> 16) & 0xFF) / 255,
+            green: Double((hex >> 8) & 0xFF) / 255,
+            blue: Double(hex & 0xFF) / 255,
+            opacity: alpha)
+    }
+}
+
+extension RadarV208 {
+    static func draw(
+        context: GraphicsContext,
+        size: CGSize,
+        engine: WarningEngine,
+        stale: Bool,
+        marks: [String: WalkingRadarMark]
+    ) {
+        let cam = makeCamera(width: size.width, height: size.height)
+        context.fill(Path(CGRect(origin: .zero, size: size)),
+                     with: .color(Color(hex: 0x1d1d1f)))
+
+        let ring = visibleRing(engine: engine)
+        var coverM = rangeM
+        if let ring {
+            coverM = min(ring.map { $0[1] }.max() ?? 0, rangeM)
+        }
+        let green = engine.isRunning && !stale
+            && engine.state.level == .clear
+            && engine.state.gateReady
+            && engine.degradedReasons.isEmpty
+
+        fillGround(context: context, cam: cam)
+        if let ring, ring.count >= 3 {
+            fillVisible(context: context, cam: cam, ring: ring)
+        }
+        if ring != nil {
+            fillCorridor(context: context, cam: cam, coverM: coverM)
+            drawGrid(context: context, cam: cam, coverM: coverM)
+        }
+        drawRings(context: context, cam: cam, coverM: ring == nil ? 0 : coverM)
+
+        if engine.isRunning, !stale {
+            drawCloud(context: context, cam: cam)
+            let targetId = engine.warnTargetId ?? engine.nearestId
+            let ordered = engine.obstacles.sorted {
+                ($0.dist ?? 99) > ($1.dist ?? 99)
+            }
+            for obstacle in ordered where obstacle.superClass == .person {
+                let mark = marks[obstacle.id]
+                drawPerson(context: context, cam: cam, obstacle: obstacle,
+                           lat: mark?.lat, dist: mark?.dist,
+                           gateReady: engine.state.gateReady,
+                           green: green,
+                           isTarget: obstacle.id == targetId)
+            }
+        }
+
+        drawEgo(context: context, cam: cam)
+        drawLabels(context: context, cam: cam, engine: engine,
+                   stale: stale, ring: ring, coverM: coverM,
+                   marks: marks, green: green)
+    }
+
+    private static func fillGround(context: GraphicsContext,
+                                   cam: Camera) {
+        fillQuad(context, cam,
+                 [-14, 0, 3], [14, 0, 3], [80, 0, -120], [-80, 0, -120],
+                 Color(hex: 0x1d1d1f))
+    }
+
+    private static func fillVisible(context: GraphicsContext,
+                                    cam: Camera, ring: [[Double]]) {
+        guard ring.count >= 3 else { return }
+        var path = Path()
+        guard let first = cam.project(ring[0][0], 0.012, -ring[0][1])
+        else { return }
+        path.move(to: first)
+        for pt in ring.dropFirst() {
+            guard let p = cam.project(pt[0], 0.012, -pt[1]) else { continue }
+            path.addLine(to: p)
+        }
+        path.closeSubpath()
+        context.fill(path, with: .color(Color(hex: 0x3A3A3C)))
+    }
+
+    private static func fillCorridor(context: GraphicsContext,
+                                     cam: Camera, coverM: Double) {
+        fillQuad(context, cam,
+                 [-corridorHalf, 0.025, 0], [corridorHalf, 0.025, 0],
+                 [corridorHalf, 0.025, -coverM],
+                 [-corridorHalf, 0.025, -coverM],
+                 Color(hex: 0x9CC4E8, alpha: 0.55))
+    }
+
+    private static func drawGrid(context: GraphicsContext,
+                                 cam: Camera, coverM: Double) {
+        var bd = 0.0
+        while bd < coverM {
+            if Int((bd * 2).rounded()) % 2 != 0 {
+                fillQuad(context, cam,
+                         [-2.5, 0.028, -bd], [2.5, 0.028, -bd],
+                         [2.5, 0.028, -min(coverM, bd + 0.5)],
+                         [-2.5, 0.028, -min(coverM, bd + 0.5)],
+                         Color(hex: 0x8E8E93, alpha: 0.28))
+            }
+            bd += 0.5
+        }
+        var gx = -2.0
+        while gx <= 2.001 {
+            let major = abs(gx.truncatingRemainder(dividingBy: 1)) < 0.01
+            strokeLine(context, cam,
+                       [gx, 0.032, 0], [gx, 0.032, -coverM],
+                       Color(hex: major ? 0xAEAEB2 : 0x636366,
+                             alpha: major ? 0.75 : 0.45),
+                       width: major ? 1.4 : 1)
+            gx += 0.5
+        }
+        var gd = 0.5
+        while gd <= coverM + 0.001 {
+            let major = abs(gd.truncatingRemainder(dividingBy: 1)) < 0.01
+            strokeLine(context, cam,
+                       [-2.5, 0.032, -gd], [2.5, 0.032, -gd],
+                       Color(hex: major ? 0xAEAEB2 : 0x636366,
+                             alpha: major ? 0.9 : 0.45),
+                       width: major ? 1.4 : 1)
+            gd += 0.5
+        }
+    }
+
+    private static func drawRings(context: GraphicsContext,
+                                  cam: Camera, coverM: Double) {
+        for d in 1...8 {
+            if Double(d) > rangeM { continue }
+            if coverM > 0, Double(d) > coverM { continue }
+            var path = Path()
+            var started = false
+            var a = -70.0
+            while a <= 70 {
+                let rad = a * .pi / 180
+                let x = sin(rad) * Double(d)
+                let z = -cos(rad) * Double(d)
+                if let pt = cam.project(x, 0.03, z) {
+                    if started { path.addLine(to: pt) }
+                    else { path.move(to: pt); started = true }
+                }
+                a += 5
+            }
+            context.stroke(path,
+                           with: .color(Color.white.opacity(0.16)),
+                           lineWidth: 1.2)
+        }
+    }
+
+    private static func drawPerson(
+        context: GraphicsContext, cam: Camera, obstacle: Obstacle,
+        lat: Double?, dist: Double?, gateReady: Bool, green: Bool,
+        isTarget: Bool
+    ) {
+        let dims = thinBoxDims(obstacle)
+        let placed = place(obstacle, latOverride: lat, distOverride: dist)
+        let color = personColor(obstacle, gateReady: gateReady, green: green)
+        let bandHalf = dims.safetyHalf ?? dims.w / 2
+        fillQuad(context, cam,
+                 [placed.lat - bandHalf, 0.035, -placed.dist],
+                 [placed.lat + bandHalf, 0.035, -placed.dist],
+                 [placed.lat + bandHalf, 0.035, -placed.dist - dims.d],
+                 [placed.lat - bandHalf, 0.035, -placed.dist - dims.d],
+                 Color(hex: 0x3A4652,
+                       alpha: obstacle.widthTruncated ? 0.14 : 0.28))
+        let centerDist = placed.dist + dims.d / 2
+        if obstacle.heightM != nil {
+            drawBox(context, cam, cx: placed.lat, y0: 0, cz: -centerDist,
+                    w: dims.w, h: dims.h, d: dims.d, color: color)
+        } else {
+            let pw = dims.w
+            drawBox(context, cam, cx: placed.lat - pw * 0.24, y0: 0,
+                    cz: -centerDist, w: pw * 0.33, h: 0.8, d: 0.18,
+                    color: color)
+            drawBox(context, cam, cx: placed.lat + pw * 0.24, y0: 0,
+                    cz: -centerDist, w: pw * 0.33, h: 0.8, d: 0.18,
+                    color: color)
+            drawBox(context, cam, cx: placed.lat, y0: 0.8,
+                    cz: -centerDist, w: pw, h: 0.6, d: 0.24,
+                    color: color)
+            drawBox(context, cam, cx: placed.lat, y0: 1.42,
+                    cz: -centerDist, w: 0.26, h: 0.28, d: 0.26,
+                    color: color)
+        }
+        if isTarget, gateReady {
+            let e = dims.w / 2 + 0.03
+            strokeLine(context, cam,
+                       [placed.lat - e, dims.h + 0.04, -centerDist],
+                       [placed.lat + e, dims.h + 0.04, -centerDist],
+                       Color(hex: 0x111113), width: 1.6)
+        }
+    }
+
+    private static func drawCloud(context: GraphicsContext, cam: Camera) {
+        let snap = CloudGaussianClient.shared.snapshot()
+        guard let grid = snap.gridData, !grid.isEmpty else { return }
+        let gw = max(snap.gridW, 1)
+        let gh = max(snap.gridH, 1)
+        let cell = (snap.cellM.isFinite && snap.cellM >= 0.01
+                    && snap.cellM <= 1) ? snap.cellM : 0.1
+        guard grid.count >= gw * gh else { return }
+        let height = snap.heightData
+        let xMin = -Double(gw) * cell / 2
+        let yMax = Double(gh) * cell
+        let rLo = max(0, Int(ceil((yMax - rangeM) / cell - 0.5)))
+        let rHi = min(gh - 1, Int(floor((yMax - 0.15) / cell - 0.5)))
+        guard rLo <= rHi else { return }
+        var occupied = 0
+        grid.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            for r in rLo...rHi {
+                if yMax - (Double(r) + 0.5) * cell > 5 { continue }
+                let base = r * gw
+                for c in 0..<gw where bytes[base + c] != 0 { occupied += 1 }
+            }
+        }
+        let keepMod = max(1, Int(ceil(Double(occupied) / 1400.0)))
+        var drawn = 0
+        let heights = (height?.count == gw * gh) ? height : nil
+        var r = rHi
+        while r >= rLo {
+            let distC = yMax - (Double(r) + 0.5) * cell
+            let fade = max(0.5, min(1, 1.18 - distC / 13))
+            let aFade = max(0.5, min(1, 1.15 - distC / 14))
+            let size = max(0.065, cell * 1.15) + 0.035 * exp(-distC / 1.5)
+            let rowBase = r * gw
+            for c in 0..<gw {
+                let idx = rowBase + c
+                guard idx < grid.count, grid[idx] != 0 else { continue }
+                let mod = distC > 5 ? keepMod * 3 : keepMod
+                if mod > 1 && ((r * 3 + c) % mod) != 0 { continue }
+                if drawn >= 9000 { return }
+                let code = heights?[idx] ?? 0
+                let known = code > 0
+                let hgt = known ? (code >= 255 ? 5.1 : Double(code) * 0.02) : 0.3
+                let rgb = cloudColor(height: hgt, known: known, fade: fade)
+                let alpha = (known ? 0.78 : 0.34) * aFade
+                let latC = xMin + (Double(c) + 0.5) * cell
+                var y = 0.09
+                let step = max(0.26, hgt / 9)
+                var n = 0
+                while y <= hgt + 0.01 && n < 12 {
+                    if let pt = cam.project(latC, y, -distC) {
+                        let px = max(1.6, size * 18 / max(distC, 0.6))
+                        let rect = CGRect(x: pt.x - px / 2, y: pt.y - px / 2,
+                                          width: px, height: px)
+                        context.fill(Path(ellipseIn: rect),
+                                     with: .color(rgb.opacity(alpha)))
+                    }
+                    y += step
+                    n += 1
+                    drawn += 1
+                }
+            }
+            r -= 1
+        }
+    }
+
+    private static func cloudColor(height: Double, known: Bool,
+                                   fade: Double) -> Color {
+        let ramp: [(Double, Double, Double, Double)] = [
+            (0, 0.18, 0.62, 0.56), (0.5, 0.34, 0.72, 0.29),
+            (1.0, 0.89, 0.79, 0.23), (1.7, 0.88, 0.47, 0.25),
+            (2.5, 0.78, 0.29, 0.78)
+        ]
+        var cr = 0.78, cg = 0.29, cb = 0.78
+        for k in 1..<ramp.count {
+            if height <= ramp[k].0 || k == ramp.count - 1 {
+                let a = ramp[k - 1], b = ramp[k]
+                let t = max(0, min(1, (height - a.0) / (b.0 - a.0)))
+                cr = a.1 + (b.1 - a.1) * t
+                cg = a.2 + (b.2 - a.2) * t
+                cb = a.3 + (b.3 - a.3) * t
+                break
+            }
+        }
+        if !known {
+            let grey = (cr + cg + cb) / 3
+            cr = cr * 0.45 + grey * 0.55
+            cg = cg * 0.45 + grey * 0.55
+            cb = cb * 0.45 + grey * 0.55
+        }
+        return Color(red: cr * fade, green: cg * fade, blue: cb * fade)
+    }
+
+    private static func drawEgo(context: GraphicsContext, cam: Camera) {
+        fillDisc(context, cam, radius: 0.22, y: 0.04, color: .white)
+        fillDisc(context, cam, radius: 0.15, y: 0.05,
+                 color: Color(hex: 0x2B2F36))
+    }
+
+    private static func drawLabels(
+        context: GraphicsContext, cam: Camera, engine: WarningEngine,
+        stale: Bool, ring: [[Double]]?, coverM: Double,
+        marks: [String: WalkingRadarMark], green: Bool
+    ) {
+        if engine.isRunning, ring != nil {
+            for d in 1...8 where Double(d) <= coverM {
+                for lx in [-1.15, 1.15] {
+                    guard let pt = cam.project(lx, 0, -Double(d)) else { continue }
+                    let text = Text("\(d)m")
+                        .font(.walking(d > 5 ? 11 : 13, weight: .semibold))
+                        .foregroundColor(Color.white.opacity(0.72))
+                    context.draw(text, at: pt)
+                }
+            }
+        }
+        guard engine.isRunning, !stale else { return }
+        for obstacle in engine.obstacles where obstacle.superClass == .person {
+            let mark = marks[obstacle.id]
+            let placed = place(obstacle, latOverride: mark?.lat,
+                               distOverride: mark?.dist)
+            let dims = thinBoxDims(obstacle)
+            let centerDist = placed.dist + dims.d / 2
+            guard let pt = cam.project(placed.lat, dims.h, -centerDist)
+            else { continue }
+            if obstacle.dist == nil {
+                context.draw(Text("距離未知")
+                    .font(.walking(13, weight: .bold))
+                    .foregroundColor(Color(hex: 0xF2F5F8)),
+                             at: CGPoint(x: pt.x, y: pt.y - 14))
+            } else if let d = obstacle.dist, d > rangeM {
+                context.draw(Text(">\(Int(rangeM))m ↑")
+                    .font(.walking(11, weight: .bold))
+                    .foregroundColor(Color(hex: 0xF2F5F8)),
+                             at: CGPoint(x: pt.x, y: pt.y - 14))
+            }
+            if obstacle.lat == nil, obstacle.dist != nil {
+                context.draw(Text("左右未知")
+                    .font(.walking(11, weight: .bold))
+                    .foregroundColor(Color(hex: 0xF2F5F8)),
+                             at: CGPoint(x: pt.x, y: pt.y + 16))
+            }
+            if obstacle.depthUnknown {
+                context.draw(Text("?")
+                    .font(.walking(13, weight: .bold))
+                    .foregroundColor(Color(hex: 0xF2F5F8)),
+                             at: CGPoint(x: pt.x, y: pt.y + 16))
+            }
+        }
+        drawSideWalls(context: context, cam: cam, engine: engine)
+        if engine.state.gateReady, engine.isRunning,
+           let target = engine.obstacles.first(where: {
+               $0.id == (engine.warnTargetId ?? engine.nearestId)
+           }) ?? engine.obstacles.min(by: { ($0.dist ?? 99) < ($1.dist ?? 99) }) {
+            let mark = marks[target.id]
+            let placed = place(target, latOverride: mark?.lat,
+                               distOverride: mark?.dist)
+            let dims = thinBoxDims(target)
+            if let pt = cam.project(placed.lat, dims.h,
+                                    -(placed.dist + dims.d / 2)) {
+                let label = target.distText.isEmpty ? "距離未知" : target.distText
+                let text = Text(label)
+                    .font(.walking(14, weight: .bold))
+                    .foregroundColor(Color(hex: 0x0a0e13))
+                let resolved = context.resolve(text)
+                let tw = resolved.measure(in: CGSize(width: 240, height: 24))
+                let pw = min(tw.width + 16, cam.width - 8)
+                let rect = CGRect(x: min(max(pt.x - pw / 2, 4),
+                                         max(4, cam.width - pw - 4)),
+                                  y: min(max(pt.y - 36, 8),
+                                         max(8, cam.height - 28)),
+                                  width: pw, height: 24)
+                context.fill(Path(roundedRect: rect, cornerRadius: 9),
+                             with: .color(personColor(
+                                target, gateReady: true, green: green)))
+                context.draw(text, at: CGPoint(x: rect.midX, y: rect.midY))
+            }
+        }
+    }
+
+    private static func drawSideWalls(context: GraphicsContext,
+                                      cam: Camera, engine: WarningEngine) {
+        let walls = engine.sideWalls
+        let dashed = walls.attitudeStatus != .corrected
+        for (side, sign, name) in [
+            (walls.left, -1.0, "左牆"),
+            (walls.right, 1.0, "右牆")
+        ] {
+            guard side.hasWall, let dist = side.distanceM else { continue }
+            let latW = sign * min(max(dist, 0.1), 3.4)
+            guard let a = cam.project(latW, 0.03, -0.2),
+                  let b = cam.project(latW, 0.03, -min(rangeM, 3.2))
+            else { continue }
+            var path = Path()
+            path.move(to: a)
+            path.addLine(to: b)
+            context.stroke(path,
+                           with: .color(Color(hex: 0x93C5FD, alpha: 0.95)),
+                           style: StrokeStyle(lineWidth: 2,
+                                              dash: dashed ? [6, 5] : []))
+            if let mid = cam.project(latW, 0.03, -1.6) {
+                context.draw(
+                    Text("\(name) \(String(format: "%.1f", dist))m 參考")
+                        .font(.walking(11.5, weight: .bold))
+                        .foregroundColor(Color(hex: 0x93C5FD)),
+                    at: CGPoint(x: mid.x + (sign < 0 ? -28 : 28), y: mid.y))
+            }
+        }
+    }
+
+    private static func fillQuad(
+        _ context: GraphicsContext, _ cam: Camera,
+        _ a: [Double], _ b: [Double], _ c: [Double], _ d: [Double],
+        _ color: Color
+    ) {
+        guard let pa = cam.project(a[0], a[1], a[2]),
+              let pb = cam.project(b[0], b[1], b[2]),
+              let pc = cam.project(c[0], c[1], c[2]),
+              let pd = cam.project(d[0], d[1], d[2]) else { return }
+        var path = Path()
+        path.move(to: pa)
+        path.addLine(to: pb)
+        path.addLine(to: pc)
+        path.addLine(to: pd)
+        path.closeSubpath()
+        context.fill(path, with: .color(color))
+    }
+
+    private static func strokeLine(
+        _ context: GraphicsContext, _ cam: Camera,
+        _ a: [Double], _ b: [Double], _ color: Color, width: CGFloat
+    ) {
+        guard let pa = cam.project(a[0], a[1], a[2]),
+              let pb = cam.project(b[0], b[1], b[2]) else { return }
+        var path = Path()
+        path.move(to: pa)
+        path.addLine(to: pb)
+        context.stroke(path, with: .color(color), lineWidth: width)
+    }
+
+    private static func drawBox(
+        _ context: GraphicsContext, _ cam: Camera,
+        cx: Double, y0: Double, cz: Double,
+        w: Double, h: Double, d: Double, color: Color
+    ) {
+        let x0 = cx - w / 2, x1 = cx + w / 2
+        let z0 = cz - d / 2, z1 = cz + d / 2
+        let y1 = y0 + h
+        fillQuad(context, cam, [x0, y1, z1], [x1, y1, z1],
+                 [x1, y1, z0], [x0, y1, z0], color.opacity(0.92))
+        fillQuad(context, cam, [x0, y0, z1], [x1, y0, z1],
+                 [x1, y1, z1], [x0, y1, z1], color)
+        fillQuad(context, cam, [x1, y0, z0], [x0, y0, z0],
+                 [x0, y1, z0], [x1, y1, z0], color.opacity(0.78))
+        fillQuad(context, cam, [x0, y0, z0], [x0, y0, z1],
+                 [x0, y1, z1], [x0, y1, z0], color.opacity(0.70))
+        fillQuad(context, cam, [x1, y0, z1], [x1, y0, z0],
+                 [x1, y1, z0], [x1, y1, z1], color.opacity(0.84))
+    }
+
+    private static func fillDisc(
+        _ context: GraphicsContext, _ cam: Camera,
+        radius: Double, y: Double, color: Color
+    ) {
+        var path = Path()
+        var started = false
+        for k in 0...24 {
+            let a = Double(k) / 24 * 2 * Double.pi
+            guard let pt = cam.project(cos(a) * radius, y, sin(a) * radius)
+            else { continue }
+            if started { path.addLine(to: pt) }
+            else { path.move(to: pt); started = true }
+        }
+        path.closeSubpath()
+        context.fill(path, with: .color(color))
+    }
+}

@@ -125,10 +125,11 @@ struct WalkingHUDView: View {
                         .contentTransition(.opacity)
                 }
             }
-            .buttonStyle(ExpressivePillButtonStyle(
+            .buttonStyle(Lifted3DButtonStyle(
                 fill: engine.isRunning
                     ? WalkingTheme.dangerFill : WalkingTheme.action,
-                minHeight: 54))
+                minHeight: 54,
+                haptic: engine.isRunning ? .stop : .start))
             .accessibilityLabel(engine.isRunning
                                 ? "停止偵測" : "啟動鏡頭開始偵測")
 
@@ -146,11 +147,12 @@ struct WalkingHUDView: View {
                     .foregroundStyle(WalkingTheme.ink)
                     .frame(maxWidth: .infinity, minHeight: 48)
                 }
-                .buttonStyle(ExpressivePressStyle())
-                .background(WalkingTheme.card)
-                .overlay {
-                    Capsule().strokeBorder(WalkingTheme.hairline, lineWidth: 1)
-                }
+                .buttonStyle(Lifted3DButtonStyle(
+                    fill: WalkingTheme.card,
+                    foreground: WalkingTheme.ink,
+                    minHeight: 48,
+                    hairline: true,
+                    haptic: .sound))
                 .accessibilityLabel(engine.soundOn
                                     ? "停用警告聲音" : "啟用警告聲音")
 
@@ -165,11 +167,12 @@ struct WalkingHUDView: View {
                     .foregroundStyle(WalkingTheme.ink)
                     .frame(maxWidth: .infinity, minHeight: 48)
                 }
-                .buttonStyle(ExpressivePressStyle())
-                .background(WalkingTheme.card)
-                .overlay {
-                    Capsule().strokeBorder(WalkingTheme.hairline, lineWidth: 1)
-                }
+                .buttonStyle(Lifted3DButtonStyle(
+                    fill: WalkingTheme.card,
+                    foreground: WalkingTheme.ink,
+                    minHeight: 48,
+                    hairline: true,
+                    haptic: .settings))
                 .accessibilityLabel("開啟設定")
             }
         }
