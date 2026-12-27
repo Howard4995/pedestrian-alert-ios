@@ -490,7 +490,7 @@ extension RadarV208 {
             ? snapshot.memoryCellM : 0.1
         let bytes = [UInt8](grid)
         var drawn = 0
-        for r in 0..<gh {
+        for r in stride(from: gh - 1, through: 0, by: -1) {
             let dist = Double(gh) * cell
                 - (Double(r) + 0.5) * cell
             if dist < 0.15 || dist > rangeM { continue }

@@ -225,8 +225,12 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             UserDefaults.standard.set(newValue,
                                       forKey: "cloudMemoryEnabled")
             if !newValue {
-                queue.async { [weak self] in self?.stopIMU() }
+                queue.async { [weak self] in
+                    self?.stopIMU(clearAccepted: false) }
                 lock.lock(); snap.memoryData = nil; lock.unlock()
+            } else {
+                queue.async { [weak self] in
+                    self?.startIMUIfNeeded() }
             }
         }
     }
@@ -1759,13 +1763,19 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         imuMotion.startAccelerometerUpdates(to: imuQueue) {
             [weak self] data, _ in
             guard let self, let data else { return }
+            let a = data.acceleration
+            let g = self.imuMotion.gyroData?.rotationRate
+            let sample = [data.timestamp, a.x, a.y, a.z,
+                          g?.x ?? 0, g?.y ?? 0, g?.z ?? 0]
             self.queue.async {
                 guard self.imuRunning else { return }
-                let a = data.acceleration
-                let g = self.imuMotion.gyroData?.rotationRate
-                self.imuBatch.append([
-                    data.timestamp, a.x, a.y, a.z,
-                    g?.x ?? 0, g?.y ?? 0, g?.z ?? 0])
+                // 停止偵測（無幀提交 >2s）即停送 IMU，
+                // 不無限上傳（隱私/耗電）。
+                guard ProcessInfo.processInfo.systemUptime
+                        - self.lastSubmitUptime < 2 else {
+                    self.imuBatch = []; return
+                }
+                self.imuBatch.append(sample)
                 if self.imuBatch.count >= 5 {
                     self.flushIMUBatch()
                 }
@@ -1774,8 +1784,8 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         imuMotion.startGyroUpdates(to: imuQueue) { _, _ in }
     }
 
-    private func stopIMU() {
-        imuAccepted = false
+    private func stopIMU(clearAccepted: Bool = true) {
+        if clearAccepted { imuAccepted = false }
         guard imuRunning else { return }
         imuRunning = false
         imuBatch = []
@@ -1787,8 +1797,13 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         guard imuRunning, imuAccepted, let t = task,
               !imuBatch.isEmpty else { imuBatch = []; return }
         let batch = imuBatch; imuBatch = []
+        // mono（開機秒）↔ epoch 配對，server 對齊幀時間
+        let epochMs = Date().timeIntervalSince1970 * 1000
+        let monoSec = ProcessInfo.processInfo.systemUptime
         let obj: [String: Any] = ["type": "imu_batch",
-                                  "hz": 100, "samples": batch]
+                                  "hz": 100, "samples": batch,
+                                  "epoch_ms": epochMs,
+                                  "mono_s": monoSec]
         guard let d = try? JSONSerialization.data(
                 withJSONObject: obj),
               let text = String(data: d, encoding: .utf8)
@@ -2200,6 +2215,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             "depth_model": depthModel,
             "seq": seq,
             "capture_pts_ms": captureMs,
+            "capture_mono_ns": Int64(ProcessInfo.processInfo.systemUptime * 1_000_000_000),
             "tilt_deg": min(90, max(-30, 90 - request.appTiltDeg)),
             "phone_height_m": request.phoneHeightM,
             "focal_px": request.focalPx * Double(scale),
