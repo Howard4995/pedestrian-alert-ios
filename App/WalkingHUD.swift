@@ -5,6 +5,7 @@ import SwiftUI
 @MainActor
 struct WalkingHUDView: View {
     @ObservedObject var engine: WarningEngine
+    @ObservedObject var navigation: NavigationManager
     var stale: Bool
     var versionText: String
     var onStartStop: () -> Void
@@ -34,15 +35,19 @@ struct WalkingHUDView: View {
 
     /// 導航中只在狀態卡放一行抵達時間，不另加轉彎卡或底部摘要。
     private var navigationETA: String? {
-        guard engine.navigation.isNavigating,
-              let sec = engine.navigation.remainingTimeSec,
-              sec.isFinite, sec >= 0 else { return nil }
+        guard navigation.isNavigating,
+              let sec = navigation.remainingTimeSec,
+              sec.isFinite, sec >= 0, sec <= 48 * 3600 else { return nil }
         let arrival = Date().addingTimeInterval(sec)
+        return "抵達 \(Self.etaFormatter.string(from: arrival))"
+    }
+
+    private static let etaFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "zh_TW")
         formatter.dateFormat = "H:mm"
-        return "抵達 \(formatter.string(from: arrival))"
-    }
+        return formatter
+    }()
 
     var body: some View {
         ZStack {
@@ -55,7 +60,7 @@ struct WalkingHUDView: View {
             VStack(spacing: running ? 12 : 16) {
                 heroCard
                 WalkingRadarCanvas(engine: engine,
-                                   navigation: engine.navigation,
+                                   navigation: navigation,
                                    stale: stale)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .opacity(running ? 1 : 1)
@@ -116,18 +121,19 @@ struct WalkingHUDView: View {
                 Image(systemName: "location.north.fill")
                     .font(.walking(22, weight: .semibold))
                     .foregroundStyle(dark ? Color.white : hero.accent)
-                    .rotationEffect(.degrees(hero.bearing))
+                    .rotationEffect(.degrees(
+                        hero.bearing.isFinite ? hero.bearing : 0))
                     .animation(ExpressiveMotion.resolved(
                         ExpressiveMotion.spatial,
                         reduceMotion: reduceMotion),
-                               value: hero.bearing)
+                               value: hero.bearing.isFinite ? hero.bearing : 0)
                     .matchedGeometryEffect(id: "bearing", in: heroSpace)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(hero.obstacle)
                         .font(.walking(20, weight: .semibold))
                         .foregroundStyle(dark ? Color.white : WalkingTheme.ink)
                         .lineLimit(1)
-                    if let value = hero.distanceValue {
+                    if let value = hero.distanceValue, value.isFinite {
                         Text(String(format: "%.1f 公尺", value))
                             .font(.walking(34, weight: .semibold))
                             .monospacedDigit()

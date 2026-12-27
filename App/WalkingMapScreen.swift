@@ -140,6 +140,8 @@ struct WalkingMapScreen: View {
 }
 
 /// iOS 18 上較穩的地圖宿主：標準地圖、使用者位置、朝向與藍色路線。
+/// 追蹤模式只能在地圖已入窗且尺寸有效後設定，避免 VectorKit
+/// 在 makeUIView / 零 frame 階段踩到未就緒的內部畫布。
 private struct WalkingMKMapView: UIViewRepresentable {
     var route: [CLLocationCoordinate2D]
     var latitude: Double?
@@ -154,7 +156,6 @@ private struct WalkingMKMapView: UIViewRepresentable {
             elevationStyle: .realistic)
         map.showsUserLocation = true
         map.showsCompass = true
-        map.userTrackingMode = .followWithHeading
         map.isRotateEnabled = true
         map.isPitchEnabled = false
         return map
@@ -162,24 +163,36 @@ private struct WalkingMKMapView: UIViewRepresentable {
 
     func updateUIView(_ map: MKMapView, context: Context) {
         map.showsUserLocation = true
-        if map.userTrackingMode != .followWithHeading {
-            map.userTrackingMode = .followWithHeading
+        let coordinator = context.coordinator
+        coordinator.applyTrackingIfReady(map)
+        if map.window == nil || map.bounds.width <= 1 || map.bounds.height <= 1 {
+            DispatchQueue.main.async {
+                coordinator.applyTrackingIfReady(map)
+            }
         }
-        let signature = route.map {
+        let validRoute = route.filter(Self.isUsableCoordinate)
+        let signature = validRoute.map {
             String(format: "%.5f,%.5f", $0.latitude, $0.longitude)
         }.joined(separator: ";")
         if context.coordinator.routeSignature != signature {
             context.coordinator.routeSignature = signature
             map.removeOverlays(map.overlays)
-            if route.count >= 2 {
-                var coords = route
+            if validRoute.count >= 2 {
+                var coords = validRoute
                 let line = MKPolyline(coordinates: &coords, count: coords.count)
                 map.addOverlay(line)
-                map.setVisibleMapRect(
-                    line.boundingMapRect,
-                    edgePadding: UIEdgeInsets(top: 48, left: 36, bottom: 48, right: 36),
-                    animated: true)
-            } else if let latitude, let longitude {
+                let rect = line.boundingMapRect
+                if !rect.isNull, rect.size.width.isFinite, rect.size.height.isFinite,
+                   rect.size.width > 0 || rect.size.height > 0 {
+                    map.setVisibleMapRect(
+                        rect,
+                        edgePadding: UIEdgeInsets(top: 48, left: 36, bottom: 48, right: 36),
+                        animated: false)
+                }
+            } else if let latitude, let longitude,
+                      Self.isUsableCoordinate(
+                        CLLocationCoordinate2D(latitude: latitude,
+                                               longitude: longitude)) {
                 let center = CLLocationCoordinate2D(
                     latitude: latitude, longitude: longitude)
                 map.setRegion(
@@ -192,8 +205,39 @@ private struct WalkingMKMapView: UIViewRepresentable {
         }
     }
 
+    static func dismantleUIView(_ map: MKMapView, coordinator: Coordinator) {
+        map.userTrackingMode = .none
+        map.showsUserLocation = false
+        map.delegate = nil
+        coordinator.routeSignature = ""
+    }
+
+    private static func isUsableCoordinate(
+        _ coordinate: CLLocationCoordinate2D
+    ) -> Bool {
+        CLLocationCoordinate2DIsValid(coordinate)
+            && coordinate.latitude.isFinite
+            && coordinate.longitude.isFinite
+    }
+
     final class Coordinator: NSObject, MKMapViewDelegate {
         var routeSignature = ""
+
+        func applyTrackingIfReady(_ map: MKMapView) {
+            guard map.window != nil,
+                  map.bounds.width > 1,
+                  map.bounds.height > 1 else { return }
+            let desired: MKUserTrackingMode =
+                CLLocationManager.headingAvailable()
+                ? .followWithHeading : .follow
+            if map.userTrackingMode != desired {
+                map.setUserTrackingMode(desired, animated: false)
+            }
+        }
+
+        func mapViewDidFinishLoadingMap(_ mapView: MKMapView) {
+            applyTrackingIfReady(mapView)
+        }
 
         func mapView(_ mapView: MKMapView,
                      rendererFor overlay: MKOverlay) -> MKOverlayRenderer {

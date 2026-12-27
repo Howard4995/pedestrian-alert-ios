@@ -2405,6 +2405,9 @@ struct ContentView: View {
     @State private var walkingSettingsOpen = false
     @State private var pendingMapOpen = false
     @State private var mapScreenOpen = false
+    /// 啟動第一幀維持 v2.11 的淺色，避免根畫面在 window
+    /// 掛上前依 isRunning 動態改 preferredColorScheme。
+    @State private var rootColorScheme: ColorScheme = .light
     /// 版本晶片本體（IPA 版號＋實際載入 UI seq）。IPA 版號讀
     /// CI 注入 Info.plist，缺失顯示 v不明不寫死。
     private var versionChipLabel: some View {
@@ -2453,6 +2456,7 @@ struct ContentView: View {
             // 與舊契約，走路舞台改由 WalkingRadarCanvas 繪製。
             WalkingHUDView(
                 engine: engine,
+                navigation: engine.navigation,
                 stale: stateStale,
                 versionText: AppVersionDisplay.ipaVersionText,
                 onStartStop: { handleWalkingStartStop() },
@@ -2572,14 +2576,18 @@ struct ContentView: View {
         .fullScreenCover(isPresented: $mapScreenOpen, onDismiss: {
             engine.navigation.endSearchSession()
         }) {
-            WalkingMapScreen(
-                manager: engine.navigation,
-                engine: engine,
-                onClose: { mapScreenOpen = false },
-                onEmergencyStop: {
-                    engine.stop()
-                    mapScreenOpen = false
-                })
+            // iOS 18 可能在尚未 present 時預建 cover 內容。
+            // 地圖 MKMapView 只能在真正開啟後建立。
+            if mapScreenOpen {
+                WalkingMapScreen(
+                    manager: engine.navigation,
+                    engine: engine,
+                    onClose: { mapScreenOpen = false },
+                    onEmergencyStop: {
+                        engine.stop()
+                        mapScreenOpen = false
+                    })
+            }
         }
         .sheet(isPresented: $diagSheetOpen) {
             // 既有診斷面板（死因/ready/ack/log/複製/分享）
@@ -2607,10 +2615,11 @@ struct ContentView: View {
             .background(PedNativeTheme.canvas)
             .presentationDetents([.medium, .large])
         }
-        .preferredColorScheme(engine.isRunning ? .dark : .light)
+        .preferredColorScheme(rootColorScheme)
         .tint(PedNativeTheme.iris)
         .onAppear {
             engine.prepare()
+            rootColorScheme = engine.isRunning ? .dark : .light
             // 熱更新 once 消費/檢查在 session 內把關，
             // 重入與背景預熱不重跑（見 HotUpdateSession）。
             hot.onAppear(engine: engine, phase: scenePhase)
@@ -2648,6 +2657,7 @@ struct ContentView: View {
             }
         }
         .onChange(of: engine.isRunning) { _, running in
+            rootColorScheme = running ? .dark : .light
             cameraAuthRefresh += 1
             syncIdleTimer()
             // 停偵測且前景才結算 pending；背景停（鎖屏）等回前景。
@@ -3814,7 +3824,11 @@ struct ContentView: View {
         // 小高度改 12 與 WebUI 頂部預留同步），左上不蓋右上
         // 預覽、不蓋底部停止鈕。
         .padding(.top, 12)
-        .opacity(0.02)
+        // PiP 就緒判定要求祖先 alpha 累乘 > 0.01。0.02 太貼近
+        // 門檻，且系統對近乎全透明的 source view 會在
+        // avkit_videoRectInWindow 踩空。維持不可讀，但不低於
+        // 已驗證可武裝的 0.18。
+        .opacity(0.18)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
         // anchor 重試耗盡不卡死：引擎 anchorNotReady 有限

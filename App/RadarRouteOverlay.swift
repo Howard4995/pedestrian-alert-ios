@@ -12,20 +12,33 @@ enum RadarRouteOverlay {
         userLon: Double?,
         headingDeg: Double
     ) {
-        guard route.count >= 2,
+        guard size.width.isFinite, size.height.isFinite,
+              size.width > 1, size.height > 1,
+              route.count >= 2,
               let userLat, let userLon,
-              userLat.isFinite, userLon.isFinite else { return }
+              userLat.isFinite, userLon.isFinite,
+              headingDeg.isFinite,
+              CLLocationCoordinate2DIsValid(
+                CLLocationCoordinate2D(latitude: userLat,
+                                       longitude: userLon))
+        else { return }
         let cam = RadarV208.makeCamera(width: size.width, height: size.height)
         let heading = headingDeg * .pi / 180
+        guard heading.isFinite else { return }
         var ahead: [CGPoint] = []
         var behind: [CGPoint] = []
         for coordinate in route {
+            guard coordinate.latitude.isFinite,
+                  coordinate.longitude.isFinite,
+                  CLLocationCoordinate2DIsValid(coordinate) else { continue }
             let meters = localMeters(
                 lat: coordinate.latitude, lon: coordinate.longitude,
                 userLat: userLat, userLon: userLon, heading: heading)
-            guard meters.forward > -12, meters.forward < 40,
+            guard meters.forward.isFinite, meters.lateral.isFinite,
+                  meters.forward > -12, meters.forward < 40,
                   abs(meters.lateral) < 30 else { continue }
-            guard let point = cam.project(meters.lateral, 0.04, -meters.forward)
+            guard let point = cam.project(meters.lateral, 0.04, -meters.forward),
+                  point.x.isFinite, point.y.isFinite
             else { continue }
             if meters.forward < -0.4 {
                 behind.append(point)
@@ -62,7 +75,8 @@ enum RadarRouteOverlay {
         _ context: GraphicsContext, points: [CGPoint],
         color: Color, width: CGFloat
     ) {
-        guard points.count >= 2 else { return }
+        guard points.count >= 2, width.isFinite, width > 0 else { return }
+        guard points.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else { return }
         var path = Path()
         path.move(to: points[0])
         for point in points.dropFirst() { path.addLine(to: point) }
