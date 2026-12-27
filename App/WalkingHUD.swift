@@ -47,8 +47,12 @@ struct WalkingHUDView: View {
     var body: some View {
         ZStack {
             WalkingTheme.canvas.ignoresSafeArea()
-            radarBackdrop
-            VStack(spacing: 12) {
+            // 待機時深色底只由雷達卡片自己畫，避免估算出的
+            // 背景矩形頂到白色狀態卡下面。開始後才擴到全螢幕。
+            if running {
+                radarBackdrop
+            }
+            VStack(spacing: running ? 12 : 16) {
                 heroCard
                 WalkingRadarCanvas(engine: engine,
                                    navigation: engine.navigation,
@@ -79,25 +83,12 @@ struct WalkingHUDView: View {
         .sensoryFeedback(.selection, trigger: engine.soundOn)
     }
 
-    /// 開始後把雷達同色深底擴到全螢幕；停止後收回圓角卡片。
+    /// 開始後把雷達同色深底擴到全螢幕。待機不畫這層。
     private var radarBackdrop: some View {
-        GeometryReader { geo in
-            let expanded = running
-            RoundedRectangle(cornerRadius: expanded ? 0 : 24,
-                             style: .continuous)
-                .fill(WalkingTheme.obsidian)
-                .frame(
-                    width: expanded ? geo.size.width : max(0, geo.size.width - 32),
-                    height: expanded ? geo.size.height : max(180, geo.size.height * 0.52))
-                .position(
-                    x: geo.size.width / 2,
-                    y: expanded ? geo.size.height / 2 : geo.size.height * 0.46)
-                .animation(ExpressiveMotion.resolved(
-                    ExpressiveMotion.effects, reduceMotion: reduceMotion),
-                           value: expanded)
-        }
-        .ignoresSafeArea()
-        .allowsHitTesting(false)
+        WalkingTheme.obsidian
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+            .transition(.opacity)
     }
 
     private var heroCard: some View {
