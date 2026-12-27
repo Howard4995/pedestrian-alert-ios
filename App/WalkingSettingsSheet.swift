@@ -55,6 +55,13 @@ struct WalkingSettingsSheet: View {
                                     engine.cloudGaussianEnabled ? "開啟" : "關閉")
                         }
                         .tint(WalkingTheme.action)
+                        Toggle(isOn: Binding(
+                            get: { CloudGaussianClient.shared.memoryEnabled },
+                            set: { CloudGaussianClient.shared.memoryEnabled = $0 })) {
+                            labeled("記憶障礙（10m，只顯示）",
+                                    CloudGaussianClient.shared.memoryEnabled ? "開啟" : "關閉")
+                        }
+                        .tint(WalkingTheme.action)
                         cloudURLField
                         Picker("雲端深度模型", selection: $cloudModelText) {
                             Text("DA3").tag("da3")

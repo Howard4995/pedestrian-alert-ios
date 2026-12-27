@@ -3387,8 +3387,8 @@ def check_map_version_contract() -> None:
     if not hub:
         err("Sources/LocationHub.swift missing")
     # CI 注入值明確斷言 == 本版帳本版號（升版同步改此處）。
-    if 'PEDESTRIAN_IPA_VERSION: "2.17"' not in project:
-        err('project PEDESTRIAN_IPA_VERSION must be "2.17"')
+    if 'PEDESTRIAN_IPA_VERSION: "2.18"' not in project:
+        err('project PEDESTRIAN_IPA_VERSION must be "2.18"')
     # v1.96 Jupyter 安全/重連修復不得回歸：JWT URL 只存
     # Keychain + SecureField 遮罩、不進 WebView；401/403
     # 停重連、404/adapter 分類、指數退避、ping/watchdog、

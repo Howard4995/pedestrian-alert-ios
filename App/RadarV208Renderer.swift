@@ -23,6 +23,10 @@ struct RadarV208Snapshot {
     var cloudGridW: Int
     var cloudGridH: Int
     var cloudCellM: Double
+    var memoryGrid: Data?
+    var memoryW: Int
+    var memoryH: Int
+    var memoryCellM: Double
 
     @MainActor
     init(engine: WarningEngine) {
@@ -47,6 +51,10 @@ struct RadarV208Snapshot {
         cloudGridW = cloud.gridW
         cloudGridH = cloud.gridH
         cloudCellM = cloud.cellM
+        memoryGrid = cloud.memoryData
+        memoryW = cloud.memoryW
+        memoryH = cloud.memoryH
+        memoryCellM = cloud.memoryCellM
     }
 }
 
@@ -327,6 +335,7 @@ extension RadarV208 {
             }
         }
 
+        drawMemory(context: context, cam: cam, snapshot: snapshot)
         drawEgo(context: context, cam: cam)
         drawLabels(context: context, cam: cam, snapshot: snapshot,
                    stale: stale, ring: ring, coverM: coverM,
@@ -464,6 +473,45 @@ extension RadarV208 {
                        [placed.lat - e, dims.h + 0.04, -centerDist],
                        [placed.lat + e, dims.h + 0.04, -centerDist],
                        Color(hex: 0x111113), width: 1.6)
+        }
+    }
+
+    /// v2.18 記憶幽靈：灰藍空心菱形，display-only，
+    /// 原點/眼高/比例不變，不判綠不告警。
+    private static func drawMemory(context: GraphicsContext,
+                                   cam: Camera,
+                                   snapshot: RadarV208Snapshot) {
+        guard snapshot.isRunning, let grid = snapshot.memoryGrid,
+              snapshot.memoryW > 0, snapshot.memoryH > 0,
+              grid.count == snapshot.memoryW * snapshot.memoryH
+        else { return }
+        let gw = snapshot.memoryW, gh = snapshot.memoryH
+        let cell = snapshot.memoryCellM > 0
+            ? snapshot.memoryCellM : 0.1
+        let bytes = [UInt8](grid)
+        var drawn = 0
+        for r in 0..<gh {
+            let dist = Double(gh) * cell
+                - (Double(r) + 0.5) * cell
+            if dist < 0.15 || dist > rangeM { continue }
+            for c in 0..<gw where bytes[r * gw + c] > 0 {
+                if drawn >= 600 { return }
+                let lat = -Double(gw) * cell / 2
+                    + (Double(c) + 0.5) * cell
+                guard let pt = cam.project(lat, 0.06, -dist)
+                else { continue }
+                let s: CGFloat = 5
+                var path = Path()
+                path.move(to: CGPoint(x: pt.x, y: pt.y - s))
+                path.addLine(to: CGPoint(x: pt.x + s, y: pt.y))
+                path.addLine(to: CGPoint(x: pt.x, y: pt.y + s))
+                path.addLine(to: CGPoint(x: pt.x - s, y: pt.y))
+                path.closeSubpath()
+                context.stroke(path,
+                    with: .color(Color(hex: 0x93C5FD, alpha: 0.75)),
+                    lineWidth: 1.2)
+                drawn += 1
+            }
         }
     }
 

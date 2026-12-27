@@ -6,6 +6,7 @@ import Compression
 import Security
 import VideoToolbox
 import CoreMedia
+import CoreMotion
 
 /// 雲端高斯（v1.60 分工，Howard 確認）：以 H.264 視訊流
 /// 上傳相機幀到雲端伺服器，收距離場柵格（proto2 另帶高度
@@ -55,6 +56,14 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         var downMbps: Double = 0     // v1.75 下行 Mbps（server 統計優先）
         var serverNetAt: TimeInterval = 0 // server net_stats 時刻
         var latchReason: String? = nil // H.264 異常原因（短，不切 JPEG）
+        // v2.18 空間記憶（CGM1，display-only）：與即時
+        // gridData 分離，永不進警告/判綠。0=空，>0=信心。
+        var memoryData: Data? = nil
+        var memoryW = 0
+        var memoryH = 0
+        var memoryCellM: Double = 0.1
+        var memorySeq: Int64 = 0
+        var vioStatus: String? = nil
     }
 
     private let lock = NSLock()
@@ -195,6 +204,32 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     private let ci = CIContext(options: [.useSoftwareRenderer: false])
     private let queue = DispatchQueue(label: "cloud-gaussian",
                                       qos: .userInitiated)
+    // v2.18 IMU 上行：raw accel（含重力）+raw gyro 100Hz，
+    // 50ms 批次。只在 server config_ack 明示 imu=true 後
+    // 送（舊 server 未知 text 會誤認 pending_meta，硬門檻）。
+    private let imuMotion = CMMotionManager()
+    private let imuQueue: OperationQueue = {
+        let q = OperationQueue(); q.maxConcurrentOperationCount = 1
+        q.qualityOfService = .userInitiated; return q
+    }()
+    private var imuAccepted = false // queue 保護
+    private var imuRunning = false // queue 保護
+    private var imuBatch: [[Double]] = [] // queue 保護
+    private var lastMemoryUptime: TimeInterval = 0 // lock 保護
+    var memoryEnabled: Bool {
+        get {
+            UserDefaults.standard.object(
+                forKey: "cloudMemoryEnabled") as? Bool ?? true
+        }
+        set {
+            UserDefaults.standard.set(newValue,
+                                      forKey: "cloudMemoryEnabled")
+            if !newValue {
+                queue.async { [weak self] in self?.stopIMU() }
+                lock.lock(); snap.memoryData = nil; lock.unlock()
+            }
+        }
+    }
 
     var enabled: Bool {
         get { UserDefaults.standard.bool(forKey: "cloudGaussianEnabled") }
@@ -671,6 +706,10 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
             s.ageMs = Int(max(0, nowMs - warnCaptureMs))
         }
+        if s.memoryData != nil,
+           now - lastMemoryUptime > 2.0 || !memoryEnabled {
+            s.memoryData = nil // 記憶過期/關閉即撤，不凍結
+        }
         if s.gridData != nil, now - lastGridUptime > 0.8 {
             s.gridData = nil           // stale 移除，不冒充新鮮
             s.heightData = nil
@@ -795,6 +834,8 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         resetH264RetryState()
         invalidateVTSession()
         nextSlotUptime = 0
+        stopIMU()
+        lock.lock(); snap.memoryData = nil; lock.unlock()
     }
 
     /// 主動 teardown（queue 內）：改 URL/關閉/深連結。
@@ -1016,7 +1057,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         setStatus("雲端連線中…", connected: false)
         t.resume()
         startPingWatchdog(t)
-        t.send(.string("{\"type\":\"hello\",\"uplink\":\"h264\"}")) { _ in }
+        t.send(.string("{\"type\":\"hello\",\"uplink\":\"h264\",\"imu\":true,\"memory\":true}")) { _ in }
         receiveLoop(t)
     }
 
@@ -1406,7 +1447,9 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                     msgType: "comm_msg",
                     content: ["comm_id": commID,
                               "data": ["type": "hello",
-                                       "uplink": "h264"]],
+                                       "uplink": "h264",
+                                       "imu": true,
+                                       "memory": true]],
                     sessionID: self.jupyterSessionID) {
                     t.send(.string(text)) { _ in }
                 }
@@ -1513,6 +1556,10 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                 self.lastAckAt =
                     ProcessInfo.processInfo.systemUptime
             case "config_ack":
+                if (obj["imu"] as? NSNumber)?.boolValue == true {
+                    self.imuAccepted = true
+                    self.startIMUIfNeeded()
+                }
                 if (obj["codec"] as? String) == "h264" {
                     // 伺服器確認 H.264：清異常、下一幀 IDR。
                     self.needKeyframe = true
@@ -1539,6 +1586,10 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                         ProcessInfo.processInfo.systemUptime
                     self.lock.unlock()
                 }
+            case "vio_status":
+                self.lock.lock()
+                self.snap.vioStatus = obj["state"] as? String
+                self.lock.unlock()
             case "fallback":
                 self.invalidateVTSession()
                 self.noteH264Problem(
@@ -1562,6 +1613,12 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         let isCurrent = currentTaskID == ObjectIdentifier(t)
         lock.unlock()
         guard isCurrent else { return }
+        // v2.18 CGM1 記憶柵格與 CGD1 同 50B header 佈局，
+        // 分流到 display-only 記憶層，不碰警告柵格。
+        if data.count >= 4, data[0] == 0x43, data[1] == 0x47,
+           data[2] == 0x4D, data[3] == 0x31 {
+            handleMemory(data, from: t); return
+        }
         guard data.count >= 50,
               data[0] == 0x43, data[1] == 0x47,
               data[2] == 0x44, data[3] == 0x31 else { return }
@@ -1684,6 +1741,105 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         // 警告路徑，節流/mailbox 在 WebBridge 把關。
         NotificationCenter.default.post(
             name: .cloudGridReceived, object: self)
+    }
+
+    // MARK: v2.18 IMU 上行 + CGM1 記憶（display-only）
+
+    private func startIMUIfNeeded() {
+        guard imuAccepted, memoryEnabled, enabled,
+              !imuRunning, task != nil else { return }
+        guard imuMotion.isAccelerometerAvailable,
+              imuMotion.isGyroAvailable else { return }
+        imuRunning = true
+        imuBatch = []
+        imuMotion.accelerometerUpdateInterval = 0.01
+        imuMotion.gyroUpdateInterval = 0.01
+        // raw accel 含重力（g 單位，server 轉 m/s^2 並反號）；
+        // gyro rad/s。時間戳 host clock 秒，與幀同域。
+        imuMotion.startAccelerometerUpdates(to: imuQueue) {
+            [weak self] data, _ in
+            guard let self, let data else { return }
+            self.queue.async {
+                guard self.imuRunning else { return }
+                let a = data.acceleration
+                let g = self.imuMotion.gyroData?.rotationRate
+                self.imuBatch.append([
+                    data.timestamp, a.x, a.y, a.z,
+                    g?.x ?? 0, g?.y ?? 0, g?.z ?? 0])
+                if self.imuBatch.count >= 5 {
+                    self.flushIMUBatch()
+                }
+            }
+        }
+        imuMotion.startGyroUpdates(to: imuQueue) { _, _ in }
+    }
+
+    private func stopIMU() {
+        imuAccepted = false
+        guard imuRunning else { return }
+        imuRunning = false
+        imuBatch = []
+        imuMotion.stopAccelerometerUpdates()
+        imuMotion.stopGyroUpdates()
+    }
+
+    private func flushIMUBatch() {
+        guard imuRunning, imuAccepted, let t = task,
+              !imuBatch.isEmpty else { imuBatch = []; return }
+        let batch = imuBatch; imuBatch = []
+        let obj: [String: Any] = ["type": "imu_batch",
+                                  "hz": 100, "samples": batch]
+        guard let d = try? JSONSerialization.data(
+                withJSONObject: obj),
+              let text = String(data: d, encoding: .utf8)
+        else { return }
+        if jupyterMode {
+            guard jupyterReady, let commID = jupyterCommID,
+                  let msg = Self.jupyterText(
+                    msgType: "comm_msg",
+                    content: ["comm_id": commID, "data": obj],
+                    sessionID: jupyterSessionID) else { return }
+            t.send(.string(msg)) { _ in }
+        } else {
+            t.send(.string(text)) { _ in }
+        }
+    }
+
+    private func handleMemory(_ data: Data,
+                              from t: URLSessionWebSocketTask) {
+        guard memoryEnabled, data.count >= 50 else { return }
+        let flags = data[5]
+        func u16(_ o: Int) -> Int {
+            Int(data[o]) | Int(data[o + 1]) << 8
+        }
+        func u32(_ o: Int) -> Int {
+            var v = 0
+            for i in 0..<4 { v |= Int(data[o + i]) << (8 * i) }
+            return v
+        }
+        let gw = u16(6), gh = u16(8)
+        let cellM = Double(Float(bitPattern: UInt32(u32(10))))
+        let plen = u32(46)
+        guard gw > 0, gh > 0, gw <= 512, gh <= 512,
+              gw * gh <= 262_144,
+              data.count >= 50 + plen else { return }
+        let payload = data.subdata(in: 50..<(50 + plen))
+        var raw: Data? = payload
+        if flags & 0x04 != 0 {
+            raw = Self.inflate(payload, expected: gw * gh)
+        }
+        guard let raw, raw.count == gw * gh else { return }
+        lock.lock()
+        guard currentTaskID == ObjectIdentifier(t) else {
+            lock.unlock(); return
+        }
+        snap.memoryData = raw
+        snap.memoryW = gw; snap.memoryH = gh
+        snap.memoryCellM = (cellM.isFinite && cellM >= 0.01
+            && cellM <= 1.0) ? cellM : 0.1
+        snap.memorySeq += 1
+        lastMemoryUptime = ProcessInfo.processInfo.systemUptime
+        lock.unlock()
     }
 
     private static func inflate(_ data: Data, expected: Int) -> Data? {
