@@ -3754,8 +3754,15 @@ final class WarningEngine: ObservableObject {
             pip.updateMapBackdrop(nil)
         }
         // PiP 雷達圖與橫幅同源同幀；過期/未運行 stale 灰化。
+        // v1.69 不把雲端聚類畫成 unknown 紅盒（主雷達改點雲）。
+        // PiP 無點雲層：雲端障礙改送精簡標記，本地 unknown
+        // 無高度者仍不畫盒。只影響顯示，不進警告決策。
         pip.updateRadar(PiPRadarState(
-            obstacles: obstacles.filter { $0.superClass != .unknown || $0.heightM != nil }.map { o in // v1.69 PiP 不畫雲端紅盒
+            obstacles: obstacles.filter {
+                $0.id.hasPrefix("cloud-")
+                    || $0.superClass != .unknown
+                    || $0.heightM != nil
+            }.map { o in
                 PiPRadarObstacle(
                     distM: o.dist, latM: o.lat, bearingDeg: o.bearing,
                     widthM: o.widthM, heightM: o.heightM,
@@ -3766,7 +3773,8 @@ final class WarningEngine: ObservableObject {
                         : o.level == .caution ? .caution
                         : o.level == .clear ? .clear : .degraded,
                     tooClose: o.tooClose,
-                    isTarget: o.id == nearestId)
+                    isTarget: o.id == nearestId,
+                    isCloud: o.id.hasPrefix("cloud-"))
             },
             isRunning: isRunning,
             gateReady: state.gateReady && isRunning && stateAgeMs <= 700,
@@ -3797,8 +3805,10 @@ final class WarningEngine: ObservableObject {
             text += " · " + state.nearestDistance
         }
         if !degradedReasons.isEmpty, state.level >= .caution {
-            // 警告橫幅本身不含降級清單，浮窗小窗須一併揭露。
-            text += "（降級：" + degradedReasons.joined(separator: "、") + "）"
+            // 浮窗膠囊空間有限：完整降級清單（未校準兩句
+            // 恆在）會把字縮到半號並截斷。等級仍誠實，
+            // 缺雲端資料不送綠；膠囊只加短標記揭露降級。
+            text += " · 降級"
         }
         if !isRunning {
             // 偵測已停/暫停：舊 clear/caution/danger 一律
