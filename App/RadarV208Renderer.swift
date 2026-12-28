@@ -442,9 +442,9 @@ extension RadarV208 {
     /// 走廊、記憶柱全部用與前方完全相同的 cam.project
     /// 投影同一地面平面向後延伸（z>0）。縱向牆線因此是
     /// 一條從前方連續延伸到後方的直線，交界不折、不跳。
-    /// 相機 eye 在原點後 3.2m，後方只畫到 fwd -2.6m
+    /// 相機 eye 在原點後 3.2m，後方畫到 fwd -3m
     /// （顯示多少不重要，直線重要），自然填滿底邊。
-    private static var rearPlaneM: Double { 2.6 }
+    private static var rearPlaneM: Double { 3.0 }
 
     private static func drawRearGround(context: GraphicsContext,
                                        cam: Camera) {
@@ -519,7 +519,7 @@ extension RadarV208 {
     /// v2.19 記憶幽靈（CGM1 v3 世界座標3D重建，前後10m）：實心圓點（與點陣同形狀），
     /// v2.23 顏色與即時高斯點陣同一套高度色階（見 memoryColor），
     /// display-only，不判綠不告警。前方 fwd[0,10] 沿主雷達
-    /// 透視；身後 fwd[-2.6,0) 同平面同投影向後延伸
+    /// 透視；身後 fwd[-3,0) 同平面同投影向後延伸
     /// （v2.27），不動原點/眼高/比例。
     /// v1 舊後端（200x200 fwd[0,10)）照舊幾何。
     /// v2.24 前/後各 1500 點額度（舊版共用額度，身後
@@ -587,7 +587,7 @@ extension RadarV208 {
             colors[dotC.key] = dotC.color
             // v2.27 前後同平面同投影：fwd 正負都用同一
             // cam.project，牆柱從前方直線延伸到後方；
-            // 後方超過 -2.6m 不畫（顯示多少不重要）。
+            // 後方超過 -3m 不畫（顯示多少不重要）。
             if cellPt.fwd < -Self.rearPlaneM { continue }
             pt = cam.project(cellPt.lat, cellPt.h, -cellPt.fwd)
             if cellPt.h > 0.12,
