@@ -690,6 +690,75 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         return snap.gridData == nil ? nil : snap.gridSeq
     }
 
+    /// 走路雷達顯示用：只拷顯示柵格／記憶，不算網速、不改
+    /// snap。過期規則與 snapshot() 相同，過期欄位在回傳值
+    /// 清空，不把舊圖冒充新鮮。
+    struct DisplaySnapshot {
+        var gridData: Data?
+        var heightData: Data?
+        var gridW: Int
+        var gridH: Int
+        var cellM: Double
+        var gridSeq: Int64
+        var memoryData: Data?
+        var memoryHeightData: Data?
+        var memoryW: Int
+        var memoryH: Int
+        var memoryCellM: Double
+        var memoryVersion: Int
+        var memorySeq: Int64
+    }
+
+    func displaySnapshot() -> DisplaySnapshot {
+        lock.lock(); defer { lock.unlock() }
+        let now = ProcessInfo.processInfo.systemUptime
+        var grid = snap.gridData
+        var height = snap.heightData
+        if grid != nil, now - lastGridUptime > 0.8 {
+            grid = nil
+            height = nil
+        }
+        var memory = snap.memoryData
+        var memoryHeight = snap.memoryHeightData
+        if memory != nil,
+           now - lastMemoryUptime > 2.0 || !memoryEnabled {
+            memory = nil
+            memoryHeight = nil
+        }
+        return DisplaySnapshot(
+            gridData: grid, heightData: height,
+            gridW: snap.gridW, gridH: snap.gridH,
+            cellM: snap.cellM, gridSeq: snap.gridSeq,
+            memoryData: memory, memoryHeightData: memoryHeight,
+            memoryW: snap.memoryW, memoryH: snap.memoryH,
+            memoryCellM: snap.memoryCellM,
+            memoryVersion: snap.memoryVersion,
+            memorySeq: snap.memorySeq)
+    }
+
+    /// Metal 點雲每幀只讀識別欄：seq／尺寸／是否仍新鮮。
+    /// 柵格本體只在識別變化時再 displaySnapshot()。
+    func displayGridStamp() -> (seq: Int64, live: Bool,
+                                w: Int, h: Int, cell: Double) {
+        lock.lock(); defer { lock.unlock() }
+        let now = ProcessInfo.processInfo.systemUptime
+        let live = snap.gridData != nil && now - lastGridUptime <= 0.8
+        return (snap.gridSeq, live, snap.gridW, snap.gridH, snap.cellM)
+    }
+
+    /// Metal 記憶層每幀只讀識別欄；柵格只在 seq／過期變化時拷。
+    func displayMemoryStamp() -> (seq: Int64, live: Bool,
+                                  w: Int, h: Int,
+                                  cell: Double, version: Int) {
+        lock.lock(); defer { lock.unlock() }
+        let now = ProcessInfo.processInfo.systemUptime
+        let live = snap.memoryData != nil
+            && snap.memoryW > 0 && snap.memoryH > 0
+            && now - lastMemoryUptime <= 2.0 && memoryEnabled
+        return (snap.memorySeq, live, snap.memoryW, snap.memoryH,
+                snap.memoryCellM, snap.memoryVersion)
+    }
+
     func snapshot() -> Snapshot {
         lock.lock(); defer { lock.unlock() }
         var s = snap

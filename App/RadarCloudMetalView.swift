@@ -138,12 +138,17 @@ struct RadarCloudMetalView: UIViewRepresentable {
             }
 
             private func rebuildIfNeeded(device: MTLDevice?) {
-                let snap = CloudGaussianClient.shared.snapshot()
-                let key = "\(snap.gridSeq)-\(snap.gridW)-\(snap.gridH)-\(snap.cellM)"
+                let stamp = CloudGaussianClient.shared.displayGridStamp()
+                let key = "\(stamp.seq)-\(stamp.live)-\(stamp.w)-\(stamp.h)-\(stamp.cell)"
                 guard key != cacheKey else { return }
                 cacheKey = key
-                guard let device,
-                      let grid = snap.gridData, !grid.isEmpty else {
+                guard stamp.live, let device else {
+                    pointCount = 0
+                    buffer = nil
+                    return
+                }
+                let snap = CloudGaussianClient.shared.displaySnapshot()
+                guard let grid = snap.gridData, !grid.isEmpty else {
                     pointCount = 0
                     buffer = nil
                     return
