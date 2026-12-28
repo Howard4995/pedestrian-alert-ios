@@ -116,6 +116,23 @@ enum RadarV208 {
             mvp[mc * 4 + 1] = anchorA * mvp[mc * 4 + 1]
                 + anchorB * mvp[mc * 4 + 3]
         }
+        // v2.25 雷達區向後擴張到整個底邊：直式整體上移
+        // （必要時等比縮小），視角比例不改變——前後同
+        // 透視、同格距，鏡像 -10m 恰落底邊。橫式 PiP 不動。
+        if h > w {
+            let cam0 = Camera(mvp: mvp, width: w, height: h)
+            if let origin = cam0.project(0, 0, 0),
+               let front10 = cam0.project(0, 0, -10) {
+                let rear10Y = 2 * origin.y - front10.y
+                let a = min(1, (h - 18) / max(1, rear10Y - front10.y))
+                let b = (h - 10) - a * rear10Y
+                for mc in 0..<4 {
+                    mvp[mc * 4] *= a
+                    mvp[mc * 4 + 1] = a * mvp[mc * 4 + 1]
+                        + ((1 - a) - 2 * b / h) * mvp[mc * 4 + 3]
+                }
+            }
+        }
         return Camera(mvp: mvp, width: w, height: h)
     }
 
@@ -320,6 +337,9 @@ extension RadarV208 {
                 drawGrid(context: context, cam: cam, coverM: coverM)
             }
             drawRings(context: context, cam: cam, coverM: ring == nil ? 0 : coverM)
+            if ring != nil {
+                drawRearGround(context: context, cam: cam)
+            }
         }
 
         if pass == .base { return }
@@ -436,6 +456,113 @@ extension RadarV208 {
         }
     }
 
+    /// v2.25 原雷達區向後擴張：後方地面 = 前方梯形以
+    /// 原點水平線鏡像延續（同 lat 比例、同格線間距），
+    /// 不再是獨立條帶。視角比例不改變：鏡像 k=1 前後
+    /// 完全對稱，makeCamera 直式整體上移使 -10m 落底邊。
+    private static func rearScale(cam: Camera)
+        -> (origin: CGPoint, k: Double)? {
+        guard let origin = cam.project(0, 0, 0),
+              let front10 = cam.project(0, 0, -10) else { return nil }
+        guard origin.y - front10.y > 1 else { return nil }
+        return (origin, 1)
+    }
+
+    /// 後方地面點：x 用前方同距離投影（左右不鏡像），
+    /// y 以原點精確鏡像，視角比例與前方完全相同。
+    /// dist 為身後距離 0...10。
+    private static func rearPoint(cam: Camera, lat: Double,
+                                  dist: Double) -> CGPoint? {
+        guard let scale = rearScale(cam: cam),
+              let front = cam.project(lat, 0, -dist) else { return nil }
+        return CGPoint(
+            x: front.x,
+            y: scale.origin.y + (scale.origin.y - front.y) * scale.k)
+    }
+
+    private static func drawRearGround(context: GraphicsContext,
+                                       cam: Camera) {
+        func quad(_ pts: [(Double, Double)], _ color: Color) {
+            var path = Path()
+            for (i, pt) in pts.enumerated() {
+                guard let p = rearPoint(cam: cam, lat: pt.0,
+                                        dist: pt.1) else { return }
+                if i == 0 { path.move(to: p) } else { path.addLine(to: p) }
+            }
+            path.closeSubpath()
+            context.fill(path, with: .color(color))
+        }
+        func line(_ a: (Double, Double), _ b: (Double, Double),
+                  _ color: Color, _ width: CGFloat) {
+            guard let pa = rearPoint(cam: cam, lat: a.0, dist: a.1),
+                  let pb = rearPoint(cam: cam, lat: b.0, dist: b.1)
+            else { return }
+            var path = Path()
+            path.move(to: pa)
+            path.addLine(to: pb)
+            context.stroke(path, with: .color(color), lineWidth: width)
+        }
+        // 地面向後延伸到整個底邊：-10m 處地面半寬放大到
+        // 畫布左右底角（只擴地面，記憶點比例不變）
+        let edgeX = cam.project(2.5, 0, -10)?.x ?? cam.width
+        let latEdge = 2.5 * (cam.width / 2)
+            / max(1, edgeX - cam.width / 2)
+        func halfW(_ d: Double) -> Double {
+            2.5 + (latEdge - 2.5) * min(1, max(0, d / 10))
+        }
+        quad([(-2.5, 0), (2.5, 0), (latEdge, 10), (-latEdge, 10)],
+             Color(hex: 0x3A3A3C, alpha: 0.65))
+        quad([(-corridorHalf, 0), (corridorHalf, 0),
+              (corridorHalf, 10), (-corridorHalf, 10)],
+             Color(hex: 0x9CC4E8, alpha: 0.32))
+        var bd = 0.0
+        while bd < 10 {
+            if Int((bd * 2).rounded()) % 2 != 0 {
+                quad([(-halfW(bd), bd), (halfW(bd), bd),
+                      (halfW(min(10, bd + 0.5)), min(10, bd + 0.5)),
+                      (-halfW(min(10, bd + 0.5)), min(10, bd + 0.5))],
+                     Color(hex: 0x8E8E93, alpha: 0.18))
+            }
+            bd += 0.5
+        }
+        var gx = -2.0
+        while gx <= 2.001 {
+            let major = abs(gx.truncatingRemainder(dividingBy: 1)) < 0.01
+            line((gx, 0), (gx * latEdge / 2.5, 10),
+                 Color(hex: major ? 0xAEAEB2 : 0x636366,
+                       alpha: major ? 0.6 : 0.35),
+                 major ? 1.4 : 1)
+            gx += 0.5
+        }
+        var gd = 0.5
+        while gd <= 10.001 {
+            let major = abs(gd.truncatingRemainder(dividingBy: 1)) < 0.01
+            line((-halfW(gd), gd), (halfW(gd), gd),
+                 Color(hex: major ? 0xAEAEB2 : 0x636366,
+                       alpha: major ? 0.75 : 0.35),
+                 major ? 1.4 : 1)
+            gd += 0.5
+        }
+        for d in 1...8 {
+            var path = Path()
+            var started = false
+            var a = -70.0
+            while a <= 70 {
+                let rad = a * .pi / 180
+                if let pt = rearPoint(cam: cam,
+                                      lat: sin(rad) * Double(d),
+                                      dist: cos(rad) * Double(d)) {
+                    if started { path.addLine(to: pt) }
+                    else { path.move(to: pt); started = true }
+                }
+                a += 5
+            }
+            context.stroke(path,
+                           with: .color(Color.white.opacity(0.13)),
+                           lineWidth: 1.2)
+        }
+    }
+
     private static func drawPerson(
         context: GraphicsContext, cam: Camera, obstacle: Obstacle,
         lat: Double?, dist: Double?, gateReady: Bool, green: Bool,
@@ -484,14 +611,14 @@ extension RadarV208 {
     /// v2.23 顏色與即時高斯點陣同一套高度色階（見 memoryColor），
     /// display-only，不判綠不告警。前方 fwd[0,10] 沿主雷達
     /// 透視；身後 fwd[-10,0) 主相機看不到（eye 在原點後
-    /// 3.2m），改畫原點下方死區正射條帶（x[-10,10] 全寬、
-    /// 下緣=-10m），標籤明示，不動原點/眼高/比例。
+    /// 3.2m），改畫向後擴張的同一雷達地面（鏡像梯形，
+    /// 下緣=-10m），不動原點/眼高/比例。
     /// v1 舊後端（200x200 fwd[0,10)）照舊幾何。
-    /// v2.24 身後條帶填滿原點下方整區：前/後各 1500 點
-    /// 額度（舊版共用額度，身後被前方吃光只剩幾點）；
-    /// lat/fwd 用 sqrt 映射展開近處（±10m 全範圍保留，
-    /// 格線標 -1/-2/-3/-5/-10m 對照），圓點放大到與
-    /// 前方同 5pt。
+    /// v2.24 前/後各 1500 點額度（舊版共用額度，身後
+    /// 被前方吃光只剩幾點）。
+    /// v2.25 後方不再是獨立條帶：原雷達梯形向後鏡像
+    /// 擴張（drawRearGround），身後點落同一地面、同
+    /// lat 比例，柱高用前方同距離柱像素高，標 -1...-5/-7/-10m。
     private static func drawMemory(context: GraphicsContext,
                                    cam: Camera,
                                    snapshot: RadarV208Snapshot) {
@@ -537,8 +664,6 @@ extension RadarV208 {
         var segments: [(CGPoint, CGPoint, Int)] = []
         var dotList: [(CGPoint, CGFloat, Int)] = []
         var colors: [Int: Color] = [:]
-        var behind = false
-        let originPt = cam.project(0, 0.06, 0)
         for cellPt in drawCells {
             let pt: CGPoint?
             let s: CGFloat
@@ -562,28 +687,22 @@ extension RadarV208 {
                 }
                 s = 5
             } else {
-                behind = true
-                guard let o = originPt else { continue }
-                let top = o.y + 22
-                let bottom = cam.height - 8
-                guard bottom > top + 10 else { continue }
-                // sqrt 映射：近處展開填滿下方區，±10m
-                // 仍落在邊緣，不裁掉任何範圍
-                let latN = min(1, abs(cellPt.lat) / 10)
-                let x = cam.width / 2
-                    + (cellPt.lat < 0 ? -1 : 1) * sqrt(latN)
-                    * (cam.width / 2 - 10)
-                let y = top + sqrt(min(1, -cellPt.fwd / 10))
-                    * (bottom - top)
-                // 身後柱高以條帶 px/m 向上畫（近處比例）
-                let pxPerM = (bottom - top) / 10
-                let topY = max(top, y - cellPt.h * pxPerM * 2)
+                // 同一雷達地面向後擴張：地面點鏡像，
+                // 柱高 = 前方同距離柱像素高（向上）
+                let d = -cellPt.fwd
+                guard let base = rearPoint(cam: cam,
+                                           lat: cellPt.lat, dist: d),
+                      let frontBase = cam.project(cellPt.lat, 0.02, -d),
+                      let frontTop = cam.project(cellPt.lat, cellPt.h, -d)
+                else { continue }
+                let colH = max(0, frontBase.y - frontTop.y)
+                let topY = base.y - colH
                 if cellPt.h > 0.12 {
-                    segments.append((CGPoint(x: x, y: y),
-                                     CGPoint(x: x, y: topY),
+                    segments.append((base,
+                                     CGPoint(x: base.x, y: topY),
                                      lineC.key))
                 }
-                pt = CGPoint(x: x, y: topY)
+                pt = CGPoint(x: base.x, y: topY)
                 s = 5
             }
             guard let pt, pt.x > -10, pt.x < cam.width + 10,
@@ -591,30 +710,6 @@ extension RadarV208 {
             else { continue }
             // 與即時點陣同形狀同顏色：實心圓點
             dotList.append((pt, s, dotC.key))
-        }
-        if omni, behind, let o = originPt {
-            // 下方整區格線（sqrt 映射同點位）+ 距離標籤，
-            // 先畫格線再疊點線
-            let top = o.y + 22
-            let bottom = cam.height - 8
-            if bottom > top + 10 {
-                for d in [1.0, 2, 3, 5, 10] {
-                    let y = top + sqrt(d / 10) * (bottom - top)
-                    var line = Path()
-                    line.move(to: CGPoint(x: 8, y: y))
-                    line.addLine(to: CGPoint(x: cam.width - 8,
-                                             y: y))
-                    context.stroke(line,
-                        with: .color(Color.white.opacity(0.14)),
-                        lineWidth: 1)
-                    let tick = Text("-\(Int(d))m")
-                        .font(.walking(10, weight: .semibold))
-                        .foregroundColor(
-                            Color.white.opacity(0.55))
-                    context.draw(tick,
-                        at: CGPoint(x: 24, y: y - 8))
-                }
-            }
         }
         var linePaths: [Int: Path] = [:]
         for (a, b, key) in segments {
@@ -638,13 +733,6 @@ extension RadarV208 {
         for (key, p) in dotPaths {
             guard let color = colors[key] else { continue }
             context.fill(p, with: .color(color))
-        }
-        if omni, behind, let o = originPt {
-            let label = Text("後方記憶 0 → -10m")
-                .font(.walking(11, weight: .semibold))
-                .foregroundColor(Color.white.opacity(0.72))
-            context.draw(label,
-                at: CGPoint(x: cam.width / 2, y: o.y + 12))
         }
     }
 
@@ -726,6 +814,19 @@ extension RadarV208 {
                     let text = Text("\(d)m")
                         .font(.walking(d > 5 ? 11 : 13, weight: .semibold))
                         .foregroundColor(Color.white.opacity(0.72))
+                    context.draw(text, at: pt)
+                }
+            }
+        }
+        if snapshot.isRunning, ring != nil {
+            for d in [1, 2, 3, 4, 5, 7, 10] {
+                for lx in [-1.15, 1.15] {
+                    guard let pt = rearPoint(cam: cam, lat: lx,
+                                             dist: Double(d))
+                    else { continue }
+                    let text = Text("-\(d)m")
+                        .font(.walking(d > 5 ? 11 : 13, weight: .semibold))
+                        .foregroundColor(Color.white.opacity(0.6))
                     context.draw(text, at: pt)
                 }
             }
