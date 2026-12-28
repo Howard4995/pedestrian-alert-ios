@@ -456,89 +456,57 @@ extension RadarV208 {
         }
     }
 
-    /// v2.26 後方地面點改正射（Howard：牆要直線，
-    /// 顯示多少不重要）：x 只由 lat 決定（同 lat 永遠
-    /// 同 x，走廊牆 = 垂直直線，不再透視收斂成弧），
-    /// y 只由 dist 決定，-10m 落底邊。lat 比例接原點
-    /// 處前方地面半寬，前後交界不跳位；左右不鏡像。
-    /// dist 為身後距離 0...10。
-    private static func rearPoint(cam: Camera, lat: Double,
-                                  dist: Double) -> CGPoint? {
-        guard let origin = cam.project(0, 0, 0) else { return nil }
-        // lat ±2.5m 落畫布左右緣（原點處前方地面本就滿寬）
-        let xScale = (cam.width / 2 - 6) / 2.5
-        guard xScale > 1, cam.height - 10 > origin.y else { return nil }
-        return CGPoint(
-            x: origin.x + CGFloat(lat) * xScale,
-            y: origin.y + CGFloat(min(10, max(0, dist)) / 10)
-                * (cam.height - 10 - origin.y))
-    }
-
-    /// v2.26 後方柱高 px：只由高度決定（不隨距離變），
-    /// 同高牆頂同偏移，牆面上下緣都是直線。
-    private static func rearColumnPx(cam: Camera,
-                                     h: Double) -> CGFloat {
-        // 上限防橫式 PiP 柱頂壓進前方雷達
-        return min(CGFloat(h) * (cam.width / 2 - 6) / 2.5 * 0.5,
-                   cam.height * 0.18)
-    }
+    /// v2.27 前後同平面（Howard：從上而下延伸的直線，
+    /// 他們在同個平面）：後方不再正射/鏡像，地面、格線、
+    /// 走廊、記憶柱全部用與前方完全相同的 cam.project
+    /// 投影同一地面平面向後延伸（z>0）。縱向牆線因此是
+    /// 一條從前方連續延伸到後方的直線，交界不折、不跳。
+    /// 相機 eye 在原點後 3.2m，後方只畫到 fwd -2.6m
+    /// （顯示多少不重要，直線重要），自然填滿底邊。
+    private static var rearPlaneM: Double { 2.6 }
 
     private static func drawRearGround(context: GraphicsContext,
                                        cam: Camera) {
-        func quad(_ pts: [(Double, Double)], _ color: Color) {
-            var path = Path()
-            for (i, pt) in pts.enumerated() {
-                guard let p = rearPoint(cam: cam, lat: pt.0,
-                                        dist: pt.1) else { return }
-                if i == 0 { path.move(to: p) } else { path.addLine(to: p) }
-            }
-            path.closeSubpath()
-            context.fill(path, with: .color(color))
-        }
-        func line(_ a: (Double, Double), _ b: (Double, Double),
-                  _ color: Color, _ width: CGFloat) {
-            guard let pa = rearPoint(cam: cam, lat: a.0, dist: a.1),
-                  let pb = rearPoint(cam: cam, lat: b.0, dist: b.1)
-            else { return }
-            var path = Path()
-            path.move(to: pa)
-            path.addLine(to: pb)
-            context.stroke(path, with: .color(color), lineWidth: width)
-        }
-        // v2.26 正射矩形地面向後延伸到整個底邊：
-        // 半寬恆定 2.5m，縱線垂直、橫線水平，全是直線
-        func halfW(_ d: Double) -> Double { 2.5 }
-        quad([(-2.5, 0), (2.5, 0), (2.5, 10), (-2.5, 10)],
-             Color(hex: 0x3A3A3C, alpha: 0.65))
-        quad([(-corridorHalf, 0), (corridorHalf, 0),
-              (corridorHalf, 10), (-corridorHalf, 10)],
-             Color(hex: 0x9CC4E8, alpha: 0.32))
+        // 同平面地面向後延伸到整個底邊
+        fillQuad(context, cam,
+                 [-2.5, 0.02, 0], [2.5, 0.02, 0],
+                 [2.5, 0.02, rearPlaneM], [-2.5, 0.02, rearPlaneM],
+                 Color(hex: 0x3A3A3C))
+        fillQuad(context, cam,
+                 [-corridorHalf, 0.025, 0], [corridorHalf, 0.025, 0],
+                 [corridorHalf, 0.025, rearPlaneM],
+                 [-corridorHalf, 0.025, rearPlaneM],
+                 Color(hex: 0x9CC4E8, alpha: 0.55))
         var bd = 0.0
-        while bd < 10 {
-            if Int((bd * 2).rounded()) % 2 != 0 {
-                quad([(-halfW(bd), bd), (halfW(bd), bd),
-                      (halfW(min(10, bd + 0.5)), min(10, bd + 0.5)),
-                      (-halfW(min(10, bd + 0.5)), min(10, bd + 0.5))],
-                     Color(hex: 0x8E8E93, alpha: 0.18))
+        while bd < rearPlaneM {
+            if Int((bd * 2).rounded()) % 2 == 0 {
+                let e = min(rearPlaneM, bd + 0.5)
+                fillQuad(context, cam,
+                         [-2.5, 0.028, bd], [2.5, 0.028, bd],
+                         [2.5, 0.028, e], [-2.5, 0.028, e],
+                         Color(hex: 0x8E8E93, alpha: 0.28))
             }
             bd += 0.5
         }
+        // 縱線與前方格線同 lat、同投影：同一條直線延伸
         var gx = -2.0
         while gx <= 2.001 {
             let major = abs(gx.truncatingRemainder(dividingBy: 1)) < 0.01
-            line((gx, 0), (gx, 10),
-                 Color(hex: major ? 0xAEAEB2 : 0x636366,
-                       alpha: major ? 0.6 : 0.35),
-                 major ? 1.4 : 1)
+            strokeLine(context, cam,
+                       [gx, 0.032, 0], [gx, 0.032, rearPlaneM],
+                       Color(hex: major ? 0xAEAEB2 : 0x636366,
+                             alpha: major ? 0.75 : 0.45),
+                       width: major ? 1.4 : 1)
             gx += 0.5
         }
         var gd = 0.5
-        while gd <= 10.001 {
+        while gd <= rearPlaneM + 0.001 {
             let major = abs(gd.truncatingRemainder(dividingBy: 1)) < 0.01
-            line((-halfW(gd), gd), (halfW(gd), gd),
-                 Color(hex: major ? 0xAEAEB2 : 0x636366,
-                       alpha: major ? 0.75 : 0.35),
-                 major ? 1.4 : 1)
+            strokeLine(context, cam,
+                       [-2.5, 0.032, gd], [2.5, 0.032, gd],
+                       Color(hex: major ? 0xAEAEB2 : 0x636366,
+                             alpha: major ? 0.9 : 0.45),
+                       width: major ? 1.4 : 1)
             gd += 0.5
         }
     }
@@ -590,15 +558,15 @@ extension RadarV208 {
     /// v2.19 記憶幽靈（CGM1 v3 世界座標3D重建，前後10m）：實心圓點（與點陣同形狀），
     /// v2.23 顏色與即時高斯點陣同一套高度色階（見 memoryColor），
     /// display-only，不判綠不告警。前方 fwd[0,10] 沿主雷達
-    /// 透視；身後 fwd[-10,0) 主相機看不到（eye 在原點後
-    /// 3.2m），改畫向後擴張的同一雷達地面（鏡像梯形，
-    /// 下緣=-10m），不動原點/眼高/比例。
+    /// 透視；身後 fwd[-2.6,0) 同平面同投影向後延伸
+    /// （v2.27），不動原點/眼高/比例。
     /// v1 舊後端（200x200 fwd[0,10)）照舊幾何。
     /// v2.24 前/後各 1500 點額度（舊版共用額度，身後
     /// 被前方吃光只剩幾點）。
     /// v2.25 後方不再是獨立條帶：原雷達梯形向後鏡像
     /// 擴張（drawRearGround），身後點落同一地面、同
-    /// v2.26 後方改正射：牆垂直直線、無距離標籤。
+    /// v2.26 後方無距離標籤；v2.27 前後同平面同投影，
+    /// 牆從上而下是一條連續直線延伸。
     private static func drawMemory(context: GraphicsContext,
                                    cam: Camera,
                                    snapshot: RadarV208Snapshot) {
@@ -656,33 +624,23 @@ extension RadarV208 {
                                    dist: dist, top: true)
             colors[lineC.key] = lineC.color
             colors[dotC.key] = dotC.color
-            if cellPt.fwd >= 0 {
-                // 3D重建柱：地面到世界高度 h 的柱頂圓點
-                pt = cam.project(cellPt.lat, cellPt.h, -cellPt.fwd)
-                if cellPt.h > 0.12,
-                   let base = cam.project(cellPt.lat, 0.02,
-                                          -cellPt.fwd),
-                   let top = pt {
-                    segments.append((base, top, lineC.key))
-                }
-                s = 5
-            } else {
-                // v2.26 後方正射：地面點同 lat 同 x，
-                // 柱高只由高度決定，牆上下緣皆直線
-                let d = -cellPt.fwd
-                guard let base = rearPoint(cam: cam,
-                                           lat: cellPt.lat, dist: d)
-                else { continue }
-                let topY = base.y - rearColumnPx(cam: cam,
-                                                 h: cellPt.h)
-                if cellPt.h > 0.12 {
-                    segments.append((base,
-                                     CGPoint(x: base.x, y: topY),
-                                     lineC.key))
-                }
-                pt = CGPoint(x: base.x, y: topY)
-                s = 5
+            // v2.27 前後同平面同投影：fwd 正負都用同一
+            // cam.project，牆柱從前方直線延伸到後方；
+            // 後方超過 -2.6m 不畫（顯示多少不重要）。
+            if cellPt.fwd < -Self.rearPlaneM { continue }
+            pt = cam.project(cellPt.lat, cellPt.h, -cellPt.fwd)
+            if cellPt.h > 0.12,
+               let base = cam.project(cellPt.lat, 0.02,
+                                      -cellPt.fwd),
+               let top = pt,
+               // 近 eye 高柱投影爆座標防 streak 長線
+               abs(top.x - cam.width / 2) < cam.width,
+               top.y > -cam.height, top.y < cam.height + 50,
+               abs(base.x - cam.width / 2) < cam.width,
+               base.y > -50, base.y < cam.height + 50 {
+                segments.append((base, top, lineC.key))
             }
+            s = 5
             guard let pt, pt.x > -10, pt.x < cam.width + 10,
                   pt.y > -10, pt.y < cam.height + 10
             else { continue }
