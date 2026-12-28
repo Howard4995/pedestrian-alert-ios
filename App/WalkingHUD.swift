@@ -137,6 +137,7 @@ struct WalkingHUDView: View {
                         .font(.walking(34, weight: .semibold))
                         .monospacedDigit()
                         .foregroundStyle(dark ? Color.white : hero.accent)
+                        .contentTransition(.numericText(countsDown: true))
                 }
                 Spacer(minLength: 0)
             }
