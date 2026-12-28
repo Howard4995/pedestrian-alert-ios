@@ -480,7 +480,7 @@ extension RadarV208 {
         }
     }
 
-    /// v2.19 記憶幽靈（CGM1 v3 世界座標3D重建，前後10m）：灰藍空心菱形，
+    /// v2.19 記憶幽靈（CGM1 v3 世界座標3D重建，前後10m）：灰藍實心圓點（與點陣同形狀），
     /// display-only，不判綠不告警。前方 fwd[0,10] 沿主雷達
     /// 透視；身後 fwd[-10,0) 主相機看不到（eye 在原點後
     /// 3.2m），改畫原點下方死區正射條帶（x[-10,10] 全寬、
@@ -522,13 +522,14 @@ extension RadarV208 {
         // 近優先（不去雜訊，只限繪製量）；單一 Path 一次描邊。
         cells.sort { hypot($0.lat, $0.fwd) < hypot($1.lat, $1.fwd) }
         var path = Path()
+        var dots = Path()
         var behind = false
         let originPt = cam.project(0, 0.06, 0)
         for cellPt in cells.prefix(1500) {
             let pt: CGPoint?
             let s: CGFloat
             if cellPt.fwd >= 0 {
-                // 3D重建柱：地面到世界高度 h 的柱頂菱形
+                // 3D重建柱：地面到世界高度 h 的柱頂圓點
                 pt = cam.project(cellPt.lat, cellPt.h, -cellPt.fwd)
                 if cellPt.h > 0.12,
                    let base = cam.project(cellPt.lat, 0.02,
@@ -560,15 +561,16 @@ extension RadarV208 {
             guard let pt, pt.x > -10, pt.x < cam.width + 10,
                   pt.y > -10, pt.y < cam.height + 10
             else { continue }
-            path.move(to: CGPoint(x: pt.x, y: pt.y - s))
-            path.addLine(to: CGPoint(x: pt.x + s, y: pt.y))
-            path.addLine(to: CGPoint(x: pt.x, y: pt.y + s))
-            path.addLine(to: CGPoint(x: pt.x - s, y: pt.y))
-            path.closeSubpath()
+            // 與即時點陣同形狀：實心圓點
+            dots.addEllipse(in: CGRect(x: pt.x - s / 2,
+                                       y: pt.y - s / 2,
+                                       width: s, height: s))
         }
         context.stroke(path,
             with: .color(Color(hex: 0x93C5FD, alpha: 0.75)),
             lineWidth: 1.2)
+        context.fill(dots,
+            with: .color(Color(hex: 0x93C5FD, alpha: 0.75)))
         if omni, behind, let o = originPt {
             let label = Text("後方記憶 0 → -10m")
                 .font(.walking(11, weight: .semibold))
