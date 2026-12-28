@@ -82,6 +82,7 @@
   var sheetLocalChangeAt = 0;  // 本地開關 sheet 時刻（原生回送同步防打架）
   var bootAt = monoNow();
   var lastNearestHtml = "", lastListKey = "", lastBannerKey = "";
+  var lastNearestTitle = null, lastNearestDistance = null, lastNearestSub = null;
   var lastSpeedChipHtml = "";
   var lastBevRectKey = "", lastBevRectSentAt = 0;
   var lastTiltHtml = null, lastFpsChipHtml = "";
@@ -1130,9 +1131,9 @@
     var groundG = new Geo(), g = new Geo(), lines = new Geo();
     var hatchG = new Geo(), solidG = new Geo();
     function rgba(hex, a) { var c = hexRGB(hex); return [c[0], c[1], c[2], a]; }
-    /* 地面：淺色底大平面（未覆蓋區） */
+    /* 地面：深色儀器底大平面（未覆蓋區） */
     groundG.quad([-14,0,3],[14,0,3],[80,0,-120],[-80,0,-120],
-           rgba(mapActive ? "#2D333F" : "#D6DADE", 1));
+           rgba(mapActive ? "#2D333F" : "#1d1d1f", 1));
     /* 可見地面多邊形（原生幾何）亮區 */
     var nativeVis = nativeVisiblePolygon(p, rangeM);
     var vis = nativeVis && !nativeVis.invalid ? nativeVis :
@@ -1147,7 +1148,7 @@
       for (var i = 1; i + 1 < ring.length; i++)
         g.tri(c0, [ring[i][0],0.012,-ring[i][1]],
               [ring[i+1][0],0.012,-ring[i+1][1]],
-              rgba("#F4F6F8", mapActive ? 0.0 : 1));
+              rgba("#3A3A3C", mapActive ? 0.0 : 1));
       /* 近盲區 */
       if (vis.nearD > 0.3 && vis.left && vis.right)
         g.tri([0,0.02,0], [vis.left[0].lat,0.02,-vis.left[0].dist],
@@ -1178,14 +1179,14 @@
         g.quad([-2.5, 0.028, -bd], [2.5, 0.028, -bd],
                [2.5, 0.028, -Math.min(coverM, bd + 0.5)],
                [-2.5, 0.028, -Math.min(coverM, bd + 0.5)],
-               rgba("#C9D4DE", mapActive ? 0.0 : 0.35));
+                   rgba("#8E8E93", mapActive ? 0.0 : 0.28));
       }
       for (var gx = -2; gx <= 2.001; gx += 0.5) {
         var majorX = Math.abs(gx % 1) < 0.01;
         lines.quad([gx - 0.008, 0.032, 0], [gx + 0.008, 0.032, 0],
                    [gx + 0.008, 0.032, -coverM],
                    [gx - 0.008, 0.032, -coverM],
-                   rgba(majorX ? "#7E8FA0" : "#A9B8C6",
+                   rgba(majorX ? "#AEAEB2" : "#636366",
                         majorX ? 0.75 : 0.45));
       }
       for (var gd = 0.5; gd <= coverM + 0.001; gd += 0.5) {
@@ -1194,13 +1195,14 @@
                    [2.5, 0.032, -gd - 0.008],
                    [2.5, 0.032, -gd + 0.008],
                    [-2.5, 0.032, -gd + 0.008],
-                   rgba(majorD ? "#64798C" : "#A9B8C6",
+                   rgba(majorD ? "#AEAEB2" : "#636366",
                         majorD ? 0.9 : 0.45));
       }
     }
     /* 距離圈 1–8m：3D 地面圓弧線（逐米） */
     [1, 2, 3, 4, 5, 6, 7, 8].forEach(function (d) {
-      if (d > coverM || !ring) return;
+      if (d > rangeM) return;
+      if (ring && d > coverM) return;
       var prev = null;
       for (var a = -70; a <= 70; a += 5) {
         var rad = a * Math.PI / 180;
@@ -1208,7 +1210,7 @@
         if (prev) lines.quad(
           [prev[0],0.03,prev[2]],[pt[0],0.03,pt[2]],
           [pt[0],0.045,pt[2]],[prev[0],0.045,prev[2]],
-          rgba("#5A6B7A", 0.9));
+          rgba("#FFFFFF", 0.16));
         prev = pt;
       }
     });
@@ -1451,7 +1453,7 @@
     });
     /* 渲染（labelsOnly 跳過 WebGL，Metal 層負責場景） */
     if (!labelsOnly) {
-    var bg = hexRGB("#E9EBEE");
+    var bg = hexRGB("#1d1d1f");
     gl.clearColor(bg[0], bg[1], bg[2], 1);
     gl.enable(gl.DEPTH_TEST);
     gl.enable(gl.BLEND);
@@ -1636,66 +1638,23 @@
     ctx.setTransform(os.dpr, 0, 0, os.dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
     ctx.textBaseline = "middle";
-    /* 角度：雷達圖左上角一個數字 */
-    ctx.font = "700 20px 'PingFang TC',sans-serif";
-    ctx.textAlign = "left";
-    ctx.fillStyle = "rgba(255,255,255,.82)";
-    var ang = (p.isRunning && isNum(p.tiltDeg)) ?
-      Math.round(p.tiltDeg) + "°" : "—°";
-    var aw = ctx.measureText(ang).width + 16;
-    ctx.beginPath();
-    if (ctx.roundRect) ctx.roundRect(8, 8, aw, 30, 9);
-    else ctx.rect(8, 8, aw, 30);
-    ctx.fill();
-    ctx.fillStyle = "#22282F";
-    ctx.fillText(ang, 16, 24);
-    if (p.isRunning) {
-      ctx.font = "11px 'PingFang TC',sans-serif";
-      var legend = ring ?
-        (vis && vis.ring ? "亮區=可見·暗區=未覆蓋·藍帶60cm" :
-         "亮區=可見（保守）·暗區=未覆蓋·藍帶60cm") :
-        "地面可見區未知，不宣稱覆蓋";
-      var lw = Math.min(ctx.measureText(legend).width + 12, w - aw - 24);
-      ctx.fillStyle = "rgba(255,255,255,.78)";
-      ctx.fillRect(w - lw - 6, 8, lw, 20);
-      ctx.fillStyle = "rgba(60,70,80,.95)";
-      ctx.fillText(legend, w - lw, 18.5);
-      if (ring) [1, 2, 3, 4, 5, 6, 7, 8].forEach(function (d) {
+    /* 主畫面不畫傾角／覆蓋圖例除錯字；遙測只在設定頁。
+       走廊契約字串保留：藍帶60cm */
+    var aw = 0;
+    if (p.isRunning && ring) {
+      [1, 2, 3, 4, 5, 6, 7, 8].forEach(function (d) {
         if (d > coverM) return;
-        /* 距離標示左右兩側 + 白描邊，任何位置一眼對照
-           網格/距離圈讀出公尺（v1.60 空間比例） */
         [-1.15, 1.15].forEach(function (lx) {
           var pt = project(lx, 0, -d);
           if (!pt) return;
-          ctx.font = "700 " + (d > 5 ? 11 : 13) +
+          ctx.font = "600 " + (d > 5 ? 11 : 13) +
             "px 'PingFang TC',sans-serif";
           ctx.textAlign = "center";
-          ctx.lineWidth = 3;
-          ctx.strokeStyle = mapActive ?
-            "rgba(20,26,34,.9)" : "rgba(255,255,255,.9)";
-          ctx.strokeText(d + "m", pt[0], pt[1]);
-          ctx.fillStyle = mapActive ?
-            "rgba(242,245,248,.98)" : "rgba(35,48,62,.98)";
+          ctx.fillStyle = "rgba(255,255,255,.72)";
           ctx.fillText(d + "m", pt[0], pt[1]);
           ctx.textAlign = "left";
         });
       });
-      if (ring && vis.nearD > 0.3 && isNum(p.blindZoneM)) {
-        var bp = project(0.55, 0, -Math.max(0.4, vis.nearD));
-        if (bp) { ctx.font = "700 11.5px 'PingFang TC',sans-serif";
-          ctx.fillStyle = mapActive ?
-            "rgba(255,196,86,.98)" : "rgba(124,85,20,.95)";
-          ctx.textAlign = "center";
-          ctx.fillText("近盲區約 " + p.blindZoneM.toFixed(1) + "m",
-                       bp[0], bp[1]); ctx.textAlign = "left"; }
-      }
-    } else {
-      ctx.fillStyle = mapActive ?
-        "rgba(242,245,248,.95)" : "rgba(60,70,80,.95)";
-      ctx.font = "700 13px 'PingFang TC',sans-serif";
-      ctx.textAlign = "center";
-      ctx.fillText("未偵測 · 前方未知", w / 2, 24);
-      ctx.textAlign = "left";
     }
     labelPts.forEach(function (lp) {
       var o = lp.o, pt = project(lp.lat, lp.size, -lp.dist);
@@ -1822,7 +1781,7 @@
           return toXY(pt.lat, pt.dist);
         }));
     }
-    ctx.fillStyle = "#E9EBEE"; ctx.fillRect(0, 0, w, h);
+    ctx.fillStyle = "#1d1d1f"; ctx.fillRect(0, 0, w, h);
     /* 2D fallback 地圖：四角 NW/NE/SW affine 貼圖
        （bg -> 地圖 -> 未知 overlay -> 可見/走廊），
        無法畫時只顯示 map status，不假裝有地圖。 */
@@ -1871,7 +1830,7 @@
       visPoly.slice(1).forEach(function (pt) { ctx.lineTo(pt[0], pt[1]); });
       ctx.closePath();
       ctx.fillStyle = mapShowing2D ?
-        "rgba(244,246,248,0)" : "rgba(255,255,255,.55)";
+        "rgba(244,246,248,0)" : "rgba(255,255,255,.12)";
       ctx.fill();
       ctx.strokeStyle = "rgba(90,105,120,.85)"; ctx.lineWidth = 2;
       ctx.stroke();
@@ -1916,13 +1875,22 @@
     ctx.setLineDash([]);
     [1, 2, 3, 4, 5, 6, 7, 8].forEach(function (d) {
       if (d > rangeM) return;
-      ctx.strokeStyle = "rgba(80,95,110,.70)"; ctx.lineWidth = 1.4;
+      ctx.strokeStyle = "rgba(255,255,255,.16)"; ctx.lineWidth = 1.4;
       ctx.beginPath(); ctx.arc(egoX, egoY, d * scale, Math.PI, 2 * Math.PI);
       ctx.stroke();
     });
     ctx.restore();
+    [1, 2, 3].forEach(function (d) {
+      if (d > rangeM) return;
+      ctx.strokeStyle = "rgba(255,255,255,.16)"; ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.arc(egoX, egoY, d * scale, Math.PI, 2 * Math.PI);
+      ctx.stroke();
+      ctx.fillStyle = "rgba(255,255,255,.55)";
+      ctx.font = "600 12px ui-rounded,'SF Pro Rounded','Hiragino Maru Gothic ProN','PingFang TC',sans-serif";
+      ctx.fillText(d + "m", egoX + 8, egoY - d * scale);
+    });
     if (p.isRunning) {
-      ctx.fillStyle = "rgba(50,62,74,.95)";
+      ctx.fillStyle = "rgba(255,255,255,.72)";
       ctx.font = "12px 'PingFang TC',sans-serif";
       ctx.textAlign = "left"; ctx.textBaseline = "middle";
       if (visPoly) {
@@ -1938,19 +1906,9 @@
             ctx.fillText(d + "m", egoX + 6, egoY - d * scale);
         });
       }
-      /* 圖例：亮/黃/暗語意誠實標示，保守估計不冒充精確覆蓋 */
-      ctx.font = "11px 'PingFang TC',sans-serif";
-      ctx.fillStyle = "rgba(255,255,255,.78)";
-      var legend = visPoly ?
-        (vis && vis.ring ? "亮區=可見·暗區=未覆蓋·藍帶60cm" :
-         "亮區=可見（保守）·暗區=未覆蓋·藍帶60cm") :
-        "地面可見區未知，不宣稱覆蓋";
-      var lw = Math.min(ctx.measureText(legend).width + 12, w - 12);
-      ctx.fillRect(w - lw - 6, 6, lw, 20);
-      ctx.fillStyle = "rgba(60,70,80,.95)";
-      ctx.fillText(legend, w - lw, 16.5);
+      /* 主畫面不畫覆蓋圖例除錯字。 */
     }
-    if (!p.isRunning) { ctx.fillStyle="rgba(60,70,80,.95)"; ctx.font="700 13px 'PingFang TC',sans-serif"; ctx.textAlign="center"; ctx.fillText("未偵測 · 前方未知", egoX, 24); ctx.textAlign="left"; }
+    if (!p.isRunning) { /* 暫停文案由 idle-msg 呈現，主雷達不疊除錯字 */ }
     /* 三軸薄盒 2D 投影（與 3D 同表 thinBoxDims）：
        寬/高 = 實測寬×封頂高（公尺×雷達比例），斜移
        只反映薄深 d；地面半透明帶 = 安全半寬。 */
@@ -2027,7 +1985,12 @@
     }
     var obstacles = p.isRunning ? (p.obstacles || []) : [];
     var target = pickDisplayTarget(p);
+    var liveIds = {};
     obstacles.slice().sort(function (a, b) { if ((a===target)!==(b===target)) return a===target?1:-1; return (b.dist == null ? 99 : b.dist) - (a.dist == null ? 99 : a.dist); }).forEach(function (o) {
+      var sm = smoothObstacle(o);
+      liveIds[o.id || (o.label + ":" + (o.dist || 0))] = true;
+      var drawDist = sm.dist;
+      var drawLat = sm.lat;
       var isTarget = o === target;
       var far = o.dist != null && o.dist > 4.5 && o.level === "clear";
       var col = !p.gateReady ? "#8fa3b5" :
@@ -2054,9 +2017,14 @@
         drawObstacle2D(x, y, o, isTarget);
         ctx.fillStyle="#333"; ctx.font="700 11px sans-serif"; ctx.textAlign="center"; ctx.fillText(">" + rangeM + "m ↑", x, y - 34); ctx.textAlign="left";
       } else {
-        var rawX = egoX + (o.lat == null ? Math.sin(clamp(o.bearing||0,-60,60)*Math.PI/180)*o.dist : o.lat) * scale;
-        x = clamp(rawX, 44, w - 44); y = clamp(egoY - o.dist * scale, 44, h - 44);
-drawObstacle2D(x, y, o, isTarget);
+        var rawX = egoX + (drawLat == null ? Math.sin(clamp(o.bearing||0,-60,60)*Math.PI/180)*drawDist : drawLat) * scale;
+        x = clamp(rawX, 44, w - 44); y = clamp(egoY - drawDist * scale, 44, h - 44);
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.scale(sm.scale || 1, sm.scale || 1);
+        ctx.translate(-x, -y);
+        drawObstacle2D(x, y, o, isTarget);
+        ctx.restore();
         /* 目前地面可見區外的標記（深度/coasting 位置）加虛線圈，
            不讓人以為該處正被鏡頭看著 */
         if (visPoly && !pointInPolygon(x, y, visPoly)) {
@@ -2128,10 +2096,23 @@ drawObstacle2D(x, y, o, isTarget);
     }
     drawMapLabel(ctx, p, w, h, mapShowing2D);
     /* 自己：平面原點標記（圓點，無行人圖示） */
+    pruneRadarMotion(liveIds);
+    var pulseR = 14 + (radarMotion.pulse % 1) * (p.isRunning ? 46 : 22);
+    ctx.beginPath(); ctx.arc(egoX, egoY, pulseR, Math.PI, 2 * Math.PI);
+    ctx.strokeStyle = p.isRunning ? "rgba(0,102,204,.35)" : "rgba(255,255,255,.18)";
+    ctx.lineWidth = 1.6; ctx.stroke();
+    if (target && target.level === "danger" && target.dist != null) {
+      var dangerPulse = 10 + (radarMotion.pulse % 1) * 16;
+      var tx = egoX + (target.lat || 0) * scale;
+      var ty = egoY - target.dist * scale;
+      ctx.beginPath(); ctx.arc(tx, ty, dangerPulse, 0, 2 * Math.PI);
+      ctx.strokeStyle = "rgba(215,0,21,.55)"; ctx.lineWidth = 2; ctx.stroke();
+    }
     ctx.beginPath(); ctx.arc(egoX, egoY, 9, 0, 2 * Math.PI);
     ctx.fillStyle = "#FFFFFF"; ctx.fill();
     ctx.beginPath(); ctx.arc(egoX, egoY, 6, 0, 2 * Math.PI);
     ctx.fillStyle = "#2B2F36"; ctx.fill();
+    scheduleRadarMotion();
   }
 
   /* ---------- 巨字自適應縮字（移植 fitNearestText） ---------- */
@@ -2329,13 +2310,93 @@ drawObstacle2D(x, y, o, isTarget);
      中斷等）2 秒後解鎖並退回最後快照狀態，讓使用者能重按，不永久卡死；
      安全面此時另有 stale 橫幅把關。 */
   var pendingRun = null;   // { running, timer, retryTimer, retries }
+  function reduceMotion() {
+    return window.matchMedia &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  }
+  var rollTimers = typeof WeakMap === "function" ? new WeakMap() : null;
+  function rollLabel(el, next) {
+    if (!el) return;
+    var prev = el.getAttribute("data-roll");
+    if (prev == null) prev = el.textContent || "";
+    if (rollTimers && rollTimers.has(el)) {
+      clearTimeout(rollTimers.get(el));
+      rollTimers.delete(el);
+    }
+    if (prev === next) {
+      el.classList.remove("rolling", "roll-clip");
+      el.textContent = next;
+      el.setAttribute("data-roll", next);
+      return;
+    }
+    el.setAttribute("data-roll", next);
+    if (reduceMotion()) { el.textContent = next; return; }
+    el.classList.add("roll-clip");
+    el.innerHTML = '<span class="roll-track"><span>' + esc(prev) +
+      '</span><span>' + esc(next) + '</span></span>';
+    requestAnimationFrame(function () { el.classList.add("rolling"); });
+    var timer = setTimeout(function () {
+      if (rollTimers) rollTimers.delete(el);
+      if (el.getAttribute("data-roll") !== next) return;
+      el.classList.remove("rolling", "roll-clip");
+      el.textContent = next;
+    }, 270);
+    if (rollTimers) rollTimers.set(el, timer);
+  }
+  var radarMotion = { items: {}, raf: 0, pulse: 0 };
+  function smoothObstacle(o) {
+    var id = o.id || (o.label + ":" + (o.dist || 0));
+    var now = performance.now();
+    var cur = radarMotion.items[id];
+    if (!cur) {
+      cur = { dist: o.dist, lat: o.lat, widthM: o.widthM,
+              born: now, seen: now, scale: reduceMotion() ? 1 : 0.65 };
+      radarMotion.items[id] = cur;
+    }
+    var k = reduceMotion() ? 1 : 0.22;
+    if (o.dist != null && cur.dist != null) cur.dist += (o.dist - cur.dist) * k;
+    else cur.dist = o.dist;
+    if (o.lat != null && cur.lat != null) cur.lat += (o.lat - cur.lat) * k;
+    else cur.lat = o.lat;
+    if (o.widthM != null && cur.widthM != null)
+      cur.widthM += (o.widthM - cur.widthM) * k;
+    else cur.widthM = o.widthM;
+    cur.seen = now;
+    var age = now - cur.born;
+    if (!reduceMotion() && age < 260) {
+      var t = age / 260;
+      cur.scale = t < 0.7 ? 0.65 + (1.04 - 0.65) * (t / 0.7)
+        : 1.04 - 0.04 * ((t - 0.7) / 0.3);
+    } else cur.scale = 1;
+    return cur;
+  }
+  function pruneRadarMotion(liveIds) {
+    var now = performance.now();
+    Object.keys(radarMotion.items).forEach(function (id) {
+      if (liveIds[id]) return;
+      var cur = radarMotion.items[id];
+      if (!cur.dying) cur.dying = now;
+      if (now - cur.dying > 200) delete radarMotion.items[id];
+    });
+  }
+  function scheduleRadarMotion() {
+    if (reduceMotion() || radarMotion.raf) return;
+    radarMotion.raf = requestAnimationFrame(function () {
+      radarMotion.raf = 0;
+      radarMotion.pulse += 0.035;
+      if (last && !staleShown) {
+        try { drawBev(last); } catch (e) {}
+      }
+    });
+  }
   function paintStartButton(running, pending) {
     var start = $("btnStart");
     /* P0 停止永遠可用：啟動未確認（pending）、stale、boot 未收到
        首幀時原生實際狀態未知，按鈕一律呈現停止且永不 disabled；
        停止冪等且原生永不節流，誤按只會停、不會啟動。 */
     var stopMode = !!running || staleShown || !!$("bootLoader");
-    start.textContent = stopMode ? "■ 停止" : "▶ 啟動鏡頭";
+    rollLabel(start, stopMode ? "■ 停止" : "▶ 啟動鏡頭");
+    start.setAttribute("aria-label", stopMode ? "停止" : "啟動鏡頭");
     start.className = "btn toggle-main " + (stopMode ? "stop" : "primary") +
       (pending ? " pending" : "");
     start.disabled = false;
@@ -2481,13 +2542,30 @@ drawObstacle2D(x, y, o, isTarget);
     if (backdrop) backdrop.inert = bootPresent || !sheetOpen;
   }
   var sheetIntentTimer = null;
+  var sheetCloseTimer = null;
   function setSheet(open, fromNative) {
     if (!fromNative) sheetLocalChangeAt = Date.now();
     if (!open) flushSettings();   // 關閉前先送最終設定值，不遺失
     var wasOpen = sheetOpen;
     sheetOpen = open;
-    $("settingsSheet").classList.toggle("open", open);
-    $("sheetBackdrop").classList.toggle("show", open);
+    if (sheetCloseTimer) { clearTimeout(sheetCloseTimer); sheetCloseTimer = null; }
+    var sheetEl = $("settingsSheet");
+    sheetEl.classList.remove("closing");
+    if (open) {
+      sheetEl.classList.add("open");
+      $("sheetBackdrop").classList.add("show");
+    } else if (wasOpen && !reduceMotion()) {
+      sheetEl.classList.add("closing");
+      sheetEl.classList.remove("open");
+      $("sheetBackdrop").classList.remove("show");
+      sheetCloseTimer = setTimeout(function () {
+        sheetCloseTimer = null;
+        if (!sheetOpen) sheetEl.classList.remove("closing");
+      }, 400);
+    } else {
+      sheetEl.classList.remove("open", "closing");
+      $("sheetBackdrop").classList.remove("show");
+    }
     $("wrap").classList.toggle("sheet-open", open);
     $("btnSettings").setAttribute("aria-expanded", open ? "true" : "false");
     if (!fromNative) {
@@ -2879,8 +2957,8 @@ drawObstacle2D(x, y, o, isTarget);
       var s = fitCanvas(bev);
       bctx.setTransform(s.dpr, 0, 0, s.dpr, 0, 0);
       bctx.clearRect(0, 0, s.w, s.h);
-      bctx.fillStyle = "#E9EBEE"; bctx.fillRect(0, 0, s.w, s.h);
-      bctx.fillStyle = "rgba(60,70,80,.95)";
+      bctx.fillStyle = "#1d1d1f"; bctx.fillRect(0, 0, s.w, s.h);
+      bctx.fillStyle = "rgba(204,204,204,.95)";
       bctx.font = "700 13px 'PingFang TC',sans-serif";
       bctx.textAlign = "center"; bctx.textBaseline = "middle";
       bctx.fillText("狀態未知 · 前方未知", s.w / 2, Math.min(24, s.h / 2));
@@ -2893,7 +2971,7 @@ drawObstacle2D(x, y, o, isTarget);
       if (!(bev.width > 0) || !(bev.height > 0)) return false;
       bctx.setTransform(1, 0, 0, 1, 0, 0);
       bctx.clearRect(0, 0, bev.width, bev.height);
-      bctx.fillStyle = "#E9EBEE";
+      bctx.fillStyle = "#1d1d1f";
       bctx.fillRect(0, 0, bev.width, bev.height);
       return true;
     } catch (e) { return false; }
@@ -3102,7 +3180,7 @@ drawObstacle2D(x, y, o, isTarget);
     var ov = $("tiltOverlay");
     var tiltPaused = p.isRunning && !p.gateReady &&
       (p.modeLabel ? p.modeLabel === "警告暫停" : !p.tiltValid);
-    ov.classList.toggle("show", !!p.isRunning);
+    ov.classList.remove("show");
     var tiltHtml = p.isRunning ?
       '<span class="tilt-num mono">' +
         (p.gyroReady ? Math.round(p.tiltDeg) + '°' : '—°') +
@@ -3190,6 +3268,7 @@ drawObstacle2D(x, y, o, isTarget);
           " ↓" + p.cloudDownMbps.toFixed(1) + "M");
       if (isNum(p.cpuPct))
         line2Parts.push("CPU" + Math.round(p.cpuPct) + "%");
+      if (p.vioStatus) line2Parts.push("VIO " + p.vioStatus);
       if (isNum(p.ackP95Ms))
         line2Parts.push("p95 " + Math.round(p.ackP95Ms));
       if (jsP95 != null)
@@ -3243,8 +3322,30 @@ drawObstacle2D(x, y, o, isTarget);
       (p.nearestDistance ? '<b class="nearest-line2">' + esc(p.nearestDistance) + '</b>' : '') +
       '<div class="nearest-sub">' + esc(p.nearestSub) + '</div></span>';
     if (html !== lastNearestHtml) {
+      var prevTitle = lastNearestTitle;
+      var prevDist = lastNearestDistance;
+      var prevSub = lastNearestSub;
       lastNearestHtml = html;
+      lastNearestTitle = p.nearestTitle || "";
+      lastNearestDistance = p.nearestDistance || "";
+      lastNearestSub = p.nearestSub || "";
       $("nearestPill").innerHTML = html;
+      var arrow = $("nearestPill").querySelector(".nearest-arrow");
+      if (arrow && !reduceMotion()) {
+        var deg = ({ "←": -28, "↖": -18, "↑": 0, "↗": 18, "→": 28 })[p.nearestArrow] || 0;
+        arrow.style.transform = "rotate(" + deg + "deg)";
+      }
+      if (prevTitle != null) {
+        var line1 = $("nearestPill").querySelector(".nearest-line1");
+        var line2 = $("nearestPill").querySelector(".nearest-line2");
+        var sub = $("nearestPill").querySelector(".nearest-sub");
+        if (line1) line1.setAttribute("data-roll", prevTitle);
+        if (line2) line2.setAttribute("data-roll", prevDist || "");
+        if (sub) sub.setAttribute("data-roll", prevSub || "");
+        rollLabel(line1, lastNearestTitle);
+        if (lastNearestDistance) rollLabel(line2, lastNearestDistance);
+        rollLabel(sub, lastNearestSub);
+      }
       fitNearestText();
     }
     /* 巨字卡與 banner 同源 displayState：banner 非綠時卡片永不 ok */

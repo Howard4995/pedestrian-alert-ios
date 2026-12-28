@@ -152,7 +152,7 @@ struct PreviewOverlay: View {
         .overlay(alignment: .topLeading) { modeChip.padding(6) }
         .overlay(alignment: .topTrailing) { closeButton }
         .shadow(color: .black.opacity(0.45), radius: 8, x: 0, y: 3)
-        .animation(.easeInOut(duration: 0.2), value: borderColor)
+        .animation(ExpressiveMotion.effects, value: borderColor)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("後鏡頭預覽，\(displayModeLabel)")
         .accessibilityHint("拖移可移動預覽視窗")
@@ -584,7 +584,7 @@ struct PreviewOverlayModifier: ViewModifier {
                     }
                 }
             }
-            .animation(.easeInOut(duration: 0.2), value: isVisible)
+            .animation(ExpressiveMotion.effects, value: isVisible)
             .onChange(of: isVisible) { _, visible in
                 if !visible { maxDragDistance = 0 }
             }

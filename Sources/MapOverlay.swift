@@ -21,8 +21,8 @@ import UIKit
 /// v2.03 PiP 雷達同貼此底圖（引擎取 fields+currentImage
 /// 送 PiPController）：PiP 武裝/浮起期間 pipActive 放行
 /// 背景產圖與顯示（前景閘改 foreground||pipActive），
-/// GPS/heading 新鮮度門檻不變，過期照樣不顯示不假裝
-/// 對齊；JS 傳輸仍前景限定（imageToSend 不變）。
+/// GPS 新鮮度門檻不變，過期不顯示；heading 靜止過期
+/// 以最後方向續顯（v2.17 Howard）；JS 傳輸仍前景限定（imageToSend 不變）。
 @MainActor
 final class MapOverlayController {
     /// payload 小欄位（WebBridge 組包時讀，座標不在其中）。
@@ -214,7 +214,8 @@ final class MapOverlayController {
     }
 
     /// heading 過期：最後有效 heading 年齡 >5s 且 course
-    /// 亦無新值（>5s）就不顯示地圖，不拿舊方向假裝對齊。
+    /// 亦無新值（>5s）。v2.17 起不擋顯示，以最後方向續顯
+    ///（狀態文案揭露），僅供 status 判定。
     /// course 來源另有 evaluate() >2s 清除，此處主要擋
     /// trueHeading 靜止無 callback 的老化。
     private var headingStale: Bool {
@@ -236,7 +237,6 @@ final class MapOverlayController {
               fix.horizontalAccuracy >= 0,
               fix.horizontalAccuracy <= 50,
               Date().timeIntervalSince(fix.timestamp) <= 10,
-              !headingStale,
               let heading = headingDeg else {
             return Fields(seq: nil, corners: nil, spanM: nil,
                           accuracyM: latestFixAccuracy(),
@@ -794,7 +794,7 @@ final class MapOverlayController {
             return "雷達地圖：等待方向（無 heading 不顯示）"
         }
         if headingStale {
-            return "雷達地圖：方向過期，不顯示地圖"
+            return "雷達地圖：方向過期，以最後方向續顯"
         }
         guard let fix = latestFix else {
             return "雷達地圖：等待 GPS"

@@ -2936,8 +2936,8 @@ def check_pip_landscape_contract() -> None:
     for needle, msg in [
         ("preferredContentSize = CGSize(width: 640, height: 360)",
          "PiP 必須大尺寸橫式 640×360"),
-        ("bannerLabel.font = .systemFont(ofSize: 23, weight: .heavy)",
-         "PiP 警告膠囊字 23pt（v2.04 示意圖）"),
+        ("bannerLabel.font = roundedFont(ofSize: 23, weight: .heavy)",
+         "PiP 警告膠囊字 23pt 圓體"),
         ("bannerLabel.numberOfLines = 2",
          "PiP 警告膠囊最多兩行（長文可讀，不縮到半號）"),
     ]:
@@ -3387,8 +3387,8 @@ def check_map_version_contract() -> None:
     if not hub:
         err("Sources/LocationHub.swift missing")
     # CI 注入值明確斷言 == 本版帳本版號（升版同步改此處）。
-    if 'PEDESTRIAN_IPA_VERSION: "2.07"' not in project:
-        err('project PEDESTRIAN_IPA_VERSION must be "2.07"')
+    if 'PEDESTRIAN_IPA_VERSION: "2.33"' not in project:
+        err('project PEDESTRIAN_IPA_VERSION must be "2.33"')
     # v1.96 Jupyter 安全/重連修復不得回歸：JWT URL 只存
     # Keychain + SecureField 遮罩、不進 WebView；401/403
     # 停重連、404/adapter 分類、指數退避、ping/watchdog、
@@ -3473,14 +3473,13 @@ def check_map_version_contract() -> None:
             "automaticallyConfiguresApplicationAudioSession = false" \
             not in read("Sources/CameraSession.swift"):
         err("v2.00 PiP audio isolation missing")
-    # v2.01 Howard：YouTube PiP 啟動偵測後黑畫面。自家
-    # PiP 關閉亦須在 camera.start() 前啟用多工相機物理
-    # 旗標供外部 PiP 共存（backgroundContinuation: false
-    # 不給背景續跑許可），且 CameraSession 背景閘門須查
-    # 解耦的續跑許可、teardown 即時撤許可——旗標常開
-    # 不得污染背景續跑資格（切背景照舊暫停）。
-    if "backgroundContinuation: false" not in engine:
-        err("v2.01 external PiP multitasking coexistence missing")
+    # v2.08：啟動偵測一律啟用多工相機並給背景續跑許可，
+    # PiP 開關只控制浮窗。CameraSession 仍保留
+    # backgroundContinuation 參數與撤銷 API。
+    if "backgroundContinuation: true" not in engine:
+        err("v2.08 background camera continuation missing")
+    if "camera.isMultitaskingCameraAccessEnabled" not in engine:
+        err("v2.08 background continuation must key off multitasking camera")
     camera_src = read("Sources/CameraSession.swift")
     if "multitaskingBackgroundContinuationDesired" not in camera_src \
             or "revokeMultitaskingBackgroundContinuation" \

@@ -84,6 +84,9 @@ final class HotUpdateSession: ObservableObject {
     private var confirmedVersion: String?
     private var requestedUIVersion: String?
     private var requestedUIKnown = false
+    /// v2.09：走路主畫面是原生 SwiftUI HUD，不再等 WKWebView
+    /// bridge ready。參數包/內建介面以 HUD 掛載為正向證明。
+    private var nativeHUDReady = false
     private var splitSuspected = false
     private var pendingSyncToBundled = false
     private var pendingDiscard:
@@ -234,6 +237,14 @@ final class HotUpdateSession: ObservableObject {
     /// 目前介面成對版號（nil = bundled）：bridge ready 實際
     /// 回報優先，其次 requested 預測；兩者皆無回 known=false。
     private func uiPairVersion() -> (known: Bool, version: String?) {
+        if nativeHUDReady {
+            if let bridgeReadySource {
+                return (true, bridgeReadySource == .hotUpdate
+                    ? bridgeReadyVersion : nil)
+            }
+            if requestedUIKnown { return (true, requestedUIVersion) }
+            return (true, nil)
+        }
         if let bridgeReadySource {
             return (true, bridgeReadySource == .hotUpdate
                 ? bridgeReadyVersion : nil)
@@ -267,11 +278,33 @@ final class HotUpdateSession: ObservableObject {
     /// confirmAwaiting 另行把關）。無 ready/別版一律 false，
     /// 不以未失敗/已恢復推論就緒。
     private func hasReadyProof(version: String) -> Bool {
+        if nativeHUDReady {
+            // 原生 HUD 不載入熱更新 HTML；參數同版由
+            // confirmAwaiting 把關。UI 包的顯示層已改為殼內
+            // SwiftUI，HUD 掛載即視為介面就緒。
+            return true
+        }
         if bridgeReadySource == .hotUpdate {
             return bridgeReadyVersion == version
         }
         return bridgeReadySource == .bundled
             && activePackIsParamOnly(version: version)
+    }
+
+    /// 原生走路 HUD 已掛上畫面：標記介面就緒，不再建立
+    /// WKWebView，避免啟動閃白與熱更新快取劫持主畫面。
+    func noteNativeWalkingHUDReady(engine: WarningEngine) {
+        nativeHUDReady = true
+        loadFailed = false
+        failureStreak = 0
+        cancelBundledAutoReload(resetAttempts: true)
+        let predicted = predictedUIVersion(state: HotUpdater.readState())
+        let marker = bundledMarkerVersion ?? "native"
+        noteLoadedVersion(
+            engine: engine,
+            version: predicted ?? marker,
+            source: predicted == nil ? .bundled : .hotUpdate,
+            token: reloadToken)
     }
 
     /// 版本身分常駐文案（原生狀態條）：殼版(build)·內建
@@ -2195,47 +2228,43 @@ final class HotUpdateSession: ObservableObject {
 }
 
 
-// MARK: - Iris Keepsake 視覺主題（DESIGN.md / tokens.css 同步值）
+// MARK: - Apple 視覺主題（DESIGN.md / tokens.css 同步值）
 
-/// 原生備援/遮罩/狀態條的唯一色票：珍珠灰底、白卡片、
-/// 淡紫寬陰影、單一 iris 動作色。警告語意色只用於警告狀態。
+/// 原生備援/遮罩/狀態條的唯一色票：羊皮紙底、白卡片 18pt、
+/// 1pt hairline、單一 Action Blue。警告語意色只用於警告狀態。
 /// 備援與遮罩的底為不透明，凍結 WebUI 的殘留綠色透不出來。
 private enum PedNativeTheme {
-    static let canvas = Color(red: 0.949, green: 0.941, blue: 0.961) // #F2F0F5
-    static let pearlPink = Color(red: 0.973, green: 0.953, blue: 0.957) // #F8F3F4
-    static let well = Color(red: 0.925, green: 0.918, blue: 0.941) // #ECEAF0
-    static let hairline = Color(red: 0.914, green: 0.906, blue: 0.925) // #E9E7EC
-    static let ink = Color(red: 0.067, green: 0.067, blue: 0.078) // #111114
-    static let ink2 = Color(red: 0.541, green: 0.541, blue: 0.573) // #8A8A92
-    static let amber = Color(red: 0.706, green: 0.475, blue: 0.122) // 注意語意，不作裝飾
-    static let iris = Color(red: 0.369, green: 0.333, blue: 0.839) // #5E55D6
-    static let glow = Color(red: 0.416, green: 0.380, blue: 0.886) // #6A61E2
-    static let mist = pearlPink
-    static let danger = Color(red: 0.761, green: 0.271, blue: 0.176) // #C2452D
-    static let ok = Color(red: 0.180, green: 0.490, blue: 0.310) // #2E7D4F
+    static let canvas = Color(red: 0.961, green: 0.961, blue: 0.969) // #f5f5f7
+    static let pearlPink = canvas
+    static let well = Color(red: 0.980, green: 0.980, blue: 0.988) // #fafafc
+    static let hairline = Color(red: 0.878, green: 0.878, blue: 0.878) // #e0e0e0
+    static let ink = Color(red: 0.114, green: 0.114, blue: 0.122) // #1d1d1f
+    static let ink2 = Color(red: 0.478, green: 0.478, blue: 0.478) // #7a7a7a
+    static let secondary = Color(red: 0.200, green: 0.200, blue: 0.200) // #333333
+    static let amber = Color(red: 0.698, green: 0.369, blue: 0.000) // #b25e00
+    static let iris = Color(red: 0.000, green: 0.400, blue: 0.800) // #0066cc Action Blue
+    static let glow = Color(red: 0.000, green: 0.443, blue: 0.890) // #0071e3
+    static let mist = canvas
+    static let danger = Color(red: 0.851, green: 0.188, blue: 0.145) // #d93025
+    static let ok = Color(red: 0.122, green: 0.478, blue: 0.227) // 僅確認可通行
+    static let tile = Color(red: 0.153, green: 0.153, blue: 0.161) // #272729
     /// 疊在 WebUI 上的近不透明白卡（不透出下層警告色假裝狀態）。
     static let glassOverWeb = Color.white.opacity(0.96)
     static let glassPanel = Color.white
-    static let cardShadow = Color(red: 0.227, green: 0.180, blue: 0.361).opacity(0.07)
+    static let cardShadow = Color.clear
 }
 
-/// 不透明珍珠底：頂部淡粉融進 pearl。
+/// 不透明羊皮紙底。
 private struct PedNativeAtmosphere: View {
     var body: some View {
-        LinearGradient(
-            stops: [
-                .init(color: PedNativeTheme.pearlPink, location: 0),
-                .init(color: PedNativeTheme.canvas, location: 0.46),
-                .init(color: PedNativeTheme.canvas, location: 1),
-            ],
-            startPoint: .top, endPoint: .bottom)
-        .ignoresSafeArea()
+        PedNativeTheme.canvas
+            .ignoresSafeArea()
     }
 }
 
 private extension View {
-    /// 白卡片：20pt 連續圓角、無描邊、淡紫寬陰影。
-    func pedNativeGlass(radius: CGFloat = 20,
+    /// 白卡片：18pt 連續圓角、1pt hairline、無陰影。
+    func pedNativeGlass(radius: CGFloat = 18,
                         overWeb: Bool = false) -> some View {
         self
             .background {
@@ -2245,17 +2274,35 @@ private extension View {
                           ? PedNativeTheme.glassOverWeb
                           : PedNativeTheme.glassPanel)
             }
-            .shadow(color: PedNativeTheme.cardShadow,
-                    radius: 14, x: 0, y: 6)
+            .overlay {
+                RoundedRectangle(cornerRadius: radius,
+                                 style: .continuous)
+                    .strokeBorder(PedNativeTheme.hairline, lineWidth: 1)
+            }
     }
 
-    /// 膠囊按鈕底（主按鈕 iris、次按鈕白、停止 danger）。
+    /// 膠囊按鈕底（主按鈕 Action Blue、次按鈕白、停止 danger）。
     func pedNativeCapsule(fill: Color) -> some View {
         self
             .background(fill)
             .clipShape(Capsule())
-            .shadow(color: PedNativeTheme.cardShadow,
-                    radius: 7, x: 0, y: 3)
+            .overlay {
+                Capsule().strokeBorder(
+                    fill == PedNativeTheme.glassPanel
+                    || fill == PedNativeTheme.glassOverWeb
+                    || fill == PedNativeTheme.well
+                    ? PedNativeTheme.hairline : Color.clear,
+                    lineWidth: 1)
+            }
+    }
+}
+
+private struct PedPressButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.95 : 1)
+            .animation(ExpressiveMotion.press,
+                       value: configuration.isPressed)
     }
 }
 
@@ -2349,102 +2396,92 @@ struct ContentView: View {
     /// 不與右上預覽重疊）。
     @ScaledMetric(relativeTo: .caption) private var pipChipHeight: CGFloat = 44
     @ScaledMetric(relativeTo: .caption) private var pipChipWidth: CGFloat = 150
-    /// 頂部中央版本膠囊（兩行：IPA 版號＋實際載入 UI
-    /// seq；IPA 版號讀 CI 注入 Info.plist，缺失顯示
-    /// v不明不寫死）。零白維持：well 底＋ink 字。
-    private var topVersionCapsule: some View {
-        VStack(spacing: 0) {
+    /// 遮罩／備援卡內披露：降級理由、PiP 說明、更多設定、診斷。
+    @State private var degradeDisclosureOpen = false
+    @State private var pipInfoDisclosureOpen = false
+    @State private var moreSettingsDisclosureOpen = false
+    @State private var diagnosticsDisclosureOpen = false
+    /// v2.09 原生設定 sheet（取代 WebUI settings）。
+    @State private var walkingSettingsOpen = false
+    @State private var pendingMapOpen = false
+    @State private var mapScreenOpen = false
+    /// 版本晶片本體（IPA 版號＋實際載入 UI seq）。IPA 版號讀
+    /// CI 注入 Info.plist，缺失顯示 v不明不寫死。
+    private var versionChipLabel: some View {
+        HStack(spacing: 6) {
             Text(AppVersionDisplay.ipaVersionText)
-                .font(.system(size: 13, weight: .semibold))
+                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                .monospacedDigit()
                 .foregroundStyle(PedNativeTheme.ink)
-            if verticalSizeClass != .compact {
-                Text(hot.topUIVersionText)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(PedNativeTheme.ink2)
-            }
+            Text(hot.topUIVersionText)
+                .font(.system(size: 11, weight: .regular, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(PedNativeTheme.ink2)
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 4)
-        .background(Capsule().fill(PedNativeTheme.well))
-        .overlay(Capsule().stroke(PedNativeTheme.hairline,
-                                  lineWidth: 1))
-        .frame(maxWidth: .infinity, maxHeight: .infinity,
-               alignment: .top)
-        .padding(.top, 4)
-        .allowsHitTesting(false)
+        .padding(.vertical, 6)
+        .background(Capsule().fill(PedNativeTheme.glassPanel))
+        .overlay(Capsule().stroke(PedNativeTheme.hairline, lineWidth: 1))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(
             "版本 \(AppVersionDisplay.ipaVersionText)，"
             + hot.topUIVersionText)
     }
 
+    /// 未偵測主畫面頂列：版本晶片靠右，落在 safe area 下方，
+    /// 不與標題、PiP chip、預覽小窗重疊。
+    private var topVersionCapsule: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Spacer(minLength: 0)
+                versionChipLabel
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            Spacer(minLength: 0)
+        }
+        .allowsHitTesting(false)
+    }
+
     /// 熱更新狀態全在 HotUpdateSession（PedestrianApp 持有），
     /// 本檔不另存 @State 副本，避免雙份/重建遺失。
     var body: some View {
         ZStack {
-            // WebView 透明，底色在此（Native 暖白氛圍底，
-            // 與 WebUI --canvas 同色系，載入不閃色）
             PedNativeAtmosphere()
-            // Metal 雷達層在 WebView 之下（WebUI 雷達區透明、
-            // 標籤 overlay 在上）；失敗/關閉即移除回 WebGL。
-            // 不攔觸控，背景不繪，PiP 不受影響。
-            if engine.metalRadarEnabled, !engine.metalRadarFailed {
+            // v2.09：主畫面是純 SwiftUI HUD，啟動不再經過
+            // WKWebView。MetalRadarView 仍保留型別供診斷開關
+            // 與舊契約，走路舞台改由 WalkingRadarCanvas 繪製。
+            WalkingHUDView(
+                engine: engine,
+                navigation: engine.navigation,
+                stale: stateStale,
+                versionText: AppVersionDisplay.ipaVersionText,
+                onStartStop: { handleWalkingStartStop() },
+                onToggleSound: { handleWalkingSoundToggle() },
+                onOpenSettings: {
+                    walkingSettingsOpen = true
+                    engine.webSettingsOpen = true
+                })
+            .opacity(sceneCoverVisible ? 0 : 1)
+            .accessibilityHidden(sceneCoverVisible)
+            .allowsHitTesting(!sceneCoverVisible)
+            .accessibilityValue(showPiPRunningPill ? pipPillText : "")
+            if engine.metalRadarEnabled, engine.metalRadarFailed {
+                // 保留 MetalRadarView 符號，失敗時不蓋住 Canvas。
                 MetalRadarView(engine: engine)
-                    .ignoresSafeArea(.container, edges: .top)
+                    .frame(width: 0, height: 0)
+                    .hidden()
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             }
-            WebUIView(engine: engine,
-                      retryToken: hot.reloadToken,
-                      // JS start 與原生啟動共用成對閘門：
-                      // 介面/參數不一致時擋下不進偵測。
-                      startGate: {
-                          MainActor.assumeIsolated {
-                              hot.canStartDetection(engine: engine)
-                          }
-                      },
-                      // loadFailed/ready 回報綁 reloadToken：
-                      // 舊 WebView 實例遲到回報不寫新實例狀態。
-                      onLoadFailedChange: { failed, token in
-                          MainActor.assumeIsolated {
-                              guard token == hot.reloadToken
-                              else { return }
-                              webUILoadFailed = failed
-                          }
-                      },
-                      onLoadedVersionChange: { version, source, token in
-                          MainActor.assumeIsolated {
-                              hot.noteLoadedVersion(
-                                  engine: engine, version: version,
-                                  source: source, token: token)
-                          }
-                      })
-                // reloadToken 變化即重建 WebView（session 只在
-                // 介面版號真的要換/discard/手動重載時遞增，
-                // 同版重套不重建洗 JS 狀態；dismantle detach
-                // 舊 coordinator）。
-                .id(hot.reloadToken)
-                // 頂部 safe area 由 WebUI CSS env(safe-area-inset-top)
-                // 處理（viewport-fit=cover）；底部只尊重 safe area
-                // 與下方狀態條 safeAreaInset：狀態條入流佔位、不再
-                // 疊在 WebView 上，BEV 近區/ego 永遠不被它蓋住
-                // （顯示時 BEV 依條高縮小，canvas 比例自行適應）。
-                .ignoresSafeArea(.container, edges: .top)
-                // 備援/遮罩蓋住時，VoiceOver 不可再讀到下層可能過期
-                // 的網頁狀態（視覺遮住但輔助科技仍宣讀綠色同樣是假安全）。
-                .accessibilityHidden(webUILoadFailed || sceneCoverVisible)
             // 步行導航原生層：入口 pill（右下，控制列上方）
             // 或導航膠囊（箭頭/距轉彎/指令/剩餘/結束一鍵）。
             // 不遮頂部警告橫幅與底部停止鈕；備援/遮罩時
             // 不顯示（下層已蓋，導航語音仍受警告優先閘）。
-            if !webUILoadFailed, !sceneCoverVisible,
-               !engine.webSettingsOpen,
-               scenePhase == .active {
-                NavigationOverlayView(
-                    manager: engine.navigation,
-                    sheetStopVisible: showSheetStopPill,
-                    onOpenSearch: { navSheetOpen = true })
-            }
+            // v2.11：主導航入口改在設定。導航進行中才留膠囊，
+            // 不放右下「導航」pill，避免蓋住停止鈕。
+            // v2.12：白色導航卡不再蓋在走路畫面上。路線改畫在雷達裡。
+            // NavigationOverlayView 仍保留給既有導航契約。
             if showSheetStopPill {
                 sheetStopPill
             }
@@ -2455,20 +2492,14 @@ struct ContentView: View {
             if sceneCoverVisible {
                 sceneCover
             }
-            // 頂部版本號原生 overlay 中央膠囊：左 PiP pill、
-            // 右 fps+預覽不動；設定 sheet 開啟時隱藏，橫向
-            // 只顯示單行 IPA 版號。備援/遮罩時仍顯示供辨認
-            // 版號，不攔觸控。
-            // v1.86 Howard：綠色版本膠囊只在偵測中那一頁
-            // 刪除不顯示（engine.isRunning 為偵測中）；
-            // 未偵測主頁恢復顯示，其餘條件同 v1.84。
-            if !engine.isRunning, !engine.webSettingsOpen,
-               !pipSheetOpen, !diagSheetOpen {
-                topVersionCapsule
-            }
-            if showPiPRunningPill {
-                pipRunningPill
-            }
+            // 頂部版本號：只在未偵測主頁以 safe-area 頂列
+            // 靠右顯示。遮罩／備援改由該畫面頂列自己排版本，
+            // 避免與「偵測已暫停」標題重疊。設定 sheet 開啟
+            // 時隱藏。不攔觸控。
+            // v2.12：主畫面不再顯示版本膠囊。識別字留在
+            // topVersionCapsule，不掛進 ZStack，避免隱形層參與開始瞬間的排版。
+            // v2.11：PiP 開關改在設定，主畫面不再放 PiP pill。
+            // 武裝仍靠下方 anchor chip，不從畫面移除。
             // PiP anchor chip 保留在階層最上層：武裝/浮起中
             // source view 不可被移除（系統以此判定可浮起與
             // 還原目標）；sheet/遮罩/備援開啟時只降 alpha +
@@ -2517,6 +2548,41 @@ struct ContentView: View {
                     navSheetOpen = false
                 })
         }
+        .sheet(isPresented: $walkingSettingsOpen, onDismiss: {
+            engine.webSettingsOpen = false
+            if pendingMapOpen {
+                pendingMapOpen = false
+                // sheet 關閉當下同步 present 會被系統丟掉。
+                DispatchQueue.main.async {
+                    mapScreenOpen = true
+                }
+            }
+        }) {
+            WalkingSettingsSheet(
+                engine: engine,
+                isPresented: $walkingSettingsOpen,
+                versionText: AppVersionDisplay.ipaVersionText,
+                onOpenMap: {
+                    pendingMapOpen = true
+                    walkingSettingsOpen = false
+                })
+        }
+        .fullScreenCover(isPresented: $mapScreenOpen, onDismiss: {
+            engine.navigation.endSearchSession()
+        }) {
+            // iOS 18 可能在尚未 present 時預建 cover 內容。
+            // 地圖 MKMapView 只能在真正開啟後建立。
+            if mapScreenOpen {
+                WalkingMapScreen(
+                    manager: engine.navigation,
+                    engine: engine,
+                    onClose: { mapScreenOpen = false },
+                    onEmergencyStop: {
+                        engine.stop()
+                        mapScreenOpen = false
+                    })
+            }
+        }
         .sheet(isPresented: $diagSheetOpen) {
             // 既有診斷面板（死因/ready/ack/log/複製/分享）
             // 原樣呈現；只在未偵測時由狀態條開啟，sheet
@@ -2524,7 +2590,7 @@ struct ContentView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     Text(hot.versionIdentityText(engine: engine))
-                        .font(.footnote.weight(.semibold))
+                        .font(.system(.footnote, design: .rounded).weight(.semibold))
                         .foregroundStyle(PedNativeTheme.ink)
                         .fixedSize(horizontal: false, vertical: true)
                     webDiagnosticsPanel
@@ -2532,7 +2598,7 @@ struct ContentView: View {
                         diagSheetOpen = false
                     } label: {
                         Text("完成")
-                            .font(.system(size: 17, weight: .semibold))
+                            .font(.system(size: 17, weight: .semibold, design: .rounded))
                             .frame(maxWidth: .infinity, minHeight: 50)
                     }
                     .foregroundStyle(PedNativeTheme.ink)
@@ -2550,6 +2616,8 @@ struct ContentView: View {
             // 熱更新 once 消費/檢查在 session 內把關，
             // 重入與背景預熱不重跑（見 HotUpdateSession）。
             hot.onAppear(engine: engine, phase: scenePhase)
+            hot.noteNativeWalkingHUDReady(engine: engine)
+            webUILoadFailed = false
             if scenePhase != .active {
                 sceneCoverReason = "App 不在前景"
                 sceneCoverVisible = true
@@ -3053,34 +3121,8 @@ struct ContentView: View {
     /// sheet 開啟時一般不顯示（不蓋 sheet 內容/停止鈕），唯雙
     /// 通道關閉是關鍵降級、必須即時明示，例外顯示。
     private var showNativeStatusStrip: Bool {
-        // v1.85 Howard：黃色降級說明整塊刪掉不顯示
-        // （偵測中）。降級邏輯/聲音/震動與 hero
-        // 主標題不變；未偵測狀態條含 PiP/地圖/雲端
-        // 開關，保留。刪後控制列落到畫面最底部
-        // （黃色原區域），雷達向下擴張填滿。
-        if engine.isRunning { return false }
-        guard !webUILoadFailed, !sceneCoverVisible,
-              scenePhase == .active else { return false }
-        if engine.webSettingsOpen {
-            // 雙通道關閉、PiP 武裝失敗與狀態凍結皆關鍵降級，
-            // sheet 開啟時亦即時明示（不靜默、不假稱已開啟）。
-            return engine.isRunning
-                && (dualChannelOff || stateStale
-                    || (engine.pipEnabled
-                        && engine.pipPhase == .failed))
-        }
-        if !engine.isRunning { return true }
-        // 狀態凍結（watchdog 判定）狀態條強制顯示降級，
-        // 不讓殘留綠色畫面無限冒充保護中。
-        if stateStale { return true }
-        // 武裝失敗偵測中不可靜默：狀態條明示未能浮起。
-        if engine.pipEnabled, engine.pipPhase == .failed {
-            return true
-        }
-        return dualChannelOff
-            || degradedReasons.count > 3
-            || (engine.state.level == .clear && !degradedReasons.isEmpty)
-            || (!engine.state.gateReady && engine.state.level == .clear)
+        // v2.09 原生 HUD 已含狀態與設定入口，主畫面不疊狀態條。
+        false
     }
 
     private var nativeStatusText: String {
@@ -3121,7 +3163,7 @@ struct ContentView: View {
                     nativeStatusStripCard
                 }
                 .frame(maxHeight: verticalSizeClass == .compact
-                       ? 88 : 112)
+                       ? 168 : 220)
                 .scrollBounceBehavior(.basedOnSize)
             }
             .accessibilityElement(children: .contain)
@@ -3150,56 +3192,72 @@ struct ContentView: View {
     }
 
     private var nativeStatusStripCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(nativeStatusText)
-                .font(.footnote.weight(.semibold))
+        VStack(alignment: .leading, spacing: 10) {
+            Text(engine.isRunning
+                 ? nativeStatusText
+                 : "尚未開始偵測，目前沒有保護")
+                .font(.system(size: 15, weight: .semibold, design: .rounded))
                 .foregroundStyle(PedNativeTheme.ink)
                 .multilineTextAlignment(.leading)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
             if engine.isRunning, engine.pipEnabled,
                engine.pipPhase == .failed {
-                // 武裝失敗偵測中可見提示（pill 亦標未能浮起，
-                // 點 pill 可關閉或重試切換）。
                 Text(engine.pipStatusText)
-                    .font(.footnote.weight(.semibold))
+                    .font(.system(.footnote, design: .rounded).weight(.semibold))
                     .foregroundStyle(PedNativeTheme.danger)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            // 版本身分常駐顯示（殼版(build)·內建標記·介面
-            // loadedVersion/source·參數版·pending），偵測中
-            // 與未偵測皆顯示，不藏進診斷 sheet 才看得到。
-            Text(hot.versionIdentityText(engine: engine))
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(PedNativeTheme.ink2)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .textSelection(.enabled)
             if !engine.isRunning {
-                Divider()
-                    .background(PedNativeTheme.hairline)
-                Button {
-                    diagSheetOpen = true
+                pipCompactToggleRow
+                DisclosureGroup(isExpanded: $moreSettingsDisclosureOpen) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(nativeStatusText)
+                            .font(.system(size: 13, design: .rounded))
+                            .foregroundStyle(PedNativeTheme.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(hot.versionIdentityText(engine: engine))
+                            .font(.system(.caption, design: .rounded))
+                            .foregroundStyle(PedNativeTheme.ink2)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                        depthBackendRow
+                        autoSpeedToggleRow
+                        radarMapToggleRow
+                        metalRadarToggleRow
+                        cloudGaussianRow
+                        Button {
+                            diagSheetOpen = true
+                        } label: {
+                            Text("診斷 log")
+                                .font(.system(size: 16, weight: .semibold, design: .rounded))
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                        }
+                        .foregroundStyle(PedNativeTheme.ink)
+                        .pedNativeCapsule(fill: PedNativeTheme.well)
+                        .accessibilityHint("開啟診斷 log，可複製或分享回報")
+                    }
+                    .padding(.top, 8)
                 } label: {
-                    Text("診斷 log")
-                        .font(.system(size: 16, weight: .semibold))
-                        .frame(maxWidth: .infinity, minHeight: 44)
+                    Text("更多設定與狀態")
+                        .font(.system(size: 16, weight: .semibold, design: .rounded))
+                        .foregroundStyle(PedNativeTheme.ink)
+                        .frame(minHeight: 44, alignment: .leading)
                 }
-                .foregroundStyle(PedNativeTheme.ink)
-                .pedNativeCapsule(fill: PedNativeTheme.well)
-                .accessibilityHint("開啟診斷 log，可複製或分享回報")
-                pipToggleRow
-                depthBackendRow
-                autoSpeedToggleRow
-                radarMapToggleRow
-                metalRadarToggleRow
-                cloudGaussianRow
+                .tint(PedNativeTheme.iris)
+            } else {
+                Text(hot.versionIdentityText(engine: engine))
+                    .font(.system(.caption, design: .rounded))
+                    .foregroundStyle(PedNativeTheme.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
             }
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 14)
-        .pedNativeGlass(radius: 24, overWeb: true)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .pedNativeGlass(radius: 18, overWeb: true)
     }
 
     // MARK: - PiP 視訊預覽開關（原生層，不進 WebUI/熱更新包）
@@ -3230,7 +3288,7 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 6) {
             Toggle(isOn: pipEnabledBinding) {
                 Text("PiP 視訊預覽浮窗（背景偵測）")
-                    .font(.headline)
+                    .font(.system(.headline, design: .rounded))
                     .foregroundStyle(PedNativeTheme.ink)
             }
             .tint(PedNativeTheme.iris)
@@ -3242,16 +3300,57 @@ struct ContentView: View {
             // UI 不另造（phase 變化即時反映，failed 明示
             // 未能浮起、armed 只稱嘗試浮起）。
             Text(engine.pipStatusText)
-                .font(.subheadline.weight(.semibold))
+                .font(.system(size: 14, weight: .regular, design: .rounded))
                 .foregroundStyle(engine.pipPhase == .failed
                     && engine.pipEnabled
                     ? PedNativeTheme.danger
                     : PedNativeTheme.amber)
+                .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
-            Text("開啟後：偵測中切到背景，PiP 嘗試浮起視訊預覽窗（不保證浮起）；浮起且多工相機啟用成功時相機與偵測才繼續在背景運行，浮窗內顯示相機預覽與警告橫幅，警告聲震依聲音/震動開關、靜音與通道可用性（關閉或不可用的通道不會有警告）。多工相機啟用成功時鎖屏也可能繼續相機、偵測與浮窗（耗電較高）；不需要時請停止偵測或關閉本開關。收起浮窗（滑掉/關閉）即暫停偵測、不再保護你；裝置不支援多工相機、浮窗未能浮起或被系統收起時，降級暫停偵測並誠實提示，回 App 須手動重新啟動鏡頭。Entitlement 條件：iOS 18 以上本 App 的 voip 路徑不需 restricted entitlement（multitasking-camera-access），本專案不附 entitlements 檔，也不要把該 entitlement 塞入自簽 provisioning profile；裝置不支援多工相機或多工相機啟用失敗時，切背景或鎖屏降級暫停（浮窗至多顯示暫停卡片）。切背景或鎖屏前請先關閉設定 sheet 與本 PiP 面板：面板開啟時浮窗可能無法浮起，偵測可能降級暫停且無浮窗提示。持久化：本開關會保存（首次預設開），下次開啟 App 仍保持你上次的開/關，開啟狀態下啟動偵測即嘗試武裝。偵測運行中切換不即時切換多工相機旗標（避免串流凍結）：開啟延至下次啟動偵測前啟用、本輪切背景暫停；關閉立即解除武裝收窗、旗標延至停止後停用（收起完成前 anchor 暫留畫面；背景或鎖屏續跑中關閉即暫停偵測）。背景模式用途：audio 供背景/浮窗期間警告音與暫停提示音播放（非錄音、非音樂播放，即使 PiP 關閉仍宣告）；voip 供浮窗與背景續跑保活（非通話）。耗電揭露：背景相機+推論續跑靠 voip 背景模式保活，長時間浮窗明顯增加耗電/發熱，尚未真機量測；不需要時請關閉。審核風險：非通話 App 宣告 voip 上架審核高風險（Guideline 2.5.4），本功能前提是自用側載，上架版須移除 voip 並停用浮窗。")
-                .font(.footnote)
-                .foregroundStyle(PedNativeTheme.ink2)
-                .fixedSize(horizontal: false, vertical: true)
+            DisclosureGroup("PiP 說明") {
+                Text("開啟後：偵測中切到背景，PiP 嘗試浮起視訊預覽窗（不保證浮起）；浮起且多工相機啟用成功時相機與偵測才繼續在背景運行，浮窗內顯示相機預覽與警告橫幅，警告聲震依聲音/震動開關、靜音與通道可用性（關閉或不可用的通道不會有警告）。多工相機啟用成功時鎖屏也可能繼續相機、偵測與浮窗（耗電較高）；不需要時請停止偵測或關閉本開關。收起浮窗（滑掉/關閉）即暫停偵測、不再保護你；裝置不支援多工相機、浮窗未能浮起或被系統收起時，降級暫停偵測並誠實提示，回 App 須手動重新啟動鏡頭。Entitlement 條件：iOS 18 以上本 App 的 voip 路徑不需 restricted entitlement（multitasking-camera-access），本專案不附 entitlements 檔，也不要把該 entitlement 塞入自簽 provisioning profile；裝置不支援多工相機或多工相機啟用失敗時，切背景或鎖屏降級暫停（浮窗至多顯示暫停卡片）。切背景或鎖屏前請先關閉設定 sheet 與本 PiP 面板：面板開啟時浮窗可能無法浮起，偵測可能降級暫停且無浮窗提示。持久化：本開關會保存（首次預設開），下次開啟 App 仍保持你上次的開/關，開啟狀態下啟動偵測即嘗試武裝。偵測運行中切換不即時切換多工相機旗標（避免串流凍結）：開啟延至下次啟動偵測前啟用、本輪切背景暫停；關閉立即解除武裝收窗、旗標延至停止後停用（收起完成前 anchor 暫留畫面；背景或鎖屏續跑中關閉即暫停偵測）。背景模式用途：audio 供背景/浮窗期間警告音與暫停提示音播放（非錄音、非音樂播放，即使 PiP 關閉仍宣告）；voip 供浮窗與背景續跑保活（非通話）。耗電揭露：背景相機+推論續跑靠 voip 背景模式保活，長時間浮窗明顯增加耗電/發熱，尚未真機量測；不需要時請關閉。審核風險：非通話 App 宣告 voip 上架審核高風險（Guideline 2.5.4），本功能前提是自用側載，上架版須移除 voip 並停用浮窗。")
+                    .font(.system(.footnote, design: .rounded))
+                    .foregroundStyle(PedNativeTheme.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .font(.system(size: 14, weight: .semibold, design: .rounded))
+            .tint(PedNativeTheme.iris)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// 遮罩／未偵測主畫面用的單列 PiP 開關：標題＋一行狀態，
+    /// 長說明收進披露，不再鋪成橘色文字牆。
+    private var pipCompactToggleRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle(isOn: pipEnabledBinding) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("PiP 背景偵測")
+                        .font(.system(size: 17, weight: .semibold, design: .rounded))
+                        .foregroundStyle(PedNativeTheme.ink)
+                    Text(engine.pipStatusText)
+                        .font(.system(size: 13, design: .rounded))
+                        .foregroundStyle(engine.pipPhase == .failed
+                            && engine.pipEnabled
+                            ? PedNativeTheme.danger
+                            : PedNativeTheme.ink2)
+                        .lineLimit(1)
+                }
+            }
+            .tint(PedNativeTheme.iris)
+            .frame(minHeight: 44)
+            DisclosureGroup(isExpanded: $pipInfoDisclosureOpen) {
+                Text("切到背景會嘗試浮起預覽窗，不保證浮起。收起浮窗即暫停偵測。完整條件見說明。")
+                    .font(.system(.footnote, design: .rounded))
+                    .foregroundStyle(PedNativeTheme.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+            } label: {
+                Text("PiP 說明")
+                    .font(.system(size: 14, weight: .semibold, design: .rounded))
+                    .foregroundStyle(PedNativeTheme.iris)
+                    .frame(minHeight: 44, alignment: .leading)
+            }
+            .tint(PedNativeTheme.iris)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -3270,7 +3369,7 @@ struct ContentView: View {
     private var depthBackendRow: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("深度模型")
-                .font(.headline)
+                .font(.system(.headline, design: .rounded))
                 .foregroundStyle(PedNativeTheme.ink)
             Picker("深度模型", selection: Binding(
                 get: { engine.depthBackend },
@@ -3285,7 +3384,7 @@ struct ContentView: View {
             Text(engine.depthBackend == .depthAnythingV2
                  ? "DepthAnythingV2：相對深度經地面幾何錨定轉距離，非公尺校準、永遠降級；錨定失敗時誠實無深度。偵測中切換下次啟動生效。"
                  : "YOLO26n-depth：metric 公尺深度（預設）。切換 DepthAnythingV2 不刪舊模型，隨時切回。")
-                .font(.footnote)
+                .font(.system(.footnote, design: .rounded))
                 .foregroundStyle(PedNativeTheme.ink2)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -3299,7 +3398,7 @@ struct ContentView: View {
             Toggle(isOn: Binding(get: { engine.autoSpeedEnabled },
                                  set: { engine.autoSpeedEnabled = $0 })) {
                 Text("自動步速（GPS＋步態）")
-                    .font(.headline)
+                    .font(.system(.headline, design: .rounded))
                     .foregroundStyle(PedNativeTheme.ink)
             }
             .tint(PedNativeTheme.iris)
@@ -3307,11 +3406,11 @@ struct ContentView: View {
             Text(engine.autoSpeedEnabled
                  ? "偵測期間用定位速度（GPS）與步態感測估計步速調整警告時機，訊號不足退回設定步速；只取速度數值在本機計算，不儲存、不上傳位置或軌跡，停止偵測即停止定位。"
                  : "關閉：使用設定步行速度，不請求定位權限。")
-                .font(.footnote)
+                .font(.system(.footnote, design: .rounded))
                 .foregroundStyle(PedNativeTheme.ink2)
                 .fixedSize(horizontal: false, vertical: true)
             Text(engine.speedStatusText)
-                .font(.subheadline.weight(.semibold))
+                .font(.system(.subheadline, design: .rounded).weight(.semibold))
                 .foregroundStyle(PedNativeTheme.amber)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -3327,7 +3426,7 @@ struct ContentView: View {
             Toggle(isOn: Binding(get: { engine.radarMapEnabled },
                                  set: { engine.radarMapEnabled = $0 })) {
                 Text("雷達地圖（Apple 地圖）")
-                    .font(.headline)
+                    .font(.system(.headline, design: .rounded))
                     .foregroundStyle(PedNativeTheme.ink)
             }
             .tint(PedNativeTheme.iris)
@@ -3335,11 +3434,11 @@ struct ContentView: View {
             Text(engine.radarMapEnabled
                  ? "偵測期間把 Apple 地圖貼在雷達地面（GPS 中心點釘雷達原點、1 公尺對 1 公尺），只顯示不判別障礙、不進警告決策；位置會傳給 Apple 載入地圖圖磚，不儲存軌跡，精度或方向不足時不顯示或淡化，停止偵測即停止定位與產圖。"
                  : "關閉：雷達不顯示地圖，不請求定位權限。")
-                .font(.footnote)
+                .font(.system(.footnote, design: .rounded))
                 .foregroundStyle(PedNativeTheme.ink2)
                 .fixedSize(horizontal: false, vertical: true)
             Text(engine.mapStatusText)
-                .font(.subheadline.weight(.semibold))
+                .font(.system(.subheadline, design: .rounded).weight(.semibold))
                 .foregroundStyle(PedNativeTheme.amber)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -3355,7 +3454,7 @@ struct ContentView: View {
                 get: { engine.metalRadarEnabled },
                 set: { engine.metalRadarEnabled = $0 })) {
                 Text("Metal 雷達渲染")
-                    .font(.headline)
+                    .font(.system(.headline, design: .rounded))
                     .foregroundStyle(PedNativeTheme.ink)
             }
             .tint(PedNativeTheme.iris)
@@ -3365,7 +3464,7 @@ struct ContentView: View {
                  : engine.metalRadarEnabled
                  ? "雷達場景由原生 Metal 渲染（地面/地圖/格線/點雲/人物），文字標籤仍由介面層繪製；失敗自動回 WebGL。"
                  : "關閉：雷達由 WebGL 渲染。")
-                .font(.footnote)
+                .font(.system(.footnote, design: .rounded))
                 .foregroundStyle(PedNativeTheme.ink2)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -3399,7 +3498,7 @@ struct ContentView: View {
                 get: { engine.cloudGaussianEnabled },
                 set: { engine.setCloudGaussianEnabled($0) })) {
                 Text("雲端高斯障礙警告（上傳畫面）")
-                    .font(.headline)
+                    .font(.system(.headline, design: .rounded))
                     .foregroundStyle(PedNativeTheme.ink)
             }
             .tint(PedNativeTheme.iris)
@@ -3428,7 +3527,7 @@ struct ContentView: View {
                 CloudGaussianClient.shared.serverURL = v
             }
             Text("傳輸切換：填 wss:// 走原版協議；貼 Kaggle Jupyter proxy URL（含 session JWT，須 https 或 wss，明文 http/ws 被 ATS 擋）自動走 Jupyter transport，幀與結果格式不變。Jupyter URL 遮罩顯示並存入 Keychain（不進一般設定明文）；要換新 URL 全選貼上覆蓋，改完自動斷線重連。JWT 於 session 結束即失效，屆時需重貼新 URL；URL 等同 kernel 執行權，勿外流。")
-                .font(.footnote)
+                .font(.system(.footnote, design: .rounded))
                 .foregroundStyle(PedNativeTheme.ink2)
                 .fixedSize(horizontal: false, vertical: true)
             Picker("雲端深度模型", selection: $cloudModelText) {
@@ -3449,11 +3548,11 @@ struct ContentView: View {
             Text(cloudURLIsJupyterTransport
                  ? "Jupyter 模式：token 不用填（認證在 URL 的 JWT 內），此欄忽略。"
                  : "原版 wss 模式：token 可空，依伺服器設定填寫。")
-                .font(.footnote)
+                .font(.system(.footnote, design: .rounded))
                 .foregroundStyle(PedNativeTheme.ink2)
                 .fixedSize(horizontal: false, vertical: true)
             Text("開啟後偵測期間相機畫面以 H.264 視訊流上傳到你填的伺服器，雲端高斯距離場進障礙警告並畫在雷達上；本地只做行人識別。雲端開啟時本地深度模型不載入；雲端斷線或幀齡過高時自動載入本地深度接手，載入期間僅本地行人警告、障礙物未判斷，畫面會明示。實收 fps 顯示於雷達左上。")
-                .font(.footnote)
+                .font(.system(.footnote, design: .rounded))
                 .foregroundStyle(PedNativeTheme.ink2)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -3497,7 +3596,7 @@ struct ContentView: View {
                     pipSheetOpen = true
                 } label: {
                     Text(showPiPAnchor ? "PiP ⚙" : pipPillText)
-                        .font(.footnote.weight(.semibold))
+                        .font(.system(.footnote, design: .rounded).weight(.semibold))
                         .lineLimit(2)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 10)
@@ -3537,7 +3636,7 @@ struct ContentView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     Text("此面板開啟期間畫面被遮，請先停下再操作；警告聲震依聲音/震動開關、靜音與通道可用性。切到背景或鎖屏前請先關閉此面板：面板開啟時浮窗可能無法浮起，偵測可能降級暫停且無浮窗提示。")
-                        .font(.footnote)
+                        .font(.system(.footnote, design: .rounded))
                         .foregroundStyle(PedNativeTheme.ink2)
                         .fixedSize(horizontal: false, vertical: true)
                     pipToggleRow
@@ -3548,7 +3647,7 @@ struct ContentView: View {
                             pipSheetOpen = false
                         } label: {
                             Text("■ 緊急停止")
-                                .font(.headline)
+                                .font(.system(.headline, design: .rounded))
                                 .frame(maxWidth: .infinity,
                                        minHeight: 50)
                         }
@@ -3678,9 +3777,9 @@ struct ContentView: View {
                         ? engine.pipAnchorView
                         : (retainedPiPAnchorView
                            ?? engine.pipAnchorView),
-                    // 壓制時清空文字只留 anchor 本體，避免
-                    // 半透明文字與遮罩/備援文字重疊判讀。
-                    chipText: pipChipSuppressed ? "" : pipChipText,
+                    // 主畫面不顯示 PiP 字，但 label 必須留非空
+                    // 文案，開始當下才不會縮成零尺寸。
+                    chipText: pipChipText.isEmpty ? "PiP" : pipChipText,
                     // 非關閉保留期取消 controller 收尾隱藏
                     // （failed/dismissed 資訊 chip 與下次武裝
                     // 須看得見）；保留期不取消，收尾完成
@@ -3696,8 +3795,8 @@ struct ContentView: View {
                     // 10+160+預覽124+20=314 不重疊；高跟隨
                     // 動態字體。壓制時整體降 alpha（見
                     // pipChipSuppressed），保留階層供武裝。
-                    .frame(width: min(pipChipWidth, 120),
-                           height: pipChipHeight)
+                    .frame(width: max(88, min(pipChipWidth, 120)),
+                           height: max(44, pipChipHeight))
                     .onAppear {
                         // 擷取真 anchor 本體供關開關後保留期
                         // 使用（關閉後 engine 回 placeholder）；
@@ -3717,9 +3816,13 @@ struct ContentView: View {
         // 小高度改 12 與 WebUI 頂部預留同步），左上不蓋右上
         // 預覽、不蓋底部停止鈕。
         .padding(.top, 12)
-        .opacity(pipChipSuppressed ? 0.18 : 0.92)
+        // PiP 就緒判定要求祖先 alpha 累乘 > 0.01。0.02 太貼近
+        // 門檻，且系統對近乎全透明的 source view 會在
+        // avkit_videoRectInWindow 踩空。維持不可讀，但不低於
+        // 已驗證可武裝的 0.18。
+        .opacity(0.18)
         .allowsHitTesting(false)
-        .accessibilityHidden(pipChipSuppressed)
+        .accessibilityHidden(true)
         // anchor 重試耗盡不卡死：引擎 anchorNotReady 有限
         // 重試（約 6 秒）耗盡後 phase 停 idle、onAppear
         // 不重發、phase 不再變化，無人再補武裝。chip 在
@@ -3773,7 +3876,7 @@ struct ContentView: View {
                     engine.stop()
                 } label: {
                     Text("■ 緊急停止")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.system(size: 16, weight: .semibold, design: .rounded))
                         .padding(.horizontal, 18)
                         .frame(minHeight: 50)
                 }
@@ -3794,49 +3897,69 @@ struct ContentView: View {
     /// 降級理由排在 PiP 開關之前：PiP 開關列文案很長，
     /// 排前面會把安全降級理由擠到捲動區下方看不到。
     private var statusDetailLines: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 12) {
             if !degradedReasons.isEmpty {
-                Text("降級理由（全部）：")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(PedNativeTheme.ink)
-                ForEach(degradedReasons, id: \.self) { reason in
-                    Text("• \(reason)")
-                        .font(.system(size: 14))
+                DisclosureGroup(isExpanded: $degradeDisclosureOpen) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(degradedReasons, id: \.self) { reason in
+                            Text("• \(reason)")
+                                .font(.system(size: 14, design: .rounded))
+                                .foregroundStyle(PedNativeTheme.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(.top, 6)
+                } label: {
+                    Text("降級原因（\(degradedReasons.count) 項）")
+                        .font(.system(size: 17, weight: .semibold, design: .rounded))
+                        .foregroundStyle(PedNativeTheme.ink)
+                        .frame(minHeight: 44, alignment: .leading)
+                }
+                .tint(PedNativeTheme.iris)
+                .animation(ExpressiveMotion.spatial,
+                           value: degradeDisclosureOpen)
+                Divider().background(PedNativeTheme.hairline)
+            }
+            pipCompactToggleRow
+            DisclosureGroup(isExpanded: $moreSettingsDisclosureOpen) {
+                VStack(alignment: .leading, spacing: 12) {
+                    autoSpeedToggleRow
+                    radarMapToggleRow
+                    metalRadarToggleRow
+                    depthBackendRow
+                    cloudGaussianRow
+                    Text(modelText)
+                        .font(.system(size: 14, design: .rounded))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(hot.statusText)
+                        .font(.system(size: 14, design: .rounded))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(hot.versionIdentityText(engine: engine))
+                        .font(.system(size: 14, design: .rounded))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(cameraAuthText)
+                        .font(.system(size: 14, design: .rounded))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(capabilityLimitText)
+                        .font(.system(size: 14, design: .rounded))
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                Divider()
-                    .background(PedNativeTheme.hairline)
+                .padding(.top, 8)
+            } label: {
+                Text("更多設定與狀態")
+                    .font(.system(size: 17, weight: .semibold, design: .rounded))
+                    .foregroundStyle(PedNativeTheme.ink)
+                    .frame(minHeight: 44, alignment: .leading)
             }
-            // PiP 開關（同一綁定）：遮罩中開啟於下次啟動
-            // 偵測武裝，偵測中（備援）開啟立即武裝、下次
-            // 切背景嘗試浮起視訊預覽窗（不保證），關閉
-            // 解除武裝收窗（背景/鎖屏續跑中關閉即暫停）。
-            pipToggleRow
-            autoSpeedToggleRow
-            radarMapToggleRow
-            Divider()
-                .background(PedNativeTheme.hairline)
-            Text(modelText)
-                .font(.system(size: 14))
-                .fixedSize(horizontal: false, vertical: true)
-            Text(hot.statusText)
-                .font(.system(size: 14))
-                .fixedSize(horizontal: false, vertical: true)
-            Text(hot.versionIdentityText(engine: engine))
-                .font(.system(size: 14))
-                .fixedSize(horizontal: false, vertical: true)
-            Text(cameraAuthText)
-                .font(.system(size: 14))
-                .fixedSize(horizontal: false, vertical: true)
-            Text(capabilityLimitText)
-                .font(.system(size: 14))
-                .fixedSize(horizontal: false, vertical: true)
+            .tint(PedNativeTheme.iris)
+            .animation(ExpressiveMotion.spatial,
+                       value: moreSettingsDisclosureOpen)
         }
         .foregroundStyle(PedNativeTheme.ink2)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 18)
-        .padding(.vertical, 16)
-        .pedNativeGlass(radius: 26)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .pedNativeGlass(radius: 18)
     }
 
     /// 關閉的警告通道在原生畫面可直接重開：didSet 會 prepare
@@ -3851,7 +3974,7 @@ struct ContentView: View {
                         engine.soundOn = true
                     } label: {
                         Text("開啟警告聲音")
-                            .font(.system(size: 16, weight: .semibold))
+                            .font(.system(size: 16, weight: .semibold, design: .rounded))
                             .frame(maxWidth: .infinity, minHeight: 50)
                     }
                     .foregroundStyle(PedNativeTheme.ink)
@@ -3863,7 +3986,7 @@ struct ContentView: View {
                         engine.vibrationOn = true
                     } label: {
                         Text("開啟震動")
-                            .font(.system(size: 16, weight: .semibold))
+                            .font(.system(size: 16, weight: .semibold, design: .rounded))
                             .frame(maxWidth: .infinity, minHeight: 50)
                     }
                     .foregroundStyle(PedNativeTheme.ink)
@@ -3872,6 +3995,33 @@ struct ContentView: View {
                 }
             }
         }
+    }
+
+    private func openMapFromSettings() {
+        pendingMapOpen = true
+        walkingSettingsOpen = false
+        engine.webSettingsOpen = false
+    }
+
+    /// 走路 HUD 啟動/停止：與備援鈕共用成對閘門與防連按。
+    private func handleWalkingStartStop() {
+        if engine.isRunning {
+            lastFallbackRunTapAt = Date()
+            coverAwaitingFreshSinceUptime = nil
+            engine.stop()
+        } else if Date().timeIntervalSince(lastFallbackRunTapAt) >= 0.5 {
+            lastFallbackRunTapAt = Date()
+            guard hot.canStartDetection(engine: engine) else { return }
+            engine.start()
+            syncIdleTimer()
+        }
+    }
+
+    private func handleWalkingSoundToggle() {
+        if engine.soundOn && !engine.vibrationOn {
+            return
+        }
+        engine.soundOn.toggle()
     }
 
     /// 啟動/停止主按鈕（備援與遮罩共用）：停止永遠不受防連按擋，
@@ -3907,10 +4057,11 @@ struct ContentView: View {
             }
         } label: {
             Text(engine.isRunning ? "■ 停止" : "▶ 啟動鏡頭")
-                .font(.system(size: 20, weight: .semibold))
+                .font(.system(size: 20, weight: .semibold, design: .rounded))
                 .frame(maxWidth: .infinity, minHeight: 56)
         }
         .foregroundStyle(Color.white)
+        .buttonStyle(PedPressButtonStyle())
         .pedNativeCapsule(fill: engine.isRunning
             ? PedNativeTheme.danger : PedNativeTheme.iris)
         .accessibilityLabel(engine.isRunning ? "停止偵測" : "啟動鏡頭開始偵測")
@@ -3926,91 +4077,158 @@ struct ContentView: View {
     /// （可能殘留綠色）一點都看不到也點不到；明示偵測已暫停/
     /// 未在保護，不自動恢復。操作按鈕固定在捲動區外，停止/
     /// 啟動/顯示介面永遠可見可按。
+    private var coverStatusTitle: String {
+        engine.isRunning ? "無法確認前方是否安全" : "偵測已暫停"
+    }
+
+    private var coverTopBar: some View {
+        HStack(alignment: .center, spacing: 10) {
+            Text(engine.isRunning ? "未確認" : "未保護")
+                .font(.system(size: 13, weight: .semibold, design: .rounded))
+                .foregroundStyle(PedNativeTheme.amber)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Capsule().fill(PedNativeTheme.glassPanel))
+                .overlay(Capsule().stroke(PedNativeTheme.hairline, lineWidth: 1))
+            Spacer(minLength: 8)
+            versionChipLabel
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 8)
+        .padding(.bottom, 4)
+    }
+
+    private var soundTogglePill: some View {
+        Button {
+            if Date().timeIntervalSince(lastFallbackMuteTapAt) >= 0.5 {
+                lastFallbackMuteTapAt = Date()
+                if engine.soundOn && !engine.vibrationOn {
+                    // 零通道防護：震動已關時不可再關聲音。
+                } else {
+                    engine.soundOn.toggle()
+                }
+            }
+        } label: {
+            Text(engine.soundOn ? "警告聲音" : "開啟聲音")
+                .font(.system(size: 16, weight: .semibold, design: .rounded))
+                .frame(maxWidth: .infinity, minHeight: 48)
+        }
+        .buttonStyle(PedPressButtonStyle())
+        .foregroundStyle(!engine.soundOn
+            ? PedNativeTheme.amber : PedNativeTheme.ink)
+        .pedNativeCapsule(fill: PedNativeTheme.glassPanel)
+        .accessibilityLabel(engine.soundOn
+            ? "停用警告聲音" : "啟用警告聲音")
+        .accessibilityHint("只擋警告聲音，震動不受影響，狀態會保存")
+    }
+
+    private var showInterfaceButton: some View {
+        Button {
+            coverAwaitingFreshSinceUptime = nil
+            sceneCoverVisible = false
+            syncIdleTimer()
+        } label: {
+            Text(engine.isRunning
+                 ? (coverFreshFrameConfirmed
+                    ? "顯示介面"
+                    : "等待新鮮結果…")
+                 : "顯示介面")
+                .font(.system(size: 16, weight: .semibold, design: .rounded))
+                .frame(maxWidth: .infinity, minHeight: 48)
+        }
+        .buttonStyle(PedPressButtonStyle())
+        .foregroundStyle(PedNativeTheme.ink)
+        .pedNativeCapsule(fill: PedNativeTheme.glassPanel)
+        .disabled(engine.isRunning && !coverFreshFrameConfirmed)
+        .opacity(engine.isRunning && !coverFreshFrameConfirmed ? 0.45 : 1)
+        .accessibilityHint(engine.isRunning
+            ? (coverFreshFrameConfirmed
+               ? "回到主介面，狀態以橫幅為準"
+               : "新鮮偵測結果確認前不可顯示介面，"
+                 + "以免露出過期畫面；可先停止偵測")
+            : "回到主介面，目前沒有在偵測保護")
+    }
+
     private var sceneCover: some View {
         ZStack {
-            // 不透明氛圍底：凍結 WebUI 一點都透不出來
             PedNativeAtmosphere()
             VStack(spacing: 0) {
+              coverTopBar
               ScrollView {
-                VStack(spacing: 16) {
-                    Text(engine.isRunning
-                         ? "⚠ 無法確認前方是否安全"
-                         : "⚠ 偵測已暫停")
-                        .font(.system(size: 26, weight: .bold))
-                        .foregroundStyle(PedNativeTheme.ink)
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
+                VStack(spacing: 20) {
+                    VStack(spacing: 10) {
+                        Image(systemName: engine.isRunning
+                              ? "exclamationmark.triangle.fill"
+                              : "pause.circle.fill")
+                            .font(.system(size: 36, weight: .semibold, design: .rounded))
+                            .foregroundStyle(engine.isRunning
+                                ? PedNativeTheme.amber
+                                : PedNativeTheme.ink)
+                            .accessibilityHidden(true)
+                        Text(coverStatusTitle)
+                            .font(.system(size: 32, weight: .semibold, design: .rounded))
+                            .tracking(-0.4)
+                            .foregroundStyle(PedNativeTheme.ink)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(engine.isRunning
+                             ? "畫面尚未確認新鮮結果，請先停下"
+                             : "目前沒有保護，請啟動鏡頭開始偵測")
+                            .font(.system(size: 17, weight: .regular, design: .rounded))
+                            .foregroundStyle(PedNativeTheme.secondary)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 8)
                     Text(engine.state.bannerText)
-                        .font(.system(size: 20, weight: .semibold))
+                        .font(.system(size: 17, weight: .semibold, design: .rounded))
                         .foregroundStyle(PedNativeTheme.ink)
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 14)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
                         .frame(maxWidth: .infinity)
-                        .background(fallbackBannerColor.opacity(0.16))
+                        .background(fallbackBannerColor.opacity(0.12))
                         .clipShape(RoundedRectangle(
-                            cornerRadius: 24, style: .continuous))
+                            cornerRadius: 18, style: .continuous))
                         .overlay {
-                            RoundedRectangle(cornerRadius: 24,
+                            RoundedRectangle(cornerRadius: 18,
                                              style: .continuous)
-                                .strokeBorder(
-                                    fallbackBannerColor.opacity(0.45),
-                                    lineWidth: 1)
+                                .strokeBorder(PedNativeTheme.hairline,
+                                              lineWidth: 1)
                         }
                         .accessibilityLabel("目前狀態：\(engine.state.bannerText)")
-                    Text(engine.isRunning
-                         ? "\(sceneCoverReason)期間畫面不可信；偵測尚未驗證新鮮結果前，請先停下，不要靠畫面判斷前方是否安全。"
-                         : "\(sceneCoverReason)，偵測已停止且不會自動恢復，目前沒有在保護你。回到 App 後請重新啟動鏡頭，啟動後等待第一幀結果前同樣無法確認前方是否安全。")
-                        .font(.system(size: 15))
-                        .foregroundStyle(PedNativeTheme.ink2)
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
                     statusDetailLines
-                    webDiagnosticsPanel
+                    DisclosureGroup(isExpanded: $diagnosticsDisclosureOpen) {
+                        webDiagnosticsPanel
+                            .padding(.top, 8)
+                    } label: {
+                        Text("診斷 log")
+                            .font(.system(size: 17, weight: .semibold, design: .rounded))
+                            .foregroundStyle(PedNativeTheme.ink)
+                            .frame(minHeight: 44, alignment: .leading)
+                    }
+                    .tint(PedNativeTheme.iris)
+                    .padding(.horizontal, 4)
                 }
                 .foregroundStyle(PedNativeTheme.ink)
                 .padding(.horizontal, 20)
-                .padding(.top, showPiPAnchor ? 12 + pipChipHeight + 16 : 24) // 預留 chip 列不重疊
+                .padding(.top, 8)
+                .padding(.bottom, 16)
               }
-              VStack(spacing: 12) {
+              VStack(spacing: 10) {
                     channelReopenButtons
                     runStopButton
-                    Button {
-                        // 未偵測時明確選擇看介面才解除（橫幅誠實
-                        // 顯示尚未開始、原生狀態條常駐）；偵測中
-                        // 只有首個新鮮幀已確認才可解除，未確認前
-                        // 按鈕停用，不露出切出前殘留的綠色畫面。
-                        coverAwaitingFreshSinceUptime = nil
-                        sceneCoverVisible = false
-                        syncIdleTimer()
-                    } label: {
-                        Text(engine.isRunning
-                             ? (coverFreshFrameConfirmed
-                                ? "顯示介面"
-                                : "等待新鮮偵測結果…")
-                             : "顯示介面（尚未開始偵測）")
-                            .font(.system(size: 17, weight: .semibold))
-                            .frame(maxWidth: .infinity, minHeight: 50)
+                    HStack(spacing: 10) {
+                        soundTogglePill
+                        showInterfaceButton
                     }
-                    .foregroundStyle(PedNativeTheme.ink)
-                    .pedNativeCapsule(
-                        fill: PedNativeTheme.glassOverWeb)
-                    .disabled(engine.isRunning
-                              && !coverFreshFrameConfirmed)
-                    .opacity(engine.isRunning
-                             && !coverFreshFrameConfirmed ? 0.45 : 1)
-                    .accessibilityHint(engine.isRunning
-                        ? (coverFreshFrameConfirmed
-                           ? "回到主介面，狀態以橫幅為準"
-                           : "新鮮偵測結果確認前不可顯示介面，"
-                             + "以免露出過期畫面；可先停止偵測")
-                        : "回到主介面，目前沒有在偵測保護")
               }
-              .foregroundStyle(PedNativeTheme.ink)
-              .padding(.horizontal, 20)
+              .padding(.horizontal, 16)
               .padding(.top, 12)
-              .padding(.bottom, 24)
+              .padding(.bottom, 12)
+              .background(.ultraThinMaterial)
             }
         }
         .accessibilityElement(children: .contain)
@@ -4024,16 +4242,17 @@ struct ContentView: View {
     /// 重新載入介面都在原生完成。恢復成功（ready）後自動消失。
     private var fallback: some View {
         ZStack {
-            // 不透明氛圍底：凍結 WebUI 一點都透不出來
             PedNativeAtmosphere()
             VStack(spacing: 0) {
+              coverTopBar
               ScrollView {
                 VStack(spacing: 16) {
-                    Text("⚠ 介面未就緒")
-                        .font(.system(size: 26, weight: .bold))
+                    Text("介面未就緒")
+                        .font(.system(size: 32, weight: .semibold, design: .rounded))
+                        .tracking(-0.4)
                         .foregroundStyle(PedNativeTheme.ink)
                     Text(engine.state.bannerText)
-                        .font(.system(size: 20, weight: .semibold))
+                        .font(.system(size: 20, weight: .semibold, design: .rounded))
                         .foregroundStyle(PedNativeTheme.ink)
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
@@ -4042,13 +4261,12 @@ struct ContentView: View {
                         .frame(maxWidth: .infinity)
                         .background(fallbackBannerColor.opacity(0.16))
                         .clipShape(RoundedRectangle(
-                            cornerRadius: 24, style: .continuous))
+                            cornerRadius: 18, style: .continuous))
                         .overlay {
-                            RoundedRectangle(cornerRadius: 24,
+                            RoundedRectangle(cornerRadius: 18,
                                              style: .continuous)
-                                .strokeBorder(
-                                    fallbackBannerColor.opacity(0.45),
-                                    lineWidth: 1)
+                                .strokeBorder(PedNativeTheme.hairline,
+                                              lineWidth: 1)
                         }
                         .accessibilityLabel("目前狀態：\(engine.state.bannerText)")
                     // 最近障礙只在偵測中且結果新鮮時顯示：
@@ -4062,7 +4280,7 @@ struct ContentView: View {
                         Text(engine.isRunning
                              ? "最近障礙資訊已過期（超過1.2秒未更新），舊結果不顯示，無法確認前方是否安全，請先停下"
                              : "未偵測，最近障礙資訊已過期，舊結果不顯示，無法確認前方是否安全")
-                            .font(.system(size: 17, weight: .semibold))
+                            .font(.system(size: 17, weight: .semibold, design: .rounded))
                             .foregroundStyle(PedNativeTheme.danger)
                             .multilineTextAlignment(.center)
                             .fixedSize(horizontal: false,
@@ -4070,20 +4288,20 @@ struct ContentView: View {
                     } else if !engine.state.nearestTitle.isEmpty {
                         VStack(spacing: 4) {
                             Text(engine.state.nearestTitle)
-                                .font(.system(size: 30, weight: .medium))
+                                .font(.system(size: 30, weight: .medium, design: .rounded))
                                 .foregroundStyle(PedNativeTheme.ink)
                                 .multilineTextAlignment(.center)
                                 .fixedSize(horizontal: false, vertical: true)
                             if !engine.state.nearestDistance.isEmpty {
                                 Text(engine.state.nearestDistance)
-                                    .font(.system(size: 26, weight: .medium))
+                                    .font(.system(size: 26, weight: .medium, design: .rounded))
                                     .foregroundStyle(PedNativeTheme.ink)
                                     .fixedSize(horizontal: false,
                                                vertical: true)
                             }
                             if !engine.state.nearestSub.isEmpty {
                                 Text(engine.state.nearestSub)
-                                    .font(.system(size: 15))
+                                    .font(.system(size: 15, design: .rounded))
                                     .foregroundStyle(PedNativeTheme.ink2)
                                     .multilineTextAlignment(.center)
                                     .fixedSize(horizontal: false,
@@ -4093,7 +4311,7 @@ struct ContentView: View {
                         .accessibilityElement(children: .combine)
                     }
                     Text("顯示層（WebUI）未能載入或已凍結，無法靠畫面確認前方是否安全。原生偵測不靠顯示層，警告聲震依聲音/震動開關、靜音與通道可用性；請先停下，再重新載入介面或重新開啟 App。")
-                        .font(.system(size: 15))
+                        .font(.system(size: 15, design: .rounded))
                         .foregroundStyle(PedNativeTheme.ink2)
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
@@ -4102,63 +4320,35 @@ struct ContentView: View {
                 }
                 .foregroundStyle(PedNativeTheme.ink)
                 .padding(.horizontal, 20)
-                .padding(.top, showPiPAnchor ? 12 + pipChipHeight + 16 : 24) // 預留 chip 列不重疊
+                .padding(.top, 8)
+                .padding(.bottom, 16)
               }
-              /* 操作按鈕固定在捲動區外：橫幅/巨字再長、小螢幕/橫向時
-                 停止與重新載入永遠可見可按，不必先捲動找按鈕。 */
-              VStack(spacing: 12) {
+              VStack(spacing: 10) {
                     channelReopenButtons
                     runStopButton
-                    HStack(spacing: 12) {
+                    HStack(spacing: 10) {
                         Button {
                             if Date().timeIntervalSince(lastFallbackRetryTapAt) >= 0.5 {
                                 lastFallbackRetryTapAt = Date()
-                                // pending+偵測中 session 擋下重載
-                                // 防 split-brain（文案說明）。
                                 hot.manualReload(engine: engine,
                                                  phase: scenePhase)
                             }
                         } label: {
                             Text("重新載入介面")
-                                .font(.system(size: 17, weight: .semibold))
-                                .frame(maxWidth: .infinity, minHeight: 50)
+                                .font(.system(size: 16, weight: .semibold, design: .rounded))
+                                .frame(maxWidth: .infinity, minHeight: 48)
                         }
                         .foregroundStyle(PedNativeTheme.ink)
                         .pedNativeCapsule(
-                            fill: PedNativeTheme.glassOverWeb)
+                            fill: PedNativeTheme.glassPanel)
                         .accessibilityHint("重新載入顯示層，偵測不受影響")
-                        Button {
-                            if Date().timeIntervalSince(lastFallbackMuteTapAt) >= 0.5 {
-                                lastFallbackMuteTapAt = Date()
-                                // v2.00：停用聲音開關取代靜音30秒；
-                                // 震動已關時不關聲音（零通道防護）。
-                                if engine.soundOn && !engine.vibrationOn {
-                                } else {
-                                    engine.soundOn.toggle()
-                                }
-                            }
-                        } label: {
-                            Text(engine.soundOn
-                                 ? "停用聲音" : "啟用聲音")
-                                .font(.system(size: 17, weight: .semibold))
-                                .frame(maxWidth: .infinity, minHeight: 50)
-                        }
-                        .foregroundStyle(!engine.soundOn
-                            ? PedNativeTheme.amber
-                            : PedNativeTheme.ink)
-                        .pedNativeCapsule(
-                            fill: PedNativeTheme.glassOverWeb)
-                        .accessibilityLabel(engine.soundOn
-                            ? "停用警告聲音" : "啟用警告聲音")
-                        .accessibilityHint("只擋警告聲音，震動不受影響，狀態會保存")
-                        .accessibilityAddTraits(!engine.soundOn
-                            ? .isSelected : [])
+                        soundTogglePill
                     }
               }
-              .foregroundStyle(PedNativeTheme.ink)
-              .padding(.horizontal, 20)
+              .padding(.horizontal, 16)
               .padding(.top, 12)
-              .padding(.bottom, 24)
+              .padding(.bottom, 12)
+              .background(.ultraThinMaterial)
             }
         }
         .accessibilityElement(children: .contain)
@@ -4169,7 +4359,7 @@ struct ContentView: View {
     private var webDiagnosticsPanel: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("診斷 log")
-                .font(.system(size: 17, weight: .semibold))
+                .font(.system(size: 17, weight: .semibold, design: .rounded))
             Text("死因：\(webDiag.lastCause)")
             Text("content rule 錯誤：\(webDiag.contentRuleError)")
             Text("document URL：\(webDiag.documentURL)")
@@ -4187,7 +4377,7 @@ struct ContentView: View {
                     logCopied = true
                 } label: {
                     Text(logCopied ? "已複製 log" : "複製 log")
-                        .font(.system(size: 17, weight: .semibold))
+                        .font(.system(size: 17, weight: .semibold, design: .rounded))
                         .frame(maxWidth: .infinity, minHeight: 50)
                 }
                 .foregroundStyle(PedNativeTheme.ink)
@@ -4196,7 +4386,7 @@ struct ContentView: View {
                     // 偵測中分享 sheet 會蓋停止鈕：停用並明示先停止
 
                     Text("分享 log")
-                        .font(.system(size: 17, weight: .semibold))
+                        .font(.system(size: 17, weight: .semibold, design: .rounded))
                         .frame(maxWidth: .infinity, minHeight: 50)
                 }
                 .foregroundStyle(PedNativeTheme.ink)
@@ -4209,13 +4399,17 @@ struct ContentView: View {
                 Text("偵測中分享已停用（避免蓋住停止鈕），請先停止；複製仍可用。")
             }
         }
-        .font(.system(size: 13))
+        .font(.system(size: 13, design: .rounded))
         .foregroundStyle(PedNativeTheme.ink2)
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
         .background(PedNativeTheme.glassOverWeb)
-        .clipShape(RoundedRectangle(cornerRadius: 24,
+        .clipShape(RoundedRectangle(cornerRadius: 18,
                                     style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(PedNativeTheme.hairline, lineWidth: 1)
+        }
         .textSelection(.enabled)
         .onChange(of: webDiag.lines.last) { _, _ in logCopied = false }
     }
@@ -4278,7 +4472,11 @@ private struct PiPAnchorHost: UIViewRepresentable {
             anchorView.accessibilityLabel = accessibilityText
             return
         }
-        if label.text != chipText { label.text = chipText }
+        // 空字串會讓 UILabel 在開始武裝當下失去固有尺寸。
+        // 畫面不顯示字，但本體必須留下可量測的非空內容。
+        let resolved = chipText.trimmingCharacters(
+            in: .whitespacesAndNewlines).isEmpty ? "PiP" : chipText
+        if label.text != resolved { label.text = resolved }
         label.accessibilityLabel = accessibilityText
         label.numberOfLines = 2
         label.adjustsFontForContentSizeCategory = true
@@ -4286,6 +4484,9 @@ private struct PiPAnchorHost: UIViewRepresentable {
             .scaledFont(for: .systemFont(ofSize: 12, weight: .bold))
         label.adjustsFontSizeToFitWidth = true
         label.minimumScaleFactor = 0.75
+        label.textColor = .clear
+        label.backgroundColor = .clear
+        label.layer.borderColor = UIColor.clear.cgColor
     }
 }
 
@@ -4319,7 +4520,7 @@ private struct NavigationOverlayView: View {
                                 "location.north.line.fill")
                             Text(entryText)
                                 .font(.system(size: 16,
-                                              weight: .semibold))
+                                              weight: .semibold, design: .rounded))
                         }
                         .padding(.horizontal, 16)
                         .frame(minHeight: 48)
@@ -4356,18 +4557,18 @@ private struct NavigationOverlayView: View {
     private var capsule: some View {
         HStack(spacing: 12) {
             Text(manager.arrowText)
-                .font(.system(size: 34, weight: .bold))
+                .font(.system(size: 34, weight: .bold, design: .rounded))
                 .foregroundStyle(PedNativeTheme.ink)
                 .frame(minWidth: 44)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(headlineText)
-                    .font(.system(size: 17, weight: .semibold))
+                    .font(.system(size: 17, weight: .semibold, design: .rounded))
                     .foregroundStyle(PedNativeTheme.ink)
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
                 Text(detailText)
-                    .font(.footnote)
+                    .font(.system(.footnote, design: .rounded))
                     .foregroundStyle(PedNativeTheme.ink2)
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
@@ -4390,7 +4591,7 @@ private struct NavigationOverlayView: View {
                     manager.endNavigation()
                 } label: {
                     Text("結束")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.system(size: 16, weight: .semibold, design: .rounded))
                         .padding(.horizontal, 14)
                         .frame(minHeight: 44)
                 }
@@ -4461,14 +4662,14 @@ private struct NavigationSearchSheet: View {
                          + "不判別障礙；障礙警告聲震永遠優先，"
                          + "警告中導航語音會被丟棄或立即停止，"
                          + "不補播。")
-                        .font(.footnote)
+                        .font(.system(.footnote, design: .rounded))
                         .foregroundStyle(PedNativeTheme.ink2)
                         .fixedSize(horizontal: false,
                                    vertical: true)
                     if engine.isRunning {
                         Button(action: onEmergencyStop) {
                             Text("■ 緊急停止")
-                                .font(.headline)
+                                .font(.system(.headline, design: .rounded))
                                 .frame(maxWidth: .infinity,
                                        minHeight: 50)
                         }
@@ -4480,7 +4681,7 @@ private struct NavigationSearchSheet: View {
                     if !manager.gpsStatusText.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
                             Text(manager.gpsStatusText)
-                                .font(.subheadline.weight(.semibold))
+                                .font(.system(.subheadline, design: .rounded).weight(.semibold))
                                 .foregroundStyle(PedNativeTheme.danger)
                                 .fixedSize(horizontal: false,
                                            vertical: true)
@@ -4494,7 +4695,7 @@ private struct NavigationSearchSheet: View {
                                     }
                                 } label: {
                                     Text("開啟系統設定")
-                                        .font(.headline)
+                                        .font(.system(.headline, design: .rounded))
                                         .frame(maxWidth: .infinity,
                                                minHeight: 44)
                                 }
@@ -4506,7 +4707,7 @@ private struct NavigationSearchSheet: View {
                     }
                     TextField("目的地（地點或地址）",
                               text: $query)
-                        .font(.system(size: 17))
+                        .font(.system(size: 17, design: .rounded))
                         .padding(.horizontal, 14)
                         .frame(minHeight: 50)
                         .background(PedNativeTheme.well)
@@ -4525,14 +4726,14 @@ private struct NavigationSearchSheet: View {
                         || manager.state == .searching
                             && !manager.statusText.isEmpty {
                         Text(manager.statusText)
-                            .font(.subheadline.weight(.semibold))
+                            .font(.system(.subheadline, design: .rounded).weight(.semibold))
                             .foregroundStyle(PedNativeTheme.amber)
                             .fixedSize(horizontal: false,
                                        vertical: true)
                     }
                     if case .failed(let message) = manager.state {
                         Text(message)
-                            .font(.subheadline.weight(.semibold))
+                            .font(.system(.subheadline, design: .rounded).weight(.semibold))
                             .foregroundStyle(PedNativeTheme.danger)
                             .fixedSize(horizontal: false,
                                        vertical: true)
@@ -4546,14 +4747,14 @@ private struct NavigationSearchSheet: View {
                                    spacing: 2) {
                                 Text(suggestion.title)
                                     .font(.system(size: 17,
-                                                  weight: .semibold))
+                                                  weight: .semibold, design: .rounded))
                                     .foregroundStyle(
                                         PedNativeTheme.ink)
                                     .multilineTextAlignment(
                                         .leading)
                                 if !suggestion.subtitle.isEmpty {
                                     Text(suggestion.subtitle)
-                                        .font(.footnote)
+                                        .font(.system(.footnote, design: .rounded))
                                         .foregroundStyle(
                                             PedNativeTheme.ink2)
                                         .multilineTextAlignment(
@@ -4579,7 +4780,7 @@ private struct NavigationSearchSheet: View {
                     } label: {
                         Text("搜尋並開始導航")
                             .font(.system(size: 17,
-                                          weight: .semibold))
+                                          weight: .semibold, design: .rounded))
                             .frame(maxWidth: .infinity,
                                    minHeight: 50)
                     }
@@ -4591,7 +4792,7 @@ private struct NavigationSearchSheet: View {
                         get: { manager.voiceEnabled },
                         set: { manager.voiceEnabled = $0 })) {
                         Text("語音轉彎提示")
-                            .font(.headline)
+                            .font(.system(.headline, design: .rounded))
                             .foregroundStyle(PedNativeTheme.ink)
                     }
                     .tint(PedNativeTheme.iris)
@@ -4602,7 +4803,7 @@ private struct NavigationSearchSheet: View {
                             isPresented = false
                         } label: {
                             Text("結束導航")
-                                .font(.headline)
+                                .font(.system(.headline, design: .rounded))
                                 .frame(maxWidth: .infinity,
                                        minHeight: 50)
                         }
@@ -4613,7 +4814,7 @@ private struct NavigationSearchSheet: View {
                     Text("目的地與路線只留記憶體，不儲存、"
                          + "不進警告決策；搜尋與路線請求會"
                          + "送給 Apple。結束導航即清除。")
-                        .font(.footnote)
+                        .font(.system(.footnote, design: .rounded))
                         .foregroundStyle(PedNativeTheme.ink2)
                         .fixedSize(horizontal: false,
                                    vertical: true)

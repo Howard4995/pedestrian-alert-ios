@@ -49,22 +49,22 @@ pedestrian-native/
 ├── .github/workflows/ios.yml  唯一 CI job：unsigned IPA（見 CI.md 現況）
 ├── CI.md                      CI 現況 + 未實作的簽名管線未來設計
 ├── REPAIR_LOG.md              各輪修復紀錄（協調者彙整）
-├── DESIGN.md                  Iris Keepsake 設計規格（stringers.io）
-├── tokens.css                 Iris Keepsake 設計 token 唯一來源（值同步 inline 進 WebUI/style.css）
+├── DESIGN.md                  Apple 設計規格（awesome-design-md，適配本 App 安全狀態）
+├── tokens.css                 Apple 設計 token 唯一來源（值同步 inline 進 WebUI/style.css）
 ├── Models/                    內建 CoreML 模型（隨 repo 提交、CI 逐檔驗雜湊）
 ├── ci/                        模型轉換/驗證腳本、icon、privacy manifest、佔位 ExportOptions
 ├── hotupdate/                 熱更新打包工具 + 發版/金鑰文件（已接通本機、未部署，見下）
-├── hotupdate-dist/            熱更新通道（已部署公開 dist repo）：根 manifest.json + 三檔，packs/2026.12.20-37/ 為目前 dist 存檔；三檔與現行 WebUI（2026.12.24-59）未同步，待以 minShell 0.1.2 repack/re-sign
+├── hotupdate-dist/            熱更新通道（已部署公開 dist repo）：根 manifest.json + 三檔，packs/2026.12.20-37/ 為目前 dist 存檔；三檔與現行 WebUI（2026.12.27-3）未同步，待以 minShell 0.1.2 repack/re-sign
 ├── App/
 │   ├── PedestrianApp.swift    @main 入口
 │   ├── ContentView.swift      WKWebView 宿主 + 載入失敗原生備援
 │   ├── PreviewOverlay.swift   原生預覽小窗（AVCaptureVideoPreviewLayer 疊層）
 │   └── Info.plist             NSCameraUsageDescription、UIBackgroundModes([audio, voip]；voip 供 PiP 視訊預覽背景續跑)
-├── WebUI/                     網頁介面層（原型功能保留、Iris Keepsake 風格；隨殼內建，熱更新可換三檔）
+├── WebUI/                     網頁介面層（原型功能保留、Apple 設計語言；隨殼內建，熱更新可換三檔）
 │   ├── index.html             狀態帶 / BEV / 巨字 / 三按鈕 / 設定 sheet（CSP 鎖遠端）
 │   ├── style.css              原型 CSS 原樣
 │   ├── bridge.js              只顯示 WarningState 快照、回傳按鈕/設定事件，無警告邏輯
-│   └── version.json           bundle 版號標記 2026.12.24-59（dash 格式、seq≥1；dist 2026.12.20-37 未同步、不勝出 bundled）
+│   └── version.json           bundle 版號標記 2026.12.27-3（dash 格式、seq≥1；dist 2026.12.20-37 未同步、不勝出 bundled）
 └── Sources/
     ├── CameraSession.swift    AVCaptureSession（1280×720）+ 影格輸出；PiP 開啟且支援多工相機時背景續跑，否則切背景停相機降級暫停
     ├── PiPController.swift    PiP 視訊預覽浮窗+警告橫幅（編入正式 build，運行時開關預設關；收起即暫停偵測）
@@ -87,7 +87,7 @@ pedestrian-native/
 - **原生 Swift**：相機 / CoreML 雙模型 / 陀螺儀 / 警告決策（safetyGate）/
   聲音 / CoreHaptics 方向震動 / 原生預覽小窗。警告邏輯永遠在原生。
 - **網頁層**（`WebUI/` 三檔）：功能承接網頁版原型，視覺已依
-  `DESIGN.md`（stringers.io「Iris Keepsake」風格）+ `tokens.css` 改版
+  `DESIGN.md`（Apple 設計語言）+ `tokens.css` 改版
   （token 值同步 inline 進 `style.css`，因熱更新/CSP 只認三檔；
   改 token 兩檔一起改）；既有功能須全數保留，改版尚待檢查迴圈
   與真機確認，不可宣稱已定版。`bridge.js` 只把原生推送的
@@ -108,7 +108,7 @@ pedestrian-native/
   退 bundled。App 呼叫端已接線（啟動試啟動檢查、偵測閘門、
   停止後切槽、UI ready 後健康確認與專屬文案，見
   `hotupdate/README.md` §5.9），但未部署、試啟動接線未真機驗證。
-  內建版標記 `WebUI/version.json` = `2026.12.24-59`
+  內建版標記 `WebUI/version.json` = `2026.12.27-3`
   （dash 格式、seq≥1），目前 dist `2026.12.20-37`
   （`parameters {}`、minShell 0.1.1）三檔與現行 WebUI
   未同步、不勝出 bundled，待以新版號＋minShell 0.1.2

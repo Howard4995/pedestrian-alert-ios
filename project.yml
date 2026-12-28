@@ -21,7 +21,7 @@ settings:
     # 勿直接升 6.0。全檔只能定義一次；CI 以 -showBuildSettings 斷言實際值 5.0，
     # ci/static_checks.py 亦斷言單一來源。
     SWIFT_VERSION: "5.0"
-    PEDESTRIAN_IPA_VERSION: "2.07"  # IPA帳本版號注入Info.plist（gh無workflow scope，版號放project設定，升版同步改）
+    PEDESTRIAN_IPA_VERSION: "2.33"  # IPA帳本版號注入Info.plist（gh無workflow scope，版號放project設定，升版同步改）
     MARKETING_VERSION: "0.1.8"        # 全檔只能定義一次（CI 斷言單一來源並與 Info.plist 比對）
     CURRENT_PROJECT_VERSION: "1"        # 本機預設；CI 以 run_number*100+run_attempt 注入（rerun 不撞號），勿靠改這裡升版
     TARGETED_DEVICE_FAMILY: "1"        # iPhone only；project 層與 target 層（下方 settings.base）須各明示一處、值皆 "1"：只寫 project 層時交付 IPA 實測 UIDeviceFamily=[1,2] 被 target 預設蓋掉（A6），ci/static_checks.py 斷言恰兩處
@@ -131,7 +131,7 @@ targets:
         # 片段逐值一致（CI 斷言）。
         NSCameraUsageDescription: 行走時用後鏡頭偵測前方障礙物並警告；開啟 PiP 浮窗時，切到背景或鎖屏後仍可能用後鏡頭在浮窗顯示預覽並繼續偵測。行人與障礙偵測在本機運算；開啟雲端模式時，相機影像會上傳至你設定的雲端伺服器，供障礙物深度估計。
         NSLocationWhenInUseUsageDescription: 偵測期間估計你的步行速度以調整警告時機；開啟雷達地圖時，位置會傳給 Apple 載入地圖圖磚並把地圖貼在主雷達與 PiP 浮窗雷達上，只顯示不判別障礙、不進警告決策，PiP 浮窗在背景顯示期間仍會定位以捲動與更新地圖底圖；使用步行導航時，位置與目的地搜尋字詞會傳給 Apple 搜尋地點與規劃步行路線，目的地與路線只留記憶體不儲存；不儲存或上傳軌跡，停止偵測與結束導航即停止定位。
-        NSMotionUsageDescription: 偵測期間用步態感測估計步行速度以調整警告時機；只在本機計算，不儲存或上傳。
+        NSMotionUsageDescription: 偵測期間用步態感測估計步行速度與手機姿態；開啟雲端高斯與記憶障礙時，原始加速度與陀螺儀會上傳至你設定的雲端伺服器，供空間定位與前方10公尺到後方10公尺障礙記憶，只顯示不判警；關閉雲端即停止上傳，不儲存軌跡。
         # audio 供背景/浮窗期間警告音與暫停提示音播放（非
         # 錄音/音樂，PiP 關閉仍宣告，聲震依通道開關/靜音/
         # 可用性）；voip 供 PiP 視訊預覽浮窗（運行時開關、

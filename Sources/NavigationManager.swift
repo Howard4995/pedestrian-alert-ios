@@ -44,6 +44,13 @@ final class NavigationManager: NSObject, ObservableObject,
     @Published private(set) var remainingTimeSec: Double?
     @Published private(set) var statusText = ""
     @Published private(set) var rerouting = false
+    /// 顯示用路線點（記憶體 only，結束導航即清）。地圖畫面讀這份，
+    /// 不另存座標。
+    @Published private(set) var displayRoute: [CLLocationCoordinate2D] = []
+    /// 雷達路線投影用的最新定位與朝向。只留記憶體。
+    @Published private(set) var userLatitude: Double?
+    @Published private(set) var userLongitude: Double?
+    @Published private(set) var userHeadingDeg: Double = 0
     /// 定位授權/精度狀態（sheet 橫幅用）：授權變更即
     /// 回流，不再停在舊文案讓人以為 GPS 沒調用。
     @Published private(set) var gpsStatusText = ""
@@ -511,24 +518,34 @@ final class NavigationManager: NSObject, ObservableObject,
         let polyline = route.polyline
         let count = polyline.pointCount
         guard count >= 2, !route.steps.isEmpty,
-              route.distance > 0 else { return false }
+              route.distance.isFinite, route.distance > 0 else { return false }
         let mapPoints = polyline.points()
         var points: [CLLocationCoordinate2D] = []
         points.reserveCapacity(count)
         for i in 0..<count {
-            points.append(mapPoints[i].coordinate)
+            let coordinate = mapPoints[i].coordinate
+            guard coordinate.latitude.isFinite,
+                  coordinate.longitude.isFinite,
+                  CLLocationCoordinate2DIsValid(coordinate) else { continue }
+            points.append(coordinate)
         }
+        guard points.count >= 2 else { return false }
         var cum: [Double] = [0]
-        for i in 1..<count {
-            cum.append(cum[i - 1] + Self.distanceM(
-                from: points[i - 1], to: points[i]))
+        for i in 1..<points.count {
+            let step = Self.distanceM(from: points[i - 1], to: points[i])
+            guard step.isFinite else { return false }
+            cum.append(cum[i - 1] + step)
         }
-        guard let total = cum.last, total > 0 else { return false }
+        guard let total = cum.last, total.isFinite, total > 0 else { return false }
         let scale = total / route.distance
+        guard scale.isFinite else { return false }
         var steps: [RouteStep] = []
         var acc: Double = 0
         for step in route.steps {
-            acc += step.distance * scale
+            let piece = step.distance * scale
+            guard piece.isFinite else { return false }
+            acc += piece
+            guard acc.isFinite else { return false }
             steps.append(RouteStep(
                 instruction: step.instructions,
                 cumEnd: min(acc, total)))
@@ -537,10 +554,12 @@ final class NavigationManager: NSObject, ObservableObject,
             steps[steps.count - 1].cumEnd = total
         }
         routePoints = points
+        displayRoute = points
         routeCum = cum
         routeSteps = steps
         routeTotalM = total
-        routeExpectedSec = route.expectedTravelTime
+        let expected = route.expectedTravelTime
+        routeExpectedSec = (expected.isFinite && expected >= 0) ? expected : 0
         progressM = 0
         currentStepIndex = 0
         announcedKeys = []
@@ -633,6 +652,7 @@ final class NavigationManager: NSObject, ObservableObject,
 
     private func clearRoute() {
         routePoints = []
+        displayRoute = []
         routeCum = []
         routeSteps = []
         routeTotalM = 0
@@ -670,6 +690,16 @@ final class NavigationManager: NSObject, ObservableObject,
     private func handleFix(_ loc: CLLocation) {
         guard sessionActive else { return }
         latestFix = loc
+        let lat = loc.coordinate.latitude
+        let lon = loc.coordinate.longitude
+        if lat.isFinite, lon.isFinite,
+           CLLocationCoordinate2DIsValid(loc.coordinate) {
+            userLatitude = lat
+            userLongitude = lon
+        }
+        if loc.course.isFinite, loc.course >= 0 {
+            userHeadingDeg = loc.course
+        }
         if !gpsStatusText.isEmpty || pendingRouteGen != nil {
             refreshGPSStatus()
         }
@@ -708,8 +738,12 @@ final class NavigationManager: NSObject, ObservableObject,
         progressM = proj.progress
         let remaining = max(0, routeTotalM - progressM)
         remainingDistanceM = remaining
-        remainingTimeSec = routeTotalM > 0
-            ? routeExpectedSec * remaining / routeTotalM : 0
+        if routeTotalM > 0, routeExpectedSec.isFinite, remaining.isFinite {
+            let eta = routeExpectedSec * remaining / routeTotalM
+            remainingTimeSec = eta.isFinite ? max(0, eta) : 0
+        } else {
+            remainingTimeSec = 0
+        }
 
         // 到達判定：距目的地近、精度可信、進度已接近
         // 終點（防環形路線起點就靠近目的地誤觸），且
@@ -984,17 +1018,23 @@ final class NavigationManager: NSObject, ObservableObject,
     }
 
     static func distanceText(_ meters: Double) -> String {
+        guard meters.isFinite, meters >= 0 else { return "—" }
         if meters < 1000 {
-            return "\(Int((meters / 10).rounded()) * 10) 公尺"
+            let rounded = (meters / 10).rounded() * 10
+            guard rounded.isFinite, rounded < Double(Int.max) else { return "—" }
+            return "\(Int(rounded)) 公尺"
         }
         return String(format: "%.1f 公里", meters / 1000)
     }
 
     var remainingText: String {
-        guard let dist = remainingDistanceM else { return "" }
+        guard let dist = remainingDistanceM, dist.isFinite else { return "" }
         var text = "剩\(Self.distanceText(dist))"
-        if let sec = remainingTimeSec {
-            text += " · 約 \(max(1, Int((sec / 60).rounded()))) 分鐘"
+        if let sec = remainingTimeSec, sec.isFinite, sec >= 0 {
+            let minutes = (sec / 60).rounded()
+            if minutes.isFinite, minutes < Double(Int.max) {
+                text += " · 約 \(max(1, Int(minutes))) 分鐘"
+            }
         }
         return text
     }

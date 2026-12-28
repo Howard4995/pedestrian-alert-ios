@@ -3,13 +3,12 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-<meta name="color-scheme" content="light dark" />
+<meta name="color-scheme" content="light" />
 <!-- 顯示層 only：無網路、無模型、無警告邏輯。
      狀態由原生 bridge 推送（PedestrianUI.render），按鈕事件回傳原生。
      CSP 鎖死遠端載入；熱更新包只能換 index.html/style.css/bridge.js 三檔。
-     版面結構：珍珠底 → 最近障礙物摘要卡 → banner 警告句 →
-     鳥瞰圖 → 三個操作鈕（啟動、聲音、設定）。走路時先看
-     最近障礙和雷達，不另加標題列或說明標籤。
+     版面：羊皮紙底 → 最近障礙狀態卡 → 深色雷達舞台 →
+     毛玻璃底部操作列（啟動、聲音、設定）。走路時只看這三塊。
      ⚠ bridge 契約：bridge.js 會整串覆寫 #banner/#globalBanner/
      #bevWrap/#nearestCard/#btnStart/#btnMute 的 className，
      這幾個元素不要加裝飾 class（會被洗掉），樣式請用 ID 或
@@ -33,34 +32,29 @@
   <div class="sr-only" id="liveAlert" aria-live="assertive" aria-atomic="true"></div>
   <div class="sr-only" id="liveStatus" aria-live="polite" aria-atomic="true"></div>
 
-  <!-- Hero：大字坐在氛圍上（不包玻璃面板）；eyebrow 與
-       nearestCard 的 aria-label 重複，故對輔助科技隱藏。 -->
   <header class="hero inert-target">
     <div class="toolbar">
       <h1 class="context-pill"><span class="context-glyph" aria-hidden="true">◎</span>走路別撞牆</h1>
     </div>
     <p class="eyebrow" aria-hidden="true">前方最近障礙物</p>
     <section class="nearest-card inert-target" id="nearestCard" aria-label="前方最近障礙物">
+      <div class="nearest-kicker">前方最近障礙物</div>
       <div class="nearest-main" id="nearestPill"><span class="nearest-arrow" aria-hidden="true">—</span><span class="nearest-text"><b class="nearest-line1">尚未開始</b><div class="nearest-sub">按下方啟動鏡頭</div></span></div>
     </section>
   </header>
 
-  <!-- 警告句（hero 的 statement）：bridge 覆寫 className，勿加 class -->
   <div class="banner inert-target" id="banner" aria-hidden="true"></div>
 
-  <!-- 鳥瞰圖面板：hero 下第一塊面板，用 clear glass（--glass-clear）；
-       bridge 會覆寫 className，樣式用 #bevWrap/.bev-wrap -->
   <section class="bev-wrap inert-target" id="bevWrap" aria-label="3D 雷達圖">
     <div class="panel-head" aria-hidden="true"><span class="panel-title">鳥瞰圖</span><span class="panel-note">障礙物相對你的位置</span></div>
     <canvas class="bev bev3d" id="bev3d" aria-hidden="true"></canvas>
     <canvas class="bev" id="bev" role="img" aria-label="3D 雷達圖：障礙物相對你的位置與距離"></canvas>
-    <!-- 預覽小窗只有原生 PreviewOverlay 一套；網頁層不放 pip，避免雙預覽 -->
     <div class="idle-msg" id="idleMsg">
-      <div class="big statement">走路時多一層提醒</div>
-      <p id="idleTiltText">按下方「啟動鏡頭」，把手機舉到平常滑手機的姿勢，後鏡頭朝向斜前方路面。</p>
-      <p class="limits">原型限制：部分障礙物仍可能認不出，細桿在遠處可能漏檢。距離未校準前僅供參考。輔助警告，不能取代自己看路。</p>
-      <p id="idlePermText">影像只在這支手機上運算，不會上傳。載入失敗會誠實顯示未就緒。</p>
-      <p class="ver" id="idleVer">介面 · 熱更新已部署（簽章驗證後套用）</p>
+      <div class="big statement">尚未開始偵測</div>
+      <p id="idleTiltText">按下方「啟動鏡頭」，把手機舉到平常滑手機的姿勢。</p>
+      <p class="limits">輔助警告，不能取代自己看路。</p>
+      <p id="idlePermText">本機即時偵測；開啟雲端深度時會串流畫面分析。僅供輔助，請留意路況。</p>
+      <p class="ver hidden" id="idleVer">介面狀態見設定</p>
     </div>
     <div class="tilt-overlay" id="tiltOverlay" aria-hidden="true"></div>
     <div class="speed-chip" id="speedChip" role="img" aria-label="走路速度">步速 —</div>
@@ -69,8 +63,8 @@
 
   <div class="actions floating-actions inert-target" role="group" aria-label="主要操作">
     <button type="button" class="btn primary toggle-main" id="btnStart" aria-pressed="false">▶ 啟動鏡頭</button>
-    <button type="button" class="btn side" id="btnMute" aria-pressed="false">停用聲音</button>
-    <button type="button" class="btn side" id="btnSettings" aria-expanded="false" aria-haspopup="dialog" aria-controls="settingsSheet">⚙ 設定</button>
+    <button type="button" class="btn side" id="btnMute" aria-pressed="false">聲音</button>
+    <button type="button" class="btn side" id="btnSettings" aria-expanded="false" aria-haspopup="dialog" aria-controls="settingsSheet">設定</button>
   </div>
 
   <div class="intent-notice" id="intentNotice" role="status" aria-live="polite"></div>
@@ -137,12 +131,18 @@
       <label class="toggle list-row">深度輔助（第二意見） <input type="checkbox" id="depthToggle" checked></label>
       <label class="toggle list-row">預覽小窗 <input type="checkbox" id="previewToggle" checked></label>
     </div>
-    <div class="hint hint-block" id="depthHint">
+    <details class="hint-disclose">
+      <summary>深度輔助說明</summary>
+      <div class="hint hint-block" id="depthHint">
       深度輔助：YOLO26n-depth（已內建，原生 CoreML，640×640 輸入、直向畫面置中補邊）在獨立背景佇列以 CPU 目標 30fps 運算（實際幀率以裝置為準，雷達左上即時顯示；過熱不降速），不擋偵測；圖齡超過 1.2 秒就不用。輸出公尺深度只乘上深度尺度校準（沒有其他尺寸校正係數），換算成水平距離後與地面幾何交叉驗證：偏近融合（取較近值再加差距的 15%，不取平均稀釋近值，未校準時等級再以不確定性折減距離判定）；深度圖齡以步速補償。同時用深度圖補「未知障礙層」：前方走廊（總寬 60 公分，左右各 0.3 公尺）內比預期地面明顯更近的區塊（未校準須近 50% 以上、校準後 25% 以上；例如柱子、電線桿）會報「未知障礙」，1.2 公尺內危險、2.5 公尺內注意、更遠只顯示不警告，細桿在遠處可能漏檢。深度關閉、未載入、運算失敗退避或資料過期時未知障礙層停用並誠實標示，距離降級為純幾何，不影響偵測。影像不上傳。
-    </div>
-    <div class="hint hint-block" id="soundVibHint">
+      </div>
+    </details>
+    <details class="hint-disclose">
+      <summary>聲音與震動說明</summary>
+      <div class="hint hint-block" id="soundVibHint">
       警告聲音與震動由原生層發出，方向同時編進兩邊：往左閃避＝聲音偏左＋兩下短震，往右閃避＝聲音偏右＋一下長震，停下＝聲音置中＋三下急震。注意是中音單聲、危險是高音雙聲且震動較強；同方向持續警告時間隔會逐漸拉長，升級或換方向立即再發。警告暫停或未就緒時發一次低音雙聲＋兩下長鈍震，恢復偵測時發一次上升雙聲＋一下短震，沉默不代表安全。警告聲不受側邊靜音開關影響，但音量為 0 或過低會聽不到（畫面會標示降級）；手機喇叭左右方向感弱，耳機才明顯，震動節奏是主要方向提示。「停用聲音」開關只擋聲音、不擋震動，狀態會保存。
-    </div>
+      </div>
+    </details>
     </div>
     <div class="sheet-group glass-panel">
       <h3 class="panel-label">狀態與除錯</h3>
@@ -171,6 +171,7 @@
       </section>
       <div class="disclaimer">輔助警告，不能取代自己看路 · 影像不上傳 · YOLO26n＋YOLO26n-depth 已內建（原生 CoreML）作備援、模型下載通道未部署，載入失敗顯示未就緒，不假裝能偵測</div>
       <div class="hint hint-block-sm">目前參數：高度 <span class="mono" id="setHeightVal">1.10公尺</span> · 長邊視野角 <span class="mono" id="setFovVal">60°</span> · 步速 <span class="mono" id="setWalkVal">1.4</span></div>
+      <div class="hint hint-block-sm" id="settingsTelemetry">偵測幀率、傾角與步速只在此顯示，主畫面不放除錯膠囊。</div>
     </div>
     <div class="sheet-group glass-panel">
       <h3 class="panel-label">說明與版本</h3>

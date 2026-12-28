@@ -1,0 +1,43 @@
+Expressive motion attribution
+=============================
+
+The spring tokens, damping/stiffness conversion, spatial-vs-effects split,
+and button press morph in Sources/ExpressiveMotion.swift and
+Sources/ExpressiveComponents.swift follow the publicly documented
+Material 3 Expressive motion scheme as implemented by:
+
+  ExpressiveUI — Material 3 Expressive components for SwiftUI
+  https://github.com/edenkollcinaku/ExpressiveUI
+  Copyright (c) 2026 Eden Kollcinaku
+  MIT License
+
+This app does not vendor the full ExpressiveUI package (the library
+targets Material 3 chrome and currently documents iOS 26 as its tested
+floor). The walking HUD keeps Apple parchment / Action Blue visuals and
+the Expressive shape-morph structure. v2.09 drives that structure with
+Linear-style high-tension motion: interpolating springs
+(stiffness 460 / damping 32 for layout, 560 / 36 for presses) and
+exponential-out timing curves, so Xcode 16.4 / iOS 18 / Swift 5 CI
+stays offline and deterministic.
+
+MIT License
+
+Copyright (c) 2026 Eden Kollcinaku
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
