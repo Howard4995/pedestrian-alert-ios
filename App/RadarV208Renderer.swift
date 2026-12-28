@@ -1,4 +1,5 @@
 import SwiftUI
+import simd
 
 /// 主執行緒從 WarningEngine 拷出的雷達畫面值。Canvas
 /// 繪圖閉包是 nonisolated，只能讀這份快照，不可再碰引擎。
@@ -18,20 +19,16 @@ struct RadarV208Snapshot {
     var nearestId: String?
     var obstacles: [Obstacle]
     var sideWalls: SideWallDetector.Pair
-    var cloudGrid: Data?
-    var cloudHeight: Data?
-    var cloudGridW: Int
-    var cloudGridH: Int
-    var cloudCellM: Double
     var memoryGrid: Data?
     var memoryW: Int
     var memoryH: Int
     var memoryCellM: Double
     var memoryVersion: Int
     var memoryHeightGrid: Data?
+    var memorySeq: Int64
 
     @MainActor
-    init(engine: WarningEngine) {
+    init(engine: WarningEngine, includeMemory: Bool = true) {
         isRunning = engine.isRunning
         state = engine.state
         phoneHeightM = engine.phoneHeightM
@@ -47,18 +44,26 @@ struct RadarV208Snapshot {
         nearestId = engine.nearestId
         obstacles = engine.obstacles
         sideWalls = engine.sideWalls
-        let cloud = CloudGaussianClient.shared.snapshot()
-        cloudGrid = cloud.gridData
-        cloudHeight = cloud.heightData
-        cloudGridW = cloud.gridW
-        cloudGridH = cloud.gridH
-        cloudCellM = cloud.cellM
-        memoryGrid = cloud.memoryData
-        memoryW = cloud.memoryW
-        memoryH = cloud.memoryH
-        memoryCellM = cloud.memoryCellM
-        memoryVersion = cloud.memoryVersion
-        memoryHeightGrid = cloud.memoryHeightData
+        // Canvas 走路舞台改由 Metal 畫記憶；full／overlay
+        // 後備路徑才拷柵格。
+        if includeMemory {
+            let cloud = CloudGaussianClient.shared.displaySnapshot()
+            memoryGrid = cloud.memoryData
+            memoryW = cloud.memoryW
+            memoryH = cloud.memoryH
+            memoryCellM = cloud.memoryCellM
+            memoryVersion = cloud.memoryVersion
+            memoryHeightGrid = cloud.memoryHeightData
+            memorySeq = cloud.memorySeq
+        } else {
+            memoryGrid = nil
+            memoryW = 0
+            memoryH = 0
+            memoryCellM = 0.1
+            memoryVersion = 0
+            memoryHeightGrid = nil
+            memorySeq = 0
+        }
     }
 }
 
@@ -66,6 +71,8 @@ enum RadarV208Pass {
     case full
     case base
     case overlay
+    case overlayPeople
+    case overlayChrome
 }
 
 /// v2.08 `drawBev3D` 雷達內部：同一套相機、錨定、距離圈、
@@ -251,7 +258,51 @@ enum RadarV208 {
         }
     }
 
+    private static let ringLock = NSLock()
+    private static var ringCacheKey = ""
+    private static var ringCache: [[Double]]?
+    private static var ringCacheValid = false
+
     static func visibleRing(snapshot: RadarV208Snapshot) -> [[Double]]? {
+        let key = ringCacheKey(for: snapshot)
+        ringLock.lock()
+        if ringCacheValid, ringCacheKey == key {
+            let cached = ringCache
+            ringLock.unlock()
+            return cached
+        }
+        ringLock.unlock()
+        let built = buildVisibleRing(snapshot: snapshot)
+        ringLock.lock()
+        ringCacheKey = key
+        ringCache = built
+        ringCacheValid = true
+        ringLock.unlock()
+        return built
+    }
+
+    private static func ringCacheKey(for snapshot: RadarV208Snapshot)
+        -> String {
+        let cal = snapshot.geometryCalibrationRecord
+        return [
+            snapshot.isRunning ? "1" : "0",
+            snapshot.state.gateReady ? "1" : "0",
+            String(format: "%.3f", snapshot.phoneHeightM),
+            String(format: "%.3f", snapshot.longEdgeFovDeg),
+            String(format: "%.3f", snapshot.tiltBiasDeg),
+            snapshot.geometryCalibrated ? "1" : "0",
+            String(describing: snapshot.currentFovKnowledge),
+            String(format: "%.2f", snapshot.tiltDeg),
+            String(format: "%.2f", snapshot.rollDeg),
+            String(format: "%.3f", cal?.tiltBiasDeg ?? -999),
+            String(format: "%.3f", cal?.longEdgeFovDeg ?? -999),
+            String(format: "%.3f", cal?.phoneHeightM ?? -999),
+            cal?.isVerified == true ? "1" : "0"
+        ].joined(separator: "|")
+    }
+
+    private static func buildVisibleRing(snapshot: RadarV208Snapshot)
+        -> [[Double]]? {
         guard snapshot.isRunning, snapshot.state.gateReady else { return nil }
         func fin3(_ x: Double) -> Double {
             x.isFinite ? (x * 1000).rounded() / 1000 : 0
@@ -308,10 +359,11 @@ extension RadarV208 {
         stale: Bool,
         marks: [String: WalkingRadarMark],
         showsMapGround: Bool = false,
-        pass: RadarV208Pass = .full
+        pass: RadarV208Pass = .full,
+        ring precomputedRing: [[Double]]? = nil
     ) {
         let cam = makeCamera(width: size.width, height: size.height)
-        let ring = visibleRing(snapshot: snapshot)
+        let ring = precomputedRing ?? visibleRing(snapshot: snapshot)
         var coverM = rangeM
         if let ring {
             coverM = min(ring.map { $0[1] }.max() ?? 0, rangeM)
@@ -321,7 +373,7 @@ extension RadarV208 {
             && snapshot.state.gateReady
             && snapshot.degradedReasons.isEmpty
 
-        if pass != .overlay {
+        if pass == .full || pass == .base {
             if !showsMapGround {
                 context.fill(Path(CGRect(origin: .zero, size: size)),
                              with: .color(Color(hex: 0x1d1d1f)))
@@ -343,7 +395,7 @@ extension RadarV208 {
 
         if pass == .base { return }
 
-        if snapshot.isRunning, !stale {
+        if pass != .overlayChrome, snapshot.isRunning, !stale {
             let targetId = snapshot.warnTargetId ?? snapshot.nearestId
             let ordered = snapshot.obstacles.sorted {
                 ($0.dist ?? 99) > ($1.dist ?? 99)
@@ -358,7 +410,12 @@ extension RadarV208 {
             }
         }
 
-        drawMemory(context: context, cam: cam, snapshot: snapshot)
+        if pass == .overlayPeople { return }
+
+        // overlay／full 仍走 Canvas 記憶，走路舞台改由 Metal 畫。
+        if pass != .overlayChrome {
+            drawMemory(context: context, cam: cam, snapshot: snapshot)
+        }
         drawEgo(context: context, cam: cam)
         drawLabels(context: context, cam: cam, snapshot: snapshot,
                    stale: stale, ring: ring, coverM: coverM,
@@ -429,7 +486,7 @@ extension RadarV208 {
     /// 一條從前方連續延伸到後方的直線，交界不折、不跳。
     /// 相機 eye 在原點後 3.2m，後方畫到 fwd -3m
     /// （顯示多少不重要，直線重要），自然填滿底邊。
-    private static var rearPlaneM: Double { 3.0 }
+    static var rearPlaneM: Double { 3.0 }
 
     private static func drawRearGround(context: GraphicsContext,
                                        cam: Camera) {
@@ -504,48 +561,73 @@ extension RadarV208 {
     /// 擴張（drawRearGround），身後點落同一地面、同
     /// v2.26 後方無距離標籤；v2.27 前後同平面同投影，
     /// 牆從上而下是一條連續直線延伸。
+    private struct MemoryPaint {
+        var seq: Int64
+        var live: Bool
+        var width: Int
+        var height: Int
+        var strokes: [(Path, Color)]
+        var fills: [(Path, Color)]
+    }
+
+    private static let memoryLock = NSLock()
+    private static var memoryPaint: MemoryPaint?
+
     private static func drawMemory(context: GraphicsContext,
                                    cam: Camera,
                                    snapshot: RadarV208Snapshot) {
-        guard snapshot.isRunning, let grid = snapshot.memoryGrid,
-              snapshot.memoryW > 0, snapshot.memoryH > 0,
-              grid.count == snapshot.memoryW * snapshot.memoryH
-        else { return }
-        let gw = snapshot.memoryW, gh = snapshot.memoryH
-        let cell = snapshot.memoryCellM > 0
-            ? snapshot.memoryCellM : 0.1
-        let omni = snapshot.memoryVersion >= 2
-        let bytes = [UInt8](grid)
-        var cells: [(lat: Double, fwd: Double, h: Double,
-                     code: Int)] = []
-        for r in 0..<gh {
-            let fwd = omni
-                ? Double(gh) * cell / 2 - (Double(r) + 0.5) * cell
-                : Double(gh) * cell - (Double(r) + 0.5) * cell
-            for c in 0..<gw where bytes[r * gw + c] > 0 {
-                let lat = -Double(gw) * cell / 2
-                    + (Double(c) + 0.5) * cell
-                if hypot(lat, fwd) < 0.15 { continue }
-                var h = 0.06
-                var code = 0
-                if let hg = snapshot.memoryHeightGrid,
-                   hg.count == gw * gh {
-                    code = Int(hg[r * gw + c])
-                    if code > 0 {
-                        h = code == 255 ? 5.1
-                            : Double(code) * 0.02
-                    }
-                }
-                cells.append((lat, fwd, h, code))
-            }
+        let live = snapshot.isRunning && snapshot.memoryGrid != nil
+            && snapshot.memoryW > 0 && snapshot.memoryH > 0
+        let width = Int(cam.width.rounded())
+        let height = Int(cam.height.rounded())
+        memoryLock.lock()
+        if !live {
+            memoryPaint = nil
+            memoryLock.unlock()
+            return
         }
-        // 近優先（不去雜訊，只限繪製量）；依即時高斯同色
-        // 分桶，一桶一 Path 描邊/填色。
-        cells.sort { hypot($0.lat, $0.fwd) < hypot($1.lat, $1.fwd) }
-        // 前/後分開額度：身後不被前方密集點吃光
-        let frontCells = cells.filter { $0.fwd >= 0 }.prefix(1500)
-        let rearCells = cells.filter { $0.fwd < 0 }.prefix(1500)
-        let drawCells = Array(frontCells) + Array(rearCells)
+        if let cached = memoryPaint,
+           cached.seq == snapshot.memorySeq,
+           cached.live,
+           cached.width == width,
+           cached.height == height {
+            memoryLock.unlock()
+            paintMemory(context: context, paint: cached)
+            return
+        }
+        memoryLock.unlock()
+        let built = buildMemoryPaint(cam: cam, snapshot: snapshot,
+                                     width: width, height: height)
+        memoryLock.lock()
+        memoryPaint = built
+        memoryLock.unlock()
+        if let built {
+            paintMemory(context: context, paint: built)
+        }
+    }
+
+    private static func paintMemory(context: GraphicsContext,
+                                    paint: MemoryPaint) {
+        for (path, color) in paint.strokes {
+            context.stroke(path, with: .color(color), lineWidth: 1.2)
+        }
+        for (path, color) in paint.fills {
+            context.fill(path, with: .color(color))
+        }
+    }
+
+    private static func buildMemoryPaint(
+        cam: Camera, snapshot: RadarV208Snapshot,
+        width: Int, height: Int
+    ) -> MemoryPaint? {
+        guard snapshot.memoryGrid != nil else { return nil }
+        let drawCells = Self.memoryDrawCells(
+            grid: snapshot.memoryGrid,
+            heightGrid: snapshot.memoryHeightGrid,
+            memoryW: snapshot.memoryW,
+            memoryH: snapshot.memoryH,
+            memoryCellM: snapshot.memoryCellM,
+            memoryVersion: snapshot.memoryVersion)
         var segments: [(CGPoint, CGPoint, Int)] = []
         var dotList: [(CGPoint, CGFloat, Int)] = []
         var colors: [Int: Color] = [:]
@@ -591,9 +673,10 @@ extension RadarV208 {
             p.addLine(to: b)
             linePaths[key] = p
         }
+        var strokes: [(Path, Color)] = []
         for (key, p) in linePaths {
             guard let color = colors[key] else { continue }
-            context.stroke(p, with: .color(color), lineWidth: 1.2)
+            strokes.append((p, color))
         }
         var dotPaths: [Int: Path] = [:]
         for (pt, s, key) in dotList {
@@ -603,9 +686,118 @@ extension RadarV208 {
                                     width: s, height: s))
             dotPaths[key] = p
         }
+        var fills: [(Path, Color)] = []
         for (key, p) in dotPaths {
             guard let color = colors[key] else { continue }
-            context.fill(p, with: .color(color))
+            fills.append((p, color))
+        }
+        return MemoryPaint(seq: snapshot.memorySeq,
+                           live: true,
+                           width: width, height: height,
+                           strokes: strokes, fills: fills)
+    }
+
+    struct MemoryCell {
+        var lat: Double
+        var fwd: Double
+        var h: Double
+        var code: Int
+    }
+
+    /// 與 Canvas 記憶同一套近優先、前 1500／後 1500 額度。
+    static func memoryDrawCells(
+        grid: Data?, heightGrid: Data?,
+        memoryW: Int, memoryH: Int,
+        memoryCellM: Double, memoryVersion: Int
+    ) -> [MemoryCell] {
+        guard let grid, memoryW > 0, memoryH > 0,
+              grid.count == memoryW * memoryH
+        else { return [] }
+        let gw = memoryW, gh = memoryH
+        let cell = memoryCellM > 0 ? memoryCellM : 0.1
+        let omni = memoryVersion >= 2
+        var cells: [MemoryCell] = []
+        let hasHeight = heightGrid?.count == gw * gh
+        grid.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            heightGrid?.withUnsafeBytes { hRaw in
+                let heights = hRaw.bindMemory(to: UInt8.self)
+                appendMemoryDrawCells(
+                    bytes: bytes, heights: hasHeight ? heights : nil,
+                    gw: gw, gh: gh, cell: cell, omni: omni,
+                    cells: &cells)
+            } ?? appendMemoryDrawCells(
+                bytes: bytes, heights: nil,
+                gw: gw, gh: gh, cell: cell, omni: omni,
+                cells: &cells)
+        }
+        cells.sort {
+            hypot($0.lat, $0.fwd) < hypot($1.lat, $1.fwd)
+        }
+        let front = cells.filter { $0.fwd >= 0 }.prefix(1500)
+        let rear = cells.filter { $0.fwd < 0 }.prefix(1500)
+        return Array(front) + Array(rear)
+    }
+
+    static func memoryRGBA(code: Int, dist: Double, top: Bool)
+        -> SIMD4<Float> {
+        let painted = memoryColor(code: code, dist: dist, top: top)
+        return painted.rgba
+    }
+
+    private static func appendMemoryDrawCells(
+        bytes: UnsafeBufferPointer<UInt8>,
+        heights: UnsafeBufferPointer<UInt8>?,
+        gw: Int, gh: Int, cell: Double, omni: Bool,
+        cells: inout [MemoryCell]
+    ) {
+        for r in 0..<gh {
+            let fwd = omni
+                ? Double(gh) * cell / 2 - (Double(r) + 0.5) * cell
+                : Double(gh) * cell - (Double(r) + 0.5) * cell
+            for c in 0..<gw where bytes[r * gw + c] > 0 {
+                let lat = -Double(gw) * cell / 2
+                    + (Double(c) + 0.5) * cell
+                if hypot(lat, fwd) < 0.15 { continue }
+                var h = 0.06
+                var code = 0
+                if let heights {
+                    code = Int(heights[r * gw + c])
+                    if code > 0 {
+                        h = code == 255 ? 5.1
+                            : Double(code) * 0.02
+                    }
+                }
+                cells.append(MemoryCell(lat: lat, fwd: fwd, h: h, code: code))
+            }
+        }
+    }
+
+    private static func appendMemoryCells(
+        bytes: UnsafeBufferPointer<UInt8>,
+        heights: UnsafeBufferPointer<UInt8>?,
+        gw: Int, gh: Int, cell: Double, omni: Bool,
+        cells: inout [(lat: Double, fwd: Double, h: Double, code: Int)]
+    ) {
+        for r in 0..<gh {
+            let fwd = omni
+                ? Double(gh) * cell / 2 - (Double(r) + 0.5) * cell
+                : Double(gh) * cell - (Double(r) + 0.5) * cell
+            for c in 0..<gw where bytes[r * gw + c] > 0 {
+                let lat = -Double(gw) * cell / 2
+                    + (Double(c) + 0.5) * cell
+                if hypot(lat, fwd) < 0.15 { continue }
+                var h = 0.06
+                var code = 0
+                if let heights {
+                    code = Int(heights[r * gw + c])
+                    if code > 0 {
+                        h = code == 255 ? 5.1
+                            : Double(code) * 0.02
+                    }
+                }
+                cells.append((lat, fwd, h, code))
+            }
         }
     }
 
@@ -616,7 +808,7 @@ extension RadarV208 {
     /// key 為量化 RGBA，供分桶合併 Path。
     private static func memoryColor(code: Int, dist: Double,
                                     top: Bool)
-        -> (key: Int, color: Color) {
+        -> (key: Int, color: Color, rgba: SIMD4<Float>) {
         let ramp: [(Double, Double, Double, Double)] = [
             (0, 0.18, 0.62, 0.56), (0.5, 0.34, 0.72, 0.29),
             (1.0, 0.89, 0.79, 0.23), (1.7, 0.88, 0.47, 0.25),
@@ -666,7 +858,8 @@ extension RadarV208 {
         let key = (Int(r * 31) << 15) | (Int(g * 31) << 10)
             | (Int(b * 31) << 5) | Int(alpha * 31)
         return (key, Color(red: r, green: g, blue: b,
-                           opacity: alpha))
+                           opacity: alpha),
+                SIMD4(Float(r), Float(g), Float(b), Float(alpha)))
     }
 
     private static func drawEgo(context: GraphicsContext, cam: Camera) {
