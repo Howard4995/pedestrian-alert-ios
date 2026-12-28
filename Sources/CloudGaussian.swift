@@ -219,6 +219,8 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     private var imuBatch: [[Double]] = [] // queue 保護
     private var imuGyroBatch: [[Double]] = [] // queue 保護
     private var lastMemoryUptime: TimeInterval = 0 // lock 保護
+    /// 顯示用佔用投票（lock 保護）。警告不讀這份結果。
+    private var memoryVoter = MemoryOccupancyVoter()
     var memoryEnabled: Bool {
         get {
             UserDefaults.standard.object(
@@ -230,7 +232,9 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             if !newValue {
                 queue.async { [weak self] in
                     self?.stopIMU(clearAccepted: false) }
-                lock.lock(); snap.memoryData = nil; lock.unlock()
+                lock.lock()
+                clearMemoryDisplayLocked()
+                lock.unlock()
             } else {
                 queue.async { [weak self] in
                     self?.startIMUIfNeeded() }
@@ -724,6 +728,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
            now - lastMemoryUptime > 2.0 || !memoryEnabled {
             memory = nil
             memoryHeight = nil
+            memoryVoter.reset()
         }
         return DisplaySnapshot(
             gridData: grid, heightData: height,
@@ -785,6 +790,8 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         if s.memoryData != nil,
            now - lastMemoryUptime > 2.0 || !memoryEnabled {
             s.memoryData = nil // 記憶過期/關閉即撤，不凍結
+            s.memoryHeightData = nil
+            memoryVoter.reset()
         }
         if s.gridData != nil, now - lastGridUptime > 0.8 {
             s.gridData = nil           // stale 移除，不冒充新鮮
@@ -911,7 +918,16 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         invalidateVTSession()
         nextSlotUptime = 0
         stopIMU()
-        lock.lock(); snap.memoryData = nil; lock.unlock()
+        lock.lock()
+        clearMemoryDisplayLocked()
+        lock.unlock()
+    }
+
+    /// 呼叫端須已持有 lock。記憶畫面與投票狀態一起清掉。
+    private func clearMemoryDisplayLocked() {
+        snap.memoryData = nil
+        snap.memoryHeightData = nil
+        memoryVoter.reset()
     }
 
     /// 主動 teardown（queue 內）：改 URL/關閉/深連結。
@@ -1954,15 +1970,26 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         guard currentTaskID == ObjectIdentifier(t) else {
             lock.unlock(); return
         }
-        snap.memoryData = Data(raw.prefix(gw * gh))
-        snap.memoryHeightData = raw.count == gw * gh * 2
+        let now = ProcessInfo.processInfo.systemUptime
+        if lastMemoryUptime > 0, now - lastMemoryUptime > 2.0 {
+            memoryVoter.reset()
+        }
+        let rawOcc = Data(raw.prefix(gw * gh))
+        let rawHeight = raw.count == gw * gh * 2
             ? Data(raw.suffix(gw * gh)) : nil
+        // 顯示層投票：連續 2 包才亮、連續 2 包空白才滅。
+        // snap 只存投票後柵格，Metal／Canvas 都畫這份。
+        let voted = memoryVoter.apply(
+            occupancy: rawOcc, heightGrid: rawHeight,
+            width: gw, height: gh)
+        snap.memoryData = voted.occupancy
+        snap.memoryHeightData = voted.height
         snap.memoryW = gw; snap.memoryH = gh
         snap.memoryVersion = Int(data[4])
         snap.memoryCellM = (cellM.isFinite && cellM >= 0.01
             && cellM <= 1.0) ? cellM : 0.1
         snap.memorySeq += 1
-        lastMemoryUptime = ProcessInfo.processInfo.systemUptime
+        lastMemoryUptime = now
         lock.unlock()
     }
 
