@@ -69,8 +69,11 @@ struct WalkingHeroModel: Equatable {
                 bearing: 0,
                 arrow: "↑")
         }
-        let nearest = engine.obstacles.min { a, b in
-            (a.dist ?? 99) < (b.dist ?? 99)
+        // Single truth: same target as radar label
+        // (warnTarget ?? nearest), exact id, no min fallback.
+        let displayId = engine.warnTargetId ?? engine.nearestId
+        let nearest = displayId.flatMap { id in
+            engine.obstacles.first { $0.id == id }
         }
         let level = engine.state.level
         let kind: WalkingHeroKind
@@ -93,10 +96,9 @@ struct WalkingHeroModel: Equatable {
         }
         let dist = nearest?.dist
         let distanceText: String
-        if let dist, dist.isFinite {
-            distanceText = String(format: "%.1f 公尺", dist)
-        } else if !engine.state.nearestDistance.isEmpty {
-            distanceText = engine.state.nearestDistance
+        if let nearest {
+            distanceText = nearest.distText.isEmpty
+                ? "距離未知" : nearest.distText
         } else {
             distanceText = kind == .scanning ? "前方淨空" : "—"
         }

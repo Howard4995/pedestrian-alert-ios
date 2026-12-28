@@ -217,6 +217,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     private var imuAccepted = false // queue 保護
     private var imuRunning = false // queue 保護
     private var imuBatch: [[Double]] = [] // queue 保護
+    private var imuGyroBatch: [[Double]] = [] // queue 保護
     private var lastMemoryUptime: TimeInterval = 0 // lock 保護
     var memoryEnabled: Bool {
         get {
@@ -1759,6 +1760,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
               imuMotion.isGyroAvailable else { return }
         imuRunning = true
         imuBatch = []
+        imuGyroBatch = []
         imuMotion.accelerometerUpdateInterval = 0.01
         imuMotion.gyroUpdateInterval = 0.01
         // raw accel 含重力（g 單位，server 轉 m/s^2 並反號）；
@@ -1784,7 +1786,26 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                 }
             }
         }
-        imuMotion.startGyroUpdates(to: imuQueue) { _, _ in }
+        imuMotion.startGyroUpdates(to: imuQueue) {
+            [weak self] data, _ in
+            guard let self, let data else { return }
+            let r = data.rotationRate
+            let sample: [Double] = [data.timestamp, r.x, r.y, r.z]
+            self.queue.async {
+                guard self.imuRunning else { return }
+                guard ProcessInfo.processInfo.systemUptime
+                        - self.lastSubmitUptime < 2 else {
+                    self.imuGyroBatch = []; return
+                }
+                if let last = self.imuGyroBatch.last,
+                   sample[0] <= last[0] { return }
+                self.imuGyroBatch.append(sample)
+                if self.imuGyroBatch.count > 200 {
+                    self.imuGyroBatch.removeFirst(
+                        self.imuGyroBatch.count - 200)
+                }
+            }
+        }
     }
 
     private func stopIMU(clearAccepted: Bool = true) {
@@ -1792,6 +1813,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         guard imuRunning else { return }
         imuRunning = false
         imuBatch = []
+        imuGyroBatch = []
         imuMotion.stopAccelerometerUpdates()
         imuMotion.stopGyroUpdates()
     }
@@ -1800,13 +1822,18 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         guard imuRunning, imuAccepted, let t = task,
               !imuBatch.isEmpty else { imuBatch = []; return }
         let batch = imuBatch; imuBatch = []
+        let gyroBatch = imuGyroBatch; imuGyroBatch = []
         // mono（開機秒）↔ epoch 配對，server 對齊幀時間
         let epochMs = Date().timeIntervalSince1970 * 1000
         let monoSec = ProcessInfo.processInfo.systemUptime
-        let obj: [String: Any] = ["type": "imu_batch",
+        var obj: [String: Any] = ["type": "imu_batch",
                                   "hz": 100, "samples": batch,
                                   "epoch_ms": epochMs,
                                   "mono_s": monoSec]
+        if !gyroBatch.isEmpty {
+            obj["gyro"] = gyroBatch
+            obj["imu_v"] = 2
+        }
         guard let d = try? JSONSerialization.data(
                 withJSONObject: obj),
               let text = String(data: d, encoding: .utf8)
@@ -1912,6 +1939,8 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         let headingDeg: Double?
         let speedMps: Double?
         let captureMs: Int64
+        let captureMonoNs: Int64
+        let rollDeg: Double
     }
 
     private final class PendingMeta {
@@ -2156,15 +2185,32 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                 phoneHeightM: Double, focalPx: Double,
                 fovDeg: Double? = nil, fovSource: String? = nil,
                 headingDeg: Double? = nil,
-                speedMps: Double? = nil) {
+                speedMps: Double? = nil,
+                capturePtsSeconds: Double,
+                rollDeg: Double = 0) {
         guard enabled else { return }
-        let captureMs = Int64(Date().timeIntervalSince1970 * 1000)
+        // Capture-time stamps (never submit/meta time): host PTS
+        // is same clock domain as IMU timestamps.
+        let hostNow = CMTimeGetSeconds(
+            CMClockGetTime(CMClockGetHostTimeClock()))
+        let delay = hostNow - capturePtsSeconds
+        guard capturePtsSeconds.isFinite, capturePtsSeconds > 0,
+              delay.isFinite, delay >= -0.1, delay <= 2.0
+        else { return }  // fail-closed: no fake timestamp
+        let captureMs = Int64(
+            (Date().timeIntervalSince1970 * 1000
+             - delay * 1000).rounded())
+        let captureMonoNs = Int64(
+            (capturePtsSeconds * 1_000_000_000).rounded())
         let request = SubmitRequest(
             buffer: buffer, appTiltDeg: appTiltDeg,
             phoneHeightM: phoneHeightM, focalPx: focalPx,
             fovDeg: fovDeg, fovSource: fovSource,
             headingDeg: headingDeg, speedMps: speedMps,
-            captureMs: captureMs)
+            captureMs: captureMs,
+            captureMonoNs: captureMonoNs,
+            rollDeg: rollDeg.isFinite
+                ? min(max(rollDeg, -45), 45) : 0)
         lock.lock()
         if submitBusy {
             // watchdog：callback 遺失不死鎖
@@ -2228,7 +2274,8 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             "depth_model": depthModel,
             "seq": seq,
             "capture_pts_ms": captureMs,
-            "capture_mono_ns": Int64(ProcessInfo.processInfo.systemUptime * 1_000_000_000),
+            "capture_mono_ns": request.captureMonoNs,
+            "roll_deg": request.rollDeg,
             "tilt_deg": min(90, max(-30, 90 - request.appTiltDeg)),
             "phone_height_m": request.phoneHeightM,
             "focal_px": request.focalPx * Double(scale),
@@ -2291,7 +2338,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         let st = VTCompressionSessionEncodeFrame(
             vt, imageBuffer: scaled,
             presentationTimeStamp: CMTime(
-                value: captureMs, timescale: 1000),
+                value: request.captureMonoNs, timescale: 1_000_000_000),
             duration: CMTime(value: 1, timescale: 30),
             frameProperties: frameProps as CFDictionary?,
             sourceFrameRefcon: pendingRef.toOpaque(),

@@ -1669,6 +1669,7 @@ final class WarningEngine: ObservableObject {
     /// 舊版以「進入 danger 的時刻」起算，danger 持續越久、解除時
     /// 反而越能直跳綠色；改以最後 danger 幀起算才擋得住。
     private var lastDangerAt: Date = .distantPast
+    private var lastCautionAt: Date = .distantPast
     /// 方向鎖：承諾方向後固定鎖 1.5 秒、不續期（見 resolveAvoidDirection）。
     private static let directionLockDuration: TimeInterval = 1.5
     /// 換向遲滯：新側向須連續出現這麼多幀才可承諾。
@@ -1708,6 +1709,7 @@ final class WarningEngine: ObservableObject {
     /// 寫入，handleFrame 以新鮮度（4s，同 displayWalkSpeed
     /// 窗）判定，過期不送不假造。
     nonisolated(unsafe) private var motionTiltDeg: Double = .nan
+    nonisolated(unsafe) private var motionRollDeg: Double = 0
     nonisolated(unsafe) private var cloudSpeedMps: Double?
     nonisolated(unsafe) private var cloudSpeedUptime: TimeInterval = -.infinity
     /// 陀螺儀專屬佇列（serial）：handler 只寫樣本環/lock
@@ -4596,6 +4598,7 @@ final class WarningEngine: ObservableObject {
             else { self.motionLock.unlock(); return }
             self.lastMotionAtUptime = uptime
             self.motionTiltDeg = tilt
+            self.motionRollDeg = roll
             if yaw.isFinite {
                 if let lastYaw = self.lastYawSampleDeg {
                     var dy = yaw - lastYaw
@@ -4684,6 +4687,7 @@ final class WarningEngine: ObservableObject {
         if CloudGaussianClient.shared.enabled {
             motionLock.lock()
             let cloudTilt = motionTiltDeg
+            let cloudRoll = motionRollDeg
             let cloudYaw = motionYawDeg
             let cloudSpeed = (cloudSpeedMps != nil
                 && ProcessInfo.processInfo.systemUptime
@@ -4721,7 +4725,9 @@ final class WarningEngine: ObservableObject {
                     fovDeg: fov,
                     fovSource: cfg.effectiveFovSource,
                     headingDeg: cloudYaw,
-                    speedMps: cloudSpeed)
+                    speedMps: cloudSpeed,
+                    capturePtsSeconds: ptsSec,
+                    rollDeg: cloudRoll)
             }
         }
         let stamp = FrameStamp(
@@ -8680,6 +8686,14 @@ final class WarningEngine: ObservableObject {
         // degraded 黃色過渡，確認前方再走，期滿才可給綠。
         // caution 目標在停留期內照常給方向，但等級維持 danger。
         let publishNow = Date()
+        if level == .caution {
+            lastCautionAt = publishNow
+        } else if level == .clear || level == .degraded,
+                  publishNow.timeIntervalSince(lastCautionAt) < 0.65,
+                  publishNow.timeIntervalSince(lastDangerAt) >= 0.9 {
+            // Caution exit dwell: no one-frame drop to clear.
+            level = .caution
+        }
         if level == .danger {
             lastDangerAt = publishNow
         } else if publishNow.timeIntervalSince(lastDangerAt) < 0.9 {

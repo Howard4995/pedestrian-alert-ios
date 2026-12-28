@@ -133,18 +133,10 @@ struct WalkingHUDView: View {
                         .font(.walking(20, weight: .semibold))
                         .foregroundStyle(dark ? Color.white : WalkingTheme.ink)
                         .lineLimit(1)
-                    if let value = hero.distanceValue, value.isFinite {
-                        Text(String(format: "%.1f 公尺", value))
-                            .font(.walking(34, weight: .semibold))
-                            .monospacedDigit()
-                            .foregroundStyle(dark ? Color.white : hero.accent)
-                            .contentTransition(.numericText(countsDown: true))
-                    } else {
-                        Text(hero.distanceText)
-                            .font(.walking(28, weight: .semibold))
-                            .monospacedDigit()
-                            .foregroundStyle(dark ? Color.white : hero.accent)
-                    }
+                    Text(hero.distanceText)
+                        .font(.walking(34, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(dark ? Color.white : hero.accent)
                 }
                 Spacer(minLength: 0)
             }

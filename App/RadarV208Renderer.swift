@@ -639,7 +639,7 @@ extension RadarV208 {
         if snapshot.state.gateReady, snapshot.isRunning,
            let target = snapshot.obstacles.first(where: {
                $0.id == (snapshot.warnTargetId ?? snapshot.nearestId)
-           }) ?? snapshot.obstacles.min(by: { ($0.dist ?? 99) < ($1.dist ?? 99) }) {
+           }) {
             let mark = marks[target.id]
             let placed = place(target, latOverride: mark?.lat,
                                distOverride: mark?.dist)

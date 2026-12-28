@@ -3268,6 +3268,7 @@
           " ↓" + p.cloudDownMbps.toFixed(1) + "M");
       if (isNum(p.cpuPct))
         line2Parts.push("CPU" + Math.round(p.cpuPct) + "%");
+      if (p.vioStatus) line2Parts.push("VIO " + p.vioStatus);
       if (isNum(p.ackP95Ms))
         line2Parts.push("p95 " + Math.round(p.ackP95Ms));
       if (jsP95 != null)

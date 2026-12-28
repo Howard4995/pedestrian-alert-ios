@@ -248,6 +248,7 @@ struct WebUIPayload: Encodable {
     var cloudAgeMs: Int? = nil
     var cloudStatus: String? = nil
     var cloudCodec: String? = nil
+    var vioStatus: String? = nil
     /// 名稱沿用舊協定；實為 render=ok paint-ack 到達 Hz
     /// （含心跳 ack、受推送率封頂），非 compositor 上屏
     /// fps，膠囊誠實標 ackHz，不冒充顯示幀率。
@@ -313,7 +314,7 @@ extension WebUIPayload {
         case warnTargetId, nearestId, depthFresh, depthAgeMs, depthFps
         case cloudGridB64, cloudHeightB64, cloudGridW, cloudGridH
         case cloudCellM, cloudGridSeq, cloudFps, cloudAgeMs, cloudStatus
-        case cloudGridCleared, cloudCodec, displayHz, ackP95Ms
+        case cloudGridCleared, cloudCodec, vioStatus, displayHz, ackP95Ms
         case cloudUpMbps, cloudDownMbps, cpuPct, perfLine
         case wakeLockHeld, geometryCalibrated, depthScaleCalibrated
         case walkSpeedMps, walkSpeedSource, effectiveWalkSpeedMps
@@ -373,6 +374,7 @@ extension WebUIPayload {
         try c.encode(cloudAgeMs, forKey: .cloudAgeMs)
         try c.encode(cloudStatus, forKey: .cloudStatus)
         try c.encode(cloudCodec, forKey: .cloudCodec)
+        try c.encode(vioStatus, forKey: .vioStatus)
         try c.encode(displayHz, forKey: .displayHz)
         try c.encode(ackP95Ms, forKey: .ackP95Ms)
         try c.encode(cloudUpMbps, forKey: .cloudUpMbps)
@@ -757,6 +759,7 @@ extension WarningEngine {
             cloudAgeMs: cloudSnap.ageMs,
             cloudStatus: cloudSnap.status,
             cloudCodec: cloudSnap.codec,
+            vioStatus: cloudSnap.vioStatus,
             cloudUpMbps: clampFin(cloudSnap.upMbps, 0, 1000, 2),
             cloudDownMbps: clampFin(cloudSnap.downMbps, 0, 1000, 2),
             cpuPct: clampOpt(Self.cpuUsagePct(), 0, 400, 0),
