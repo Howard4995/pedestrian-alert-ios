@@ -434,10 +434,12 @@ extension RadarV208 {
     private static func drawRearGround(context: GraphicsContext,
                                        cam: Camera) {
         // 同平面地面向後延伸到整個底邊
+        // v2.31 Howard：下面區塊顏色與上方地面/背景統一
+        // （0x1d1d1f），不再是獨立灰色區塊。
         fillQuad(context, cam,
                  [-2.5, 0.02, 0], [2.5, 0.02, 0],
                  [2.5, 0.02, rearPlaneM], [-2.5, 0.02, rearPlaneM],
-                 Color(hex: 0x3A3A3C))
+                 Color(hex: 0x1d1d1f))
         fillQuad(context, cam,
                  [-corridorHalf, 0.025, 0], [corridorHalf, 0.025, 0],
                  [corridorHalf, 0.025, rearPlaneM],
