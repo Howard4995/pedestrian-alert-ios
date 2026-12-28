@@ -410,26 +410,7 @@ extension RadarV208 {
             }
             bd += 0.5
         }
-        var gx = -2.0
-        while gx <= 2.001 {
-            let major = abs(gx.truncatingRemainder(dividingBy: 1)) < 0.01
-            strokeLine(context, cam,
-                       [gx, 0.032, 0], [gx, 0.032, -coverM],
-                       Color(hex: major ? 0xAEAEB2 : 0x636366,
-                             alpha: major ? 0.75 : 0.45),
-                       width: major ? 1.4 : 1)
-            gx += 0.5
-        }
-        var gd = 0.5
-        while gd <= coverM + 0.001 {
-            let major = abs(gd.truncatingRemainder(dividingBy: 1)) < 0.01
-            strokeLine(context, cam,
-                       [-2.5, 0.032, -gd], [2.5, 0.032, -gd],
-                       Color(hex: major ? 0xAEAEB2 : 0x636366,
-                             alpha: major ? 0.9 : 0.45),
-                       width: major ? 1.4 : 1)
-            gd += 0.5
-        }
+        // v2.28 Howard：取消白色網格線（上下）
     }
 
     private static func drawRings(context: GraphicsContext,
@@ -488,27 +469,7 @@ extension RadarV208 {
             }
             bd += 0.5
         }
-        // 縱線與前方格線同 lat、同投影：同一條直線延伸
-        var gx = -2.0
-        while gx <= 2.001 {
-            let major = abs(gx.truncatingRemainder(dividingBy: 1)) < 0.01
-            strokeLine(context, cam,
-                       [gx, 0.032, 0], [gx, 0.032, rearPlaneM],
-                       Color(hex: major ? 0xAEAEB2 : 0x636366,
-                             alpha: major ? 0.75 : 0.45),
-                       width: major ? 1.4 : 1)
-            gx += 0.5
-        }
-        var gd = 0.5
-        while gd <= rearPlaneM + 0.001 {
-            let major = abs(gd.truncatingRemainder(dividingBy: 1)) < 0.01
-            strokeLine(context, cam,
-                       [-2.5, 0.032, gd], [2.5, 0.032, gd],
-                       Color(hex: major ? 0xAEAEB2 : 0x636366,
-                             alpha: major ? 0.9 : 0.45),
-                       width: major ? 1.4 : 1)
-            gd += 0.5
-        }
+        // v2.28 後方同樣無白色網格線
     }
 
     private static func drawPerson(
