@@ -75,6 +75,10 @@ struct WalkingRadarCanvas: View {
         }
         .background(WalkingTheme.obsidian)
         .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+        // 圓角裁切外四角以同色 obsidian 方形襯底填滿，
+        // 不讓外層淺灰底（待機 canvas）從四角露出灰邊；
+        // 襯底不改 frame，原點/眼高/比例尺/標籤不動。
+        .background(WalkingTheme.obsidian)
         .overlay {
             if !engine.isRunning {
                 pausedOverlay
