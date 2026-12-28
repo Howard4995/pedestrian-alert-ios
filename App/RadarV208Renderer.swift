@@ -504,7 +504,7 @@ extension RadarV208 {
         }
         // 地面向後延伸到整個底邊：-10m 處地面半寬放大到
         // 畫布左右底角（只擴地面，記憶點比例不變）
-        let edgeX = cam.project(2.5, 0, -10)?.x ?? cam.width
+        let edgeX = Double(cam.project(2.5, 0, -10)?.x ?? CGFloat(cam.width))
         let latEdge = 2.5 * (cam.width / 2)
             / max(1, edgeX - cam.width / 2)
         func halfW(_ d: Double) -> Double {
