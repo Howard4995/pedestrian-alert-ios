@@ -63,6 +63,8 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         var memoryH = 0
         var memoryCellM: Double = 0.1
         var memorySeq: Int64 = 0
+        var memoryVersion = 1  // CGM1 v1 前方 / v2 全向 / v3 全向+高度3D
+        var memoryHeightData: Data? = nil
         var vioStatus: String? = nil
     }
 
@@ -1061,7 +1063,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         setStatus("雲端連線中…", connected: false)
         t.resume()
         startPingWatchdog(t)
-        t.send(.string("{\"type\":\"hello\",\"uplink\":\"h264\",\"imu\":true,\"memory\":true}")) { _ in }
+        t.send(.string("{\"type\":\"hello\",\"uplink\":\"h264\",\"imu\":true,\"memory\":true,\"memory_v\":3}")) { _ in }
         receiveLoop(t)
     }
 
@@ -1453,7 +1455,8 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                               "data": ["type": "hello",
                                        "uplink": "h264",
                                        "imu": true,
-                                       "memory": true]],
+                                       "memory": true,
+                                       "memory_v": 3]],
                     sessionID: self.jupyterSessionID) {
                     t.send(.string(text)) { _ in }
                 }
@@ -1839,17 +1842,27 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
               gw * gh <= 262_144,
               data.count >= 50 + plen else { return }
         let payload = data.subdata(in: 50..<(50 + plen))
+        // v3 flags bit4: payload = 距離格 + 高度格（3D重建柱高）
+        let hasHeight = flags & 0x10 != 0
+        let expected = gw * gh * (hasHeight ? 2 : 1)
         var raw: Data? = payload
         if flags & 0x04 != 0 {
-            raw = Self.inflate(payload, expected: gw * gh)
+            raw = Self.inflate(payload, expected: expected)
+            if raw == nil, hasHeight {
+                raw = Self.inflate(payload, expected: gw * gh)
+            }
         }
-        guard let raw, raw.count == gw * gh else { return }
+        guard let raw, raw.count == expected
+                || raw.count == gw * gh else { return }
         lock.lock()
         guard currentTaskID == ObjectIdentifier(t) else {
             lock.unlock(); return
         }
-        snap.memoryData = raw
+        snap.memoryData = Data(raw.prefix(gw * gh))
+        snap.memoryHeightData = raw.count == gw * gh * 2
+            ? Data(raw.suffix(gw * gh)) : nil
         snap.memoryW = gw; snap.memoryH = gh
+        snap.memoryVersion = Int(data[4])
         snap.memoryCellM = (cellM.isFinite && cellM >= 0.01
             && cellM <= 1.0) ? cellM : 0.1
         snap.memorySeq += 1

@@ -48,7 +48,7 @@
 	<key>PedestrianIPAVersion</key>
 	<string>$(PEDESTRIAN_IPA_VERSION)</string>
 	<key>NSMotionUsageDescription</key>
-	<string>偵測期間用步態感測估計步行速度與手機姿態；開啟雲端高斯與記憶障礙時，原始加速度與陀螺儀會上傳至你設定的雲端伺服器，供空間定位與最近10公尺障礙記憶，只顯示不判警；關閉雲端即停止上傳，不儲存軌跡。</string>
+	<string>偵測期間用步態感測估計步行速度與手機姿態；開啟雲端高斯與記憶障礙時，原始加速度與陀螺儀會上傳至你設定的雲端伺服器，供空間定位與前方10公尺到後方10公尺障礙記憶，只顯示不判警；關閉雲端即停止上傳，不儲存軌跡。</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>

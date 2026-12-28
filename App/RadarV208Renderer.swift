@@ -27,6 +27,8 @@ struct RadarV208Snapshot {
     var memoryW: Int
     var memoryH: Int
     var memoryCellM: Double
+    var memoryVersion: Int
+    var memoryHeightGrid: Data?
 
     @MainActor
     init(engine: WarningEngine) {
@@ -55,6 +57,8 @@ struct RadarV208Snapshot {
         memoryW = cloud.memoryW
         memoryH = cloud.memoryH
         memoryCellM = cloud.memoryCellM
+        memoryVersion = cloud.memoryVersion
+        memoryHeightGrid = cloud.memoryHeightData
     }
 }
 
@@ -476,8 +480,12 @@ extension RadarV208 {
         }
     }
 
-    /// v2.18 記憶幽靈：灰藍空心菱形，display-only，
-    /// 原點/眼高/比例不變，不判綠不告警。
+    /// v2.19 記憶幽靈（CGM1 v3 世界座標3D重建，前後10m）：灰藍空心菱形，
+    /// display-only，不判綠不告警。前方 fwd[0,10] 沿主雷達
+    /// 透視；身後 fwd[-10,0) 主相機看不到（eye 在原點後
+    /// 3.2m），改畫原點下方死區正射條帶（x[-10,10] 全寬、
+    /// 下緣=-10m），標籤明示，不動原點/眼高/比例。
+    /// v1 舊後端（200x200 fwd[0,10)）照舊幾何。
     private static func drawMemory(context: GraphicsContext,
                                    cam: Camera,
                                    snapshot: RadarV208Snapshot) {
@@ -488,30 +496,85 @@ extension RadarV208 {
         let gw = snapshot.memoryW, gh = snapshot.memoryH
         let cell = snapshot.memoryCellM > 0
             ? snapshot.memoryCellM : 0.1
+        let omni = snapshot.memoryVersion >= 2
         let bytes = [UInt8](grid)
-        var drawn = 0
-        for r in stride(from: gh - 1, through: 0, by: -1) {
-            let dist = Double(gh) * cell
-                - (Double(r) + 0.5) * cell
-            if dist < 0.15 || dist > rangeM { continue }
+        var cells: [(lat: Double, fwd: Double, h: Double)] = []
+        for r in 0..<gh {
+            let fwd = omni
+                ? Double(gh) * cell / 2 - (Double(r) + 0.5) * cell
+                : Double(gh) * cell - (Double(r) + 0.5) * cell
             for c in 0..<gw where bytes[r * gw + c] > 0 {
-                if drawn >= 600 { return }
                 let lat = -Double(gw) * cell / 2
                     + (Double(c) + 0.5) * cell
-                guard let pt = cam.project(lat, 0.06, -dist)
-                else { continue }
-                let s: CGFloat = 5
-                var path = Path()
-                path.move(to: CGPoint(x: pt.x, y: pt.y - s))
-                path.addLine(to: CGPoint(x: pt.x + s, y: pt.y))
-                path.addLine(to: CGPoint(x: pt.x, y: pt.y + s))
-                path.addLine(to: CGPoint(x: pt.x - s, y: pt.y))
-                path.closeSubpath()
-                context.stroke(path,
-                    with: .color(Color(hex: 0x93C5FD, alpha: 0.75)),
-                    lineWidth: 1.2)
-                drawn += 1
+                if hypot(lat, fwd) < 0.15 { continue }
+                var h = 0.06
+                if let hg = snapshot.memoryHeightGrid,
+                   hg.count == gw * gh {
+                    let code = hg[r * gw + c]
+                    if code > 0 {
+                        h = code == 255 ? 5.1
+                            : Double(code) * 0.02
+                    }
+                }
+                cells.append((lat, fwd, h))
             }
+        }
+        // 近優先（不去雜訊，只限繪製量）；單一 Path 一次描邊。
+        cells.sort { hypot($0.lat, $0.fwd) < hypot($1.lat, $1.fwd) }
+        var path = Path()
+        var behind = false
+        let originPt = cam.project(0, 0.06, 0)
+        for cellPt in cells.prefix(1500) {
+            let pt: CGPoint?
+            let s: CGFloat
+            if cellPt.fwd >= 0 {
+                // 3D重建柱：地面到世界高度 h 的柱頂菱形
+                pt = cam.project(cellPt.lat, cellPt.h, -cellPt.fwd)
+                if cellPt.h > 0.12,
+                   let base = cam.project(cellPt.lat, 0.02,
+                                          -cellPt.fwd),
+                   let top = pt {
+                    path.move(to: base)
+                    path.addLine(to: top)
+                }
+                s = 5
+            } else {
+                behind = true
+                guard let o = originPt else { continue }
+                let top = o.y + 16
+                let bottom = cam.height - 8
+                guard bottom > top + 10 else { continue }
+                let x = 8 + (cellPt.lat + 10) / 20
+                    * (cam.width - 16)
+                let y = top + (-cellPt.fwd) / 10 * (bottom - top)
+                // 身後柱高以條帶 px/m 向上畫
+                let pxPerM = (bottom - top) / 10
+                let topY = y - cellPt.h * pxPerM
+                if cellPt.h > 0.12 {
+                    path.move(to: CGPoint(x: x, y: y))
+                    path.addLine(to: CGPoint(x: x, y: topY))
+                }
+                pt = CGPoint(x: x, y: topY)
+                s = 3.5
+            }
+            guard let pt, pt.x > -10, pt.x < cam.width + 10,
+                  pt.y > -10, pt.y < cam.height + 10
+            else { continue }
+            path.move(to: CGPoint(x: pt.x, y: pt.y - s))
+            path.addLine(to: CGPoint(x: pt.x + s, y: pt.y))
+            path.addLine(to: CGPoint(x: pt.x, y: pt.y + s))
+            path.addLine(to: CGPoint(x: pt.x - s, y: pt.y))
+            path.closeSubpath()
+        }
+        context.stroke(path,
+            with: .color(Color(hex: 0x93C5FD, alpha: 0.75)),
+            lineWidth: 1.2)
+        if omni, behind, let o = originPt {
+            let label = Text("後方記憶 0 → -10m")
+                .font(.walking(11, weight: .semibold))
+                .foregroundColor(Color.white.opacity(0.72))
+            context.draw(label,
+                at: CGPoint(x: cam.width / 2, y: o.y + 10))
         }
     }
 

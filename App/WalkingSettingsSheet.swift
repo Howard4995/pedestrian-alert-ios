@@ -58,7 +58,7 @@ struct WalkingSettingsSheet: View {
                         Toggle(isOn: Binding(
                             get: { CloudGaussianClient.shared.memoryEnabled },
                             set: { CloudGaussianClient.shared.memoryEnabled = $0 })) {
-                            labeled("記憶障礙（10m，只顯示）",
+                            labeled("記憶障礙（前10後10m，只顯示）",
                                     CloudGaussianClient.shared.memoryEnabled ? "開啟" : "關閉")
                         }
                         .tint(WalkingTheme.action)
