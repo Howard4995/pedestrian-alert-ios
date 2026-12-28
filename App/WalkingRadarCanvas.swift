@@ -74,17 +74,16 @@ struct WalkingRadarCanvas: View {
             }
         }
         .background(WalkingTheme.obsidian)
-        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-        // 圓角裁切外四角以同色 obsidian 方形襯底填滿，
-        // 不讓外層淺灰底（待機 canvas）從四角露出灰邊；
-        // 襯底不改 frame，原點/眼高/比例尺/標籤不動。
-        .background(WalkingTheme.obsidian)
         .overlay {
             if !engine.isRunning {
                 pausedOverlay
                     .transition(.opacity.combined(with: .scale(scale: 0.98)))
             }
         }
+        // 裁切須在 pausedOverlay 之後：overlay 方形半透明底
+        // 若在 clip 之後，四角未裁會露出灰邊。移至此處
+        // 保留 24pt 圓角、四角露 canvas 淺底，不改 frame。
+        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
         .animation(ExpressiveMotion.resolved(
             ExpressiveMotion.spatial, reduceMotion: reduceMotion),
                    value: engine.isRunning)
