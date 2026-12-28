@@ -4,28 +4,28 @@ import Foundation
 /// 一格要連續 `appearFrames` 包都佔用才顯示；已顯示的格子
 /// 要連續 `disappearFrames` 包都空白才拿掉。單包閃爍不會上畫面。
 struct MemoryOccupancyVoter {
-    static let appearFrames: UInt8 = 2
-    static let disappearFrames: UInt8 = 2
+    let appearFrames: UInt8
+    let disappearFrames: UInt8
 
     private var width = 0
     private var height = 0
     private var shownOcc: [UInt8] = []
     private var shownHeight: [UInt8] = []
-    private var occupiedRun: [UInt8] = []
-    private var emptyRun: [UInt8] = []
-    private var lastOcc: [UInt8] = []
-    private var lastHeight: [UInt8] = []
+    /// 未顯示時累計連續佔用幀數；已顯示時累計連續空白幀數。
+    private var pendingRun: [UInt8] = []
     private var hasHeight = false
+
+    init(appearFrames: UInt8 = 2, disappearFrames: UInt8 = 2) {
+        self.appearFrames = max(1, appearFrames)
+        self.disappearFrames = max(1, disappearFrames)
+    }
 
     mutating func reset() {
         width = 0
         height = 0
         shownOcc = []
         shownHeight = []
-        occupiedRun = []
-        emptyRun = []
-        lastOcc = []
-        lastHeight = []
+        pendingRun = []
         hasHeight = false
     }
 
@@ -39,11 +39,16 @@ struct MemoryOccupancyVoter {
             return (occupancy, heightGrid)
         }
         let incomingHeight = heightGrid?.count == count ? heightGrid : nil
-        if gw != width || gh != height
-            || shownOcc.count != count
-            || (incomingHeight != nil) != hasHeight {
+        let nextHasHeight = incomingHeight != nil
+        if gw != width || gh != height || shownOcc.count != count {
             resetStorage(width: gw, height: gh, count: count,
-                         hasHeight: incomingHeight != nil)
+                         hasHeight: nextHasHeight)
+        } else if nextHasHeight != hasHeight {
+            // 只切高度緩衝，已穩定的佔用與連續計數留下。
+            hasHeight = nextHasHeight
+            if nextHasHeight, shownHeight.count != count {
+                shownHeight = [UInt8](repeating: 0, count: count)
+            }
         }
 
         occupancy.withUnsafeBytes { rawOcc in
@@ -71,10 +76,7 @@ struct MemoryOccupancyVoter {
         hasHeight = nextHasHeight
         shownOcc = [UInt8](repeating: 0, count: count)
         shownHeight = [UInt8](repeating: 0, count: count)
-        occupiedRun = [UInt8](repeating: 0, count: count)
-        emptyRun = [UInt8](repeating: 0, count: count)
-        lastOcc = [UInt8](repeating: 0, count: count)
-        lastHeight = [UInt8](repeating: 0, count: count)
+        pendingRun = [UInt8](repeating: 0, count: count)
     }
 
     private mutating func vote(
@@ -82,29 +84,35 @@ struct MemoryOccupancyVoter {
         heights: UnsafeBufferPointer<UInt8>?,
         count: Int
     ) {
+        let appear = appearFrames
+        let disappear = disappearFrames
         for i in 0..<count {
-            if occ[i] > 0 {
-                emptyRun[i] = 0
-                if occupiedRun[i] < 255 { occupiedRun[i] += 1 }
-                lastOcc[i] = occ[i]
-                if let heights { lastHeight[i] = heights[i] }
-                if shownOcc[i] == 0,
-                   occupiedRun[i] >= Self.appearFrames {
-                    shownOcc[i] = lastOcc[i]
-                    shownHeight[i] = lastHeight[i]
-                } else if shownOcc[i] > 0 {
-                    shownOcc[i] = lastOcc[i]
-                    shownHeight[i] = lastHeight[i]
+            let value = occ[i]
+            if shownOcc[i] == 0 {
+                if value > 0 {
+                    let next = pendingRun[i] &+ 1
+                    if next >= appear {
+                        shownOcc[i] = value
+                        if let heights { shownHeight[i] = heights[i] }
+                        pendingRun[i] = 0
+                    } else {
+                        pendingRun[i] = next
+                    }
+                } else {
+                    pendingRun[i] = 0
                 }
+            } else if value > 0 {
+                shownOcc[i] = value
+                if let heights { shownHeight[i] = heights[i] }
+                pendingRun[i] = 0
             } else {
-                occupiedRun[i] = 0
-                if emptyRun[i] < 255 { emptyRun[i] += 1 }
-                if shownOcc[i] > 0,
-                   emptyRun[i] >= Self.disappearFrames {
+                let next = pendingRun[i] &+ 1
+                if next >= disappear {
                     shownOcc[i] = 0
                     shownHeight[i] = 0
-                    lastOcc[i] = 0
-                    lastHeight[i] = 0
+                    pendingRun[i] = 0
+                } else {
+                    pendingRun[i] = next
                 }
             }
         }
