@@ -487,6 +487,11 @@ extension RadarV208 {
     /// 3.2m），改畫原點下方死區正射條帶（x[-10,10] 全寬、
     /// 下緣=-10m），標籤明示，不動原點/眼高/比例。
     /// v1 舊後端（200x200 fwd[0,10)）照舊幾何。
+    /// v2.24 身後條帶填滿原點下方整區：前/後各 1500 點
+    /// 額度（舊版共用額度，身後被前方吃光只剩幾點）；
+    /// lat/fwd 用 sqrt 映射展開近處（±10m 全範圍保留，
+    /// 格線標 -1/-2/-3/-5/-10m 對照），圓點放大到與
+    /// 前方同 5pt。
     private static func drawMemory(context: GraphicsContext,
                                    cam: Camera,
                                    snapshot: RadarV208Snapshot) {
@@ -525,12 +530,16 @@ extension RadarV208 {
         // 近優先（不去雜訊，只限繪製量）；依即時高斯同色
         // 分桶，一桶一 Path 描邊/填色。
         cells.sort { hypot($0.lat, $0.fwd) < hypot($1.lat, $1.fwd) }
+        // 前/後分開額度：身後不被前方密集點吃光
+        let frontCells = cells.filter { $0.fwd >= 0 }.prefix(1500)
+        let rearCells = cells.filter { $0.fwd < 0 }.prefix(1500)
+        let drawCells = Array(frontCells) + Array(rearCells)
         var segments: [(CGPoint, CGPoint, Int)] = []
         var dotList: [(CGPoint, CGFloat, Int)] = []
         var colors: [Int: Color] = [:]
         var behind = false
         let originPt = cam.project(0, 0.06, 0)
-        for cellPt in cells.prefix(1500) {
+        for cellPt in drawCells {
             let pt: CGPoint?
             let s: CGFloat
             // 與即時高斯同色：高度色階 + 距離淡化（柱線取
@@ -555,28 +564,57 @@ extension RadarV208 {
             } else {
                 behind = true
                 guard let o = originPt else { continue }
-                let top = o.y + 16
+                let top = o.y + 22
                 let bottom = cam.height - 8
                 guard bottom > top + 10 else { continue }
-                let x = 8 + (cellPt.lat + 10) / 20
-                    * (cam.width - 16)
-                let y = top + (-cellPt.fwd) / 10 * (bottom - top)
-                // 身後柱高以條帶 px/m 向上畫
+                // sqrt 映射：近處展開填滿下方區，±10m
+                // 仍落在邊緣，不裁掉任何範圍
+                let latN = min(1, abs(cellPt.lat) / 10)
+                let x = cam.width / 2
+                    + (cellPt.lat < 0 ? -1 : 1) * sqrt(latN)
+                    * (cam.width / 2 - 10)
+                let y = top + sqrt(min(1, -cellPt.fwd / 10))
+                    * (bottom - top)
+                // 身後柱高以條帶 px/m 向上畫（近處比例）
                 let pxPerM = (bottom - top) / 10
-                let topY = y - cellPt.h * pxPerM
+                let topY = max(top, y - cellPt.h * pxPerM * 2)
                 if cellPt.h > 0.12 {
                     segments.append((CGPoint(x: x, y: y),
                                      CGPoint(x: x, y: topY),
                                      lineC.key))
                 }
                 pt = CGPoint(x: x, y: topY)
-                s = 3.5
+                s = 5
             }
             guard let pt, pt.x > -10, pt.x < cam.width + 10,
                   pt.y > -10, pt.y < cam.height + 10
             else { continue }
             // 與即時點陣同形狀同顏色：實心圓點
             dotList.append((pt, s, dotC.key))
+        }
+        if omni, behind, let o = originPt {
+            // 下方整區格線（sqrt 映射同點位）+ 距離標籤，
+            // 先畫格線再疊點線
+            let top = o.y + 22
+            let bottom = cam.height - 8
+            if bottom > top + 10 {
+                for d in [1.0, 2, 3, 5, 10] {
+                    let y = top + sqrt(d / 10) * (bottom - top)
+                    var line = Path()
+                    line.move(to: CGPoint(x: 8, y: y))
+                    line.addLine(to: CGPoint(x: cam.width - 8,
+                                             y: y))
+                    context.stroke(line,
+                        with: .color(Color.white.opacity(0.14)),
+                        lineWidth: 1)
+                    let tick = Text("-\(Int(d))m")
+                        .font(.walking(10, weight: .semibold))
+                        .foregroundColor(
+                            Color.white.opacity(0.55))
+                    context.draw(tick,
+                        at: CGPoint(x: 24, y: y - 8))
+                }
+            }
         }
         var linePaths: [Int: Path] = [:]
         for (a, b, key) in segments {
@@ -606,7 +644,7 @@ extension RadarV208 {
                 .font(.walking(11, weight: .semibold))
                 .foregroundColor(Color.white.opacity(0.72))
             context.draw(label,
-                at: CGPoint(x: cam.width / 2, y: o.y + 10))
+                at: CGPoint(x: cam.width / 2, y: o.y + 12))
         }
     }
 
