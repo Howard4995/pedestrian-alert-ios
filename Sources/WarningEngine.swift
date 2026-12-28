@@ -1708,6 +1708,7 @@ final class WarningEngine: ObservableObject {
     /// 寫入，handleFrame 以新鮮度（4s，同 displayWalkSpeed
     /// 窗）判定，過期不送不假造。
     nonisolated(unsafe) private var motionTiltDeg: Double = .nan
+    nonisolated(unsafe) private var motionRollDeg: Double = 0
     nonisolated(unsafe) private var cloudSpeedMps: Double?
     nonisolated(unsafe) private var cloudSpeedUptime: TimeInterval = -.infinity
     /// 陀螺儀專屬佇列（serial）：handler 只寫樣本環/lock
@@ -4596,6 +4597,7 @@ final class WarningEngine: ObservableObject {
             else { self.motionLock.unlock(); return }
             self.lastMotionAtUptime = uptime
             self.motionTiltDeg = tilt
+            self.motionRollDeg = roll
             if yaw.isFinite {
                 if let lastYaw = self.lastYawSampleDeg {
                     var dy = yaw - lastYaw
@@ -4684,6 +4686,7 @@ final class WarningEngine: ObservableObject {
         if CloudGaussianClient.shared.enabled {
             motionLock.lock()
             let cloudTilt = motionTiltDeg
+            let cloudRoll = motionRollDeg
             let cloudYaw = motionYawDeg
             let cloudSpeed = (cloudSpeedMps != nil
                 && ProcessInfo.processInfo.systemUptime
@@ -4721,7 +4724,9 @@ final class WarningEngine: ObservableObject {
                     fovDeg: fov,
                     fovSource: cfg.effectiveFovSource,
                     headingDeg: cloudYaw,
-                    speedMps: cloudSpeed)
+                    speedMps: cloudSpeed,
+                    capturePtsSeconds: ptsSec,
+                    rollDeg: cloudRoll)
             }
         }
         let stamp = FrameStamp(

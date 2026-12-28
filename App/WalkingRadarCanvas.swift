@@ -74,13 +74,15 @@ struct WalkingRadarCanvas: View {
             }
         }
         .background(WalkingTheme.obsidian)
-        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
         .overlay {
             if !engine.isRunning {
                 pausedOverlay
                     .transition(.opacity.combined(with: .scale(scale: 0.98)))
             }
         }
+        // 裁切須在 pausedOverlay 之後，否則方形半透明底
+        // 四角未裁會露出灰邊（v2.21 修正，介面不變）。
+        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
         .animation(ExpressiveMotion.resolved(
             ExpressiveMotion.spatial, reduceMotion: reduceMotion),
                    value: engine.isRunning)

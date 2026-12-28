@@ -1728,6 +1728,8 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         let headingDeg: Double?
         let speedMps: Double?
         let captureMs: Int64
+        let captureMonoNs: Int64
+        let rollDeg: Double
     }
 
     private final class PendingMeta {
@@ -1972,15 +1974,34 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                 phoneHeightM: Double, focalPx: Double,
                 fovDeg: Double? = nil, fovSource: String? = nil,
                 headingDeg: Double? = nil,
-                speedMps: Double? = nil) {
+                speedMps: Double? = nil,
+                capturePtsSeconds: Double,
+                rollDeg: Double = 0) {
         guard enabled else { return }
-        let captureMs = Int64(Date().timeIntervalSince1970 * 1000)
+        // v2.32（v2.17 基底＋雲端相容）：擷取時刻 PTS
+        // （host clock），不用 submit 當下牆鐘假裝擷取時間；
+        // 幀齡閘與 server 對齊都以此為準。PTS 無效或延遲
+        // 不合理直接丟幀（fail-closed），不送假時間戳。
+        let hostNow = CMTimeGetSeconds(
+            CMClockGetTime(CMClockGetHostTimeClock()))
+        let delay = hostNow - capturePtsSeconds
+        guard capturePtsSeconds.isFinite, capturePtsSeconds > 0,
+              delay.isFinite, delay >= -0.1, delay <= 2.0
+        else { return }
+        let captureMs = Int64(
+            (Date().timeIntervalSince1970 * 1000
+             - delay * 1000).rounded())
+        let captureMonoNs = Int64(
+            (capturePtsSeconds * 1_000_000_000).rounded())
         let request = SubmitRequest(
             buffer: buffer, appTiltDeg: appTiltDeg,
             phoneHeightM: phoneHeightM, focalPx: focalPx,
             fovDeg: fovDeg, fovSource: fovSource,
             headingDeg: headingDeg, speedMps: speedMps,
-            captureMs: captureMs)
+            captureMs: captureMs,
+            captureMonoNs: captureMonoNs,
+            rollDeg: rollDeg.isFinite
+                ? min(max(rollDeg, -45), 45) : 0)
         lock.lock()
         if submitBusy {
             // watchdog：callback 遺失不死鎖
@@ -2044,6 +2065,8 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             "depth_model": depthModel,
             "seq": seq,
             "capture_pts_ms": captureMs,
+            "capture_mono_ns": request.captureMonoNs,
+            "roll_deg": request.rollDeg,
             "tilt_deg": min(90, max(-30, 90 - request.appTiltDeg)),
             "phone_height_m": request.phoneHeightM,
             "focal_px": request.focalPx * Double(scale),
@@ -2106,7 +2129,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         let st = VTCompressionSessionEncodeFrame(
             vt, imageBuffer: scaled,
             presentationTimeStamp: CMTime(
-                value: captureMs, timescale: 1000),
+                value: request.captureMonoNs, timescale: 1_000_000_000),
             duration: CMTime(value: 1, timescale: 30),
             frameProperties: frameProps as CFDictionary?,
             sourceFrameRefcon: pendingRef.toOpaque(),
