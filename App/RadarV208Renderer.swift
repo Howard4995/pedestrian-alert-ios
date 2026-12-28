@@ -334,7 +334,6 @@ extension RadarV208 {
             }
             if ring != nil {
                 fillCorridor(context: context, cam: cam, coverM: coverM)
-                drawGrid(context: context, cam: cam, coverM: coverM)
             }
             drawRings(context: context, cam: cam, coverM: ring == nil ? 0 : coverM)
             if ring != nil {
@@ -397,21 +396,7 @@ extension RadarV208 {
                  Color(hex: 0x9CC4E8, alpha: 0.55))
     }
 
-    private static func drawGrid(context: GraphicsContext,
-                                 cam: Camera, coverM: Double) {
-        var bd = 0.0
-        while bd < coverM {
-            if Int((bd * 2).rounded()) % 2 != 0 {
-                fillQuad(context, cam,
-                         [-2.5, 0.028, -bd], [2.5, 0.028, -bd],
-                         [2.5, 0.028, -min(coverM, bd + 0.5)],
-                         [-2.5, 0.028, -min(coverM, bd + 0.5)],
-                         Color(hex: 0x8E8E93, alpha: 0.28))
-            }
-            bd += 0.5
-        }
-        // v2.28 Howard：取消白色網格線（上下）
-    }
+    // v2.30 Howard：灰色條紋取消（前方）
 
     private static func drawRings(context: GraphicsContext,
                                   cam: Camera, coverM: Double) {
@@ -458,18 +443,7 @@ extension RadarV208 {
                  [corridorHalf, 0.025, rearPlaneM],
                  [-corridorHalf, 0.025, rearPlaneM],
                  Color(hex: 0x9CC4E8, alpha: 0.55))
-        var bd = 0.0
-        while bd < rearPlaneM {
-            if Int((bd * 2).rounded()) % 2 == 0 {
-                let e = min(rearPlaneM, bd + 0.5)
-                fillQuad(context, cam,
-                         [-2.5, 0.028, bd], [2.5, 0.028, bd],
-                         [2.5, 0.028, e], [-2.5, 0.028, e],
-                         Color(hex: 0x8E8E93, alpha: 0.28))
-            }
-            bd += 0.5
-        }
-        // v2.28 後方同樣無白色網格線
+        // v2.30 後方同樣無灰色條紋
     }
 
     private static func drawPerson(
