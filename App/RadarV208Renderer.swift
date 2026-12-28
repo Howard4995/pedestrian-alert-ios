@@ -480,7 +480,8 @@ extension RadarV208 {
         }
     }
 
-    /// v2.19 記憶幽靈（CGM1 v3 世界座標3D重建，前後10m）：灰藍實心圓點（與點陣同形狀），
+    /// v2.19 記憶幽靈（CGM1 v3 世界座標3D重建，前後10m）：實心圓點（與點陣同形狀），
+    /// v2.23 顏色與即時高斯點陣同一套高度色階（見 memoryColor），
     /// display-only，不判綠不告警。前方 fwd[0,10] 沿主雷達
     /// 透視；身後 fwd[-10,0) 主相機看不到（eye 在原點後
     /// 3.2m），改畫原點下方死區正射條帶（x[-10,10] 全寬、
@@ -498,7 +499,8 @@ extension RadarV208 {
             ? snapshot.memoryCellM : 0.1
         let omni = snapshot.memoryVersion >= 2
         let bytes = [UInt8](grid)
-        var cells: [(lat: Double, fwd: Double, h: Double)] = []
+        var cells: [(lat: Double, fwd: Double, h: Double,
+                     code: Int)] = []
         for r in 0..<gh {
             let fwd = omni
                 ? Double(gh) * cell / 2 - (Double(r) + 0.5) * cell
@@ -508,26 +510,38 @@ extension RadarV208 {
                     + (Double(c) + 0.5) * cell
                 if hypot(lat, fwd) < 0.15 { continue }
                 var h = 0.06
+                var code = 0
                 if let hg = snapshot.memoryHeightGrid,
                    hg.count == gw * gh {
-                    let code = hg[r * gw + c]
+                    code = Int(hg[r * gw + c])
                     if code > 0 {
                         h = code == 255 ? 5.1
                             : Double(code) * 0.02
                     }
                 }
-                cells.append((lat, fwd, h))
+                cells.append((lat, fwd, h, code))
             }
         }
-        // 近優先（不去雜訊，只限繪製量）；單一 Path 一次描邊。
+        // 近優先（不去雜訊，只限繪製量）；依即時高斯同色
+        // 分桶，一桶一 Path 描邊/填色。
         cells.sort { hypot($0.lat, $0.fwd) < hypot($1.lat, $1.fwd) }
-        var path = Path()
-        var dots = Path()
+        var segments: [(CGPoint, CGPoint, Int)] = []
+        var dotList: [(CGPoint, CGFloat, Int)] = []
+        var colors: [Int: Color] = [:]
         var behind = false
         let originPt = cam.project(0, 0.06, 0)
         for cellPt in cells.prefix(1500) {
             let pt: CGPoint?
             let s: CGFloat
+            // 與即時高斯同色：高度色階 + 距離淡化（柱線取
+            // 即時柱身子點 yl 平均，圓點取柱頂子點 yl）。
+            let dist = abs(cellPt.fwd)
+            let lineC = memoryColor(code: cellPt.code,
+                                    dist: dist, top: false)
+            let dotC = memoryColor(code: cellPt.code,
+                                   dist: dist, top: true)
+            colors[lineC.key] = lineC.color
+            colors[dotC.key] = dotC.color
             if cellPt.fwd >= 0 {
                 // 3D重建柱：地面到世界高度 h 的柱頂圓點
                 pt = cam.project(cellPt.lat, cellPt.h, -cellPt.fwd)
@@ -535,8 +549,7 @@ extension RadarV208 {
                    let base = cam.project(cellPt.lat, 0.02,
                                           -cellPt.fwd),
                    let top = pt {
-                    path.move(to: base)
-                    path.addLine(to: top)
+                    segments.append((base, top, lineC.key))
                 }
                 s = 5
             } else {
@@ -552,8 +565,9 @@ extension RadarV208 {
                 let pxPerM = (bottom - top) / 10
                 let topY = y - cellPt.h * pxPerM
                 if cellPt.h > 0.12 {
-                    path.move(to: CGPoint(x: x, y: y))
-                    path.addLine(to: CGPoint(x: x, y: topY))
+                    segments.append((CGPoint(x: x, y: y),
+                                     CGPoint(x: x, y: topY),
+                                     lineC.key))
                 }
                 pt = CGPoint(x: x, y: topY)
                 s = 3.5
@@ -561,16 +575,32 @@ extension RadarV208 {
             guard let pt, pt.x > -10, pt.x < cam.width + 10,
                   pt.y > -10, pt.y < cam.height + 10
             else { continue }
-            // 與即時點陣同形狀：實心圓點
-            dots.addEllipse(in: CGRect(x: pt.x - s / 2,
-                                       y: pt.y - s / 2,
-                                       width: s, height: s))
+            // 與即時點陣同形狀同顏色：實心圓點
+            dotList.append((pt, s, dotC.key))
         }
-        context.stroke(path,
-            with: .color(Color(hex: 0x93C5FD, alpha: 0.75)),
-            lineWidth: 1.2)
-        context.fill(dots,
-            with: .color(Color(hex: 0x93C5FD, alpha: 0.75)))
+        var linePaths: [Int: Path] = [:]
+        for (a, b, key) in segments {
+            var p = linePaths[key] ?? Path()
+            p.move(to: a)
+            p.addLine(to: b)
+            linePaths[key] = p
+        }
+        for (key, p) in linePaths {
+            guard let color = colors[key] else { continue }
+            context.stroke(p, with: .color(color), lineWidth: 1.2)
+        }
+        var dotPaths: [Int: Path] = [:]
+        for (pt, s, key) in dotList {
+            var p = dotPaths[key] ?? Path()
+            p.addEllipse(in: CGRect(x: pt.x - s / 2,
+                                    y: pt.y - s / 2,
+                                    width: s, height: s))
+            dotPaths[key] = p
+        }
+        for (key, p) in dotPaths {
+            guard let color = colors[key] else { continue }
+            context.fill(p, with: .color(color))
+        }
         if omni, behind, let o = originPt {
             let label = Text("後方記憶 0 → -10m")
                 .font(.walking(11, weight: .semibold))
@@ -578,6 +608,66 @@ extension RadarV208 {
             context.draw(label,
                 at: CGPoint(x: cam.width / 2, y: o.y + 10))
         }
+    }
+
+    /// v2.23 記憶顏色 = 即時高斯點陣同式：與
+    /// `RadarCloudMetalView.buildHeightLUT()`/`buildPoints`
+    /// 相同高度色階（青→綠→黃→橙→紫）、未知高度去飽和、
+    /// 距離淡化 fade/aFade 與 alpha（已知 0.78、未知 0.34）。
+    /// key 為量化 RGBA，供分桶合併 Path。
+    private static func memoryColor(code: Int, dist: Double,
+                                    top: Bool)
+        -> (key: Int, color: Color) {
+        let ramp: [(Double, Double, Double, Double)] = [
+            (0, 0.18, 0.62, 0.56), (0.5, 0.34, 0.72, 0.29),
+            (1.0, 0.89, 0.79, 0.23), (1.7, 0.88, 0.47, 0.25),
+            (2.5, 0.78, 0.29, 0.78)
+        ]
+        let known = code > 0
+        let hgt = known ? (code >= 255 ? 5.1
+                           : Double(code) * 0.02) : 0.3
+        var cr = 0.78, cg = 0.29, cb = 0.78
+        for k in 1..<ramp.count {
+            if hgt <= ramp[k].0 || k == ramp.count - 1 {
+                let a = ramp[k - 1], b = ramp[k]
+                let t = max(0, min(1, (hgt - a.0) / (b.0 - a.0)))
+                cr = a.1 + (b.1 - a.1) * t
+                cg = a.2 + (b.2 - a.2) * t
+                cb = a.3 + (b.3 - a.3) * t
+                break
+            }
+        }
+        if !known {
+            let grey = (cr + cg + cb) / 3
+            cr = cr * 0.45 + grey * 0.55
+            cg = cg * 0.45 + grey * 0.55
+            cb = cb * 0.45 + grey * 0.55
+        }
+        // yl 與即時 LUT 子點同式：y 自 0.09、步距
+        // max(0.26, hgt/9)、至多 12 點；top=柱頂子點，
+        // 否則柱身平均。無子點（code 1-3）記憶仍畫點，
+        // yl 取 1/0.91。
+        var ylTop = 1.0, ylSum = 0.0, ylN = 0
+        var yy = 0.09
+        let step = max(0.26, hgt / 9)
+        while yy <= hgt + 0.01 && ylN < 12 {
+            ylTop = 0.82 + 0.18 * min(1, yy / hgt)
+            ylSum += ylTop
+            ylN += 1
+            yy += step
+        }
+        let yl = ylN > 0 ? (top ? ylTop : ylSum / Double(ylN))
+            : (top ? 1 : 0.91)
+        let fade = max(0.5, min(1, 1.18 - dist / 13))
+        let aFade = max(0.5, min(1, 1.15 - dist / 14))
+        let r = cr * fade * yl
+        let g = cg * fade * yl
+        let b = cb * fade * yl
+        let alpha = (known ? 0.78 : 0.34) * aFade
+        let key = (Int(r * 31) << 15) | (Int(g * 31) << 10)
+            | (Int(b * 31) << 5) | Int(alpha * 31)
+        return (key, Color(red: r, green: g, blue: b,
+                           opacity: alpha))
     }
 
     private static func drawEgo(context: GraphicsContext, cam: Camera) {
