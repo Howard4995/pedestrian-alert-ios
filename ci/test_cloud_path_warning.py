@@ -14,15 +14,16 @@ BAND_HALF = 0.3  # GroundGeometry.corridorHalfWidthM (0.6/2)
 
 
 def path_dist(cells):
-    """cells: [(x, y)] occupied cluster cells. Mirror Swift:
-    band cells |x|<=0.3, >=2 required, robust near edge."""
+    """cells: [(x, y)] erosion-core cluster cells (same source
+    as robustY). Mirror Swift: band core cells |x|<=0.3, >=2
+    required, robust near edge window, no raw-cell fallback."""
     band_ys = sorted(y for x, y in cells if abs(x) <= BAND_HALF)
     if len(band_ys) < 2:
         return None
     for y in band_ys:
         if sum(1 for v in band_ys if y <= v <= y + 0.15) >= 2:
             return y
-    return band_ys[0]
+    return None  # sparse diagonal: no robust window, non-blocking
 
 
 def cloud_level(dist, pd):
@@ -136,8 +137,11 @@ class TestCloudPathWarning(unittest.TestCase):
         # cell centre exactly 0.30 in band; 0.35 out
         self.assertIsNotNone(path_dist([(0.30, 2.0), (0.30, 2.05)]))
         self.assertIsNone(path_dist([(0.35, 2.0), (0.35, 2.05)]))
-        # single band cell = splat noise, non-blocking
+        # single band core cell = splat noise, non-blocking
         self.assertIsNone(path_dist([(0.0, 2.0), (0.8, 2.0)]))
+        # two band core cells spread >0.15m: no robust
+        # window, no fallback to nearest raw edge
+        self.assertIsNone(path_dist([(0.0, 2.0), (0.0, 2.4)]))
 
     def test_source_rules(self):
         engine = (ROOT / "Sources/WarningEngine.swift").read_text()
@@ -153,6 +157,13 @@ class TestCloudPathWarning(unittest.TestCase):
         self.assertIn("cloudRevalidated.removeAll", engine)
         self.assertIn("!$0.isNonBlockingCloud", engine)
         self.assertIn("function isNonBlockingCloud(o)", bridge)
+        # person distance never overwritten by cloud merge;
+        # merged contribution tagged for publish withdrawal
+        self.assertNotIn("final[pi].dist = warnDist", engine)
+        self.assertIn("mergedCloudOriginalLevel", engine)
+        # pathDist from erosion core, no fallback
+        self.assertIn("let bandYs = core", cloud)
+        self.assertNotIn("?? bandYs.first", cloud)
         # no widening left in cloud warning path
         self.assertNotIn("corridorHalfWidthM + 0.05", engine)
         self.assertNotIn("a.lat - a.halfWidth <= 0.35", cloud)

@@ -103,6 +103,13 @@ struct Obstacle: Identifiable, Equatable { // v1.74 publish 去重比對
     var isCloud: Bool = false
     /// 非阻擋雲端障礙（側邊雲端）：顯示 only。
     var isNonBlockingCloud: Bool { isCloud && !inCorridor }
+    /// v2.38 雲端合併標記（只在阻擋雲端合併進走廊
+    /// 行人時設定）：合併前行人原等級/tooClose。
+    /// publish 重驗雲端幀齡過期/斷線時據此撤回雲端
+    /// 貢獻、還原行人本地真相（行人距離永不被雲端
+    /// 覆寫，人不用改）。nil = 無雲端合併。
+    var mergedCloudOriginalLevel: WarningLevel? = nil
+    var mergedCloudOriginalTooClose: Bool = false
 }
 
 /// 深度圖擷取當下的姿態/幾何設定（第3輪整合）：深度圖可被
@@ -7598,27 +7605,33 @@ final class WarningEngine: ObservableObject {
                 let cloudTooClose = blocking && warnDist < 0.8
                     && !co.lowOnly && !staleCloud
                 // v2.38 行人合併只在雲端阻擋藍帶且行人
-                // 本就在走廊內時：等級轉移、距離取 min
-                // （行人/藍帶近者為單一真相）。側邊雲端
-                // 或側邊行人永不合併，行人邏輯不改。
+                // 本就在走廊內時：只轉移等級/tooClose，
+                // 行人 dist/distText/distRangeText 永不被
+                // 雲端覆寫（人不用改，本地距離為真相）。
+                // 合併前原值標記在行人身上，publish 重驗
+                // 雲端過期時可撤回雲端貢獻。側邊雲端或
+                // 側邊行人永不合併。
                 if blocking, let pi = final.firstIndex(where: {
                     $0.superClass == .person && $0.inCorridor
                     && abs(($0.lat ?? 99) - co.lat)
                         <= ($0.halfWidth + co.halfWidth)
                     && abs(($0.dist ?? 99) - warnDist) <= 0.7 }) {
-                    if level > final[pi].level {
-                        final[pi].level = level
-                    }
-                    if cloudTooClose { final[pi].tooClose = true }
-                    if warnDist < (final[pi].dist ?? .infinity) {
-                        final[pi].dist = warnDist
-                        final[pi].distText = Self.fmtDist(
-                            warnDist,
-                            tooClose: final[pi].tooClose)
-                        final[pi].distRangeText = Self.fmtRange(
-                            warnDist,
-                            tooClose: final[pi].tooClose,
-                            geo: geo, calibrated: false)
+                    if level > final[pi].level
+                        || cloudTooClose {
+                        if final[pi]
+                            .mergedCloudOriginalLevel == nil {
+                            final[pi].mergedCloudOriginalLevel
+                                = final[pi].level
+                            final[pi]
+                                .mergedCloudOriginalTooClose
+                                = final[pi].tooClose
+                        }
+                        if level > final[pi].level {
+                            final[pi].level = level
+                        }
+                        if cloudTooClose {
+                            final[pi].tooClose = true
+                        }
                     }
                     continue
                 }
@@ -8218,17 +8231,43 @@ final class WarningEngine: ObservableObject {
         // 仍 active 但幀齡 >600ms 者 danger 壓 caution
         // （與注入時 staleCloud 同口徑，不升 danger）。
         var cloudRevalidated = newObstacles
-        if cloudRevalidated.contains(where: { $0.isCloud }) {
+        if cloudRevalidated.contains(where: {
+            $0.isCloud || $0.mergedCloudOriginalLevel != nil
+        }) {
             let cloudNow = CloudGaussianClient.shared
                 .warningStatus()
             if !cloudNow.active {
                 cloudRevalidated.removeAll { $0.isCloud }
+                // 合併進人人的雲端貢獻一併撤回，還原
+                // 合併前本地等級/tooClose（距離未曾被
+                // 雲端覆寫，無需還原）。
+                for i in cloudRevalidated.indices {
+                    if let orig = cloudRevalidated[i]
+                        .mergedCloudOriginalLevel {
+                        cloudRevalidated[i].level = orig
+                        cloudRevalidated[i].tooClose =
+                            cloudRevalidated[i]
+                                .mergedCloudOriginalTooClose
+                        cloudRevalidated[i]
+                            .mergedCloudOriginalLevel = nil
+                    }
+                }
             } else if (cloudNow.ageMs ?? 0) > 600 {
                 for i in cloudRevalidated.indices
-                where cloudRevalidated[i].isCloud
-                    && cloudRevalidated[i].level == .danger {
+                where cloudRevalidated[i].level == .danger
+                    && (cloudRevalidated[i].isCloud
+                        || (cloudRevalidated[i]
+                                .mergedCloudOriginalLevel
+                            != nil
+                            && cloudRevalidated[i]
+                                .mergedCloudOriginalLevel
+                                != .danger)) {
                     cloudRevalidated[i].level = .caution
-                    cloudRevalidated[i].tooClose = false
+                    if cloudRevalidated[i].isCloud
+                        || !cloudRevalidated[i]
+                            .mergedCloudOriginalTooClose {
+                        cloudRevalidated[i].tooClose = false
+                    }
                 }
             }
         }

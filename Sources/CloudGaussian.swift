@@ -680,13 +680,16 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             for y in coreYs where coreYs.filter({ $0 >= y && $0 <= y + 0.15 }).count >= 2 {
                 robustY = y; break
             }
-            // v2.38 pathDist：只取格中心在藍帶
-            // [-corridorHalfWidthM, +corridorHalfWidthM]
-            // 內的佔據格，穩健近緣同 robustY 口徑
-            // （[y,y+0.15] 帶內 ≥2 格的最小 y）；藍帶格
-            // <2 視為非阻擋（單格 splat 雜訊不警告）。
+            // v2.38 pathDist：只取侵蝕 core 格（與
+            // robustY 同源，抵銷 splat 3x3）中格中心
+            // 落在藍帶 [-corridorHalfWidthM,
+            // +corridorHalfWidthM] 內者，穩健近緣同
+            // robustY 口徑（[y,y+0.15] 帶內 ≥2 core 格
+            // 的最小 y）。藍帶 core 格 <2、或無此穩健
+            // 窗（稀疏斜入）視為非阻擋，不以原始格/
+            // 單格近緣繞過穩健判定警告。
             let bandHalf = GroundGeometry.corridorHalfWidthM
-            let bandYs = cells
+            let bandYs = core
                 .filter { abs(xOf($0.1)) <= bandHalf }
                 .map { yOf($0.0) }.sorted()
             var pathDist: Double? = nil
@@ -695,7 +698,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                     bandYs.filter {
                         $0 >= y && $0 <= y + 0.15
                     }.count >= 2
-                } ?? bandYs.first
+                }
             }
             heights.sort()
             let p90 = heights.isEmpty ? 0
@@ -1855,6 +1858,13 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         let recvNowMs = Int64(
             Date().timeIntervalSince1970 * 1000)
         guard captureMs <= recvNowMs + 250 else { return }
+        // v2.38 seq 重播早拒：舊 seq 不刷新 alive/ack
+        // （權威檢查在寫入 lock 內再做一次）。
+        lock.lock()
+        let seqReplay = lastWarnSeq.map {
+            resultSeq <= $0 } ?? false
+        lock.unlock()
+        guard !seqReplay else { return }
         guard gw > 0, gh > 0, gw <= 512, gh <= 512,
               gw * gh <= 262_144,
               data.count >= 50 + plen else { return }
