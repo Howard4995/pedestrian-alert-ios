@@ -66,6 +66,10 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         var memoryVersion = 1  // CGM1 v1 前方 / v2 全向 / v3 全向+高度3D
         var memoryHeightData: Data? = nil
         var vioStatus: String? = nil
+        /// config_ack 協商的 memory_v（4 = 伺服器會送
+        /// pose 補幀；舊伺服器回 3 或不回）。補幀實際
+        /// 以 pose 欄位是否到達為準，此欄供診斷對照。
+        var negotiatedMemoryVersion = 0
     }
 
     private let lock = NSLock()
@@ -756,25 +760,48 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         return (snap.gridSeq, live, snap.gridW, snap.gridH, snap.cellM)
     }
 
+    /// Metal 記憶層每幀識別欄 + 補幀變換（顯示 only）。
+    struct DisplayMemoryStamp {
+        var seq: Int64
+        var live: Bool
+        var w: Int
+        var h: Int
+        var cell: Double
+        var version: Int
+        /// fallback 陀螺儀補幀 RotY 角度（-積分轉角）。
+        var yawRotationRad: Double
+        /// 距上一包 CGM1 到達秒數（平移 dt／凍結用）。
+        var ageSec: Double
+        /// pose 主路徑變換：矩陣 = 相機MVP ×
+        /// RotY(poseRotationRad) × T(poseTransX,0,poseTransZ)。
+        /// nil = 無 pose／速度無效，走 fallback。
+        var poseRotationRad: Double?
+        var poseTransX: Double
+        var poseTransZ: Double
+    }
+
     /// Metal 記憶層每幀只讀識別欄；柵格只在 seq／過期變化時拷。
-    /// yawRotationRad 為補幀 RotY 角度（顯示 only）：封包後
-    /// 150ms 內隨陀螺儀積分更新，逾時凍結，過期／關閉回 0。
-    /// ageSec 為距上一包 CGM1 到達秒數，平移補幀 dt 用
-    /// （封頂／凍結在 MemoryYawCompensator.translationM）。
-    func displayMemoryStamp() -> (seq: Int64, live: Bool,
-                                  w: Int, h: Int,
-                                  cell: Double, version: Int,
-                                  yawRotationRad: Double,
-                                  ageSec: Double) {
+    /// 補幀變換在此以當下 age 算好（150ms 凍結在
+    /// compensator 內），過期／關閉回零變換。
+    func displayMemoryStamp() -> DisplayMemoryStamp {
         lock.lock(); defer { lock.unlock() }
         let now = ProcessInfo.processInfo.systemUptime
         let live = snap.memoryData != nil
             && snap.memoryW > 0 && snap.memoryH > 0
             && now - lastMemoryUptime <= 2.0 && memoryEnabled
-        return (snap.memorySeq, live, snap.memoryW, snap.memoryH,
-                snap.memoryCellM, snap.memoryVersion,
-                live ? memoryYaw.displayRotationRad : 0,
-                live ? max(0, now - lastMemoryUptime) : 0)
+        let age = live ? max(0, now - lastMemoryUptime) : 0
+        let poseT = live
+            ? memoryYaw.poseTransform(elapsedSec: age) : nil
+        return DisplayMemoryStamp(
+            seq: snap.memorySeq, live: live,
+            w: snap.memoryW, h: snap.memoryH,
+            cell: snap.memoryCellM, version: snap.memoryVersion,
+            yawRotationRad: live
+                ? memoryYaw.displayRotationRad : 0,
+            ageSec: age,
+            poseRotationRad: poseT?.rotationRad,
+            poseTransX: poseT?.transX ?? 0,
+            poseTransZ: poseT?.transZ ?? 0)
     }
 
     func snapshot() -> Snapshot {
@@ -1162,7 +1189,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         setStatus("雲端連線中…", connected: false)
         t.resume()
         startPingWatchdog(t)
-        t.send(.string("{\"type\":\"hello\",\"uplink\":\"h264\",\"imu\":true,\"memory\":true,\"memory_v\":3}")) { _ in }
+        t.send(.string("{\"type\":\"hello\",\"uplink\":\"h264\",\"imu\":true,\"memory\":true,\"memory_v\":4}")) { _ in }
         receiveLoop(t)
     }
 
@@ -1555,14 +1582,28 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                                        "uplink": "h264",
                                        "imu": true,
                                        "memory": true,
-                                       "memory_v": 3]],
+                                       "memory_v": 4]],
                     sessionID: self.jupyterSessionID) {
                     t.send(.string(text)) { _ in }
                 }
             }
         case "result":
             if let first = buffers.first {
-                handleResult(first, from: t)
+                // memory_v 4：result dict 可帶 pose（該包
+                // CGM1 render ego pose），buffers[0]=CGM1。
+                // 舊伺服器無此欄位 -> nil，補幀走 fallback。
+                var pose: MemoryPose?
+                if let p = data["pose"] as? [String: Any],
+                   let x = (p["x"] as? NSNumber)?.doubleValue,
+                   let y = (p["y"] as? NSNumber)?.doubleValue,
+                   let yaw = (p["yaw_deg"] as? NSNumber)?
+                       .doubleValue,
+                   let tMs = (p["t_ms"] as? NSNumber)?
+                       .doubleValue {
+                    pose = MemoryPose(x: x, y: y,
+                                      yawDeg: yaw, tMs: tMs)
+                }
+                handleResult(first, from: t, pose: pose)
             }
         default:
             if let jsonData = try? JSONSerialization.data(
@@ -1662,6 +1703,12 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                 self.lastAckAt =
                     ProcessInfo.processInfo.systemUptime
             case "config_ack":
+                if let mv = (obj["memory_v"] as? NSNumber)?
+                    .intValue {
+                    self.lock.lock()
+                    self.snap.negotiatedMemoryVersion = mv
+                    self.lock.unlock()
+                }
                 if (obj["imu"] as? NSNumber)?.boolValue == true {
                     self.imuAccepted = true
                     self.startIMUIfNeeded()
@@ -1717,7 +1764,8 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     /// 下行 50B LE header + 柵格（zlib/raw；iOS 無 zstd，
     /// 伺服器須以 zlib 回傳，見部署說明）。
     private func handleResult(_ data: Data,
-                              from t: URLSessionWebSocketTask) {
+                              from t: URLSessionWebSocketTask,
+                              pose: MemoryPose? = nil) {
         let _perf = PerfSignpost.start("cloudDecode")
         defer { PerfSignpost.stop("cloudDecode", _perf) }
         // v1.74 舊連線柵格不污染新連線（先粗檢，寫入
@@ -1730,7 +1778,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         // 分流到 display-only 記憶層，不碰警告柵格。
         if data.count >= 4, data[0] == 0x43, data[1] == 0x47,
            data[2] == 0x4D, data[3] == 0x31 {
-            handleMemory(data, from: t); return
+            handleMemory(data, from: t, pose: pose); return
         }
         guard data.count >= 50,
               data[0] == 0x43, data[1] == 0x47,
@@ -1988,7 +2036,8 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     }
 
     private func handleMemory(_ data: Data,
-                              from t: URLSessionWebSocketTask) {
+                              from t: URLSessionWebSocketTask,
+                              pose: MemoryPose? = nil) {
         guard memoryEnabled, data.count >= 50 else { return }
         let flags = data[5]
         func u16(_ o: Int) -> Int {
@@ -2033,7 +2082,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         snap.memoryHeightData = rawHeight
         // 補幀基準：新封包到達歸零校正，之後 150ms 內
         // 陀螺儀積分轉角補顯示（只動顯示層）。
-        memoryYaw.notePacketArrival(at: now)
+        memoryYaw.notePacketArrival(at: now, pose: pose)
         snap.memoryW = gw; snap.memoryH = gh
         snap.memoryVersion = Int(data[4])
         snap.memoryCellM = (cellM.isFinite && cellM >= 0.01

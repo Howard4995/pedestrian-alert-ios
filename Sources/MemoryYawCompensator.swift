@@ -27,6 +27,18 @@ import Foundation
 /// 保護：新封包到達歸零校正；封包後超過
 /// `maxExtrapolateSec`（150ms）停止積分、凍結角度，
 /// 不無限外推；記憶過期／VIO lost 由呼叫端 reset()。
+/// 伺服器 CGM1 render 實際使用的 ego pose（memory_v 4，
+/// PROTOCOL_V3 §13）：x/y 世界座標公尺（與 voxel 同系），
+/// yawDeg 右轉正（0 朝世界 +Y、+90 朝 +X，
+/// yaw = atan2(fwd_x, fwd_y)），tMs pose 時間（只用
+/// 相鄰兩包差值算速度，不依賴絕對時鐘同步）。
+struct MemoryPose {
+    var x: Double
+    var y: Double
+    var yawDeg: Double
+    var tMs: Double
+}
+
 struct MemoryYawCompensator {
     /// 封包後最多外推 150ms（10Hz 間隔 100ms，留抖動
     /// 餘裕；逾時凍結等下一包，不假裝還在轉）。
@@ -43,14 +55,30 @@ struct MemoryYawCompensator {
     private var packetArrivalUptime: Double?
     /// 上一筆陀螺儀樣本時刻（host clock，與 uptime 同域）。
     private var lastGyroUptime: Double?
+    /// 最近兩包伺服器 pose（補幀主路徑）：速度向量與
+    /// 角速度由兩包差值算，含側移。nil = 無 pose，
+    /// 退回陀螺儀轉向 + 計步器平移 fallback。
+    private var prevPose: MemoryPose?
+    private var lastPose: MemoryPose?
 
     /// 顯示層 RotY 角度 = -integralRad（見檔頭推導）。
     var displayRotationRad: Double { -integralRad }
 
     /// 新 CGM1 到達：基準歸零，之後的陀螺儀樣本才積分。
-    mutating func notePacketArrival(at uptime: Double) {
+    /// pose 為該包 render pose（舊伺服器 nil）：保存最近
+    /// 兩包供速度外推；pose 中斷即清，不拿舊 pose 外推。
+    mutating func notePacketArrival(at uptime: Double,
+                                    pose: MemoryPose? = nil) {
         integralRad = 0
         packetArrivalUptime = uptime
+        if let pose, pose.x.isFinite, pose.y.isFinite,
+           pose.yawDeg.isFinite, pose.tMs.isFinite {
+            prevPose = lastPose
+            lastPose = pose
+        } else {
+            prevPose = nil
+            lastPose = nil
+        }
         // 保留 lastGyroUptime：跨封包的那段區間在
         // integrate 內以 arrival 為起點裁切，不漏算
         // 封包後到下一筆樣本之間的轉角。
@@ -61,6 +89,70 @@ struct MemoryYawCompensator {
         integralRad = 0
         packetArrivalUptime = nil
         lastGyroUptime = nil
+        prevPose = nil
+        lastPose = nil
+    }
+
+    /// 兩包 pose 差值 -> ego 速度（lat/fwd，含側移）與
+    /// 角速度（rad/s，右轉正）。世界系：fwd 軸 =
+    /// (sin yaw, cos yaw)，right 軸 = (cos yaw, -sin yaw)
+    /// （yaw 右轉正、0 朝 +Y）；速度向量投影到 lastPose
+    /// 的 ego 軸。dt 不合理（≤20ms 或 >500ms）／速度
+    /// >3m/s／角速度 >3.5rad/s 視為 pose 跳變回 nil，
+    /// 呼叫端退回 fallback，不外推假運動。
+    static func poseVelocity(prev: MemoryPose, last: MemoryPose)
+        -> (vLat: Double, vFwd: Double,
+            omegaRadPerSec: Double)? {
+        let dt = (last.tMs - prev.tMs) / 1000
+        guard dt > 0.02, dt <= 0.5 else { return nil }
+        let vx = (last.x - prev.x) / dt
+        let vy = (last.y - prev.y) / dt
+        guard vx.isFinite, vy.isFinite,
+              hypot(vx, vy) <= 3.0 else { return nil }
+        var dyaw = last.yawDeg - prev.yawDeg
+        while dyaw > 180 { dyaw -= 360 }
+        while dyaw < -180 { dyaw += 360 }
+        let omega = dyaw * .pi / 180 / dt
+        guard omega.isFinite, abs(omega) <= 3.5 else {
+            return nil
+        }
+        let yaw = last.yawDeg * .pi / 180
+        let vLat = vx * cos(yaw) - vy * sin(yaw)
+        let vFwd = vx * sin(yaw) + vy * cos(yaw)
+        return (vLat, vFwd, omega)
+    }
+
+    /// pose 外推變換（elapsed 自封包到達起算，150ms
+    /// 凍結）：回傳 RotY 角度與平移（存法座標），顯示
+    /// 矩陣 = 相機MVP × RotY(rotationRad) ×
+    /// T(transX, 0, transZ)。
+    /// 推導：使用者位移 disp=(vLat·e, vFwd·e)（lat/fwd），
+    /// 轉角 Δ=omega·e（右轉正）；固定牆新 ego 座標
+    /// p' = R(-Δ)(p - disp)。存法 (x=lat, z=-fwd) 下
+    /// R(-Δ) 對應 RotY(+Δ)（見檔頭），disp 存法 =
+    /// (vLat·e, -vFwd·e)，故先平移 (-vLat·e, +vFwd·e)
+    /// 再 RotY(Δ)。前進 vFwd>0：transZ>0 牆往身後；
+    /// 右轉 Δ>0：前方牆左移；左移 vLat<0：transX>0
+    /// 牆右移。平移量封頂 maxTranslationM。
+    /// 無有效 pose 速度回 nil（fallback）。
+    func poseTransform(elapsedSec: Double)
+        -> (rotationRad: Double, transX: Double,
+            transZ: Double)? {
+        guard let prevPose, let lastPose,
+              elapsedSec.isFinite,
+              let v = Self.poseVelocity(prev: prevPose,
+                                        last: lastPose)
+        else { return nil }
+        let e = min(max(elapsedSec, 0), Self.maxExtrapolateSec)
+        var transX = -v.vLat * e
+        var transZ = v.vFwd * e
+        let mag = hypot(transX, transZ)
+        if mag > Self.maxTranslationM {
+            let k = Self.maxTranslationM / mag
+            transX *= k
+            transZ *= k
+        }
+        return (v.omegaRadPerSec * e, transX, transZ)
     }
 
     /// 吃一筆陀螺儀樣本積分。gyro 為裝置系 rad/s，

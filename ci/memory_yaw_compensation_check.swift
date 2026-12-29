@@ -126,8 +126,90 @@ struct MemoryYawCompensationCheck {
             speedMps: 1, elapsedSec: 10) - 0.15) < 1e-9,
                "translation dt frozen at 150ms")
 
+        // --- 伺服器 pose 主路徑（memory_v 4）---
+        // 變換套用：p' = RotY(rot) * (p + T)，存法座標。
+        func applyPose(_ t: (rotationRad: Double,
+                             transX: Double, transZ: Double),
+                       x: Double, z: Double)
+            -> (x: Double, z: Double) {
+            MemoryYawCompensator.rotateXZ(
+                x: x + t.transX, z: z + t.transZ,
+                angleRad: t.rotationRad)
+        }
+        // 前進：yaw 0 朝 +Y，100ms 前進 0.14m（1.4m/s），
+        // 再外推 100ms：牆 fwd 5 -> 4.86（往身後）。
+        var poseFwd = MemoryYawCompensator()
+        poseFwd.notePacketArrival(at: 60.0, pose: MemoryPose(
+            x: 0, y: 0, yawDeg: 0, tMs: 1000))
+        poseFwd.notePacketArrival(at: 60.1, pose: MemoryPose(
+            x: 0, y: 0.14, yawDeg: 0, tMs: 1100))
+        guard let tf = poseFwd.poseTransform(elapsedSec: 0.1)
+        else { fail("pose forward transform nil") }
+        let wallF = applyPose(tf, x: 0, z: -5)
+        expect(abs(wallF.x) < 1e-9 && abs(-wallF.z - 4.86) < 1e-9,
+               "pose forward: wall fwd 4.86, got \(wallF)")
+        // 右轉：yaw 0 -> +5deg/100ms，外推 100ms 再轉
+        // 5deg，前方牆左移（lat 負）。
+        var poseTurn = MemoryYawCompensator()
+        poseTurn.notePacketArrival(at: 61.0, pose: MemoryPose(
+            x: 0, y: 0, yawDeg: 0, tMs: 2000))
+        poseTurn.notePacketArrival(at: 61.1, pose: MemoryPose(
+            x: 0, y: 0, yawDeg: 5, tMs: 2100))
+        guard let tt = poseTurn.poseTransform(elapsedSec: 0.1)
+        else { fail("pose turn transform nil") }
+        let wallT = applyPose(tt, x: 0, z: -5)
+        expect(wallT.x < -0.43 && wallT.x > -0.44,
+               "pose right turn: wall left lat~-0.436, got \(wallT.x)")
+        // 左移：使用者往世界 -X 移（yaw0 時 ego 左），
+        // 牆相對右移 lat +0.1。
+        var poseStrafe = MemoryYawCompensator()
+        poseStrafe.notePacketArrival(at: 62.0, pose: MemoryPose(
+            x: 0, y: 0, yawDeg: 0, tMs: 3000))
+        poseStrafe.notePacketArrival(at: 62.1, pose: MemoryPose(
+            x: -0.1, y: 0, yawDeg: 0, tMs: 3100))
+        guard let ts = poseStrafe.poseTransform(elapsedSec: 0.1)
+        else { fail("pose strafe transform nil") }
+        let wallS = applyPose(ts, x: 0, z: -5)
+        expect(abs(wallS.x - 0.1) < 1e-9,
+               "pose left strafe: wall right +0.1, got \(wallS.x)")
+        // yaw 跨 ±180：179 -> -179 是右轉 +2deg。
+        let wrap = MemoryYawCompensator.poseVelocity(
+            prev: MemoryPose(x: 0, y: 0, yawDeg: 179, tMs: 0),
+            last: MemoryPose(x: 0, y: 0, yawDeg: -179, tMs: 100))
+        expect(wrap != nil && wrap!.omegaRadPerSec > 0,
+               "yaw wrap must be right turn positive")
+        // pose 跳變（10m/100ms）與 dt 異常回 nil 走 fallback。
+        expect(MemoryYawCompensator.poseVelocity(
+            prev: MemoryPose(x: 0, y: 0, yawDeg: 0, tMs: 0),
+            last: MemoryPose(x: 10, y: 0, yawDeg: 0, tMs: 100))
+            == nil, "pose jump rejected")
+        expect(MemoryYawCompensator.poseVelocity(
+            prev: MemoryPose(x: 0, y: 0, yawDeg: 0, tMs: 0),
+            last: MemoryPose(x: 0, y: 0.1, yawDeg: 0, tMs: 5000))
+            == nil, "pose dt too large rejected")
+        // 無 pose / 只有一包 pose：transform nil（fallback）。
+        var noPose = MemoryYawCompensator()
+        noPose.notePacketArrival(at: 63.0)
+        expect(noPose.poseTransform(elapsedSec: 0.1) == nil,
+               "no pose -> fallback")
+        var onePose = MemoryYawCompensator()
+        onePose.notePacketArrival(at: 63.0, pose: MemoryPose(
+            x: 0, y: 0, yawDeg: 0, tMs: 0))
+        expect(onePose.poseTransform(elapsedSec: 0.1) == nil,
+               "single pose -> fallback")
+        // 平移封頂：2.5m/s 外推 150ms = 0.375 -> 0.25。
+        var poseFast = MemoryYawCompensator()
+        poseFast.notePacketArrival(at: 64.0, pose: MemoryPose(
+            x: 0, y: 0, yawDeg: 0, tMs: 0))
+        poseFast.notePacketArrival(at: 64.1, pose: MemoryPose(
+            x: 0, y: 0.25, yawDeg: 0, tMs: 100))
+        let tFast = poseFast.poseTransform(elapsedSec: 0.15)
+        expect(tFast != nil && abs(tFast!.transZ - 0.25) < 1e-9,
+               "pose translation capped 0.25m")
+
         print("Memory yaw compensation OK "
             + "(right turn -> wall left, freeze 150ms, "
-            + "forward -> wall recedes, cap 0.25m)")
+            + "forward -> wall recedes, cap 0.25m, "
+            + "pose fwd/turn/strafe signs)")
     }
 }
