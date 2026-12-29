@@ -1712,6 +1712,11 @@ final class WarningEngine: ObservableObject {
     nonisolated(unsafe) private var motionRollDeg: Double = 0
     nonisolated(unsafe) private var cloudSpeedMps: Double?
     nonisolated(unsafe) private var cloudSpeedUptime: TimeInterval = -.infinity
+    /// 計步器單獨速度鏡像（motionLock 保護，v2.37 補幀
+    /// 平移 only）：由 speedFusion onEstimate 時同步
+    /// pedometerOnlySpeedMps，GPS 不進這條路徑。
+    nonisolated(unsafe) private var pedometerSpeedMps: Double?
+    nonisolated(unsafe) private var pedometerSpeedUptime: TimeInterval = -.infinity
     /// 陀螺儀專屬佇列（serial）：handler 只寫樣本環/lock
     /// 狀態，Published 更新節流後派回主執行緒。
     private let motionQueue: OperationQueue = {
@@ -1726,16 +1731,17 @@ final class WarningEngine: ObservableObject {
         motionLock.lock(); defer { motionLock.unlock() }
         return ProcessInfo.processInfo.systemUptime - lastMotionAtUptime
     }
-    /// 空間記憶平移補幀用融合步速（顯示 only，v2.37）：
-    /// 重用 speedFusion onEstimate 鏡像 cloudSpeedMps，
-    /// 新鮮度 ≤4 秒（與 displayWalkSpeed／雲端送幀同窗）。
-    /// 自動步速未開啟／未偵測／估計過期回 nil——不為補幀
-    /// 強制開啟 GPS／速度融合，維持使用者原設定。
-    nonisolated func freshMeasuredSpeedMps() -> Double? {
+    /// 空間記憶平移補幀用計步器單獨步速（顯示 only，
+    /// v2.37 Howard 修正）：GPS 慢速步行不準，禁止用
+    /// GPS 或混合 GPS 的融合速度補幀；只讀計步器鏡像
+    /// （currentPace／cadence×strideM），新鮮度 ≤2 秒。
+    /// 自動步速未開啟／未偵測／計步器過期回 nil——不為
+    /// 補幀強制開啟任何開關／權限，維持使用者原設定。
+    nonisolated func freshPedometerSpeedMps() -> Double? {
         motionLock.lock(); defer { motionLock.unlock() }
-        guard let speed = cloudSpeedMps, speed.isFinite,
+        guard let speed = pedometerSpeedMps, speed.isFinite,
               ProcessInfo.processInfo.systemUptime
-                - cloudSpeedUptime <= 4.0 else { return nil }
+                - pedometerSpeedUptime <= 2.0 else { return nil }
         return speed
     }
     private func setMotionGraceUptime() {
@@ -2142,6 +2148,13 @@ final class WarningEngine: ObservableObject {
             self.cloudSpeedMps = estimate?.speedMps
             self.cloudSpeedUptime =
                 estimate?.updatedUptime ?? -.infinity
+            // 補幀平移鏡像：計步器單獨速度（GPS 不進）。
+            // estimate nil（停止／未授權）一併清掉。
+            self.pedometerSpeedMps = estimate == nil
+                ? nil : self.speedFusion.pedometerOnlySpeedMps
+            self.pedometerSpeedUptime = estimate == nil
+                ? -.infinity
+                : self.speedFusion.pedometerOnlySpeedUptime
             self.motionLock.unlock()
             // 輕量刷新快照 walk，不走 saveSettings
             // （不可 bump generation/清 tracking）。
@@ -2719,6 +2732,8 @@ final class WarningEngine: ObservableObject {
         motionTiltDeg = .nan
         cloudSpeedMps = nil
         cloudSpeedUptime = -.infinity
+        pedometerSpeedMps = nil
+        pedometerSpeedUptime = -.infinity
         motionLock.unlock()
         tiltDeg = 0
         rollDeg = 0

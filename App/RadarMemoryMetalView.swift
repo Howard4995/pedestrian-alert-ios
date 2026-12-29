@@ -9,14 +9,15 @@ import simd
 /// v2.37 補幀：CGM1 10Hz 兩包間，uniform MVP =
 /// 相機MVP × 平移(z+speed×dt) × RotY(-陀螺儀積分轉角)，
 /// 整層幽靈繞原點旋轉並沿 fwd 往身後推，補到本層 30Hz
-/// 繪製率，不重建 buffer。速度取 SpeedFusion 融合步速
-/// （speedProvider 注入；不可用／過期平移量 0 只補轉向）。
+/// 繪製率，不重建 buffer。速度取計步器單獨步速（不用
+/// GPS／融合速度；speedProvider 注入，不可用／過期
+/// 平移量 0 只補轉向）。
 /// 柱線與圓點同吃
 /// 這顆 MVP（柱線存 3D 底／頂，shader 投影後沿螢幕垂直
 /// 方向偏移出 1.2pt 線寬），不脫節。顯示 only，不進警告。
 @MainActor
 struct RadarMemoryMetalView: UIViewRepresentable {
-    /// 融合步速來源（顯示 only）：新鮮可用才回值，
+    /// 計步器單獨步速來源（顯示 only）：新鮮可用才回值，
     /// 否則 nil（平移補幀量 0）。不強制開啟速度融合。
     var speedProvider: () -> Double? = { nil }
 

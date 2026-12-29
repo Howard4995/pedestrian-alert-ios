@@ -24,6 +24,14 @@ final class SpeedFusionProvider {
     var onEstimate: ((Estimate?) -> Void)?
     var onStatus: ((String) -> Void)?
 
+    /// 計步器單獨速度（顯示補幀 only，v2.37 Howard 修正：
+    /// GPS 慢速步行不準，補幀平移不用 GPS、不用混合
+    /// GPS 的融合 vHat）。currentPace 優先，否則
+    /// currentCadence × strideM。nil／過期由消費端判新鮮度
+    /// （>2s 不用）。不影響警告用融合速度邏輯與語意。
+    private(set) var pedometerOnlySpeedMps: Double?
+    private(set) var pedometerOnlySpeedUptime: TimeInterval = -1e9
+
     private let hub: LocationHub
     private let pedometer = CMPedometer()
     private var running = false
@@ -79,6 +87,8 @@ final class SpeedFusionProvider {
         running = true
         generation += 1
         vHat = nil
+        pedometerOnlySpeedMps = nil
+        pedometerOnlySpeedUptime = -1e9
         gpsRejectStreak = 0
         peakSpeed = 0
         lastStepCount = nil
@@ -108,6 +118,8 @@ final class SpeedFusionProvider {
         hub.stopConsumer(.speed)
         pedometer.stopUpdates()
         vHat = nil
+        pedometerOnlySpeedMps = nil
+        pedometerOnlySpeedUptime = -1e9
         peakSpeed = 0
         onEstimate?(nil)
         emitStatus()
@@ -154,6 +166,9 @@ final class SpeedFusionProvider {
             pedSpeed = cadence * strideM
         }
         guard let v = pedSpeed, v <= 6.0 else { return }
+        // 計步器單獨速度先暴露（補幀用），再進融合。
+        pedometerOnlySpeedMps = v
+        pedometerOnlySpeedUptime = now
         // 步態本身已平滑；上升快、下降慢（低估比高估危險）。
         let tau = (vHat.map { v > $0 } ?? true) ? 0.6 : 2.0
         fuse(measured: v, tau: tau, source: "pedometer",
