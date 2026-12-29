@@ -219,8 +219,13 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     private var imuBatch: [[Double]] = [] // queue 保護
     private var imuGyroBatch: [[Double]] = [] // queue 保護
     private var lastMemoryUptime: TimeInterval = 0 // lock 保護
-    /// 顯示用佔用投票（lock 保護）。警告不讀這份結果。
-    private var memoryVoter = MemoryOccupancyVoter()
+    /// 空間記憶顯示補幀（lock 保護，v2.37）：CGM1 10Hz
+    /// 兩包間以既有 100Hz 陀螺儀積分轉角，Metal 記憶層
+    /// 繞原點旋轉整層幽靈。只動顯示，不進警告／判綠。
+    private var memoryYaw = MemoryYawCompensator()
+    /// 世界向上在裝置系的單位向量（queue 保護）：由既有
+    /// 100Hz 原始加速度低通估計，供陀螺儀投影 ω·up。
+    private var memoryUpVector: (x: Double, y: Double, z: Double)?
     var memoryEnabled: Bool {
         get {
             UserDefaults.standard.object(
@@ -728,7 +733,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
            now - lastMemoryUptime > 2.0 || !memoryEnabled {
             memory = nil
             memoryHeight = nil
-            memoryVoter.reset()
+            memoryYaw.reset()
         }
         return DisplaySnapshot(
             gridData: grid, heightData: height,
@@ -752,16 +757,20 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     }
 
     /// Metal 記憶層每幀只讀識別欄；柵格只在 seq／過期變化時拷。
+    /// yawRotationRad 為補幀 RotY 角度（顯示 only）：封包後
+    /// 150ms 內隨陀螺儀積分更新，逾時凍結，過期／關閉回 0。
     func displayMemoryStamp() -> (seq: Int64, live: Bool,
                                   w: Int, h: Int,
-                                  cell: Double, version: Int) {
+                                  cell: Double, version: Int,
+                                  yawRotationRad: Double) {
         lock.lock(); defer { lock.unlock() }
         let now = ProcessInfo.processInfo.systemUptime
         let live = snap.memoryData != nil
             && snap.memoryW > 0 && snap.memoryH > 0
             && now - lastMemoryUptime <= 2.0 && memoryEnabled
         return (snap.memorySeq, live, snap.memoryW, snap.memoryH,
-                snap.memoryCellM, snap.memoryVersion)
+                snap.memoryCellM, snap.memoryVersion,
+                live ? memoryYaw.displayRotationRad : 0)
     }
 
     func snapshot() -> Snapshot {
@@ -791,7 +800,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
            now - lastMemoryUptime > 2.0 || !memoryEnabled {
             s.memoryData = nil // 記憶過期/關閉即撤，不凍結
             s.memoryHeightData = nil
-            memoryVoter.reset()
+            memoryYaw.reset()
         }
         if s.gridData != nil, now - lastGridUptime > 0.8 {
             s.gridData = nil           // stale 移除，不冒充新鮮
@@ -923,11 +932,11 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         lock.unlock()
     }
 
-    /// 呼叫端須已持有 lock。記憶畫面與投票狀態一起清掉。
+    /// 呼叫端須已持有 lock。記憶畫面與補幀狀態一起清掉。
     private func clearMemoryDisplayLocked() {
         snap.memoryData = nil
         snap.memoryHeightData = nil
-        memoryVoter.reset()
+        memoryYaw.reset()
     }
 
     /// 主動 teardown（queue 內）：改 URL/關閉/深連結。
@@ -1682,6 +1691,13 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             case "vio_status":
                 self.lock.lock()
                 self.snap.vioStatus = obj["state"] as? String
+                // VIO lost／failed／degraded：幽靈與補幀
+                // 一起清掉（協議：App 停顯示幽靈），不靠
+                // 2 秒過期慢慢撤；tracking／init 不清。
+                if let state = self.snap.vioStatus,
+                   ["lost", "failed", "degraded"].contains(state) {
+                    self.clearMemoryDisplayLocked()
+                }
                 self.lock.unlock()
             case "fallback":
                 self.invalidateVTSession()
@@ -1859,6 +1875,26 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                           g?.x ?? 0, g?.y ?? 0, g?.z ?? 0]
             self.queue.async {
                 guard self.imuRunning else { return }
+                // 補幀用 up 向量：原始加速度含重力（靜止
+                // 指向下），反號正規化後低通（α=0.15，
+                // 100Hz 約 65ms 時間常數），走路加速度
+                // 尖峰不直接污染 ω·up 投影。queue 保護。
+                if let up = MemoryYawCompensator.upVector(
+                    accelX: a.x, accelY: a.y, accelZ: a.z) {
+                    if let old = self.memoryUpVector {
+                        let bx = old.x * 0.85 + up.x * 0.15
+                        let by = old.y * 0.85 + up.y * 0.15
+                        let bz = old.z * 0.85 + up.z * 0.15
+                        let m = (bx * bx + by * by + bz * bz)
+                            .squareRoot()
+                        if m > 0.5 {
+                            self.memoryUpVector =
+                                (bx / m, by / m, bz / m)
+                        }
+                    } else {
+                        self.memoryUpVector = up
+                    }
+                }
                 // 停止偵測（無幀提交 >2s）即停送 IMU，
                 // 不無限上傳（隱私/耗電）。
                 guard ProcessInfo.processInfo.systemUptime
@@ -1878,6 +1914,18 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             let sample: [Double] = [data.timestamp, r.x, r.y, r.z]
             self.queue.async {
                 guard self.imuRunning else { return }
+                // 空間記憶補幀積分（顯示 only）：重用既有
+                // 100Hz 陀螺儀，不新開 motion manager。
+                // 時間戳 host clock 與 CGM1 到達 uptime
+                // 同域；150ms 凍結在 compensator 內裁切。
+                if let up = self.memoryUpVector {
+                    self.lock.lock()
+                    self.memoryYaw.integrate(
+                        gyroX: r.x, gyroY: r.y, gyroZ: r.z,
+                        upX: up.x, upY: up.y, upZ: up.z,
+                        at: data.timestamp)
+                    self.lock.unlock()
+                }
                 guard ProcessInfo.processInfo.systemUptime
                         - self.lastSubmitUptime < 2 else {
                     self.imuGyroBatch = []; return
@@ -1971,19 +2019,17 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             lock.unlock(); return
         }
         let now = ProcessInfo.processInfo.systemUptime
-        if lastMemoryUptime > 0, now - lastMemoryUptime > 2.0 {
-            memoryVoter.reset()
-        }
         let rawOcc = Data(raw.prefix(gw * gh))
         let rawHeight = raw.count == gw * gh * 2
             ? Data(raw.suffix(gw * gh)) : nil
-        // 顯示層投票：連續 2 包才亮、連續 2 包空白才滅。
-        // snap 只存投票後柵格，Metal／Canvas 都畫這份。
-        let voted = memoryVoter.apply(
-            occupancy: rawOcc, heightGrid: rawHeight,
-            width: gw, height: gh)
-        snap.memoryData = voted.occupancy
-        snap.memoryHeightData = voted.height
+        // v2.37 直接渲染（Howard：「我不要這個功能」
+        // 「直接渲染」）：原始柵格直存 snap，Metal／
+        // Canvas 畫這份，不做任何顯示穩定加工。
+        snap.memoryData = rawOcc
+        snap.memoryHeightData = rawHeight
+        // 補幀基準：新封包到達歸零校正，之後 150ms 內
+        // 陀螺儀積分轉角補顯示（只動顯示層）。
+        memoryYaw.notePacketArrival(at: now)
         snap.memoryW = gw; snap.memoryH = gh
         snap.memoryVersion = Int(data[4])
         snap.memoryCellM = (cellM.isFinite && cellM >= 0.01

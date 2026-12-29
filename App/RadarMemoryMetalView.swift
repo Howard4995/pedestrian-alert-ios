@@ -6,7 +6,11 @@ import simd
 
 /// 記憶幽靈改走 Metal：柱線 + 圓點，相機與 Canvas 同一套
 /// `RadarV208.makeCamera`。只在記憶 seq／尺寸變化時重建緩衝。
-/// 顯示 only，不進警告。
+/// v2.37 補幀：CGM1 10Hz 兩包間，uniform MVP =
+/// 相機MVP × RotY(-陀螺儀積分轉角)，繞原點旋轉整層幽靈
+/// 補到本層 30Hz 繪製率，不重建 buffer。柱線與圓點同吃
+/// 這顆 MVP（柱線存 3D 底／頂，shader 投影後沿螢幕垂直
+/// 方向偏移出 1.2pt 線寬），不脫節。顯示 only，不進警告。
 @MainActor
 struct RadarMemoryMetalView: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -118,7 +122,10 @@ struct RadarMemoryMetalView: UIViewRepresentable {
                       let command = queue.makeCommandBuffer()
                 else { return }
 
-                rebuildIfNeeded(device: view.device, view: view)
+                let stamp = CloudGaussianClient.shared
+                    .displayMemoryStamp()
+                rebuildIfNeeded(device: view.device, view: view,
+                                stamp: stamp)
                 pass.colorAttachments[0].loadAction = .clear
                 pass.colorAttachments[0].clearColor =
                     MTLClearColorMake(0, 0, 0, 0)
@@ -128,13 +135,26 @@ struct RadarMemoryMetalView: UIViewRepresentable {
                 let width = Double(view.bounds.width)
                 let height = Double(view.bounds.height)
                 let cam = RadarV208.makeCamera(width: width, height: height)
+                // 補幀：相機MVP × RotY(-積分轉角)。積分左轉
+                // 正、右轉負（MemoryYawCompensator 推導），
+                // stamp 已給 -積分；右轉時前方牆左移。
+                let mvp = Self.matrix(cam.mvp)
+                    * Self.rotationY(Float(stamp.yawRotationRad))
+                let scale = Float(view.contentScaleFactor)
                 var uniforms = MemoryUniforms(
-                    mvp: Self.matrix(cam.mvp),
-                    pointSize: Float(5 * view.contentScaleFactor))
+                    mvp: mvp,
+                    params: SIMD4(Float(5 * view.contentScaleFactor),
+                                  Float(view.drawableSize.width),
+                                  Float(view.drawableSize.height),
+                                  0.6 * scale))
 
                 if lineCount > 0, let lineBuffer {
                     encoder.setRenderPipelineState(linePipeline)
                     encoder.setVertexBuffer(lineBuffer, offset: 0, index: 0)
+                    encoder.setVertexBytes(
+                        &uniforms,
+                        length: MemoryLayout<MemoryUniforms>.stride,
+                        index: 1)
                     encoder.drawPrimitives(
                         type: .triangle, vertexStart: 0,
                         vertexCount: lineCount)
@@ -155,8 +175,12 @@ struct RadarMemoryMetalView: UIViewRepresentable {
                 command.commit()
             }
 
-            private func rebuildIfNeeded(device: MTLDevice?, view: MTKView) {
-                let stamp = CloudGaussianClient.shared.displayMemoryStamp()
+            private func rebuildIfNeeded(
+                device: MTLDevice?, view: MTKView,
+                stamp: (seq: Int64, live: Bool, w: Int, h: Int,
+                        cell: Double, version: Int,
+                        yawRotationRad: Double)
+            ) {
                 let width = Int(view.bounds.width.rounded())
                 let height = Int(view.bounds.height.rounded())
                 let key = "\(stamp.seq)-\(stamp.live)-\(stamp.w)-\(stamp.h)-\(stamp.cell)-\(stamp.version)-\(width)-\(height)"
@@ -201,11 +225,16 @@ struct RadarMemoryMetalView: UIViewRepresentable {
                        top.y > -cam.height, top.y < cam.height + 50,
                        abs(base.x - cam.width / 2) < cam.width,
                        base.y > -50, base.y < cam.height + 50 {
+                        // 柱線存 3D 底／頂（未補幀座標），
+                        // 與圓點同吃 uniform MVP；上方 2D
+                        // 投影只作近 eye 爆座標的取捨檢查，
+                        // 補幀轉角 ≤150ms 內量級不改取捨。
                         let line = RadarV208.memoryRGBA(
                             code: cell.code, dist: dist, top: false)
-                        Self.appendThickLine(
-                            base: base, top: top, color: line,
-                            width: 1.2, viewW: viewW, viewH: viewH,
+                        Self.appendColumnLine(
+                            lat: Float(cell.lat),
+                            baseH: 0.02, topH: Float(cell.h),
+                            z: Float(-cell.fwd), color: line,
                             into: &lines)
                     }
                 }
@@ -215,31 +244,27 @@ struct RadarMemoryMetalView: UIViewRepresentable {
                 lineBuffer = Self.makeLineBuffer(device: device, vertices: lines)
             }
 
-            private static func appendThickLine(
-                base: CGPoint, top: CGPoint, color: SIMD4<Float>,
-                width: Double, viewW: Double, viewH: Double,
+            /// 一柱六頂點（兩三角形）：每頂點帶 3D 底／頂
+            /// 兩端 + side（左右偏移標記 ±1）+ t（0=底、
+            /// 1=頂）。shader 以同一 MVP 投影兩端，沿螢幕
+            /// 垂直方向偏移出 1.2pt 線寬（uniform 半寬）。
+            private static func appendColumnLine(
+                lat: Float, baseH: Float, topH: Float, z: Float,
+                color: SIMD4<Float>,
                 into lines: inout [MemoryLineVertex]
             ) {
-                let dx = top.x - base.x
-                let dy = top.y - base.y
-                let len = hypot(dx, dy)
-                guard len > 0.2, viewW > 1, viewH > 1 else { return }
-                let nx = CGFloat(-dy / len * width / 2)
-                let ny = CGFloat(dx / len * width / 2)
-                func ndc(_ p: CGPoint) -> SIMD2<Float> {
-                    SIMD2(Float(p.x / viewW * 2 - 1),
-                          Float(1 - p.y / viewH * 2))
+                func vertex(side: Float, t: Float) -> MemoryLineVertex {
+                    MemoryLineVertex(
+                        baseSide: SIMD4(lat, baseH, z, side),
+                        topT: SIMD4(lat, topH, z, t),
+                        color: color)
                 }
-                let a = ndc(CGPoint(x: base.x + nx, y: base.y + ny))
-                let b = ndc(CGPoint(x: base.x - nx, y: base.y - ny))
-                let c = ndc(CGPoint(x: top.x + nx, y: top.y + ny))
-                let d = ndc(CGPoint(x: top.x - nx, y: top.y - ny))
-                lines.append(MemoryLineVertex(position: a, color: color))
-                lines.append(MemoryLineVertex(position: b, color: color))
-                lines.append(MemoryLineVertex(position: c, color: color))
-                lines.append(MemoryLineVertex(position: c, color: color))
-                lines.append(MemoryLineVertex(position: b, color: color))
-                lines.append(MemoryLineVertex(position: d, color: color))
+                lines.append(vertex(side: 1, t: 0))
+                lines.append(vertex(side: -1, t: 0))
+                lines.append(vertex(side: 1, t: 1))
+                lines.append(vertex(side: 1, t: 1))
+                lines.append(vertex(side: -1, t: 0))
+                lines.append(vertex(side: -1, t: 1))
             }
 
             private static func makeBuffer(
@@ -276,12 +301,27 @@ struct RadarMemoryMetalView: UIViewRepresentable {
                 ))
             }
 
+            /// RotY(θ)：x' = x·cosθ + z·sinθ，
+            /// z' = -x·sinθ + z·cosθ（column-major）。
+            private static func rotationY(_ theta: Float)
+                -> simd_float4x4 {
+                let c = cos(theta), s = sin(theta)
+                return simd_float4x4(columns: (
+                    SIMD4(c, 0, -s, 0),
+                    SIMD4(0, 1, 0, 0),
+                    SIMD4(s, 0, c, 0),
+                    SIMD4(0, 0, 0, 1)
+                ))
+            }
+
             private static let shaderSource = """
             #include <metal_stdlib>
             using namespace metal;
             struct MemoryUniforms {
                 float4x4 mvp;
-                float pointSize;
+                // x=pointSize(px) y/z=viewport(px)
+                // w=柱線半寬(px，1.2pt/2 * scale)
+                float4 params;
             };
             struct MemoryIn {
                 float3 position;
@@ -299,7 +339,7 @@ struct RadarMemoryMetalView: UIViewRepresentable {
                 MemoryOut out;
                 out.position = u.mvp * float4(verts[vid].position, 1.0);
                 out.color = verts[vid].color;
-                out.pointSize = u.pointSize;
+                out.pointSize = u.params.x;
                 return out;
             }
             fragment float4 memoryPointFragment(
@@ -310,17 +350,36 @@ struct RadarMemoryMetalView: UIViewRepresentable {
                 return in.color;
             }
             struct LineIn {
-                float2 position;
-                float2 pad;
+                float4 baseSide; // xyz=柱底3D, w=side(+-1)
+                float4 topT;     // xyz=柱頂3D, w=t(0底1頂)
                 float4 color;
             };
             vertex MemoryOut memoryLineVertex(
                 const device LineIn* verts [[buffer(0)]],
+                constant MemoryUniforms& u [[buffer(1)]],
                 uint vid [[vertex_id]]) {
+                LineIn v = verts[vid];
+                float4 clipBase = u.mvp * float4(v.baseSide.xyz, 1.0);
+                float4 clipTop = u.mvp * float4(v.topT.xyz, 1.0);
+                float4 clip = mix(clipBase, clipTop, v.topT.w);
                 MemoryOut out;
-                out.position = float4(verts[vid].position, 0.0, 1.0);
-                out.color = verts[vid].color;
+                out.color = v.color;
                 out.pointSize = 1.0;
+                float wBase = max(clipBase.w, 1e-4);
+                float wTop = max(clipTop.w, 1e-4);
+                float2 ndcBase = clipBase.xy / wBase;
+                float2 ndcTop = clipTop.xy / wTop;
+                // 螢幕空間（px）方向，垂直偏移半寬。
+                float2 dirPx = (ndcTop - ndcBase) * 0.5 * u.params.yz;
+                float len = length(dirPx);
+                float2 offsetNdc = float2(0.0);
+                if (len > 0.2) {
+                    float2 normalPx = float2(-dirPx.y, dirPx.x)
+                        / len * u.params.w * v.baseSide.w;
+                    offsetNdc = normalPx * 2.0 / u.params.yz;
+                }
+                float2 ndc = clip.xy / max(clip.w, 1e-4) + offsetNdc;
+                out.position = float4(ndc * clip.w, clip.z, clip.w);
                 return out;
             }
             fragment float4 memoryLineFragment(MemoryOut in [[stage_in]]) {
@@ -333,7 +392,9 @@ struct RadarMemoryMetalView: UIViewRepresentable {
 
 private struct MemoryUniforms {
     var mvp: simd_float4x4
-    var pointSize: Float
+    /// x=pointSize(px)、y/z=viewport(px)、
+    /// w=柱線半寬(px)。
+    var params: SIMD4<Float>
 }
 
 private struct MemoryVertex {
@@ -342,7 +403,9 @@ private struct MemoryVertex {
 }
 
 private struct MemoryLineVertex {
-    var position: SIMD2<Float>
-    var pad: SIMD2<Float> = .zero
+    /// xyz=柱底 3D（lat, 0.02, -fwd），w=side（±1）。
+    var baseSide: SIMD4<Float>
+    /// xyz=柱頂 3D（lat, h, -fwd），w=t（0=底、1=頂）。
+    var topT: SIMD4<Float>
     var color: SIMD4<Float>
 }
