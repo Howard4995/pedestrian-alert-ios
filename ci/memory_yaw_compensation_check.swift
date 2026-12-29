@@ -99,7 +99,35 @@ struct MemoryYawCompensationCheck {
             accelX: 0, accelY: -3, accelZ: 0) == nil,
                "implausible accel magnitude rejected")
 
+        // 平移補幀：1.4m/s × 100ms = 0.14m，前方 5m 牆
+        // z=-5 推到 -4.86（fwd 5 -> 4.86，往身後移）。
+        let push = MemoryYawCompensator.translationM(
+            speedMps: 1.4, elapsedSec: 0.1)
+        expect(abs(push - 0.14) < 1e-9,
+               "translation 0.14m, got \(push)")
+        expect(abs((-5 + push) - (-4.86)) < 1e-9,
+               "wall fwd must shrink to 4.86")
+        // 速度 0／nil／靜止門檻下不移。
+        expect(MemoryYawCompensator.translationM(
+            speedMps: 0, elapsedSec: 0.1) == 0,
+               "zero speed no translation")
+        expect(MemoryYawCompensator.translationM(
+            speedMps: nil, elapsedSec: 0.1) == 0,
+               "no speed estimate no translation")
+        expect(MemoryYawCompensator.translationM(
+            speedMps: 0.1, elapsedSec: 0.1) == 0,
+               "stationary speed no translation")
+        // 封頂：6m/s 尖峰 × 150ms = 0.9m -> 封頂 0.25m。
+        expect(MemoryYawCompensator.translationM(
+            speedMps: 6, elapsedSec: 0.15) == 0.25,
+               "translation capped at 0.25m")
+        // >150ms 凍結：dt 封頂 0.15，1m/s 只推 0.15m。
+        expect(abs(MemoryYawCompensator.translationM(
+            speedMps: 1, elapsedSec: 10) - 0.15) < 1e-9,
+               "translation dt frozen at 150ms")
+
         print("Memory yaw compensation OK "
-            + "(right turn -> wall left, freeze 150ms)")
+            + "(right turn -> wall left, freeze 150ms, "
+            + "forward -> wall recedes, cap 0.25m)")
     }
 }

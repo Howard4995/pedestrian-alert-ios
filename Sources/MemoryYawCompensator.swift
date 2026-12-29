@@ -3,7 +3,10 @@ import Foundation
 /// 空間記憶顯示補幀（v2.37，Howard 批准）：CGM1 只有
 /// 10Hz，兩包之間用本地 100Hz 陀螺儀積分轉角，把整層
 /// 幽靈繞原點旋轉補到顯示率（Metal 層 30Hz 繪製）。
-/// 只動顯示層，永不進警告／判綠；只補轉向，不補平移。
+/// 只動顯示層，永不進警告／判綠。v2.37 追加平移補幀
+/// （Howard 批准）：前進時整層幽靈沿 fwd 往身後推
+/// speed × dt，速度取既有 SpeedFusion 融合步速，假設
+/// 朝手機朝向直走（側移／倒退會偏，已向 Howard 說明）。
 ///
 /// 符號推導（座標：記憶點存 (lat, h, -fwd)，x 右、y 上、
 /// z 向後；相機 MVP 由 RadarV208.makeCamera 產生，螢幕
@@ -27,6 +30,9 @@ struct MemoryYawCompensator {
     /// 封包後最多外推 150ms（10Hz 間隔 100ms，留抖動
     /// 餘裕；逾時凍結等下一包，不假裝還在轉）。
     static let maxExtrapolateSec: Double = 0.15
+    /// 平移補幀封頂 0.25m：速度尖峰不把牆推飛。
+    /// 正常步速 1.4m/s × 150ms = 0.21m，封頂只擋尖峰。
+    static let maxTranslationM: Double = 0.25
 
     /// ∫(ω·up)dt（弧度，左轉正、右轉負）。lock 保護
     /// 由呼叫端（CloudGaussianClient.lock）負責。
@@ -88,6 +94,24 @@ struct MemoryYawCompensator {
             return nil
         }
         return (-accelX / mag, -accelY / mag, -accelZ / mag)
+    }
+
+    /// 平移補幀量（公尺，往身後推的距離）：
+    /// speed × min(dt, 150ms)，封頂 maxTranslationM。
+    /// 速度不可用（nil）／非有限／靜止（<0.2m/s，
+    /// SpeedFusion stationary 門檻同值）回 0，只補轉向。
+    /// 符號：前進時固定牆 fwd 減小，存法 z=-fwd 增大，
+    /// 所以顯示矩陣平移為 T(z + translationM)，矩陣順序
+    /// 相機MVP × 平移 × RotY(-積分)——平移以目前 ego
+    /// 朝向（手機朝向）表達，先轉向再沿目前前方往後推。
+    static func translationM(speedMps: Double?,
+                             elapsedSec: Double) -> Double {
+        guard let speedMps, speedMps.isFinite,
+              speedMps >= 0.2, elapsedSec.isFinite else {
+            return 0
+        }
+        let dt = min(max(elapsedSec, 0), maxExtrapolateSec)
+        return min(speedMps * dt, maxTranslationM)
     }
 
     /// RotY 作用在存法座標 (x=lat, z=-fwd)，供測試與

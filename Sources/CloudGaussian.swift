@@ -759,10 +759,13 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     /// Metal 記憶層每幀只讀識別欄；柵格只在 seq／過期變化時拷。
     /// yawRotationRad 為補幀 RotY 角度（顯示 only）：封包後
     /// 150ms 內隨陀螺儀積分更新，逾時凍結，過期／關閉回 0。
+    /// ageSec 為距上一包 CGM1 到達秒數，平移補幀 dt 用
+    /// （封頂／凍結在 MemoryYawCompensator.translationM）。
     func displayMemoryStamp() -> (seq: Int64, live: Bool,
                                   w: Int, h: Int,
                                   cell: Double, version: Int,
-                                  yawRotationRad: Double) {
+                                  yawRotationRad: Double,
+                                  ageSec: Double) {
         lock.lock(); defer { lock.unlock() }
         let now = ProcessInfo.processInfo.systemUptime
         let live = snap.memoryData != nil
@@ -770,7 +773,8 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             && now - lastMemoryUptime <= 2.0 && memoryEnabled
         return (snap.memorySeq, live, snap.memoryW, snap.memoryH,
                 snap.memoryCellM, snap.memoryVersion,
-                live ? memoryYaw.displayRotationRad : 0)
+                live ? memoryYaw.displayRotationRad : 0,
+                live ? max(0, now - lastMemoryUptime) : 0)
     }
 
     func snapshot() -> Snapshot {

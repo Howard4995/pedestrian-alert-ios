@@ -1726,6 +1726,18 @@ final class WarningEngine: ObservableObject {
         motionLock.lock(); defer { motionLock.unlock() }
         return ProcessInfo.processInfo.systemUptime - lastMotionAtUptime
     }
+    /// 空間記憶平移補幀用融合步速（顯示 only，v2.37）：
+    /// 重用 speedFusion onEstimate 鏡像 cloudSpeedMps，
+    /// 新鮮度 ≤4 秒（與 displayWalkSpeed／雲端送幀同窗）。
+    /// 自動步速未開啟／未偵測／估計過期回 nil——不為補幀
+    /// 強制開啟 GPS／速度融合，維持使用者原設定。
+    nonisolated func freshMeasuredSpeedMps() -> Double? {
+        motionLock.lock(); defer { motionLock.unlock() }
+        guard let speed = cloudSpeedMps, speed.isFinite,
+              ProcessInfo.processInfo.systemUptime
+                - cloudSpeedUptime <= 4.0 else { return nil }
+        return speed
+    }
     private func setMotionGraceUptime() {
         motionLock.lock()
         lastMotionAtUptime = ProcessInfo.processInfo.systemUptime

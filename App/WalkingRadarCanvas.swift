@@ -139,7 +139,10 @@ struct WalkingRadarCanvas: View {
                                        ring: ring)
                     }
                     if engine.isRunning {
-                        RadarMemoryMetalView()
+                        RadarMemoryMetalView(speedProvider: {
+                            [weak engine] in
+                            engine?.freshMeasuredSpeedMps()
+                        })
                     }
                     Canvas { context, size in
                         RadarV208.draw(context: context, size: size,

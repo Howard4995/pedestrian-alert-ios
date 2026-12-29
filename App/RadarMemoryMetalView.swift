@@ -7,12 +7,19 @@ import simd
 /// 記憶幽靈改走 Metal：柱線 + 圓點，相機與 Canvas 同一套
 /// `RadarV208.makeCamera`。只在記憶 seq／尺寸變化時重建緩衝。
 /// v2.37 補幀：CGM1 10Hz 兩包間，uniform MVP =
-/// 相機MVP × RotY(-陀螺儀積分轉角)，繞原點旋轉整層幽靈
-/// 補到本層 30Hz 繪製率，不重建 buffer。柱線與圓點同吃
+/// 相機MVP × 平移(z+speed×dt) × RotY(-陀螺儀積分轉角)，
+/// 整層幽靈繞原點旋轉並沿 fwd 往身後推，補到本層 30Hz
+/// 繪製率，不重建 buffer。速度取 SpeedFusion 融合步速
+/// （speedProvider 注入；不可用／過期平移量 0 只補轉向）。
+/// 柱線與圓點同吃
 /// 這顆 MVP（柱線存 3D 底／頂，shader 投影後沿螢幕垂直
 /// 方向偏移出 1.2pt 線寬），不脫節。顯示 only，不進警告。
 @MainActor
 struct RadarMemoryMetalView: UIViewRepresentable {
+    /// 融合步速來源（顯示 only）：新鮮可用才回值，
+    /// 否則 nil（平移補幀量 0）。不強制開啟速度融合。
+    var speedProvider: () -> Double? = { nil }
+
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> UIView {
@@ -35,11 +42,14 @@ struct RadarMemoryMetalView: UIViewRepresentable {
         view.preferredFramesPerSecond = 30
         view.isUserInteractionEnabled = false
         view.delegate = renderer
+        renderer.speedProvider = speedProvider
         context.coordinator.renderer = renderer
         return view
     }
 
-    func updateUIView(_ uiView: UIView, context: Context) {}
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.renderer?.speedProvider = speedProvider
+    }
 
     static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
         if let metal = uiView as? MTKView {
@@ -63,6 +73,7 @@ struct RadarMemoryMetalView: UIViewRepresentable {
             private var pointCount = 0
             private var lineCount = 0
             private var cacheKey = ""
+            var speedProvider: () -> Double? = { nil }
 
             init?(device: MTLDevice) {
                 guard let queue = device.makeCommandQueue(),
@@ -135,10 +146,17 @@ struct RadarMemoryMetalView: UIViewRepresentable {
                 let width = Double(view.bounds.width)
                 let height = Double(view.bounds.height)
                 let cam = RadarV208.makeCamera(width: width, height: height)
-                // 補幀：相機MVP × RotY(-積分轉角)。積分左轉
-                // 正、右轉負（MemoryYawCompensator 推導），
-                // stamp 已給 -積分；右轉時前方牆左移。
+                // 補幀：相機MVP × 平移 × RotY(-積分轉角)。
+                // 積分左轉正、右轉負（MemoryYawCompensator
+                // 推導），stamp 已給 -積分；右轉時前方牆左移。
+                // 平移：前進時牆 fwd 減小、存法 z=-fwd 增大，
+                // T(z + speed×dt)，dt 自封包到達起算、150ms
+                // 凍結、封頂 0.25m；速度不可用時量為 0。
+                let translation = MemoryYawCompensator
+                    .translationM(speedMps: speedProvider(),
+                                  elapsedSec: stamp.ageSec)
                 let mvp = Self.matrix(cam.mvp)
+                    * Self.translationZ(Float(translation))
                     * Self.rotationY(Float(stamp.yawRotationRad))
                 let scale = Float(view.contentScaleFactor)
                 var uniforms = MemoryUniforms(
@@ -179,7 +197,7 @@ struct RadarMemoryMetalView: UIViewRepresentable {
                 device: MTLDevice?, view: MTKView,
                 stamp: (seq: Int64, live: Bool, w: Int, h: Int,
                         cell: Double, version: Int,
-                        yawRotationRad: Double)
+                        yawRotationRad: Double, ageSec: Double)
             ) {
                 let width = Int(view.bounds.width.rounded())
                 let height = Int(view.bounds.height.rounded())
@@ -298,6 +316,17 @@ struct RadarMemoryMetalView: UIViewRepresentable {
                     SIMD4(Float(mvp[4]), Float(mvp[5]), Float(mvp[6]), Float(mvp[7])),
                     SIMD4(Float(mvp[8]), Float(mvp[9]), Float(mvp[10]), Float(mvp[11])),
                     SIMD4(Float(mvp[12]), Float(mvp[13]), Float(mvp[14]), Float(mvp[15]))
+                ))
+            }
+
+            /// 平移 T(z + d)：前進補幀把幽靈往身後推。
+            private static func translationZ(_ d: Float)
+                -> simd_float4x4 {
+                simd_float4x4(columns: (
+                    SIMD4(1, 0, 0, 0),
+                    SIMD4(0, 1, 0, 0),
+                    SIMD4(0, 0, 1, 0),
+                    SIMD4(0, 0, d, 1)
                 ))
             }
 
