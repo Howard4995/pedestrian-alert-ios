@@ -475,7 +475,7 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
                 + anchorB * mvp[c][3]
         }
         var uniforms = Uniforms(
-            mvp: mvp, params: SIMD4(1, Float(GroundGeometry.corridorHalfWidthM), 1, 0), rect: rectPx,
+            mvp: mvp, params: SIMD4(1, 0.3, 1, 0), rect: rectPx,
             misc: SIMD4(Float(href * scaleY),
                         Float(28 * scaleX), Float(scaleY), 0))
 
@@ -540,15 +540,14 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
             uniforms.params = SIMD4(
                 mapAlpha(fields: shownFields ?? mapFields,
                          hasRing: ring != nil),
-                Float(GroundGeometry.corridorHalfWidthM),
-                fade, ring != nil ? 1 : 0)
+                0.3, fade, ring != nil ? 1 : 0)
             ok = drawMap(encoder, corners: corners,
                          uniforms: &uniforms,
                          bins: cachedRingBins(ring: ring),
                          prev: mapPrevTex ?? curTex,
                          cur: curTex,
                          frameBuffers: &frameBuffers) && ok
-            uniforms.params = SIMD4(1, Float(GroundGeometry.corridorHalfWidthM), 1, 0)
+            uniforms.params = SIMD4(1, 0.3, 1, 0)
         }
         // 未知斜紋（地圖之上、只在未知區；同 WebGL，
         // 地圖未顯示時不畫，靠無亮區/無格線標未知；
@@ -1260,15 +1259,9 @@ final class MetalRadarRenderer: NSObject, MTKViewDelegate {
                     color: Self.hex(0xE8D9B0,
                                     mapActive ? 0.4 : 0.85))
             }
-            // 走廊藍帶（總寬 60cm，只到 coverM）：半寬
-            // 單一真相 corridorHalfWidthM，v2.38 雲端
-            // 警告藍帶與此同寬，不再各寫死 0.3。
-            let bandHalf = Float(
-                GroundGeometry.corridorHalfWidthM)
-            quad(&v, [-bandHalf, 0.025, 0],
-                 [bandHalf, 0.025, 0],
-                 [bandHalf, 0.025, -coverM],
-                 [-bandHalf, 0.025, -coverM],
+            // 走廊藍帶 ±0.3m（總寬 60cm，只到 coverM）
+            quad(&v, [-0.3, 0.025, 0], [0.3, 0.025, 0],
+                 [0.3, 0.025, -coverM], [-0.3, 0.025, -coverM],
                  color: Self.hex(0x9CC4E8,
                                  mapActive ? 0.25 : 0.55))
             // 0.5m 交替色帶

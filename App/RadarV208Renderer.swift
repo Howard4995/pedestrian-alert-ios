@@ -80,9 +80,7 @@ enum RadarV208Pass {
 /// 全部靜態方法只讀 `RadarV208Snapshot`，可在 Canvas 閉包呼叫。
 enum RadarV208 {
     static let rangeM: Double = 8
-    // v2.38 藍帶半寬單一真相（與雲端警告同寬）
-    static let corridorHalf: Double =
-        GroundGeometry.corridorHalfWidthM
+    static let corridorHalf: Double = 0.3
 
     struct Camera {
         var mvp: [Double]

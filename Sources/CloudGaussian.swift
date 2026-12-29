@@ -117,10 +117,6 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     private var warnGridH = 0
     private var warnCellM = 0.1
     private var warnCaptureMs: Int64 = 0
-    /// v2.38 已接受 CGD1 seq（lock 保護）：同連線只收
-    /// 單調遞增，舊包/重播不覆寫新警告柵格；斷線清除
-    /// 後重連 seq 重新起算可接受。
-    private var lastWarnSeq: UInt64? = nil
     private var reconnectAt: TimeInterval = 0
     // Jupyter transport（adapter；原版 wss 並存）：serverURL
     // 含 "jupyter"（Kaggle proxy / VS Code Compatible URL，
@@ -536,10 +532,12 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     /// 斷線/無新資料超過 1500ms 即不健康，本地深度
     /// 下一幀自動恢復（不補幀、不假裝雲端還在）。
     var isHealthy: Bool {
-        // v2.38 與 warningStatus 同一來源（擷取幀齡
-        // ≤1500ms），不再以到達時刻另算一套——到達新鮮
-        // 但擷取已舊的幀不可讓本地深度停跑。
-        warningStatus().active
+        guard enabled else { return false }
+        lock.lock(); defer { lock.unlock() }
+        return snap.connected && warnGrid != nil
+            && !snap.synthetic
+            && ProcessInfo.processInfo.systemUptime
+                - lastGridUptime <= 1.5
     }
 
     /// 雲端障礙（距離場聚類結果）：dist=最近緣前向公尺，
@@ -990,20 +988,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         stopIMU()
         lock.lock()
         clearMemoryDisplayLocked()
-        clearWarnGridLocked()
         lock.unlock()
-    }
-
-    /// 呼叫端須已持有 lock。v2.38 斷線清警告柵格：
-    /// 舊柵格不可在重連/connected 旗標翻轉時復活進
-    /// 警告；seq 一併重置，重連新 seq 可接受。
-    private func clearWarnGridLocked() {
-        warnGrid = nil
-        warnHeight = nil
-        warnGridW = 0
-        warnGridH = 0
-        warnCaptureMs = 0
-        lastWarnSeq = nil
     }
 
     /// 呼叫端須已持有 lock。記憶畫面與補幀狀態一起清掉。
@@ -1025,11 +1010,6 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     /// 指數退避 2→4→…→60 秒封頂，取代固定 2 秒。
     private func scheduleReconnectOrStop(status: String,
                                          stop: Bool) {
-        // v2.38 斷線清警告柵格（failJupyter 路徑不經
-        // clearConnectionState，此處統一補清）。
-        lock.lock()
-        clearWarnGridLocked()
-        lock.unlock()
         if stop {
             authBlocked = true
             setStatus(status
@@ -1853,18 +1833,6 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         let captureMs = i64(22)
         let resultSeq = UInt64(bitPattern: i64(14))
         let plen = u32(46)
-        // v2.38 擷取時刻在未來 >250ms 拒收：時鐘異常/
-        // 偽造幀不可讓幀齡恆 0 冒充新鮮進警告。
-        let recvNowMs = Int64(
-            Date().timeIntervalSince1970 * 1000)
-        guard captureMs <= recvNowMs + 250 else { return }
-        // v2.38 seq 重播早拒：舊 seq 不刷新 alive/ack
-        // （權威檢查在寫入 lock 內再做一次）。
-        lock.lock()
-        let seqReplay = lastWarnSeq.map {
-            resultSeq <= $0 } ?? false
-        lock.unlock()
-        guard !seqReplay else { return }
         guard gw > 0, gh > 0, gw <= 512, gh <= 512,
               gw * gh <= 262_144,
               data.count >= 50 + plen else { return }
@@ -1929,13 +1897,6 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         guard currentTaskID == ObjectIdentifier(t) else {
             lock.unlock(); return
         }
-        // v2.38 seq 單調：同連線舊包/重播（seq 未遞增）
-        // 不覆寫警告/顯示柵格；斷線已清 lastWarnSeq，
-        // 重連 seq 重新起算不受影響。
-        if let lastWarnSeq, resultSeq <= lastWarnSeq {
-            lock.unlock(); return
-        }
-        lastWarnSeq = resultSeq
         snap.gridData = displayGrid
         snap.heightData = displayHeight
         snap.gridW = gw

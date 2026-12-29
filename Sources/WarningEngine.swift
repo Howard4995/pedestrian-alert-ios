@@ -103,13 +103,6 @@ struct Obstacle: Identifiable, Equatable { // v1.74 publish 去重比對
     var isCloud: Bool = false
     /// 非阻擋雲端障礙（側邊雲端）：顯示 only。
     var isNonBlockingCloud: Bool { isCloud && !inCorridor }
-    /// v2.38 雲端合併標記（只在阻擋雲端合併進走廊
-    /// 行人時設定）：合併前行人原等級/tooClose。
-    /// publish 重驗雲端幀齡過期/斷線時據此撤回雲端
-    /// 貢獻、還原行人本地真相（行人距離永不被雲端
-    /// 覆寫，人不用改）。nil = 無雲端合併。
-    var mergedCloudOriginalLevel: WarningLevel? = nil
-    var mergedCloudOriginalTooClose: Bool = false
 }
 
 /// 深度圖擷取當下的姿態/幾何設定（第3輪整合）：深度圖可被
@@ -3835,11 +3828,7 @@ final class WarningEngine: ObservableObject {
                         : o.level == .caution ? .caution
                         : o.level == .clear ? .clear : .degraded,
                     tooClose: o.tooClose,
-                    // v2.38 PiP 高亮與主畫面同目標：
-                    // warnTarget 優先，其次 nearest
-                    // （側邊雲端兩者皆不入選）。
-                    isTarget: o.id
-                        == (warnTargetId ?? nearestId),
+                    isTarget: o.id == nearestId,
                     isCloud: o.isCloud)
             },
             isRunning: isRunning,
@@ -7608,31 +7597,16 @@ final class WarningEngine: ObservableObject {
                 // 本就在走廊內時：只轉移等級/tooClose，
                 // 行人 dist/distText/distRangeText 永不被
                 // 雲端覆寫（人不用改，本地距離為真相）。
-                // 合併前原值標記在行人身上，publish 重驗
-                // 雲端過期時可撤回雲端貢獻。側邊雲端或
-                // 側邊行人永不合併。
+                // 側邊雲端或側邊行人永不合併。
                 if blocking, let pi = final.firstIndex(where: {
                     $0.superClass == .person && $0.inCorridor
                     && abs(($0.lat ?? 99) - co.lat)
                         <= ($0.halfWidth + co.halfWidth)
                     && abs(($0.dist ?? 99) - warnDist) <= 0.7 }) {
-                    if level > final[pi].level
-                        || cloudTooClose {
-                        if final[pi]
-                            .mergedCloudOriginalLevel == nil {
-                            final[pi].mergedCloudOriginalLevel
-                                = final[pi].level
-                            final[pi]
-                                .mergedCloudOriginalTooClose
-                                = final[pi].tooClose
-                        }
-                        if level > final[pi].level {
-                            final[pi].level = level
-                        }
-                        if cloudTooClose {
-                            final[pi].tooClose = true
-                        }
+                    if level > final[pi].level {
+                        final[pi].level = level
                     }
+                    if cloudTooClose { final[pi].tooClose = true }
                     continue
                 }
                 final.append(Obstacle(
@@ -8225,53 +8199,7 @@ final class WarningEngine: ObservableObject {
         // 值，等級至少 caution；下方 degraded 明示
         // 並擋方向。不可讓 NaN 進排序/min/走廊判定
         // （比較恆 false）把近物洗成 clear/排到最後。
-        // v2.38 publish 重驗雲端幀齡：processFrame 注入
-        // 後推論/排程期間幀齡可能越 1500ms 或已斷線，
-        // 過期雲端障礙整批撤下不發布（行人不動）；
-        // 仍 active 但幀齡 >600ms 者 danger 壓 caution
-        // （與注入時 staleCloud 同口徑，不升 danger）。
-        var cloudRevalidated = newObstacles
-        if cloudRevalidated.contains(where: {
-            $0.isCloud || $0.mergedCloudOriginalLevel != nil
-        }) {
-            let cloudNow = CloudGaussianClient.shared
-                .warningStatus()
-            if !cloudNow.active {
-                cloudRevalidated.removeAll { $0.isCloud }
-                // 合併進人人的雲端貢獻一併撤回，還原
-                // 合併前本地等級/tooClose（距離未曾被
-                // 雲端覆寫，無需還原）。
-                for i in cloudRevalidated.indices {
-                    if let orig = cloudRevalidated[i]
-                        .mergedCloudOriginalLevel {
-                        cloudRevalidated[i].level = orig
-                        cloudRevalidated[i].tooClose =
-                            cloudRevalidated[i]
-                                .mergedCloudOriginalTooClose
-                        cloudRevalidated[i]
-                            .mergedCloudOriginalLevel = nil
-                    }
-                }
-            } else if (cloudNow.ageMs ?? 0) > 600 {
-                for i in cloudRevalidated.indices
-                where cloudRevalidated[i].level == .danger
-                    && (cloudRevalidated[i].isCloud
-                        || (cloudRevalidated[i]
-                                .mergedCloudOriginalLevel
-                            != nil
-                            && cloudRevalidated[i]
-                                .mergedCloudOriginalLevel
-                                != .danger)) {
-                    cloudRevalidated[i].level = .caution
-                    if cloudRevalidated[i].isCloud
-                        || !cloudRevalidated[i]
-                            .mergedCloudOriginalTooClose {
-                        cloudRevalidated[i].tooClose = false
-                    }
-                }
-            }
-        }
-        var sanitizedObstacles = cloudRevalidated
+        var sanitizedObstacles = newObstacles
         var obstacleNumericInvalid = false
         for i in sanitizedObstacles.indices {
             var o = sanitizedObstacles[i]

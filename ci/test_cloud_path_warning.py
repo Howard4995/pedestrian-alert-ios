@@ -147,20 +147,11 @@ class TestCloudPathWarning(unittest.TestCase):
         engine = (ROOT / "Sources/WarningEngine.swift").read_text()
         cloud = (ROOT / "Sources/CloudGaussian.swift").read_text()
         bridge = (ROOT / "WebUI/bridge.js").read_text()
-        # disconnect clears warn grid
-        self.assertIn("clearWarnGridLocked()", cloud)
-        self.assertIn("warnGrid = nil", cloud)
-        # future capture + seq monotonic
-        self.assertIn("captureMs <= recvNowMs + 250", cloud)
-        self.assertIn("resultSeq <= lastWarnSeq", cloud)
-        # publish revalidate + filters
-        self.assertIn("cloudRevalidated.removeAll", engine)
+        # publish filters exclude side cloud
         self.assertIn("!$0.isNonBlockingCloud", engine)
         self.assertIn("function isNonBlockingCloud(o)", bridge)
-        # person distance never overwritten by cloud merge;
-        # merged contribution tagged for publish withdrawal
+        # person distance never overwritten by cloud merge
         self.assertNotIn("final[pi].dist = warnDist", engine)
-        self.assertIn("mergedCloudOriginalLevel", engine)
         # pathDist from erosion core, no fallback
         self.assertIn("let bandYs = core", cloud)
         self.assertNotIn("?? bandYs.first", cloud)

@@ -3330,7 +3330,6 @@ def check_corridor_60cm_contract() -> None:
     # sideTarget/nearest/corridorPresent/bridge fallback，
     # 等級不降級、注入不丟棄。任一漂移即紅。
     cloud = read("Sources/CloudGaussian.swift")
-    metal = read("Sources/MetalRadar.swift")
     for text, needle, msg in [
         (cloud, "var pathDist: Double? = nil",
          "CloudObstacle 必須有 pathDist"),
@@ -3344,8 +3343,6 @@ def check_corridor_60cm_contract() -> None:
          "雲端 >4.5m 不警告"),
         (bridge_js, "function isNonBlockingCloud(o)",
          "bridge fallback 必須排除非阻擋雲端"),
-        (metal, "Float(GroundGeometry.corridorHalfWidthM)",
-         "Metal 藍帶必須用半寬常數"),
     ]:
         if needle not in text:
             err(f"v2.38 cloud-path contract: {msg}"

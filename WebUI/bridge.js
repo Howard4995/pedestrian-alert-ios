@@ -265,11 +265,6 @@
       var wa = p.warnTargetId != null && a.id === p.warnTargetId ? 0 : 1;
       var wb = p.warnTargetId != null && b.id === p.warnTargetId ? 0 : 1;
       if (wa !== wb) return wa - wb;
-      /* v2.38 非阻擋雲端 chips 沉底（仍列出顯示，
-         不搶警告/頂卡位置）。 */
-      var ca = isNonBlockingCloud(a) ? 1 : 0;
-      var cb = isNonBlockingCloud(b) ? 1 : 0;
-      if (ca !== cb) return ca - cb;
       var la = a.level === "danger" ? 2 : a.level === "caution" ? 1 : 0;
       var lb = b.level === "danger" ? 2 : b.level === "caution" ? 1 : 0;
       if (la !== lb) return lb - la;
