@@ -3415,8 +3415,8 @@ def check_map_version_contract() -> None:
     if not hub:
         err("Sources/LocationHub.swift missing")
     # CI 注入值明確斷言 == 本版帳本版號（升版同步改此處）。
-    if 'PEDESTRIAN_IPA_VERSION: "2.38"' not in project:
-        err('project PEDESTRIAN_IPA_VERSION must be "2.38"')
+    if 'PEDESTRIAN_IPA_VERSION: "2.39"' not in project:
+        err('project PEDESTRIAN_IPA_VERSION must be "2.39"')
     # v1.96 Jupyter 安全/重連修復不得回歸：JWT URL 只存
     # Keychain + SecureField 遮罩、不進 WebView；401/403
     # 停重連、404/adapter 分類、指數退避、ping/watchdog、
@@ -3501,13 +3501,37 @@ def check_map_version_contract() -> None:
             "automaticallyConfiguresApplicationAudioSession = false" \
             not in read("Sources/CameraSession.swift"):
         err("v2.00 PiP audio isolation missing")
-    # v2.08：啟動偵測一律啟用多工相機並給背景續跑許可，
-    # PiP 開關只控制浮窗。CameraSession 仍保留
-    # backgroundContinuation 參數與撤銷 API。
+    # Apple：背景使用相機被禁止；iOS 16+ 僅 PiP/多工路徑
+    # 可續用相機，收起 PiP 會以
+    # videoDeviceNotAvailableInBackground 中斷。背景續跑
+    # 須自家 PiP 資格齊備；PiP 關閉只開物理旗標供外部
+    # PiP 共存，backgroundContinuation 必須為 false。
     if "backgroundContinuation: true" not in engine:
-        err("v2.08 background camera continuation missing")
+        err("PiP-on path must grant background camera continuation")
+    if "backgroundContinuation: false" not in engine:
+        err("PiP-off start must not grant background camera continuation")
+    if "guard pipEnabled, isRunning, detector.isBackgroundDetectionAvailable" \
+            not in engine:
+        err("background continuation eligibility must require PiP")
+    if "camera kept alive" in engine \
+            or "pip teardown kept background camera continuation" in engine:
+        err("PiP failure paths must not keep background camera alive")
     if "camera.isMultitaskingCameraAccessEnabled" not in engine:
-        err("v2.08 background continuation must key off multitasking camera")
+        err("background continuation must still check multitasking camera")
+    if "detector.setForegroundActive(false); self?.suspendForInactive()" \
+            in engine:
+        err("Control Center resign must not switch detector off foreground")
+    if "func suspendForInactive()" not in engine:
+        err("inactive Control Center handler missing")
+    suspend_inactive = engine.split("func suspendForInactive()", 1)[-1]
+    suspend_inactive = suspend_inactive.split("private func ", 1)[0]
+    if "scheduleInactiveGrace" in suspend_inactive \
+            or "suspendForBackground" in suspend_inactive:
+        err("inactive Control Center must not schedule detection suspend")
+    camera_src_inactive = read("Sources/CameraSession.swift")
+    if "if appStateSnapshot() == .inactive, !multitaskingPermitted" \
+            in camera_src_inactive:
+        err("inactive Control Center must not block camera launch")
     camera_src = read("Sources/CameraSession.swift")
     if "multitaskingBackgroundContinuationDesired" not in camera_src \
             or "revokeMultitaskingBackgroundContinuation" \

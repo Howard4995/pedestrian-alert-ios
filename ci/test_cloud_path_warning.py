@@ -159,7 +159,7 @@ class TestCloudPathWarning(unittest.TestCase):
         self.assertNotIn("corridorHalfWidthM + 0.05", engine)
         self.assertNotIn("a.lat - a.halfWidth <= 0.35", cloud)
         # version
-        self.assertIn('PEDESTRIAN_IPA_VERSION: "2.38"',
+        self.assertIn('PEDESTRIAN_IPA_VERSION: "2.39"',
                       (ROOT / "project.yml").read_text())
 
 

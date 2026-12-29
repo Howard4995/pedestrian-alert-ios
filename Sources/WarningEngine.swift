@@ -848,16 +848,28 @@ final class WarningEngine: ObservableObject {
         return camera.isPreviewConfigurationVerified(
             for: pip.previewLayer)
     }
-    /// 背景相機續跑只看偵測是否在跑、多工相機是否已啟用、
-    /// 以及相機是否被系統中斷。PiP 開關只決定浮窗是否顯示，
-    /// 不再決定相機 session 是否存活。attach / possible /
-    /// armed 等簿記失敗不得自行 camera.stop()。
     private var pipBackgroundContinuationEligible: Bool {
-        guard isRunning,
+        guard pipEnabled, isRunning, detector.isBackgroundDetectionAvailable,
+              pipMultitaskingCameraActive,
+              pipMultitaskingCameraSupported == true,
+              !pipMultitaskingEnablePending,
+              pipPreviewAttachLiveVerified,
+              let generation = pipGeneration,
+              pip?.currentGeneration == generation,
+              pipUnconfirmedActiveGeneration != generation,
+              camera.isMultitaskingCameraAccessSupported,
               camera.isMultitaskingCameraAccessEnabled,
-              !cameraInterrupted
+              cameraReadyState, camera.isReady,
+              !cameraInterrupted, !previewFrozen
         else { return false }
-        return true
+        switch pipPhase {
+        // active 資格查 controller 即時 isActive，不只信
+        // pipPhase 快取：系統已收窗/浮窗已停但 stopped 事件
+        // 未到/遺失時，phase 仍 active 會無浮窗背景續跑。
+        case .active: return pip?.isActive == true
+        case .armed: return pipPossible == true
+        case .idle, .failed, .dismissed: return false
+        }
     }
 
     /// 真機診斷：記錄背景續跑被拒或 iOS 中斷的原因。
@@ -2191,17 +2203,26 @@ final class WarningEngine: ObservableObject {
         _ = center.addObserver(
             forName: UIApplication.willResignActiveNotification,
             object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.detector.setForegroundActive(false); self?.suspendForInactive() }
+            MainActor.assumeIsolated { self?.suspendForInactive() }
         }
         _ = center.addObserver(
             forName: UIApplication.didEnterBackgroundNotification,
             object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.handleDidEnterBackground() }
+            MainActor.assumeIsolated {
+                // 真背景才切 ANE 背景槽：控制中心/通知中心
+                // 只會 inactive，畫面仍在、Metal 仍可用，
+                // 不可在此改走背景模型或停偵測。
+                self?.detector.setForegroundActive(false)
+                self?.handleDidEnterBackground()
+            }
         }
         _ = center.addObserver(
             forName: UIApplication.willEnterForegroundNotification,
             object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.handleReturnToForeground() }
+            MainActor.assumeIsolated {
+                self?.detector.setForegroundActive(true)
+                self?.handleReturnToForeground()
+            }
         }
         _ = center.addObserver(
             forName: UIApplication.didBecomeActiveNotification,
@@ -2906,16 +2927,17 @@ final class WarningEngine: ObservableObject {
         // attach、不武裝，pipMultitaskingCameraActive 維持
         // false，資格判定（pipEnabled 把關）與切背景暫停
         // 行為不變。
-        // 無論 PiP 開關，啟動偵測一律啟用多工相機並給背景
-        // 續跑許可。PiP 開關只控制浮窗是否顯示。
-        pipMultitaskingDeferredForNextStart = false
-        pipMultitaskingDisableDeferred = false
-        camera.setMultitaskingCameraAccess(
-            enabled: true, backgroundContinuation: true)
         if pipEnabled {
+            // 新一輪 start 是 attach 重試預算的重置點
+            // （anchorHosted/arm 不重置，見各函式）。
             pipAttachRetryAttempts = 0
             cancelPiPAttachRetry()
             preparePiPBackgroundContinuation(allowBeforeRunning: true)
+        } else {
+            pipMultitaskingDeferredForNextStart = false
+            pipMultitaskingDisableDeferred = false
+            camera.setMultitaskingCameraAccess(
+                enabled: true, backgroundContinuation: false)
         }
         camera.start()
         isRunning = true
@@ -2971,26 +2993,16 @@ final class WarningEngine: ObservableObject {
                 // 下一 tick 立即補做，避免 inactive 期間重啟
                 // 相機製造空窗。
                 var inInactiveGrace = false
-                if UIApplication.shared.applicationState != .active,
+                if UIApplication.shared.applicationState == .background,
                    !self.pipBackgroundContinuationEligible {
-                    if UIApplication.shared.applicationState == .background {
-                        self.suspendForBackground()   // 真背景立即停
-                        return
-                    }
-                    guard AVCaptureDevice.authorizationStatus(for: .video)
-                            != .notDetermined,
-                          !self.locationHub
-                            .authorizationRequestPending
-                    else { return }
-                    if self.inactiveGraceWork == nil {
-                        // inactive 走寬限（截圖/短暫中斷不立即停）；
-                        // 無寬限排程者（授權剛決定等）在此補排，
-                        // 到期仍 inactive 才 suspend。
-                        self.scheduleInactiveGrace(
-                            seconds: Self.inactiveGraceSeconds)
-                        guard self.isRunning else { return }
-                    }
-                    inInactiveGrace = true
+                    self.suspendForBackground()   // 真背景立即停
+                    return
+                }
+                if UIApplication.shared.applicationState != .active,
+                   AVCaptureDevice.authorizationStatus(for: .video)
+                    == .notDetermined
+                    || self.locationHub.authorizationRequestPending {
+                    return
                 }
                 let now = Date()
                 // 橫幅過期週期重送（0.25 秒 watchdog）：publish
@@ -3313,24 +3325,12 @@ final class WarningEngine: ObservableObject {
     /// 聲震在背景繼續、橫幅隨 publish 更新；浮窗收起/失敗/
     /// 未浮起由事件與 watchdog 以 force 立即走本路徑停止，
     /// 不無浮窗背景續跑。
-    /// 切 inactive（鎖屏/來電/控制中心）：已在偵測中才暫停，
-    /// 授權對話框期間的 inactive 不誤殺啟動流程（P0-10）。
+    /// 切 inactive（控制中心/通知中心/來電橫幅/授權對話框）：
+    /// 畫面仍在、相機仍可用，偵測繼續。真背景與鎖屏走
+    /// didEnterBackground，資格不成立才 suspend。
     func suspendForInactive() {
-        // inactive 寬限期：截圖系統畫面/控制中心/來電橫幅等
-        // 短暫中斷不立即暫停；寬限內回 active 取消（見
-        // handleReturnToForeground），逾期仍非 active 才
-        // suspend。真背景不經此路徑（didEnterBackground
-        // 立即處理），鎖屏會進 background 亦立即停。
-        // 授權未決定期間例外不變。
         guard isRunning else { return }
-        guard AVCaptureDevice.authorizationStatus(for: .video)
-            != .notDetermined else { return }
-        // 定位授權對話框同理：彈窗 inactive 不誤殺偵測。
-        guard !locationHub.authorizationRequestPending
-        else { return }
-        if pipBackgroundContinuationEligible { return }
-        scheduleInactiveGrace(
-            seconds: Self.inactiveGraceSeconds)
+        cancelInactiveGrace()
     }
 
     private func scheduleInactiveGrace(seconds: TimeInterval) {
@@ -3374,15 +3374,9 @@ final class WarningEngine: ObservableObject {
             deadline: .now() + (deadline - now), execute: work)
     }
 
-    /// 截圖延長寬限：截圖當下若偵測中，給系統截圖 UI
-    /// 足夠時間消失並回 active，不停偵測。
+    /// 截圖只會讓 App inactive，畫面仍在，不停偵測。
     private func extendInactiveGraceForScreenshot() {
-        guard isRunning,
-              UIApplication.shared.applicationState != .active
-                || inactiveGraceWork != nil,
-              !pipBackgroundContinuationEligible else { return }
-        scheduleInactiveGrace(
-            seconds: Self.screenshotGraceSeconds)
+        cancelInactiveGrace()
     }
 
     private func cancelInactiveGrace() {
@@ -3401,6 +3395,7 @@ final class WarningEngine: ObservableObject {
     /// 專用 armed 排 no-start watchdog，系統靜默不浮也要
     /// 標 failed。
     private func handleDidEnterBackground() {
+        detector.setForegroundActive(false)
         cancelInactiveGrace()   // 真背景不走寬限
         // 地圖切背景：PiP 資格齊備（浮窗將顯示底圖）先
         // 標 pipActive 保留產圖/底圖，否則 cancel（v2.03）。
@@ -3435,6 +3430,9 @@ final class WarningEngine: ObservableObject {
     /// 非前景時不 suspend（背景續跑延續）。
     func suspendForBackground(force: Bool = false) {
         guard isRunning else { return }
+        if UIApplication.shared.applicationState == .background {
+            detector.setForegroundActive(false)
+        }
         if !force, pipBackgroundContinuationEligible,
            UIApplication.shared.applicationState != .active {
             if UIApplication.shared.applicationState == .background {
@@ -3593,10 +3591,7 @@ final class WarningEngine: ObservableObject {
         // 背景續跑中被關閉/清理：浮窗已不存在，立即誠實
         // 停止，不無浮窗背景續跑（前景呼叫不觸發）。
         if isRunning,
-           UIApplication.shared.applicationState == .background,
-           !pipBackgroundContinuationEligible {
-            noteBackgroundCameraDiag(
-                "pip cleared in background and camera continuation lost")
+           UIApplication.shared.applicationState == .background {
             suspendForBackground(force: true)
         }
     }
@@ -3630,18 +3625,25 @@ final class WarningEngine: ObservableObject {
     /// 驗證者只重 attach（有界退避，見 schedulePiPAttachRetry）。
     private func preparePiPBackgroundContinuation(
         allowBeforeRunning: Bool = false) {
-        guard isRunning || allowBeforeRunning
+        guard pipEnabled, isRunning || allowBeforeRunning
         else { return }
         if pipMultitaskingEnablePending { return }
         if pipMultitaskingCameraActive, pipPreviewAttachVerified,
            camera.isMultitaskingCameraAccessEnabled {
             return   // 冪等：不重置 verified
         }
-        if isRunning, !allowBeforeRunning,
-           camera.isMultitaskingCameraAccessEnabled {
-            pipMultitaskingCameraActive = true
-            pipMultitaskingDeferredForNextStart = false
-            if pipEnabled { attachPiPPreviewOnly() }
+        if isRunning, !allowBeforeRunning {
+            if pipMultitaskingCameraActive,
+               camera.isMultitaskingCameraAccessEnabled {
+                attachPiPPreviewOnly()
+            } else {
+                // 運行中開啟：不切旗標、不停串流；延至
+                // 下次 start 前套用，文案由 pipStatusText
+                // 明示本輪切背景暫停（fail-closed）。
+                pipMultitaskingDeferredForNextStart = true
+                pipPreviewAttachVerified = false
+                updatePiPWarningBanner()
+            }
             return
         }
         pipMultitaskingDeferredForNextStart = false
@@ -3654,7 +3656,8 @@ final class WarningEngine: ObservableObject {
         // 重新確認期間先撤 attach 驗證：舊驗證不可在新一輪
         // 多工/attach 確認完成前繼續支撐續跑資格。
         pipPreviewAttachVerified = false
-        camera.setMultitaskingCameraAccess(enabled: true) {
+        camera.setMultitaskingCameraAccess(
+            enabled: true, backgroundContinuation: true) {
             [weak self] status in
             MainActor.assumeIsolated {
                 guard let self,
@@ -3663,7 +3666,8 @@ final class WarningEngine: ObservableObject {
                 self.pipMultitaskingEnablePending = false
                 self.pipMultitaskingCameraSupported =
                     status.supported
-                self.pipMultitaskingCameraActive = status.enabled
+                self.pipMultitaskingCameraActive =
+                    status.enabled && self.pipEnabled
                 self.pipMultitaskingEnableFailed =
                     status.supported && !status.enabled
                 if status.enabled {
@@ -3712,9 +3716,7 @@ final class WarningEngine: ObservableObject {
                 } else if self.isRunning,
                    UIApplication.shared.applicationState
                        == .background {
-                    self.noteBackgroundCameraDiag(
-                        "pip attach unverified in background; camera kept alive")
-                    self.schedulePiPAttachRetry()
+                    self.suspendForBackground(force: true)
                 } else {
                     self.schedulePiPAttachRetry()
                 }
@@ -3748,30 +3750,18 @@ final class WarningEngine: ObservableObject {
         applyFlagNow: Bool = false) {
         cancelPiPAttachRetry()
         pipMultitaskingRequestID += 1
-        // 偵測仍在跑且相機仍允許背景續跑時，不因 PiP
-        // 解除武裝就撤銷背景續跑許可。
-        let keepCameraAlive = isRunning
-            && camera.isMultitaskingCameraAccessEnabled
-            && !applyFlagNow
-        if !keepCameraAlive {
-            camera.revokeMultitaskingBackgroundContinuation()
-        } else {
-            noteBackgroundCameraDiag(
-                "pip teardown kept background camera continuation")
-        }
+        camera.revokeMultitaskingBackgroundContinuation()
         let shouldDisable = pipMultitaskingCameraActive
             || pipMultitaskingEnablePending
             || camera.isMultitaskingCameraAccessEnabled
-        if !keepCameraAlive {
-            pipMultitaskingCameraActive = false
-        }
+        pipMultitaskingCameraActive = false
         pipMultitaskingEnablePending = false
         pipPreviewAttachVerified = false
         pipMultitaskingDeferredForNextStart = false
         if let pip {
             camera.detachPreviewLayer(pip.previewLayer)
         }
-        guard shouldDisable, !keepCameraAlive else {
+        guard shouldDisable else {
             pipMultitaskingDisableDeferred = false
             return
         }
@@ -4190,8 +4180,7 @@ final class WarningEngine: ObservableObject {
                 if self.isRunning,
                    UIApplication.shared.applicationState
                        == .background {
-                    self.noteBackgroundCameraDiag(
-                        "pip no-start watchdog; camera kept alive unless iOS interrupted")
+                    self.suspendForBackground(force: true)
                 }
             }
         }
@@ -4486,8 +4475,7 @@ final class WarningEngine: ObservableObject {
             // 保留回前景看）。前景失敗只降級不誤停偵測。
             if isRunning, appState != .active,
                !authPendingInactive {
-                noteBackgroundCameraDiag(
-                    "pip start failed in background; camera kept alive unless iOS interrupted")
+                suspendForBackground(force: true)
             }
         case .possibleChanged(let isPossible):
             // 只認現行武裝的判定，retiring 舊輪不污染新輪
@@ -4502,11 +4490,17 @@ final class WarningEngine: ObservableObject {
             }
             pipPossible = isPossible
             updatePiPWarningBanner()
-            // possible=false 只影響浮窗簿記，不停相機。
+            // possible=false 撤 armed 資格（資格判定要求
+            // armed 須 possible==true）：前景只標待驗證，
+            // arm 初值可能先 false 後 true，不立即 failed；
+            // 真背景 armed 偵測在跑則立即 suspend 並縮短
+            // no-start 空窗至 1 秒，不無浮窗續跑等期限。
+            // active 已浮起不因 possible 變化收窗/停偵測。
             if !isPossible, pipPhase == .armed,
                appState == .background {
-                noteBackgroundCameraDiag(
-                    "pip possible=false in background; camera kept alive")
+                if isRunning {
+                    suspendForBackground(force: true)
+                }
                 if pipPhase == .armed {
                     schedulePiPNoStartWatchdog(delay: 1)
                 }

@@ -77,6 +77,7 @@ struct PedestrianApp: App {
             // 本 closure 在 @MainActor App 內，engine 存取同隔離。
             switch phase {
             case .inactive:
+                // 控制中心/通知中心只會 inactive，不停偵測。
                 engine.suspendForInactive()
             case .background:
                 // PiP 開啟且多工相機啟用成功（含 profile
@@ -97,8 +98,10 @@ struct PedestrianApp: App {
                 // 回前景由 session 依 isRunning 精確同步，
                 // 本檔不搶先開啟。
                 HotUpdater.setDetectingActive(true)
-                // 不在前景即恢復自動熄屏；前景偵測中的停用由
-                // ContentView 依 isRunning 同步，本檔不搶先停用。
+            }
+            if phase == .background {
+                // 真背景才恢復自動熄屏；控制中心 inactive
+                // 期間偵測仍在跑，螢幕不可被系統熄掉。
                 UIApplication.shared.isIdleTimerDisabled = false
             }
         }

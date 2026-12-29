@@ -1352,11 +1352,8 @@ final class CameraSession: NSObject {
             // 維持/恢復。未想運行時的暖機組裝不
             // startRunning，照常。
             if intent.desired,
-               self.appStateSnapshot() != .active,
-               !self.multitaskingCameraAccessPermittedLocked(),
-               !(self.appStateSnapshot() == .inactive
-                 && AVCaptureDevice.authorizationStatus(for: .video)
-                    == .notDetermined) {
+               self.appStateSnapshot() == .background,
+               !self.multitaskingCameraAccessPermittedLocked() {
                 return
             }
             if self.systemInterrupted {
@@ -1422,7 +1419,7 @@ final class CameraSession: NSObject {
             // watchdog 不在 inactive/background 重啟相機，
             // 唯一例外是多工相機已啟用且支援時的 PiP 背景
             // 維持/恢復（仍經 launchLocked 統一閘門）。
-            guard self.appStateSnapshot() == .active
+            guard self.appStateSnapshot() != .background
                     || self.multitaskingCameraAccessPermittedLocked()
             else { return }
             let gen = intent.generation
@@ -1897,31 +1894,9 @@ final class CameraSession: NSObject {
             }
             return
         }
-        if appStateSnapshot() == .inactive, !multitaskingPermitted {
-            // inactive 空窗不 launch（鎖屏/來電/控制中心/
-            // 回前景途中）；唯一例外是授權對話框剛決定的
-            // awaitingAuthorization 狀態（對話框造成的
-            // inactive 尚未轉回 active，授權已同意才走到
-            // 此處——上方授權閘門已擋 notDetermined/拒絕）。
-            // 例外不放行 background（上方已擋），且引擎
-            // suspendForInactive 在授權已決後會立即暫停。
-            // 多工已啟用時 inactive 轉場（PiP 進出）放行，
-            // 系統若因來電/占用中斷，誠實回報 interrupted。
-            if case .awaitingAuthorization = state {
-                // 放行本次 launch，續行下方流程。
-            } else {
-                latchSystemInterruptedLocked()
-                let reason = flagMismatchReason
-                    ?? "App 不在前景，相機暫停"
-                state = .interrupted(reason)
-                emit(interrupted: true, reason: reason, generation: gen)
-                if flagMismatchReason != nil {
-                    notifyMultitaskingStatusLocked(
-                        makeMultitaskingStatusLocked(requested: true))
-                }
-                return
-            }
-        }
+        // inactive（控制中心/通知中心/授權對話框）畫面仍在，
+        // 相機可繼續；只有真背景且無多工續跑許可才 fail-closed。
+        // 系統若因來電/占用中斷，仍由 wasInterrupted 誠實回報。
         if systemInterrupted {
             if systemInterruptedRetryDueLocked() {
                 // 探測：清 latch 試一次；仍被占用會由中斷通知/

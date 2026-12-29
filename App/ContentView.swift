@@ -2618,7 +2618,7 @@ struct ContentView: View {
             hot.onAppear(engine: engine, phase: scenePhase)
             hot.noteNativeWalkingHUDReady(engine: engine)
             webUILoadFailed = false
-            if scenePhase != .active {
+            if scenePhase == .background {
                 sceneCoverReason = "App 不在前景"
                 sceneCoverVisible = true
             }
@@ -2634,20 +2634,8 @@ struct ContentView: View {
         }
         .onReceive(NotificationCenter.default.publisher(
             for: UIApplication.userDidTakeScreenshotNotification)) { _ in
-            // 截圖延長遮罩寬限，與 engine 同步不先蓋遮罩。
-            guard scenePhase == .inactive else { return }
+            // 截圖只會讓 App inactive，畫面仍在，不蓋遮罩。
             inactiveCoverToken += 1
-            let token = inactiveCoverToken
-            Task { @MainActor in
-                try? await Task.sleep(
-                    for: .seconds(WarningEngine.screenshotGraceSeconds))
-                guard token == inactiveCoverToken,
-                      scenePhase == .inactive else { return }
-                sceneCoverReason = "畫面被中斷（鎖屏、來電或系統畫面）"
-                sceneCoverVisible = true
-                coverAwaitingFreshSinceUptime = nil
-                foregroundCheckToken += 1
-            }
         }
         .onChange(of: engine.isRunning) { _, running in
             cameraAuthRefresh += 1
@@ -2801,21 +2789,9 @@ struct ContentView: View {
     private func handleScenePhase(_ phase: ScenePhase) {
         switch phase {
         case .inactive:
-            // 寬限期：截圖系統畫面/短暫中斷不立即蓋遮罩、
-            // 不立即暫停（engine 同步寬限）；逾期仍 inactive
-            // 才蓋遮罩。真背景走 .background 立即蓋。
+            // 控制中心/通知中心只會 inactive，畫面仍在，
+            // 不蓋遮罩、不停偵測。真背景走 .background。
             inactiveCoverToken += 1
-            let token = inactiveCoverToken
-            Task { @MainActor in
-                try? await Task.sleep(
-                    for: .seconds(WarningEngine.inactiveGraceSeconds))
-                guard token == inactiveCoverToken,
-                      scenePhase == .inactive else { return }
-                sceneCoverReason = "畫面被中斷（鎖屏、來電或系統畫面）"
-                sceneCoverVisible = true
-                coverAwaitingFreshSinceUptime = nil
-                foregroundCheckToken += 1
-            }
             engine.suspendForInactive()
         case .background:
             inactiveCoverToken += 1
@@ -2952,7 +2928,7 @@ struct ContentView: View {
     /// 警告不可被系統熄屏中斷），其餘一律恢復。
     private func syncIdleTimer() {
         UIApplication.shared.isIdleTimerDisabled =
-            engine.isRunning && scenePhase == .active
+            engine.isRunning && scenePhase != .background
     }
 
     private func announce(_ message: String) {
