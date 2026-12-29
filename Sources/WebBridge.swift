@@ -172,6 +172,10 @@ struct WebUIPayload: Encodable {
         var level: String          // clear / caution / danger
         var levelRaw: Int          // WarningLevel.rawValue（2/3/4）
         var inCorridor: Bool
+        /// v2.38 雲端障礙旗標：JS fallback 以
+        /// isCloud && !inCorridor 排除非阻擋雲端警告/
+        /// 頂卡。舊熱更新包忽略此欄。
+        var isCloud: Bool = false
         var tooClose: Bool
         var depthUnknown: Bool
         var distText: String
@@ -423,7 +427,7 @@ extension WebUIPayload.BEV {
 extension WebUIPayload.ObstacleDTO {
     private enum CodingKeys: String, CodingKey {
         case id, label, superClass, dist, lat, bearing, widthM, heightM, safetyHalfWidthM, widthTruncated, level, levelRaw
-        case inCorridor, tooClose, depthUnknown
+        case inCorridor, isCloud, tooClose, depthUnknown
         case distText, distRangeText, ttcText, srcText, color
     }
     /// dist/lat 未知時輸出明確 null（合成 Encodable 會省略 key），
@@ -444,6 +448,7 @@ extension WebUIPayload.ObstacleDTO {
         try c.encode(level, forKey: .level)
         try c.encode(levelRaw, forKey: .levelRaw)
         try c.encode(inCorridor, forKey: .inCorridor)
+        try c.encode(isCloud, forKey: .isCloud)
         try c.encode(tooClose, forKey: .tooClose)
         try c.encode(depthUnknown, forKey: .depthUnknown)
         try c.encode(distText, forKey: .distText)
@@ -666,6 +671,7 @@ extension WarningEngine {
                     level: levelName(obstacleLevel),
                     levelRaw: obstacleLevel.rawValue,
                     inCorridor: o.inCorridor,
+                    isCloud: o.isCloud,
                     tooClose: o.tooClose, depthUnknown: o.depthUnknown,
                     distText: trunc(o.distText, 100),
                     distRangeText: trunc(o.distRangeText, 100),

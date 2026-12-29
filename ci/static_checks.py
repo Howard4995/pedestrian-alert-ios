@@ -3325,6 +3325,37 @@ def check_corridor_60cm_contract() -> None:
     if engine.count("GroundGeometry.corridorHalfWidthM") < 10:
         err("corridor-60cm contract: WarningEngine 走廊判定"
             "必須普遍引用半寬常數")
+    # v2.38 雲端藍帶警告（Howard：雲端只警告擋藍線者，
+    # 人不用改）：pathDist 只算藍帶格、側邊雲端排除
+    # sideTarget/nearest/corridorPresent/bridge fallback，
+    # 等級不降級、注入不丟棄。任一漂移即紅。
+    cloud = read("Sources/CloudGaussian.swift")
+    metal = read("Sources/MetalRadar.swift")
+    for text, needle, msg in [
+        (cloud, "var pathDist: Double? = nil",
+         "CloudObstacle 必須有 pathDist"),
+        (cloud, "let bandHalf = GroundGeometry.corridorHalfWidthM",
+         "pathDist 藍帶必須用半寬常數"),
+        (engine, "var isCloud: Bool = false",
+         "Obstacle 必須有 isCloud 旗標"),
+        (engine, "isNonBlockingCloud",
+         "非阻擋雲端判定必須存在"),
+        (engine, "warnDist <= 4.5 ? .caution : .clear",
+         "雲端 >4.5m 不警告"),
+        (bridge_js, "function isNonBlockingCloud(o)",
+         "bridge fallback 必須排除非阻擋雲端"),
+        (metal, "Float(GroundGeometry.corridorHalfWidthM)",
+         "Metal 藍帶必須用半寬常數"),
+    ]:
+        if needle not in text:
+            err(f"v2.38 cloud-path contract: {msg}"
+                f"（缺 {needle!r}）")
+    if "corridorHalfWidthM + 0.05" in engine:
+        err("v2.38 cloud-path contract: 雲端走廊 +0.05 "
+            "放寬必須移除")
+    if "a.lat - a.halfWidth <= 0.35" in cloud:
+        err("v2.38 cloud-path contract: ±0.35 放寬排序"
+            "必須移除")
 
 
 def check_map_version_contract() -> None:
@@ -3387,8 +3418,8 @@ def check_map_version_contract() -> None:
     if not hub:
         err("Sources/LocationHub.swift missing")
     # CI 注入值明確斷言 == 本版帳本版號（升版同步改此處）。
-    if 'PEDESTRIAN_IPA_VERSION: "2.37"' not in project:
-        err('project PEDESTRIAN_IPA_VERSION must be "2.37"')
+    if 'PEDESTRIAN_IPA_VERSION: "2.38"' not in project:
+        err('project PEDESTRIAN_IPA_VERSION must be "2.38"')
     # v1.96 Jupyter 安全/重連修復不得回歸：JWT URL 只存
     # Keychain + SecureField 遮罩、不進 WebView；401/403
     # 停重連、404/adapter 分類、指數退避、ping/watchdog、

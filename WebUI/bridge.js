@@ -125,9 +125,21 @@
      綠只給「偵測中 + 閘門開 + clear + 無 caution/danger 障礙」；
      等級與障礙清單不一致時以較嚴重者顯示（fail-closed），
      未校準原生恆 degraded，本層永不自行給綠。 */
+  /* v2.38 非阻擋雲端（isCloud && !inCorridor，側邊
+     雲端障礙）：只顯示，永不升警告等級/頂卡。等級
+     本身不降級保留，greenPrerequisites obstacleBlocks
+     仍以其距離擋綠，不假綠。舊殼缺 isCloud 欄時
+     退 id 前綴判雲端（cloud-* 為原生雲端 id）。 */
+  function isNonBlockingCloud(o) {
+    var cloud = o.isCloud === true ||
+      (o.isCloud == null && typeof o.id === "string" &&
+       o.id.indexOf("cloud-") === 0);
+    return cloud && !o.inCorridor;
+  }
   function obstacleMaxLevel(p) {
     var m = "clear";
     (p.obstacles || []).forEach(function (o) {
+      if (isNonBlockingCloud(o)) return;
       if (o.level === "danger") m = "danger";
       else if (o.level === "caution" && m !== "danger") m = "caution";
     });
@@ -231,14 +243,20 @@
       return o.inCorridor && o.level !== "clear";
     }).sort(byUrgency)[0];
     if (warn) return warn;
+    /* v2.38 fallback 排除非阻擋雲端：側邊雲端不作
+       side 目標、不作最近/頂卡目標（本地側邊行人
+       照舊）。 */
     var side = obs.filter(function (o) {
-      return !o.inCorridor && o.level !== "clear";
+      return !o.inCorridor && o.level !== "clear" &&
+        !isNonBlockingCloud(o);
     }).sort(byUrgency)[0];
     if (side) return side;
     if (p.level === "danger" || p.level === "caution") return null;
     var corridor = obs.filter(function (o) { return o.inCorridor; })
       .sort(byUrgency)[0];
-    return corridor || obs.sort(byUrgency)[0] || null;
+    return corridor || obs.filter(function (o) {
+      return !isNonBlockingCloud(o);
+    }).sort(byUrgency)[0] || null;
   }
   function sortedObstacles(p) {
     return (p.obstacles || []).slice().sort(function (a, b) {
@@ -247,6 +265,11 @@
       var wa = p.warnTargetId != null && a.id === p.warnTargetId ? 0 : 1;
       var wb = p.warnTargetId != null && b.id === p.warnTargetId ? 0 : 1;
       if (wa !== wb) return wa - wb;
+      /* v2.38 非阻擋雲端 chips 沉底（仍列出顯示，
+         不搶警告/頂卡位置）。 */
+      var ca = isNonBlockingCloud(a) ? 1 : 0;
+      var cb = isNonBlockingCloud(b) ? 1 : 0;
+      if (ca !== cb) return ca - cb;
       var la = a.level === "danger" ? 2 : a.level === "caution" ? 1 : 0;
       var lb = b.level === "danger" ? 2 : b.level === "caution" ? 1 : 0;
       if (la !== lb) return lb - la;
@@ -2803,6 +2826,9 @@
       if (["clear", "caution", "danger"].indexOf(o.level) < 0) return false;
       if (o.levelRaw !== rawByLevel[o.level]) return false;
       if (!isBool(o.inCorridor) || !isBool(o.tooClose) || !isBool(o.depthUnknown))
+        return false;
+      /* v2.38 isCloud：缺欄（舊殼）放行，present 須布林 */
+      if ("isCloud" in o && o.isCloud != null && !isBool(o.isCloud))
         return false;
     }
     /* sideWalls（深度點雲 RANSAC 左右側牆）：舊殼缺欄放行

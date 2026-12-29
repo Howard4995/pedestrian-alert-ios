@@ -117,6 +117,10 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     private var warnGridH = 0
     private var warnCellM = 0.1
     private var warnCaptureMs: Int64 = 0
+    /// v2.38 已接受 CGD1 seq（lock 保護）：同連線只收
+    /// 單調遞增，舊包/重播不覆寫新警告柵格；斷線清除
+    /// 後重連 seq 重新起算可接受。
+    private var lastWarnSeq: UInt64? = nil
     private var reconnectAt: TimeInterval = 0
     // Jupyter transport（adapter；原版 wss 並存）：serverURL
     // 含 "jupyter"（Kaggle proxy / VS Code Compatible URL，
@@ -532,12 +536,10 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     /// 斷線/無新資料超過 1500ms 即不健康，本地深度
     /// 下一幀自動恢復（不補幀、不假裝雲端還在）。
     var isHealthy: Bool {
-        guard enabled else { return false }
-        lock.lock(); defer { lock.unlock() }
-        return snap.connected && warnGrid != nil
-            && !snap.synthetic
-            && ProcessInfo.processInfo.systemUptime
-                - lastGridUptime <= 1.5
+        // v2.38 與 warningStatus 同一來源（擷取幀齡
+        // ≤1500ms），不再以到達時刻另算一套——到達新鮮
+        // 但擷取已舊的幀不可讓本地深度停跑。
+        warningStatus().active
     }
 
     /// 雲端障礙（距離場聚類結果）：dist=最近緣前向公尺，
@@ -549,6 +551,12 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         var cellCount: Int
         var p90HeightM: Double = 0 // v1.69 高度感知
         var lowOnly: Bool = false
+        /// v2.38 藍帶內近緣距離：只算格中心落在藍帶
+        /// [-corridorHalfWidthM, +corridorHalfWidthM]
+        /// （±0.3m，與雷達藍帶同寬單一真相）的佔據格；
+        /// nil = 無藍帶格 = 非阻擋（側邊，只顯示）。
+        var pathDist: Double? = nil
+        var blocking: Bool { pathDist != nil }
     }
 
     /// 警告幀齡門檻：>1500ms（Howard 定案，雲端往返延遲） 距離場不進警告（步行 1.4m/s
@@ -672,6 +680,23 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             for y in coreYs where coreYs.filter({ $0 >= y && $0 <= y + 0.15 }).count >= 2 {
                 robustY = y; break
             }
+            // v2.38 pathDist：只取格中心在藍帶
+            // [-corridorHalfWidthM, +corridorHalfWidthM]
+            // 內的佔據格，穩健近緣同 robustY 口徑
+            // （[y,y+0.15] 帶內 ≥2 格的最小 y）；藍帶格
+            // <2 視為非阻擋（單格 splat 雜訊不警告）。
+            let bandHalf = GroundGeometry.corridorHalfWidthM
+            let bandYs = cells
+                .filter { abs(xOf($0.1)) <= bandHalf }
+                .map { yOf($0.0) }.sorted()
+            var pathDist: Double? = nil
+            if bandYs.count >= 2 {
+                pathDist = bandYs.first { y in
+                    bandYs.filter {
+                        $0 >= y && $0 <= y + 0.15
+                    }.count >= 2
+                } ?? bandYs.first
+            }
             heights.sort()
             let p90 = heights.isEmpty ? 0
                 : heights[min(heights.count-1, Int(Double(heights.count)*0.9))]
@@ -684,15 +709,17 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                 lat: (loX + hiX) / 2,  // bbox 中點，區間=真實佔據
                 halfWidth: (hiX - loX) / 2 + cell / 2,
                 cellCount: count, p90HeightM: p90,
-                lowOnly: !heights.isEmpty && p90 < 0.24))
+                lowOnly: !heights.isEmpty && p90 < 0.24,
+                pathDist: pathDist))
         }
-        // 走廊內優先再比距離，真行人不被走廊外近塊擠掉
+        // v2.38 排序：阻擋藍帶者以 pathDist 升冪在前
+        // （警告目標不被側邊近塊擠出上限 8），非阻擋
+        // 以 dist 升冪在後供顯示/車道淨空。移除舊
+        // ±0.35 放寬走廊優先判定。
         return Array(out.sorted { a, b in
-            let ca = a.lat - a.halfWidth <= 0.35
-                && a.lat + a.halfWidth >= -0.35
-            let cb = b.lat - b.halfWidth <= 0.35
-                && b.lat + b.halfWidth >= -0.35
-            return ca != cb ? ca : a.dist < b.dist
+            if a.blocking != b.blocking { return a.blocking }
+            return (a.pathDist ?? a.dist)
+                < (b.pathDist ?? b.dist)
         }.prefix(8))
     }
 
@@ -960,7 +987,20 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         stopIMU()
         lock.lock()
         clearMemoryDisplayLocked()
+        clearWarnGridLocked()
         lock.unlock()
+    }
+
+    /// 呼叫端須已持有 lock。v2.38 斷線清警告柵格：
+    /// 舊柵格不可在重連/connected 旗標翻轉時復活進
+    /// 警告；seq 一併重置，重連新 seq 可接受。
+    private func clearWarnGridLocked() {
+        warnGrid = nil
+        warnHeight = nil
+        warnGridW = 0
+        warnGridH = 0
+        warnCaptureMs = 0
+        lastWarnSeq = nil
     }
 
     /// 呼叫端須已持有 lock。記憶畫面與補幀狀態一起清掉。
@@ -982,6 +1022,11 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     /// 指數退避 2→4→…→60 秒封頂，取代固定 2 秒。
     private func scheduleReconnectOrStop(status: String,
                                          stop: Bool) {
+        // v2.38 斷線清警告柵格（failJupyter 路徑不經
+        // clearConnectionState，此處統一補清）。
+        lock.lock()
+        clearWarnGridLocked()
+        lock.unlock()
         if stop {
             authBlocked = true
             setStatus(status
@@ -1805,6 +1850,11 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         let captureMs = i64(22)
         let resultSeq = UInt64(bitPattern: i64(14))
         let plen = u32(46)
+        // v2.38 擷取時刻在未來 >250ms 拒收：時鐘異常/
+        // 偽造幀不可讓幀齡恆 0 冒充新鮮進警告。
+        let recvNowMs = Int64(
+            Date().timeIntervalSince1970 * 1000)
+        guard captureMs <= recvNowMs + 250 else { return }
         guard gw > 0, gh > 0, gw <= 512, gh <= 512,
               gw * gh <= 262_144,
               data.count >= 50 + plen else { return }
@@ -1869,6 +1919,13 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         guard currentTaskID == ObjectIdentifier(t) else {
             lock.unlock(); return
         }
+        // v2.38 seq 單調：同連線舊包/重播（seq 未遞增）
+        // 不覆寫警告/顯示柵格；斷線已清 lastWarnSeq，
+        // 重連 seq 重新起算不受影響。
+        if let lastWarnSeq, resultSeq <= lastWarnSeq {
+            lock.unlock(); return
+        }
+        lastWarnSeq = resultSeq
         snap.gridData = displayGrid
         snap.heightData = displayHeight
         snap.gridW = gw

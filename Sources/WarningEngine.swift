@@ -92,6 +92,17 @@ struct Obstacle: Identifiable, Equatable { // v1.74 publish 去重比對
     /// 對稱判定（fail-closed）。已知 YOLO 障礙為 nil。
     var latLoOff: Double? = nil
     var latHiOff: Double? = nil
+    /// v2.38 雲端高斯障礙旗標（Howard：雲端只警告擋住
+    /// 藍色路徑線者，人不用改）。不再以 id 前綴猜來源。
+    /// inCorridor 對雲端 = 有格落在藍帶
+    /// [-corridorHalfWidthM, +corridorHalfWidthM] 內
+    /// （pathDist 非 nil）；非阻擋雲端（isCloud &&
+    /// !inCorridor）只顯示/擋閃避車道，永不進
+    /// warnTarget/sideTarget/nearest/頂卡/聲震。
+    /// 等級不降級保留（擋綠/車道淨空消費者仍看得到）。
+    var isCloud: Bool = false
+    /// 非阻擋雲端障礙（側邊雲端）：顯示 only。
+    var isNonBlockingCloud: Bool { isCloud && !inCorridor }
 }
 
 /// 深度圖擷取當下的姿態/幾何設定（第3輪整合）：深度圖可被
@@ -3803,7 +3814,7 @@ final class WarningEngine: ObservableObject {
         // 無高度者仍不畫盒。只影響顯示，不進警告決策。
         pip.updateRadar(PiPRadarState(
             obstacles: obstacles.filter {
-                $0.id.hasPrefix("cloud-")
+                $0.isCloud
                     || $0.superClass != .unknown
                     || $0.heightM != nil
             }.map { o in
@@ -3817,8 +3828,12 @@ final class WarningEngine: ObservableObject {
                         : o.level == .caution ? .caution
                         : o.level == .clear ? .clear : .degraded,
                     tooClose: o.tooClose,
-                    isTarget: o.id == nearestId,
-                    isCloud: o.id.hasPrefix("cloud-"))
+                    // v2.38 PiP 高亮與主畫面同目標：
+                    // warnTarget 優先，其次 nearest
+                    // （側邊雲端兩者皆不入選）。
+                    isTarget: o.id
+                        == (warnTargetId ?? nearestId),
+                    isCloud: o.isCloud)
             },
             isRunning: isRunning,
             gateReady: state.gateReady && isRunning && stateAgeMs <= 700,
@@ -7544,55 +7559,89 @@ final class WarningEngine: ObservableObject {
         if cloudStatus.active {
             for (i, co) in CloudGaussianClient.shared
                 .warningObstacles().enumerated() {
-                let inCorridor = co.lat - co.halfWidth
-                        <= GroundGeometry.corridorHalfWidthM + 0.05
-                    && co.lat + co.halfWidth
-                        >= -GroundGeometry.corridorHalfWidthM - 0.05
-                let bearing = atan2(co.lat, co.dist)
+                // v2.38 Howard：雲端只警告擋住藍色路徑線
+                // 者。blocking = 有佔據格落在藍帶
+                // [-0.3, 0.3]m（corridorHalfWidthM 單一
+                // 真相，與雷達藍帶同寬），pathDist = 藍帶
+                // 內格的近緣距離（單一 distText 真相）。
+                // 無藍帶格 = 非阻擋：不警告/不語音/不進
+                // 頂卡，只顯示＋擋閃避車道。無 +0.05
+                // 放寬、無區間重疊近似。本地行人不改。
+                let blocking = co.pathDist != nil
+                let warnDist = co.pathDist ?? co.dist
+                let bearing = atan2(co.lat, warnDist)
                     * 180 / .pi
-                var level = Self.coldLevel(
-                    dist: co.dist, inCorridor: inCorridor,
-                    bearing: bearing, superClass: .unknown,
-                    areaGrowth: 0, growing: false)
+                var level: WarningLevel
+                if blocking {
+                    // 雲端門檻只看藍帶內距離：≤1.2m
+                    // danger、≤4.5m caution、>4.5m 不警告
+                    // （修舊 coldLevel 4.5–5.0m 假 caution）。
+                    level = warnDist
+                            <= GroundGeometry.dangerDistM
+                        ? .danger
+                        : warnDist <= 4.5 ? .caution : .clear
+                } else {
+                    // 非阻擋雲端等級不降級保留（舊側邊
+                    // 口徑 ≤2.5m caution）：擋綠/車道淨空
+                    // 消費者仍看得到，publish/bridge 明確
+                    // 排除其警告/頂卡/聲震，不假綠。
+                    level = Self.coldLevel(
+                        dist: co.dist, inCorridor: false,
+                        bearing: bearing, superClass: .unknown,
+                        areaGrowth: 0, growing: false)
+                }
                 // v1.69 低-only/舊幀不升 danger、不太近
                 let staleCloud = (cloudStatus.ageMs ?? 0) > 600
                 if (co.lowOnly || staleCloud), level == .danger {
                     level = .caution
                 }
-                let cloudTooClose = co.dist < 0.8
+                let cloudTooClose = blocking && warnDist < 0.8
                     && !co.lowOnly && !staleCloud
-                // v1.69 行人合併：雲端聚類與行人重疊時等級
-                // 轉移給行人，不新增分身蓋標題
-                if let pi = final.firstIndex(where: {
-                    $0.superClass == .person
+                // v2.38 行人合併只在雲端阻擋藍帶且行人
+                // 本就在走廊內時：等級轉移、距離取 min
+                // （行人/藍帶近者為單一真相）。側邊雲端
+                // 或側邊行人永不合併，行人邏輯不改。
+                if blocking, let pi = final.firstIndex(where: {
+                    $0.superClass == .person && $0.inCorridor
                     && abs(($0.lat ?? 99) - co.lat)
                         <= ($0.halfWidth + co.halfWidth)
-                    && abs(($0.dist ?? 99) - co.dist) <= 0.7 }) {
+                    && abs(($0.dist ?? 99) - warnDist) <= 0.7 }) {
                     if level > final[pi].level {
                         final[pi].level = level
                     }
                     if cloudTooClose { final[pi].tooClose = true }
+                    if warnDist < (final[pi].dist ?? .infinity) {
+                        final[pi].dist = warnDist
+                        final[pi].distText = Self.fmtDist(
+                            warnDist,
+                            tooClose: final[pi].tooClose)
+                        final[pi].distRangeText = Self.fmtRange(
+                            warnDist,
+                            tooClose: final[pi].tooClose,
+                            geo: geo, calibrated: false)
+                    }
                     continue
                 }
                 final.append(Obstacle(
                     id: "cloud-\(i)", label: "雲端障礙",
                     superClass: .unknown,
-                    dist: co.dist, lat: co.lat,
+                    dist: warnDist, lat: co.lat,
                     bearing: bearing, level: level,
-                    inCorridor: inCorridor,
+                    inCorridor: blocking,
                     tooClose: cloudTooClose,
                     depthUnknown: false,
                     distText: Self.fmtDist(
-                        co.dist, tooClose: cloudTooClose),
+                        warnDist, tooClose: cloudTooClose),
                     distRangeText: Self.fmtRange(
-                        co.dist, tooClose: cloudTooClose,
+                        warnDist, tooClose: cloudTooClose,
                         geo: geo, calibrated: false),
                     ttcText: "",
                     srcText: "雲端高斯距離場（幀齡 "
                         + "\(cloudStatus.ageMs ?? 0)ms）",
                     halfWidth: min(max(co.halfWidth, 0.1), 2.0),
                     widthM: min(max(co.halfWidth * 2, 0.05), 12.0),
-                    latUncertainty: 0.2))
+                    latUncertainty: 0.2,
+                    isCloud: true))
             }
         }
         let sideWallsNow = depthFresh ? sideWallSmoothed
@@ -8163,7 +8212,27 @@ final class WarningEngine: ObservableObject {
         // 值，等級至少 caution；下方 degraded 明示
         // 並擋方向。不可讓 NaN 進排序/min/走廊判定
         // （比較恆 false）把近物洗成 clear/排到最後。
-        var sanitizedObstacles = newObstacles
+        // v2.38 publish 重驗雲端幀齡：processFrame 注入
+        // 後推論/排程期間幀齡可能越 1500ms 或已斷線，
+        // 過期雲端障礙整批撤下不發布（行人不動）；
+        // 仍 active 但幀齡 >600ms 者 danger 壓 caution
+        // （與注入時 staleCloud 同口徑，不升 danger）。
+        var cloudRevalidated = newObstacles
+        if cloudRevalidated.contains(where: { $0.isCloud }) {
+            let cloudNow = CloudGaussianClient.shared
+                .warningStatus()
+            if !cloudNow.active {
+                cloudRevalidated.removeAll { $0.isCloud }
+            } else if (cloudNow.ageMs ?? 0) > 600 {
+                for i in cloudRevalidated.indices
+                where cloudRevalidated[i].isCloud
+                    && cloudRevalidated[i].level == .danger {
+                    cloudRevalidated[i].level = .caution
+                    cloudRevalidated[i].tooClose = false
+                }
+            }
+        }
+        var sanitizedObstacles = cloudRevalidated
         var obstacleNumericInvalid = false
         for i in sanitizedObstacles.indices {
             var o = sanitizedObstacles[i]
@@ -8291,7 +8360,8 @@ final class WarningEngine: ObservableObject {
         // 步速先在隔離內快照，排序全程用同一值（語意不變）。
         let currentWalkSpeed = effectiveWalkSpeed
         let warnTarget = newObstacles
-            .filter { $0.level >= .caution && $0.inCorridor }
+            .filter { $0.level >= .caution && $0.inCorridor
+                && !$0.isNonBlockingCloud }
             .sorted {
                 if $0.level != $1.level { return $0.level > $1.level }
                 // 實測 TTC 與先驗不混比（P0-6）：換算成等效距離
@@ -8306,13 +8376,21 @@ final class WarningEngine: ObservableObject {
                 if abs(u0 - u1) > 0.05 { return u0 < u1 }
                 return ($0.dist ?? 99) < ($1.dist ?? 99)
             }.first
+        // v2.38 側邊雲端永不 sideTarget（無橫幅/聲震）；
+        // 本地側邊行人 sideTarget 行為不變。
         let sideTarget = warnTarget == nil ? newObstacles
-            .filter { $0.level >= .caution && !$0.inCorridor }
+            .filter { $0.level >= .caution && !$0.inCorridor
+                && !$0.isCloud }
             .min { ($0.dist ?? 99) < ($1.dist ?? 99) } : nil
         // 顯示的最近物優先走廊內（與警告相關者），無才看走廊外。
-        let nearest = newObstacles.filter { $0.inCorridor }
+        // v2.38 非阻擋雲端不進 nearest/頂卡（阻擋雲端可，
+        // 距離即藍帶 pathDist）；側邊行人照舊可進。
+        let nearestPool = newObstacles.filter {
+            !$0.isNonBlockingCloud
+        }
+        let nearest = nearestPool.filter { $0.inCorridor }
             .min { ($0.dist ?? 99) < ($1.dist ?? 99) }
-            ?? newObstacles.min { ($0.dist ?? 99) < ($1.dist ?? 99) }
+            ?? nearestPool.min { ($0.dist ?? 99) < ($1.dist ?? 99) }
 
         if warnTargetId != warnTarget?.id {
             warnTargetId = warnTarget?.id
@@ -8566,8 +8644,11 @@ final class WarningEngine: ObservableObject {
         // 走廊內 ≤6m 有障礙物（即使未達警告門檻）不給綠（clearBlocker）
         // P0：距離未知或 6m 內任何障礙（含通道外）都擋綠；
         // 舊版只看通道內，側邊近障礙/未知距離仍可綠色。
+        // v2.38 非阻擋雲端不觸發「前方有障礙物」橫幅；
+        // 其等級保留供 bridge/Metal 擋綠消費者，不假綠。
         let corridorPresent = newObstacles.contains {
-            $0.dist == nil || ($0.dist ?? 99) <= 6
+            !$0.isNonBlockingCloud
+                && ($0.dist == nil || ($0.dist ?? 99) <= 6)
         }
 
         var level: WarningLevel
