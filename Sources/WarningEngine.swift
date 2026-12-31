@@ -5088,6 +5088,16 @@ final class WarningEngine: ObservableObject {
             }
             return
         }
+        // v2.39 §14：偵測完成即更新雲端人框快取（附
+        // 後續幀 meta，帶本幀 PTS mono ns）；失敗
+        // （nil）不更新，快取過期後欄位省略，不送 []。
+        // 本地行人警告鏈不變，偵測節奏維持 20fps。
+        if let detectedBatch {
+            CloudGaussianClient.shared.updatePersonBoxes(
+                detections: detectedBatch.detections,
+                captureMonoNs: Int64(
+                    (frame.ptsSeconds * 1_000_000_000).rounded()))
+        }
         guard let detectedBatch else {
             // P0：推論失敗 != 前方無障礙，fail-closed。舊 generation 的
             // 失敗也不可打掉新 session 的狀態。

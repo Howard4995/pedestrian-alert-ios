@@ -67,10 +67,13 @@ struct RadarMemoryMetalView: UIViewRepresentable {
             private let queue: MTLCommandQueue
             private let pointPipeline: MTLRenderPipelineState
             private let linePipeline: MTLRenderPipelineState
+            private let wallPipeline: MTLRenderPipelineState
             private var pointBuffer: MTLBuffer?
             private var lineBuffer: MTLBuffer?
+            private var wallBuffer: MTLBuffer?
             private var pointCount = 0
             private var lineCount = 0
+            private var wallCount = 0
             private var cacheKey = ""
             var speedProvider: () -> Double? = { nil }
 
@@ -85,7 +88,11 @@ struct RadarMemoryMetalView: UIViewRepresentable {
                       let lineVertex = library.makeFunction(
                         name: "memoryLineVertex"),
                       let lineFragment = library.makeFunction(
-                        name: "memoryLineFragment")
+                        name: "memoryLineFragment"),
+                      let wallVertex = library.makeFunction(
+                        name: "memoryWallVertex"),
+                      let wallFragment = library.makeFunction(
+                        name: "memoryWallFragment")
                 else { return nil }
 
                 func pipeline(vertex: MTLFunction, fragment: MTLFunction)
@@ -107,11 +114,14 @@ struct RadarMemoryMetalView: UIViewRepresentable {
                 guard let pointPipeline = pipeline(
                     vertex: pointVertex, fragment: pointFragment),
                       let linePipeline = pipeline(
-                        vertex: lineVertex, fragment: lineFragment)
+                        vertex: lineVertex, fragment: lineFragment),
+                      let wallPipeline = pipeline(
+                        vertex: wallVertex, fragment: wallFragment)
                 else { return nil }
                 self.queue = queue
                 self.pointPipeline = pointPipeline
                 self.linePipeline = linePipeline
+                self.wallPipeline = wallPipeline
             }
 
             nonisolated func mtkView(
@@ -177,6 +187,20 @@ struct RadarMemoryMetalView: UIViewRepresentable {
                                   Float(view.drawableSize.height),
                                   0.6 * scale))
 
+                // v2.39 靜態牆面先畫（淺灰連續面），
+                // 頂點為未補幀 3D、同吃上方 MVP，pose
+                // 補幀與幽靈層同等適用；點柱畫在其上。
+                if wallCount > 0, let wallBuffer {
+                    encoder.setRenderPipelineState(wallPipeline)
+                    encoder.setVertexBuffer(wallBuffer, offset: 0, index: 0)
+                    encoder.setVertexBytes(
+                        &uniforms,
+                        length: MemoryLayout<MemoryUniforms>.stride,
+                        index: 1)
+                    encoder.drawPrimitives(
+                        type: .triangle, vertexStart: 0,
+                        vertexCount: wallCount)
+                }
                 if lineCount > 0, let lineBuffer {
                     encoder.setRenderPipelineState(linePipeline)
                     encoder.setVertexBuffer(lineBuffer, offset: 0, index: 0)
@@ -216,8 +240,10 @@ struct RadarMemoryMetalView: UIViewRepresentable {
                 guard stamp.live, let device else {
                     pointCount = 0
                     lineCount = 0
+                    wallCount = 0
                     pointBuffer = nil
                     lineBuffer = nil
+                    wallBuffer = nil
                     return
                 }
                 let cloud = CloudGaussianClient.shared.displaySnapshot()
@@ -227,7 +253,40 @@ struct RadarMemoryMetalView: UIViewRepresentable {
                     memoryW: cloud.memoryW,
                     memoryH: cloud.memoryH,
                     memoryCellM: cloud.memoryCellM,
-                    memoryVersion: cloud.memoryVersion)
+                    memoryVersion: cloud.memoryVersion,
+                    staticMask: cloud.memoryStaticMask)
+                // v2.39 牆面 quad 與 Canvas 共用幾何
+                // （memoryWallQuads，上限 2000 近優先）；
+                // mask 缺席/畸形時空陣列 = 點狀 fallback。
+                var walls: [MemoryVertex] = []
+                for quad in RadarV208.memoryWallQuads(
+                    grid: cloud.memoryData,
+                    heightGrid: cloud.memoryHeightData,
+                    staticMask: cloud.memoryStaticMask,
+                    memoryW: cloud.memoryW,
+                    memoryH: cloud.memoryH,
+                    memoryCellM: cloud.memoryCellM,
+                    memoryVersion: cloud.memoryVersion) {
+                    let z = Float(-quad.fwd)
+                    let bl = MemoryVertex(
+                        position: SIMD3(Float(quad.lat0), 0.02, z),
+                        color: RadarV208.wallRGBA)
+                    let br = MemoryVertex(
+                        position: SIMD3(Float(quad.lat1), 0.02, z),
+                        color: RadarV208.wallRGBA)
+                    let tr = MemoryVertex(
+                        position: SIMD3(Float(quad.lat1),
+                                        Float(quad.h), z),
+                        color: RadarV208.wallRGBA)
+                    let tl = MemoryVertex(
+                        position: SIMD3(Float(quad.lat0),
+                                        Float(quad.h), z),
+                        color: RadarV208.wallRGBA)
+                    walls.append(contentsOf: [bl, br, tr, bl, tr, tl])
+                }
+                wallCount = walls.count
+                wallBuffer = Self.makeBuffer(device: device,
+                                             vertices: walls)
                 let viewW = Double(width)
                 let viewH = Double(height)
                 let cam = RadarV208.makeCamera(width: viewW, height: viewH)
@@ -421,6 +480,19 @@ struct RadarMemoryMetalView: UIViewRepresentable {
                 return out;
             }
             fragment float4 memoryLineFragment(MemoryOut in [[stage_in]]) {
+                return in.color;
+            }
+            vertex MemoryOut memoryWallVertex(
+                const device MemoryIn* verts [[buffer(0)]],
+                constant MemoryUniforms& u [[buffer(1)]],
+                uint vid [[vertex_id]]) {
+                MemoryOut out;
+                out.position = u.mvp * float4(verts[vid].position, 1.0);
+                out.color = verts[vid].color;
+                out.pointSize = 1.0;
+                return out;
+            }
+            fragment float4 memoryWallFragment(MemoryOut in [[stage_in]]) {
                 return in.color;
             }
             """

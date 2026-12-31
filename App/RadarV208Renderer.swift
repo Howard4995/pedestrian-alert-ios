@@ -26,6 +26,7 @@ struct RadarV208Snapshot {
     var memoryVersion: Int
     var memoryHeightGrid: Data?
     var memorySeq: Int64
+    var memoryStaticMask: Data?
 
     @MainActor
     init(engine: WarningEngine, includeMemory: Bool = true) {
@@ -55,6 +56,7 @@ struct RadarV208Snapshot {
             memoryVersion = cloud.memoryVersion
             memoryHeightGrid = cloud.memoryHeightData
             memorySeq = cloud.memorySeq
+            memoryStaticMask = cloud.memoryStaticMask
         } else {
             memoryGrid = nil
             memoryW = 0
@@ -63,6 +65,7 @@ struct RadarV208Snapshot {
             memoryVersion = 0
             memoryHeightGrid = nil
             memorySeq = 0
+            memoryStaticMask = nil
         }
     }
 }
@@ -627,7 +630,36 @@ extension RadarV208 {
             memoryW: snapshot.memoryW,
             memoryH: snapshot.memoryH,
             memoryCellM: snapshot.memoryCellM,
-            memoryVersion: snapshot.memoryVersion)
+            memoryVersion: snapshot.memoryVersion,
+            staticMask: snapshot.memoryStaticMask)
+        // v2.39 §15.3 靜態牆面（Canvas fallback，與
+        // Metal 共用 memoryWallQuads 幾何）：淺灰連續
+        // 面先畫，unknown/dynamic 點柱照舊畫在其上；
+        // static cell 已自 drawCells 排除，不重複畫點。
+        var wallPath = Path()
+        for quad in Self.memoryWallQuads(
+            grid: snapshot.memoryGrid,
+            heightGrid: snapshot.memoryHeightGrid,
+            staticMask: snapshot.memoryStaticMask,
+            memoryW: snapshot.memoryW,
+            memoryH: snapshot.memoryH,
+            memoryCellM: snapshot.memoryCellM,
+            memoryVersion: snapshot.memoryVersion) {
+            guard let bl = cam.project(quad.lat0, 0.02, -quad.fwd),
+                  let br = cam.project(quad.lat1, 0.02, -quad.fwd),
+                  let tr = cam.project(quad.lat1, quad.h, -quad.fwd),
+                  let tl = cam.project(quad.lat0, quad.h, -quad.fwd),
+                  [bl, br, tr, tl].allSatisfy({
+                      abs($0.x - cam.width / 2) < cam.width
+                          && $0.y > -cam.height
+                          && $0.y < cam.height + 50
+                  }) else { continue }
+            wallPath.move(to: bl)
+            wallPath.addLine(to: br)
+            wallPath.addLine(to: tr)
+            wallPath.addLine(to: tl)
+            wallPath.closeSubpath()
+        }
         var segments: [(CGPoint, CGPoint, Int)] = []
         var dotList: [(CGPoint, CGFloat, Int)] = []
         var colors: [Int: Color] = [:]
@@ -687,6 +719,9 @@ extension RadarV208 {
             dotPaths[key] = p
         }
         var fills: [(Path, Color)] = []
+        if !wallPath.isEmpty {
+            fills.append((wallPath, Self.wallColor))
+        }
         for (key, p) in dotPaths {
             guard let color = colors[key] else { continue }
             fills.append((p, color))
@@ -702,13 +737,198 @@ extension RadarV208 {
         var fwd: Double
         var h: Double
         var code: Int
+        var index: Int = -1  // row*gw+col（牆面排除用）
+    }
+
+    /// v2.39 §15.3 牆面色：淺灰 #C8CCCF alpha 0.88，
+    /// 對深色雷達底 0x1d1d1f 高對比，與走廊藍
+    /// 0x9CC4E8@0.55、警告紅/綠皆可區分。Metal 與
+    /// Canvas 共用此值（wallRGBA）。
+    static var wallColor: Color {
+        Color(hex: 0xC8CCCF, alpha: 0.88)
+    }
+    static var wallRGBA: SIMD4<Float> {
+        SIMD4(200.0 / 255, 204.0 / 255, 207.0 / 255, 0.88)
+    }
+
+    /// 靜態牆面 quad：同一 row 連續 static 段合併，
+    /// lat0..lat1 為段的左右緣、fwd 為 row 中心、
+    /// h 為段內高度下限（不虛構更高牆面）。
+    struct WallQuad {
+        var lat0: Double
+        var lat1: Double
+        var fwd: Double
+        var h: Double
+    }
+
+    /// v2.39 §15.3 牆面幾何（Metal/Canvas 共用）：
+    /// static cell（mask bit=1 且 CGM1 grid>0）逐 row
+    /// 合併連續段；段間縫隙 <=3 cells 補齊（高度取
+    /// 兩側較小值），>3（含門洞）永不跨越；高度以
+    /// 0.1m 分桶切段、quad 高取段內最小值；後方
+    /// fwd < -3m 不畫（rearPlaneM 同平面規則）；
+    /// quad 上限 2000、近優先（hypot 升冪取捨，
+    /// 回傳遠到近供 alpha 繪序）。mask 缺席/尺寸
+    /// 不符回空陣列，呼叫端退回點狀渲染。
+    /// covered 回傳被牆面覆蓋（含補縫）的 cell 索引，
+    /// 供 memoryDrawCells 排除 static 點柱。
+    static func memoryWall(
+        grid: Data?, heightGrid: Data?,
+        staticMask: Data?,
+        memoryW: Int, memoryH: Int,
+        memoryCellM: Double, memoryVersion: Int
+    ) -> (quads: [WallQuad], covered: Set<Int>) {
+        guard let grid, let staticMask,
+              memoryVersion >= 3,
+              memoryW == 400, memoryH == 400,
+              grid.count == 160_000,
+              staticMask.count == 20_000
+        else { return ([], []) }
+        let gw = memoryW, gh = memoryH
+        let cell = memoryCellM > 0 ? memoryCellM : 0.05
+        let hasHeight = heightGrid?.count == gw * gh
+        var quads: [WallQuad] = []
+        var covered = Set<Int>()
+        grid.withUnsafeBytes { gRaw in
+            let g = gRaw.bindMemory(to: UInt8.self)
+            staticMask.withUnsafeBytes { mRaw in
+                let m = mRaw.bindMemory(to: UInt8.self)
+                func isStatic(_ idx: Int) -> Bool {
+                    g[idx] > 0
+                        && ((m[idx >> 3] >> UInt8(idx & 7)) & 1) == 1
+                }
+                func heightAt(_ idx: Int) -> Double {
+                    guard hasHeight, let heightGrid else {
+                        return 0.06
+                    }
+                    let code = heightGrid[idx]
+                    if code == 0 { return 0.06 }
+                    return code == 255 ? 5.1
+                        : Double(code) * 0.02
+                }
+                for r in 0..<gh {
+                    let fwd = Double(gh) * cell / 2
+                        - (Double(r) + 0.5) * cell
+                    if fwd < -rearPlaneM { continue }
+                    // 本 row 的 (col, height, isGapFill)
+                    // 序列：static 段 + <=3 補縫。
+                    var seq: [(col: Int, h: Double)] = []
+                    var c = 0
+                    while c < gw {
+                        guard isStatic(r * gw + c) else {
+                            c += 1; continue
+                        }
+                        // 一段 static 起點，往右延伸並
+                        // 嘗試跨 <=3 縫接下一段。
+                        var end = c
+                        while true {
+                            while end + 1 < gw,
+                                  isStatic(r * gw + end + 1) {
+                                end += 1
+                            }
+                            var gap = 0
+                            while gap < 4,
+                                  end + 1 + gap < gw,
+                                  !isStatic(
+                                    r * gw + end + 1 + gap) {
+                                gap += 1
+                            }
+                            if gap >= 1, gap <= 3,
+                               end + 1 + gap < gw,
+                               isStatic(r * gw + end + 1 + gap) {
+                                let hFill = min(
+                                    heightAt(r * gw + end),
+                                    heightAt(
+                                        r * gw + end + 1 + gap))
+                                for gc in (end + 1)
+                                    ..< (end + 1 + gap) {
+                                    seq.append((gc, hFill))
+                                    covered.insert(r * gw + gc)
+                                }
+                                end += gap
+                                continue
+                            }
+                            break
+                        }
+                        for sc in c...end
+                        where isStatic(r * gw + sc) {
+                            seq.append(
+                                (sc, heightAt(r * gw + sc)))
+                            covered.insert(r * gw + sc)
+                        }
+                        // seq 目前未依 col 排序（補縫先
+                        // 加入）：依 col 排序後以高度
+                        // 0.1m 分桶切 quad。
+                        seq.sort { $0.col < $1.col }
+                        var segStart = 0
+                        while segStart < seq.count {
+                            var segEnd = segStart
+                            let bucket = Int(
+                                seq[segStart].h / 0.1)
+                            var minH = seq[segStart].h
+                            while segEnd + 1 < seq.count,
+                                  seq[segEnd + 1].col
+                                    == seq[segEnd].col + 1,
+                                  Int(seq[segEnd + 1].h / 0.1)
+                                    == bucket {
+                                segEnd += 1
+                                minH = min(
+                                    minH, seq[segEnd].h)
+                            }
+                            let lat0 = -Double(gw) * cell / 2
+                                + Double(seq[segStart].col)
+                                    * cell
+                            let lat1 = -Double(gw) * cell / 2
+                                + Double(seq[segEnd].col + 1)
+                                    * cell
+                            if hypot(lat0, fwd) >= 0.15
+                                || hypot(lat1, fwd) >= 0.15 {
+                                quads.append(WallQuad(
+                                    lat0: lat0, lat1: lat1,
+                                    fwd: fwd,
+                                    h: max(minH, 0.06)))
+                            }
+                            segStart = segEnd + 1
+                        }
+                        seq.removeAll()
+                        c = end + 1
+                    }
+                }
+            }
+        }
+        if quads.count > 2000 {
+            quads.sort {
+                hypot(($0.lat0 + $0.lat1) / 2, $0.fwd)
+                    < hypot(($1.lat0 + $1.lat1) / 2, $1.fwd)
+            }
+            quads = Array(quads.prefix(2000))
+        }
+        quads.sort {
+            hypot(($0.lat0 + $0.lat1) / 2, $0.fwd)
+                > hypot(($1.lat0 + $1.lat1) / 2, $1.fwd)
+        }
+        return (quads, covered)
+    }
+
+    static func memoryWallQuads(
+        grid: Data?, heightGrid: Data?,
+        staticMask: Data?,
+        memoryW: Int, memoryH: Int,
+        memoryCellM: Double, memoryVersion: Int
+    ) -> [WallQuad] {
+        memoryWall(grid: grid, heightGrid: heightGrid,
+                   staticMask: staticMask,
+                   memoryW: memoryW, memoryH: memoryH,
+                   memoryCellM: memoryCellM,
+                   memoryVersion: memoryVersion).quads
     }
 
     /// 與 Canvas 記憶同一套近優先、前 1500／後 1500 額度。
     static func memoryDrawCells(
         grid: Data?, heightGrid: Data?,
         memoryW: Int, memoryH: Int,
-        memoryCellM: Double, memoryVersion: Int
+        memoryCellM: Double, memoryVersion: Int,
+        staticMask: Data? = nil
     ) -> [MemoryCell] {
         guard let grid, memoryW > 0, memoryH > 0,
               grid.count == memoryW * memoryH
@@ -730,6 +950,19 @@ extension RadarV208 {
                 bytes: bytes, heights: nil,
                 gw: gw, gh: gh, cell: cell, omni: omni,
                 cells: &cells)
+        }
+        // v2.39：static cell 改畫牆面，不進點柱清單
+        // （也不吃前/後 1500 額度，unknown 點照舊）。
+        if staticMask != nil {
+            let covered = memoryWall(
+                grid: grid, heightGrid: heightGrid,
+                staticMask: staticMask,
+                memoryW: memoryW, memoryH: memoryH,
+                memoryCellM: memoryCellM,
+                memoryVersion: memoryVersion).covered
+            if !covered.isEmpty {
+                cells.removeAll { covered.contains($0.index) }
+            }
         }
         cells.sort {
             hypot($0.lat, $0.fwd) < hypot($1.lat, $1.fwd)
@@ -768,7 +1001,8 @@ extension RadarV208 {
                             : Double(code) * 0.02
                     }
                 }
-                cells.append(MemoryCell(lat: lat, fwd: fwd, h: h, code: code))
+                cells.append(MemoryCell(lat: lat, fwd: fwd, h: h, code: code,
+                                        index: r * gw + c))
             }
         }
     }

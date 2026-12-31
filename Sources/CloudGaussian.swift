@@ -70,6 +70,15 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         /// pose 補幀；舊伺服器回 3 或不回）。補幀實際
         /// 以 pose 欄位是否到達為準，此欄供診斷對照。
         var negotiatedMemoryVersion = 0
+        /// v2.39 LT-Mem（PROTOCOL_V3 §14/§15）：config_ack
+        /// 回 person_boxes_v/wall_surface_v 才啟用；舊
+        /// server 不回 = 0，全程不送人框、點狀渲染。
+        var negotiatedPersonBoxesVersion = 0
+        var negotiatedWallSurfaceVersion = 0
+        /// CGM1 static mask 解壓後 bitmask（20000B，
+        /// bit i=row*400+col，LSB first）；nil = 本幀
+        /// 無有效 mask，退回點狀渲染。display-only。
+        var memoryStaticMask: Data? = nil
     }
 
     private let lock = NSLock()
@@ -223,6 +232,13 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     private var imuBatch: [[Double]] = [] // queue 保護
     private var imuGyroBatch: [[Double]] = [] // queue 保護
     private var lastMemoryUptime: TimeInterval = 0 // lock 保護
+    /// v2.39 最近一次完成偵測的人框快取（lock 保護）：
+    /// handleFrame 先送雲端幀、後跑 detectBatch（20fps），
+    /// 人框無法搭同幀；改附到後續幀 meta 並帶偵測幀
+    /// capture mono ns，永不等框延遲送幀。nil = 尚無
+    /// 完成偵測（欄位省略）；空陣列 = 偵測完成、無人。
+    private var cachedPersonBoxes: [[Double]]? = nil
+    private var cachedPersonBoxesMonoNs: Int64 = 0
     /// 空間記憶顯示補幀（lock 保護，v2.37）：CGM1 10Hz
     /// 兩包間以既有 100Hz 陀螺儀積分轉角，Metal 記憶層
     /// 繞原點旋轉整層幽靈。只動顯示，不進警告／判綠。
@@ -748,6 +764,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         var memoryCellM: Double
         var memoryVersion: Int
         var memorySeq: Int64
+        var memoryStaticMask: Data?
     }
 
     func displaySnapshot() -> DisplaySnapshot {
@@ -761,10 +778,12 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         }
         var memory = snap.memoryData
         var memoryHeight = snap.memoryHeightData
+        var memoryStaticMask = snap.memoryStaticMask
         if memory != nil,
            now - lastMemoryUptime > 2.0 || !memoryEnabled {
             memory = nil
             memoryHeight = nil
+            memoryStaticMask = nil
             memoryYaw.reset()
         }
         return DisplaySnapshot(
@@ -775,7 +794,8 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             memoryW: snap.memoryW, memoryH: snap.memoryH,
             memoryCellM: snap.memoryCellM,
             memoryVersion: snap.memoryVersion,
-            memorySeq: snap.memorySeq)
+            memorySeq: snap.memorySeq,
+            memoryStaticMask: memoryStaticMask)
     }
 
     /// Metal 點雲每幀只讀識別欄：seq／尺寸／是否仍新鮮。
@@ -987,6 +1007,9 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         nextSlotUptime = 0
         stopIMU()
         lock.lock()
+        snap.negotiatedPersonBoxesVersion = 0
+        snap.negotiatedWallSurfaceVersion = 0
+        cachedPersonBoxes = nil
         clearMemoryDisplayLocked()
         lock.unlock()
     }
@@ -995,6 +1018,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     private func clearMemoryDisplayLocked() {
         snap.memoryData = nil
         snap.memoryHeightData = nil
+        snap.memoryStaticMask = nil
         memoryYaw.reset()
     }
 
@@ -1217,7 +1241,7 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         setStatus("雲端連線中…", connected: false)
         t.resume()
         startPingWatchdog(t)
-        t.send(.string("{\"type\":\"hello\",\"uplink\":\"h264\",\"imu\":true,\"memory\":true,\"memory_v\":4}")) { _ in }
+        t.send(.string("{\"type\":\"hello\",\"uplink\":\"h264\",\"imu\":true,\"memory\":true,\"memory_v\":4,\"person_boxes_v\":1,\"wall_surface_v\":1}")) { _ in }
         receiveLoop(t)
     }
 
@@ -1610,7 +1634,9 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                                        "uplink": "h264",
                                        "imu": true,
                                        "memory": true,
-                                       "memory_v": 4]],
+                                       "memory_v": 4,
+                                       "person_boxes_v": 1,
+                                       "wall_surface_v": 1]],
                     sessionID: self.jupyterSessionID) {
                     t.send(.string(text)) { _ in }
                 }
@@ -1631,7 +1657,13 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                     pose = MemoryPose(x: x, y: y,
                                       yawDeg: yaw, tMs: tMs)
                 }
-                handleResult(first, from: t, pose: pose)
+                // v2.39 §15：static_mask 與 pose 並列於
+                // result dict（非 CGM1 payload）；畸形
+                // mask 只丟牆面、退回點狀，永不斷線。
+                let staticMask = Self.decodeStaticMask(
+                    data["static_mask"])
+                handleResult(first, from: t, pose: pose,
+                             staticMask: staticMask)
             }
         default:
             if let jsonData = try? JSONSerialization.data(
@@ -1737,6 +1769,17 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
                     self.snap.negotiatedMemoryVersion = mv
                     self.lock.unlock()
                 }
+                // v2.39 §14.1/§15.1 硬門檻：ack 明示回
+                // 1 才送人框／收牆面；缺欄位（舊 server）
+                // 維持 0，不視為斷線或降級警告。
+                self.lock.lock()
+                self.snap.negotiatedPersonBoxesVersion =
+                    (obj["person_boxes_v"] as? NSNumber)?
+                        .intValue ?? 0
+                self.snap.negotiatedWallSurfaceVersion =
+                    (obj["wall_surface_v"] as? NSNumber)?
+                        .intValue ?? 0
+                self.lock.unlock()
                 if (obj["imu"] as? NSNumber)?.boolValue == true {
                     self.imuAccepted = true
                     self.startIMUIfNeeded()
@@ -1793,7 +1836,8 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
     /// 伺服器須以 zlib 回傳，見部署說明）。
     private func handleResult(_ data: Data,
                               from t: URLSessionWebSocketTask,
-                              pose: MemoryPose? = nil) {
+                              pose: MemoryPose? = nil,
+                              staticMask: Data? = nil) {
         let _perf = PerfSignpost.start("cloudDecode")
         defer { PerfSignpost.stop("cloudDecode", _perf) }
         // v1.74 舊連線柵格不污染新連線（先粗檢，寫入
@@ -1806,7 +1850,8 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         // 分流到 display-only 記憶層，不碰警告柵格。
         if data.count >= 4, data[0] == 0x43, data[1] == 0x47,
            data[2] == 0x4D, data[3] == 0x31 {
-            handleMemory(data, from: t, pose: pose); return
+            handleMemory(data, from: t, pose: pose,
+                         staticMask: staticMask); return
         }
         guard data.count >= 50,
               data[0] == 0x43, data[1] == 0x47,
@@ -2065,7 +2110,8 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
 
     private func handleMemory(_ data: Data,
                               from t: URLSessionWebSocketTask,
-                              pose: MemoryPose? = nil) {
+                              pose: MemoryPose? = nil,
+                              staticMask: Data? = nil) {
         guard memoryEnabled, data.count >= 50 else { return }
         let flags = data[5]
         func u16(_ o: Int) -> Int {
@@ -2108,6 +2154,15 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         // Canvas 畫這份，不做任何顯示穩定加工。
         snap.memoryData = rawOcc
         snap.memoryHeightData = rawHeight
+        // v2.39 §15.3：僅 ack wall_surface_v=1 且
+        // mask 有效且與 CGM1 header 400x400 一致才
+        // 存牆面；缺席／畸形／舊 server 一律 nil，
+        // 本幀退回現行點狀渲染（grid/pose 照常）。
+        snap.memoryStaticMask =
+            (snap.negotiatedWallSurfaceVersion == 1
+             && gw == 400 && gh == 400
+             && staticMask?.count == 20_000)
+            ? staticMask : nil
         // 補幀基準：新封包到達歸零校正，之後 150ms 內
         // 陀螺儀積分轉角補顯示（只動顯示層）。
         memoryYaw.notePacketArrival(at: now, pose: pose)
@@ -2117,6 +2172,67 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
             && cellM <= 1.0) ? cellM : 0.1
         snap.memorySeq += 1
         lastMemoryUptime = now
+        lock.unlock()
+    }
+
+    /// v2.39 §15.2/§15.4 static mask 解碼：dict
+    /// {w:400,h:400,encoding:"zlib+base64-bitmask",
+    /// data:base64(zlib(bitmask))}，解壓恰 20000B，
+    /// bit i=row*400+col、byte i//8、bit i%8（LSB
+    /// first）。任一畸形回 nil（該幀點狀 fallback），
+    /// 不斷線、不影響 CGM1 grid/pose。
+    private static func decodeStaticMask(_ raw: Any?) -> Data? {
+        guard let dict = raw as? [String: Any],
+              (dict["w"] as? NSNumber)?.intValue == 400,
+              (dict["h"] as? NSNumber)?.intValue == 400,
+              (dict["encoding"] as? String)
+                == "zlib+base64-bitmask",
+              let b64 = dict["data"] as? String,
+              let compressed = Data(base64Encoded: b64)
+        else { return nil }
+        return inflate(compressed, expected: 20_000)
+    }
+
+    /// v2.39 §14 人框快取更新（WarningEngine 偵測完成
+    /// 後呼叫，任意佇列）：只收 superClass .person，
+    /// conf 降冪、至多 8 框，座標 clamp 0..1。
+    /// 座標映射：Detection.bbox 已是原圖正規化、左上
+    /// 原點（Detector 以 validRect 反解 letterbox）；
+    /// 相機 buffer 720x1280 直向，雲端編碼僅等比縮放
+    /// 0.533（scaledNV12 無 crop/rotate），故正規化
+    /// 座標與送出幀影像空間完全一致、不需換算。
+    /// 空清單照存（偵測完成、無人，語意同 §14.2 []）；
+    /// 偵測失敗不呼叫此函式，快取過期後欄位省略。
+    func updatePersonBoxes(detections: [Detection],
+                           captureMonoNs: Int64) {
+        let boxes: [[Double]] = detections
+            .filter { $0.superClass == .person }
+            .sorted { $0.score > $1.score }
+            .prefix(8)
+            .compactMap { det in
+                let b = det.bbox
+                let conf = Double(det.score)
+                guard b.minX.isFinite, b.minY.isFinite,
+                      b.maxX.isFinite, b.maxY.isFinite,
+                      conf.isFinite else { return nil }
+                func clamp01(_ v: Double) -> Double {
+                    min(max(v, 0), 1)
+                }
+                let x0 = clamp01(Double(b.minX))
+                let y0 = clamp01(Double(b.minY))
+                let x1 = clamp01(Double(b.maxX))
+                let y1 = clamp01(Double(b.maxY))
+                guard x1 > x0, y1 > y0 else { return nil }
+                return [x0, y0, x1, y1, clamp01(conf)]
+            }
+        lock.lock()
+        // 只接受不舊於現有快取的偵測幀，晚返回的舊
+        // 結果不覆蓋新框。
+        if cachedPersonBoxes == nil
+            || captureMonoNs >= cachedPersonBoxesMonoNs {
+            cachedPersonBoxes = boxes
+            cachedPersonBoxesMonoNs = captureMonoNs
+        }
         lock.unlock()
     }
 
@@ -2520,6 +2636,27 @@ final class CloudGaussianClient: NSObject, URLSessionWebSocketDelegate {
         }
         if let fovSource = request.fovSource {
             meta["fov_source"] = fovSource
+        }
+        // v2.39 §14.2（checker 修正）：雲端幀在
+        // detectBatch 前送出，人框附後續幀 meta +
+        // person_boxes_mono_ns（偵測幀 capture mono，
+        // 與 capture_mono_ns 同域，server 據此對齊
+        // 該幀深度點）。僅 ack person_boxes_v=1 後
+        // 送；無完成偵測或快取逾 500ms（偵測停擺）
+        // 省略欄位（unknown），不以 [] 冒充無人；
+        // 永不等框、永不延遲送幀。
+        lock.lock()
+        let personBoxesAccepted =
+            snap.negotiatedPersonBoxesVersion == 1
+        let cachedBoxes = cachedPersonBoxes
+        let cachedMonoNs = cachedPersonBoxesMonoNs
+        lock.unlock()
+        if personBoxesAccepted, let cachedBoxes {
+            let deltaNs = request.captureMonoNs - cachedMonoNs
+            if deltaNs >= 0, deltaNs <= 500_000_000 {
+                meta["person_boxes"] = cachedBoxes
+                meta["person_boxes_mono_ns"] = cachedMonoNs
+            }
         }
         // H.264 無 ack 2.5s：強制 IDR 重試，不切 JPEG。
         if firstH264At > 0,
