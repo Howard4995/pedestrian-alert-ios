@@ -18,22 +18,22 @@ def _phase(name):
     print(f"STARTUP_T phase={name} seconds={_now - _T_LAST:.1f}", flush=True)
     _T_LAST = _now
 
-# fix2 bundle not uploaded yet: set BUNDLE_URL after upload
+# fix3 bundle not uploaded yet: set BUNDLE_URL after upload
 # (sha pin below is the local tar). Empty = download path
 # fails closed with a clear error; dataset path unaffected.
 BUNDLE_URL = ""
-BUNDLE_SHA256 = "d6358d01d10f54adfcc8acc86193293dd589d95e4022006ab14e0bce8ab111e0"
-EXPECTED_BUNDLE_VERSION = "cgm10hz-pose-fix2-volatility-20261231"
-# Pinned fix2 integrity (verified against local dataset-staging, which
-# matches vins-bundle-cgm10hz-pose-fix2-volatility.tar.gz). The
+BUNDLE_SHA256 = "c211f63a7786e637e009a138510c42fb98316ad72f14088f42d7e16678c49aed"
+EXPECTED_BUNDLE_VERSION = "cgm10hz-pose-fix3-wall4m-20270102"
+# Pinned fix3 integrity (verified against local dataset-staging, which
+# matches vins-bundle-cgm10hz-pose-fix3-wall4m.tar.gz). The
 # dataset carries no whole-bundle hash, so pin each code file's
 # (size, sha256); any missing/empty/mismatched file -> download path.
 EXPECTED_BUNDLE_FILES = {
     "modules/jupyter_adapter.py": (30590, "5d61331ff97eeaa2486393f0040787cc437230802672e013003165d4cca636ba"),
-    "modules/spatial_memory.py": (86881, "bdf6068233bdd8c16b28b9d392a144fa4c5466db3b390af811f4ebef32c0c181"),
+    "modules/spatial_memory.py": (104448, "56e914dc451f9cd753ee21954df4c7e1ec0a90a6b2a7ce6a535e2362ddcafe60"),
     "modules/depth.py": (31020, "17d1d278ca8a59751864c71c089d85460e2452d4340d371f9469ca4fc7fd552d"),
     "modules/pipeline.py": (15548, "f164e1385102622ca1089e7fd3d29ccc8358b3cdd9e1f80702f016fe9667f166"),
-    "modules/voxel_memory.py": (37360, "153ad3b764edab97dd3dffd6c6baa3fd015825faff8fdb5a6d8801a9c719be8b"),
+    "modules/voxel_memory.py": (50840, "6e6e3dd5d23eb3fefcc2a302d566fd7e5ec3e4e077bcdb7ec22ae7e538a7fb92"),
     "modules/pose_transform.py": (26922, "e72e5d773a1ad0e829373e38a45832b5cd2425ebe85c4221faf238e7f42f8d06"),
     "modules/protocol.py": (18045, "9b1de03e9105572c25ae249cba792dc203697c52ba8f92992e0e3934138b3d1b"),
     "modules/fusion.py": (17940, "d53e9b047cc2aaff67416a45d21319a7c53ce75b50d255df6193338ff4dbb379"),
@@ -108,7 +108,7 @@ _ds_version = _read_version(_ds) if _ds else ""
 
 def _try_dataset_bundle():
     # Copy only bundle code, never the whole dataset (weights/wheels
-    # stay in /kaggle/input). Only the expected fix2 version may run;
+    # stay in /kaggle/input). Only the expected fix3 version may run;
     # a pinned older dataset must never silently run the old backend.
     if not _ds or _ds_version != EXPECTED_BUNDLE_VERSION:
         if _ds_version:
@@ -140,10 +140,10 @@ def _try_dataset_bundle():
 if not _try_dataset_bundle():
     if not BUNDLE_URL:
         raise RuntimeError(
-            "fix2 bundle not in dataset and BUNDLE_URL unset: "
+            "fix3 bundle not in dataset and BUNDLE_URL unset: "
             "update private dataset (modules/, BUNDLE_VERSION.txt, "
             "vinsd-manifest bundle_version) or upload "
-            "vins-bundle-cgm10hz-pose-fix2-volatility.tar.gz and "
+            "vins-bundle-cgm10hz-pose-fix3-wall4m.tar.gz and "
             "set BUNDLE_URL")
     bundle = os.path.join(WORK, "vins-bundle.tar.gz")
     urllib.request.urlretrieve(BUNDLE_URL, bundle)
